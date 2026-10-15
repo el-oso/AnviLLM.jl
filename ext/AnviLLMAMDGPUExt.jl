@@ -2,8 +2,8 @@
 # card's real hardware wavefront size, instead of the vendor-agnostic default of 32, and
 # its generic shared-memory tree reduction with a register-only wavefront shuffle, which
 # pays no `@synchronize` barrier cost, provides `mma_tile` through RDNA4's matrix
-# multiply instruction, and the grid barriers, row claims and occupancy query of the
-# persistent junction kernel.
+# multiply instruction, the work counters and occupancy query of the persistent junction
+# kernel, and HIP graphs for recorded steps.
 module AnviLLMAMDGPUExt
 
 using AnviLLM: AnviLLM
@@ -44,6 +44,32 @@ AnviLLM.has_mma_tile(::ROCBackend) = startswith(AMDGPU.HIP.gcn_arch(AMDGPU.devic
     d = WMMA.mma(WMMA.FragmentA{Float16}(map(VecElement, a)), WMMA.FragmentB{Float16}(map(VecElement, b)), WMMA.FragmentC_F32(map(VecElement, c)))
     return map(v -> v.value, d.data)
 end
+
+# --- Recorded steps: HIP graphs ------------------------------------------------------------
+
+const HIP = AMDGPU.HIP
+
+AnviLLM.has_graphs(::ROCBackend) = true
+AnviLLM.graph_handle(::ROCBackend) = HIP.HIPGraphExec
+
+# Records on the task's stream, where the launches go. An executable graph is updated in
+# place when HIP accepts the new graph (the same nodes with new grids or arguments), else
+# instantiated anew: HIP rejects an update when the nodes differ, as when attention goes
+# from one chunk to several and launches other kernels.
+function AnviLLM.record_launches(f, ::ROCBackend, old)
+    graph = HIP.capture(f)
+    !isnothing(old) && updated!(old, graph) && return old
+    return HIP.instantiate(graph)
+end
+
+function updated!(exec, graph)
+    node = Ref{HIP.hipGraphNode_t}()
+    result = Ref{HIP.hipGraphExecUpdateResult}()
+    st = HIP.unchecked_hipGraphExecUpdate(exec, graph, node, result)
+    return st == HIP.hipSuccess && result[] == HIP.hipGraphExecUpdateSuccess
+end
+
+AnviLLM.replay!(exec::HIP.HIPGraphExec, ::ROCBackend) = (HIP.launch(exec); nothing)
 
 # --- Work counters for the persistent junction kernel (src/junction.jl) -------------------
 

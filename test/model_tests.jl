@@ -97,6 +97,22 @@ end
         end
         @test Array(out) ≈ ref rtol = 1.0e-5
     end
+    # With `last_from`, the kernels read the last position from the device: launched with the
+    # grid of one span, they attend another with the same number of chunks, exactly as a
+    # launch for that span (every position, and windows of 100 and 16 positions).
+    for (hd, nh, nkv, ns, window, grid_last, last) in ((256, 32, 16, 256, 0, 130, 150), (512, 32, 4, 200, 100, 150, 170), (256, 32, 16, 16, 16, 35, 40))
+        q, kc, vc = (ROCArray(randn(rng, Float32, n)) for n in (hd * nh, hd * nkv * ns, hd * nkv * ns))
+        scratch = AMDGPU.zeros(Float32, attention_scratch_length(ns, nh, hd))
+        first_of(l) = iszero(window) ? 0 : max(0, l - window + 1)
+        out, ref = AMDGPU.zeros(Float32, hd * nh), AMDGPU.zeros(Float32, hd * nh)
+        attention!(out, q, kc, vc, scratch, first_of(grid_last), grid_last, hd, nh, nkv, ns; last_from = ROCArray(Int32[last]), window)
+        attention!(ref, q, kc, vc, scratch, first_of(last), last, hd, nh, nkv, ns)
+        @test Array(out) == Array(ref)
+    end
+    @test_throws "are not the window of 16 positions ending at 35" attention!(
+        AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 64 * 32), AMDGPU.zeros(Float32, 64 * 32),
+        AMDGPU.zeros(Float32, attention_scratch_length(64, 1, 32)), 0, 35, 32, 1, 1, 64; last_from = AMDGPU.zeros(Int32, 1), window = 16
+    )
     @test_throws "do not fit a cache of 2 slots" attention!(AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 64), 5, 7, 32, 1, 1, 2)
     @test_throws "scratch needs" attention!(AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 8), 0, 1, 32, 1, 1, 2)
 end
@@ -356,6 +372,27 @@ end
     check(Float32, 1.0f-3, true)     # measured 9.5e-6
     check(Float16, 0.1f0, false)     # measured 0.053
     check(Float16, 0.1f0, true)      # measured 0.026
+    # Recorded steps against direct launches, the same logits at every position through
+    # attention's first three 64-position chunks: one chunk, then two (other kernels, so
+    # a new graph), then three (the same graph updated).
+    sg, sd = (ModelState(m, ROCArray; nctx = 256, graphs) for graphs in (true, false))
+    @test !isnothing(sg.graphs) && isnothing(sd.graphs)
+    differ = 0
+    for p in 0:199
+        if p < length(prompt_ids)
+            forward!(sg, m, prompt_ids[p + 1], p)
+            forward!(sd, m, prompt_ids[p + 1], p)
+        else
+            greedy!(sd)
+            copyto!(sg.row, sd.row)
+            forward!(sg, m, p)
+            forward!(sd, m, p)
+        end
+        global differ += Array(sg.logits) != Array(sd.logits)
+    end
+    @test iszero(differ)
+    @test_throws "graphs = true needs persistent = false" ModelState(m, ROCArray; nctx = 64, persistent = true, graphs = true)
+    sg = sd = nothing
     # The model's device memory must be free for the next test item in this worker.
     m = nothing
     GC.gc(true)

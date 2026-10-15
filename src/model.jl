@@ -174,7 +174,7 @@ end
 with_kind(f, ::Tuple{}, ::Tuple{}, k, j) = throw(ArgumentError(lazy"layer kind out of range"))
 
 """
-    ModelState(m::Model, to_device; nctx = 4096, kv_eltype = Float16, persistent = false)
+    ModelState(m::Model, to_device; nctx = 4096, kv_eltype = Float16, persistent = false, graphs)
 
 One sequence's state for `forward!` with model `m`, for positions `0:nctx-1`: each
 block's per-sequence state (key/value caches hold `kv_eltype` values; `Float16` rounds
@@ -187,8 +187,13 @@ blocks that ends in a matvec runs as one persistent kernel (src/junction.jl), no
 bit-identical to the separate launches (its sums are split into items); on the R9700 it
 measured 0.2–3% slower than separate launches (DESIGN.md). If one of its waits gives up,
 the step's logits contain NaN and the next `forward!` throws.
+
+With `graphs` (the default on a backend with `has_graphs`, such as AMDGPU, unless
+`persistent`), `forward!` records each step's launches once and replays them while the
+blocks' `grid_key`s stay the same (for attention, every 64 positions), with the same
+results as launching them.
 """
-struct ModelState{C <: Tuple, B <: NamedTuple, V, I, S}
+struct ModelState{C <: Tuple, B <: NamedTuple, V, I, S, G}
     states::C
     buf::B
     x::V
@@ -201,15 +206,49 @@ struct ModelState{C <: Tuple, B <: NamedTuple, V, I, S}
     besti::I
     nctx::Int
     sync::S
+    graphs::G
+end
+
+"""
+    has_graphs(backend) -> Bool
+
+Whether `backend` can record a sequence of launches once and replay it (HIP graphs on
+AMDGPU), for `ModelState`'s `graphs`.
+"""
+has_graphs(::KernelAbstractions.Backend) = false
+
+# record_launches(f, backend, old) -> handle: the launches `f()` makes, recorded without
+# running them (reusing `old`, a handle or `nothing`, where the backend can);
+# replay!(handle, backend) runs them; graph_handle(backend) is the handles' type.
+function record_launches end
+function replay! end
+function graph_handle end
+
+# A state's recorded step: the launches of the step at a position whose grid keys (`keys`,
+# the model's distinct `grid_keys`) gave `key`.
+mutable struct StepGraphs{H, K <: Tuple, N}
+    keys::K
+    key::NTuple{N, Int}
+    exec::Union{Nothing, H}
+end
+StepGraphs{H}(keys::Tuple) where {H} = StepGraphs{H, typeof(keys), length(keys)}(keys, ntuple(_ -> -1, length(keys)), nothing)
+
+function StepGraphs(m::Model, backend)
+    keys = unique(k for kind in m.kinds for layer in kind for s in layer for k in grid_keys(s.block))
+    return StepGraphs{graph_handle(backend)}(Tuple(keys))
 end
 
 function ModelState(
         m::Model, to_device; nctx::Integer = 4096, kv_eltype::Type{<:AbstractFloat} = Float16,
-        persistent::Bool = false,
+        persistent::Bool = false, graphs::Bool = has_graphs(get_backend(m.ids0)) && !persistent,
     )
     nctx > 0 || throw(ArgumentError(lazy"nctx = $nctx must be positive"))
     persistent && !has_grid_sync(get_backend(m.ids0)) &&
         throw(ArgumentError(lazy"persistent = true needs device-scope atomics, which $(get_backend(m.ids0)) does not provide"))
+    graphs && persistent &&
+        throw(ArgumentError("graphs = true needs persistent = false: the persistent junction chooses its counters on the host at every launch"))
+    graphs && !has_graphs(get_backend(m.ids0)) &&
+        throw(ArgumentError(lazy"graphs = true needs recorded launches, which $(get_backend(m.ids0)) does not provide"))
     states = map(m.kinds) do layers
         [map(s -> state_for(s.block, Int(nctx), kv_eltype, to_device), layer) for layer in layers]
     end
@@ -231,6 +270,7 @@ function ModelState(
     return ModelState(
         states, buf, z(m.nembd), z(ncopies * m.nembd), z(m.nembd), z(m.output.w.M), to_device(Int32[0]), to_device(Int32[0]),
         z(GREEDY_GROUPS), to_device(zeros(Int32, GREEDY_GROUPS)), Int(nctx), persistent ? GridSync(to_device) : nothing,
+        graphs ? StepGraphs(m, get_backend(m.ids0)) : nothing,
     )
 end
 
@@ -287,26 +327,51 @@ end
 end
 
 """
-    forward!(st, m, token, pos; observe = (name, layer, x) -> nothing) -> logits
+    forward!(st, m, token, pos; observe = no_observe) -> logits
     forward!(st, m, pos; observe) -> logits
 
 Runs token `token` (or, without it, the token in `st.row`) at position `pos` (0-based)
 through model `m`, adding to the sequence state `st`, and returns the logits
 (`st.logits`). `observe` is called with intermediate results, named as in llama.cpp's
 graph ("inp_scaled", "kqv_out", "attn_out", "l_out", "result_output"), for checking against
-a reference.
+a reference. A step with `observe` runs its launches directly, not as the state's recorded
+step.
 """
-function forward!(st::ModelState, m::Model, token::Integer, pos::Integer; observe = (name, layer, x) -> nothing)
+function forward!(st::ModelState, m::Model, token::Integer, pos::Integer; observe = no_observe)
     0 <= token < m.embed.M || throw(ArgumentError(lazy"token $token outside the vocabulary 0:$(m.embed.M - 1)"))
     fill!(st.row, token)
     return forward!(st, m, pos; observe)
 end
 
-function forward!(st::ModelState, m::Model, pos::Integer; observe = (name, layer, x) -> nothing)
+no_observe(name, layer, x) = nothing
+
+function forward!(st::ModelState, m::Model, pos::Integer; observe = no_observe)
     0 <= pos < st.nctx || throw(ArgumentError(lazy"position $pos outside the state's 0:$(st.nctx - 1)"))
     check_sync!(st.sync)
-    n = m.nembd
     fill!(st.pos, pos)
+    launch_step!(st.graphs, observe, st, m, pos)
+    return st.logits
+end
+
+# The step's launches: recorded and replayed (see `StepGraphs`), or made directly. A new
+# recording follows a direct step, which compiles whatever the new grids need first.
+launch_step!(::Nothing, observe, st, m, pos) = launch_step!(st, m, pos, observe)
+launch_step!(::StepGraphs, observe, st, m, pos) = launch_step!(st, m, pos, observe)
+function launch_step!(g::StepGraphs, ::typeof(no_observe), st, m, pos)
+    backend = get_backend(m.ids0)
+    key = map(k -> grid_key(k, pos), g.keys)
+    if isnothing(g.exec) || key != g.key
+        launch_step!(st, m, pos, no_observe)
+        g.exec = record_launches(() -> launch_step!(st, m, pos, no_observe), backend, g.exec)
+        g.key = key
+    else
+        replay!(g.exec, backend)
+    end
+    return nothing
+end
+
+function launch_step!(st::ModelState, m::Model, pos::Integer, observe)
+    n = m.nembd
     # st.row is in range: checked by the token method, or chosen by greedy! among the rows.
     launch_dequant_rows!(m.embed.fmt, st.x, m.embed.data, st.row, n)
     st.x .*= m.embed_scale
@@ -322,7 +387,7 @@ function forward!(st::ModelState, m::Model, pos::Integer; observe = (name, layer
     c = m.output.softcap
     iszero(c) || (st.logits .= c .* tanh.(st.logits ./ c))
     observe("result_output", -1, st.logits)
-    return st.logits
+    return nothing
 end
 
 """

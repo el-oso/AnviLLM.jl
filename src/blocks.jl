@@ -10,6 +10,11 @@
 # A block also declares its per-sequence state (`state_for`: a key/value cache, or
 # `nothing`) and the scratch buffers it needs (`buffers`: by name, a length of Float32s or
 # `(eltype, length)`, merged by name across the model into `ModelState.buf`).
+# Its launch grids may depend on the position only through `grid_keys`: objects `k` whose
+# `grid_key(k, pos)` changes whenever such a grid does (none for most blocks), so that a
+# recorded step (`ModelState`'s `graphs`) can be replayed while every key stays the same.
+
+grid_keys(::Any) = ()
 
 """
     AttentionSpec(hd, nh, nkv, window, values_are_keys, rope_base;
@@ -105,6 +110,13 @@ end
 buffers(a::Attention, c::KVCache) =
     (y = projection_rows(spec(a)), att = spec(a).hd * spec(a).nh, scores = attention_scratch_length(c.nslots, spec(a).nh, spec(a).hd))
 
+# Attention's grids follow its number of position chunks.
+struct AttentionWindow
+    window::Int
+end
+grid_keys(a::Attention) = (AttentionWindow(spec(a).window),)
+grid_key(k::AttentionWindow, pos) = attention_chunks(pos, k.window)
+
 function middle!(a::Attention, c::KVCache, st, m, pos)
     buf = st.buf
     s = spec(a)
@@ -121,7 +133,7 @@ function middle!(a::Attention, c::KVCache, st, m, pos)
     )
     att = view(buf.att, 1:nq)
     first = iszero(s.window) ? 0 : max(0, pos - s.window + 1)
-    attention!(att, q, c.k, c.v, buf.scores, first, pos, s.hd, s.nh, s.nkv, c.nslots)
+    attention!(att, q, c.k, c.v, buf.scores, first, pos, s.hd, s.nh, s.nkv, c.nslots; last_from = st.pos, s.window)
     s.gated && (att .*= sigmoid.(view(buf.y, (nq + 1):(2nq))))
     return att
 end
@@ -286,6 +298,8 @@ function branch!(y, blk, s, st, m, pos)
     return y
 end
 branch!(y, moe::MoE, ::Nothing, st, m, pos) = moe!(y, moe, st, m)
+
+grid_keys(p::Parallel) = (grid_keys(p.a)..., grid_keys(p.b)...)
 
 function middle!(p::Parallel, (sa, sb), st, m, pos)
     n = length(p.post_a)

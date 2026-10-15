@@ -3,11 +3,11 @@
 Status: steps 0–6 done for the 31B (dense; greedy decoding equals a Float64 reference for
 32 tokens). Generic architectures: migration steps 1, 2 and 2b done (the recipe-built
 model reproduces the former `Gemma4Model` bit for bit over 3000 positions at the same
-speed; 31.18–31.23 tokens/s at short context and 29.05–29.09 at 1000 positions with the
+speed; 31.30–31.37 tokens/s at short context and 29.44–29.47 at 1000 positions with the
 F16 cache, against llama.cpp Vulkan's 30.9 and 29.4). Step 3
 (gemma-4 26B-A4B as the same recipe with `MoE` and `Parallel` blocks) done: greedy
 decoding equals an extended Float64 reference for 32 tokens (llama.cpp leaves it at the
-third); 143.98–146.29 tokens/s at short context and 136.24–137.01 at 1000 positions (llama.cpp
+third); 154.14–154.40 tokens/s at short context and 144.55–144.86 at 1000 positions (llama.cpp
 Vulkan 135.7 and 126.9). Step 4 (`qwen35`) done as a recipe with general blocks
 (`GatedDeltaNet`, attention options, pre-norm-only sublayers, multi-projection first
 operations): greedy decoding equals a Float64 reference for 32 tokens (perplexity equal
@@ -24,7 +24,10 @@ split-K for small row counts).
    `ModelState(...; persistent = true)` keeps it available. Hardware counters, which
    would show why its norm stages cost ~14 µs against 5.1 µs for one `residual_norm!`,
    are not readable with this system's ROCm (DESIGN.md).
-2. **HIP graphs** for the per-token launch sequence, measured against the current launches.
+2. **HIP graphs: done.** Each step is recorded as a HIP graph and replayed while
+   attention's chunk counts stay the same (the default with separate launches); logits
+   equal the direct launches' exactly; decode 5.7–5.9% faster on gemma-4-26B-A4B, 1–2% on
+   Qwen3.8-27B, 0.6–1.5% on gemma-4-31B (DESIGN.md).
 3. **Startup time**: a `PrecompileTools` workload covering model loading and one forward
    pass (today it covers the tokenizer only).
 4. **The silent first launch.** In a process where a large model has run and been freed,

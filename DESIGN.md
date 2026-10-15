@@ -168,6 +168,30 @@ block, so a decode token runs 20 of each.
   workgroups at 11 of HIP's 12. Hardware counters could
   not be read: Ubuntu's ROCm 7.1 runtime has no `rocprofiler-register` hook, so
   `rocprofv3` sees no kernels.
+- Recorded steps (`ModelState`'s `graphs`, the default on AMDGPU unless `persistent`): a
+  step's launches are captured once as a HIP graph and replayed. A step's launch grids
+  depend on the position only through `grid_keys` (attention: its number of 64-position
+  chunks), so the graph is replayed while those stay the same; the attention kernels read
+  the position from `ModelState.pos` on the device (`attention!`'s `last_from`), and the
+  span from it and the window, rather than from launch arguments. A step at a new key runs
+  directly, then is recorded: the graph is updated in place when HIP accepts it (two
+  chunks to three) or instantiated anew (one chunk to two, other kernels). Such a step
+  costs 0–1.2 ms more than a direct one. A step with `observe` runs directly. The logits
+  equal the direct launches' exactly at every position 0–1099 on all three models
+  (`bench/remeasure/graph_check.jl`). Decode speed, F16 cache, two fresh processes each
+  (`decode.jl`, graphs against `direct`):
+
+  | model | positions 13–76 | positions 1000–1031 |
+  |---|---|---|
+  | gemma-4-26B-A4B | 154.14–154.40 tokens/s against 145.68–146.11 (+5.7%) | 144.55–144.86 against 136.51–136.81 (+5.9%) |
+  | Qwen3.8-27B (12–75) | 30.73–30.77 against 30.36–30.45 (+1.1%) | 30.56–30.70 against 29.04–30.03 |
+  | gemma-4-31B | 31.30–31.37 against 31.13–31.18 (+0.6%) | 29.44–29.47 against 28.99–29.04 (+1.5%) |
+
+  The gain is largest where a token takes least time (the 26B, about 7 ms), as a fixed
+  cost per launch would be; where that cost goes (the host issuing launches, or the GPU
+  between kernels) was not measured. Replaying one fixed step showed the
+  same: 5.3% less time per token on the 26B, 2.2% on Qwen, 1.4% on the 31B
+  (`bench/remeasure/graph_probe.jl`).
 - `ModelState` holds one sequence: each block's state (`state_for`: a key/value cache for
   attention) and scratch buffers merged by name from what each block declares
   (`buffers`). Each weight is a `QWeight` carrying its own format. q/k/v are one stacked
@@ -203,10 +227,10 @@ block, so a decode token runs 20 of each.
 
   Decode speed on galen (warm, greedy on the device):
 
-  | context | AnviLLM (separate launches, the default) | AnviLLM, `persistent = true` | llama.cpp Vulkan | llama.cpp ROCm |
-  |---|---|---|---|---|
-  | positions 13–76 | 31.18–31.23 tokens/s (F16 cache), 31.19 (F32) | 29.77–31.30 (F16) | 30.9 (tg64) | 29.6 (tg64) |
-  | positions 1000–1031 | 29.05–29.09 (F16), 27.87 (F32) | 28.08–28.20 (F16) | 29.4 (tg64 `-d 1000`) | |
+  | context | AnviLLM (the default: separate launches, recorded as graphs) | AnviLLM, direct launches | AnviLLM, `persistent = true` | llama.cpp Vulkan | llama.cpp ROCm |
+  |---|---|---|---|---|---|
+  | positions 13–76 | 31.30–31.37 tokens/s (F16 cache) | 31.13–31.23 (F16), 31.19 (F32) | 29.77–31.30 (F16) | 30.9 (tg64) | 29.6 (tg64) |
+  | positions 1000–1031 | 29.44–29.47 (F16) | 28.99–29.09 (F16), 27.87 (F32) | 28.08–28.20 (F16) | 29.4 (tg64 `-d 1000`) | |
 
   (`bench/remeasure/decode.jl`, a fresh process per run; llama.cpp commit f280b26,
   `llama-bench -p 0 -n 64`. The F16 AnviLLM runs had the CPU clock fixed at 3.7 GHz
@@ -215,7 +239,8 @@ block, so a decode token runs 20 of each.
   token.
 
   Qwen3.8-27B (`ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf`, F16 cache, fresh process, CPU at
-  3.7 GHz without boost): 30.35–30.52 tokens/s at positions 12–75 with separate launches
+  3.7 GHz without boost): 30.73–30.77 tokens/s at positions 12–75 and 30.56–30.70 at
+  1000–1031 with graphs (the default); 30.35–30.52 with direct separate launches
   and 29.06–29.10 at 1000–1031 (with the header loads, the combine kernel and the
   fetch-all schedule below); with `persistent = true` 30.41–30.43, and 29.09–30.12 at
   1000–1031, against 30.38–30.43 and 29.01–29.13 separate in the same series. The
@@ -268,10 +293,10 @@ block, so a decode token runs 20 of each.
 
   gemma-4-26B-A4B (F16 cache, fresh process per run):
 
-  | context | AnviLLM (separate launches, the default) | AnviLLM, `persistent = true` | llama.cpp Vulkan | llama.cpp ROCm |
-  |---|---|---|---|---|
-  | positions 13–76 | 143.98–146.29 tokens/s | 139.27–139.56 | 135.7 (tg64) | 96.2 (tg64) |
-  | positions 1000–1031 | 136.24–137.01 | 132.40 (one run gave 105.06) | 126.9 (tg64 `-d 1000`) | 99.7 |
+  | context | AnviLLM (the default: separate launches, recorded as graphs) | AnviLLM, direct launches | AnviLLM, `persistent = true` | llama.cpp Vulkan | llama.cpp ROCm |
+  |---|---|---|---|---|---|
+  | positions 13–76 | 154.14–154.40 tokens/s | 143.98–146.29 | 139.27–139.56 | 135.7 (tg64) | 96.2 (tg64) |
+  | positions 1000–1031 | 144.55–144.86 | 136.24–137.01 | 132.40 (one run gave 105.06) | 126.9 (tg64 `-d 1000`) | 99.7 |
 
   (CPU at 3.7 GHz without boost for the AnviLLM runs. One run of the separate launches,
   before the fetch-all schedule, gave 108.73 at 1000–1031, against 136.39–138.21 in the

@@ -591,7 +591,9 @@ end
 # its positions' weighted values, and `vsum` (`WG ÷ W` rows of `HD`) adds the wavefronts.
 # Every lane runs the same number of score iterations (a position past `last` is computed
 # from position `last` and discarded), because `tree_reduce!` may synchronize the group.
-@kernel function attention_head_kernel!(out, q, kcache, vcache, scores, first, last, ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{C}, ::Val{WG}, ::Val{W}, ::Val{NV}, ::Val{VS}, backend) where {HD, NH, NKV, NS, C, WG, W, NV, VS}
+@kernel function attention_head_kernel!(out, q, kcache, vcache, scores, lastp, window, ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{C}, ::Val{WG}, ::Val{W}, ::Val{NV}, ::Val{VS}, backend) where {HD, NH, NKV, NS, C, WG, W, NV, VS}
+    last = last_position(lastp)
+    first = first_position(last, window)
     li = @index(Local, Linear)
     h = @index(Group, Linear) - 1
     kvh = h ÷ (NH ÷ NKV)
@@ -654,7 +656,7 @@ end
 # weighted values of its dimensions over the chunk. `(acc, m, z)` per head go
 # to `part` for `attention_combine_kernel!`.
 @kernel function attention_chunk_kernel!(
-        part, q, kcache, vcache, first, last, nchunks,
+        part, q, kcache, vcache, lastp, window, nchunks,
         ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{C}, ::Val{WG}, ::Val{W}, ::Val{NV}, ::Val{QS}, ::Val{SC}, backend
     ) where {HD, NH, NKV, NS, C, WG, W, NV, QS, SC}
     li = @index(Local, Linear)
@@ -669,7 +671,8 @@ end
         sc = @localmem Float32 (SC,)
         mz = @localmem Float32 (2 * NH,)
         red = @localmem Float32 (WG,)
-        c0 = first + c * C
+        last = last_position(lastp)
+        c0 = first_position(last, window) + c * C
         c1 = min(c0 + C - 1, last)
         for i in li:WG:(G * HD)
             qs[i] = q[kvh * G * HD + i]
@@ -801,7 +804,7 @@ end
 # weights (`G` rows) by the values of each position tile. Every input enters the tile
 # multiplies as its `mma_parts`.
 @kernel function attention_mma_kernel!(
-        part, q, kcache, vcache, first, last, nchunks,
+        part, q, kcache, vcache, lastp, window, nchunks,
         ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{C}, ::Val{WG}, ::Val{SP}, ::Val{SC}, backend
     ) where {HD, NH, NKV, NS, C, WG, SP, SC}
     li = @index(Local, Linear)
@@ -820,7 +823,8 @@ end
         sp = @localmem Float32 (SP,)
         sc = @localmem Float32 (SC,)
         mz = @localmem Float32 (2 * NH,)
-        c0 = first + c * C
+        last = last_position(lastp)
+        c0 = first_position(last, window) + c * C
         c1 = min(c0 + C - 1, last)
         pt = wave % NPT
         ds = wave ÷ NPT
@@ -941,6 +945,30 @@ combine_values(hd) = iszero(hd % 64) ? 64 : 32
 # Positions per workgroup of `attention!`.
 const ATTN_CHUNK = 64
 
+# The positions the attention kernels attend, `first_position(last, window):last`: `last`
+# is given, or read from a device array (its first entry) so that one recorded launch
+# serves every position; `window` 0 attends every earlier position.
+@inline last_position(p::Integer) = Int(p)
+@inline last_position(p::AbstractVector) = Int(p[1])
+@inline first_position(last, window) = iszero(window) ? 0 : max(0, last - window + 1)
+
+"""
+    attention_chunks(last, window) -> Int
+
+The number of `ATTN_CHUNK`-position chunks `attention!` splits positions
+`first_position(last, window):last` into, which sets its launch grids.
+"""
+attention_chunks(last::Integer, window::Integer) = cld(last - first_position(last, window) + 1, ATTN_CHUNK)
+
+# The kernels' position arguments for `first:last`: the host values, or the device array
+# `last_from` (holding `last` when the kernels run) and `window`.
+position_args(::Nothing, first, last, window) = (Int(last), iszero(first) ? 0 : Int(last - first + 1))
+function position_args(last_from::AbstractVector, first, last, window)
+    first == first_position(last, window) ||
+        throw(ArgumentError(lazy"positions $first:$last are not the window of $window positions ending at $last"))
+    return (last_from, Int(window))
+end
+
 """
     attention_scratch_length(ns, nh, hd) -> Int
 
@@ -949,7 +977,7 @@ The scratch `attention!` needs for caches of `ns` slots and `nh` query heads of 
 attention_scratch_length(ns::Integer, nh::Integer, hd::Integer) = max(cld(ns, ATTN_CHUNK) * nh * (hd + 2), nh * ATTN_CHUNK)
 
 """
-    attention!(out, q, kcache, vcache, scratch, first, last, hd, nh, nkv, ns) -> out
+    attention!(out, q, kcache, vcache, scratch, first, last, hd, nh, nkv, ns; last_from = nothing, window = 0) -> out
 
 Scaled-by-one dot-product attention of the query `q` (`nh` heads of `hd`) over cache
 positions `first:last` (0-based) of `kcache` and `vcache` (each `hd × nkv × ns`, slot slowest,
@@ -958,10 +986,16 @@ be at most `ns` positions), query head `h` reading key/value head
 `h ÷ (nh ÷ nkv)`. Writes the `nh` heads of
 `hd` to `out`. `scratch` needs `attention_scratch_length(ns, nh, hd)` values. `hd` must be
 a multiple of the device's reduction width (32 on AMD RDNA).
+
+With `last_from`, a device array, the kernels read the last position from its first entry
+when they run and attend the `window` positions ending there (every earlier position for
+`window` 0); `first:last` must be that span for the current position, as it sets the grid,
+which stays valid for every position with the same `attention_chunks(last, window)`.
 """
 function attention!(
         out::DenseVector{Float32}, q::DenseVector{Float32}, kcache::DenseVector{<:AbstractFloat}, vcache::DenseVector{<:AbstractFloat},
-        scratch::DenseVector{Float32}, first::Integer, last::Integer, hd::Integer, nh::Integer, nkv::Integer, ns::Integer
+        scratch::DenseVector{Float32}, first::Integer, last::Integer, hd::Integer, nh::Integer, nkv::Integer, ns::Integer;
+        last_from = nothing, window::Integer = 0,
     )
     iszero(nh % nkv) || throw(ArgumentError(lazy"$nh query heads are not a multiple of $nkv key/value heads"))
     0 <= first <= last && last - first < ns || throw(ArgumentError(lazy"positions $first:$last do not fit a cache of $ns slots"))
@@ -975,18 +1009,19 @@ function attention!(
     wg = 256
     G = nh ÷ nkv
     nchunks = cld(last - first + 1, ATTN_CHUNK)
+    lastp, win = position_args(last_from, first, last, window)
     # The chunk kernels' workgroups past key/value head `nkv` do nothing; one such column is
     # added when the grid would otherwise sit on the dispatch-size penalty of `padded_groups`.
     gx = padded_groups(nkv * nchunks, wg) == nkv * nchunks ? Int(nkv) : nkv + 1
     if isone(nchunks)
         attention_head_kernel!(backend, wg)(
-            out, q, kcache, vcache, scratch, Int(first), Int(last), Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK),
+            out, q, kcache, vcache, scratch, lastp, win, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK),
             Val(wg), Val(W), Val(Int(hd) ÷ W), Val(wg ÷ W * Int(hd)), backend; ndrange = wg * nh
         )
     elseif has_mma_tile(backend) && W == 32 && G <= 16 && all(a -> iszero(UInt(pointer(a)) % 16), (q, kcache))
         NDS = wg ÷ 32 ÷ (ATTN_CHUNK ÷ 16)
         attention_mma_kernel!(backend, (wg, 1))(
-            scratch, q, kcache, vcache, Int(first), Int(last), nchunks,
+            scratch, q, kcache, vcache, lastp, win, nchunks,
             Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * G * ATTN_CHUNK), Val(G * ATTN_CHUNK), backend;
             ndrange = (wg * gx, nchunks)
         )
@@ -994,7 +1029,7 @@ function attention!(
         attention_combine_kernel!(backend, wg)(out, scratch, nchunks, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * (Int(hd) ÷ DP))
     else
         attention_chunk_kernel!(backend, (wg, 1))(
-            scratch, q, kcache, vcache, Int(first), Int(last), nchunks,
+            scratch, q, kcache, vcache, lastp, win, nchunks,
             Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(W), Val(Int(hd) ÷ W), Val(G * Int(hd)), Val(G * ATTN_CHUNK), backend;
             ndrange = (wg * gx, nchunks)
         )

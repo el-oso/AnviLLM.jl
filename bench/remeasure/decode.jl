@@ -2,11 +2,15 @@
 # positions 1000–1031, with the next token chosen on the device and read back (4 bytes)
 # every token.
 #
-#   julia --project=bench bench/remeasure/decode.jl [Float32|Float16] [persistent|separate] [31b|26b|qwen27b]
+#   julia --project=bench bench/remeasure/decode.jl [Float32|Float16] [separate|direct|persistent] [31b|26b|qwen27b]
 #
-# The second argument chooses how the junctions between blocks run (`ModelState`'s
-# `persistent`); the default is persistent. The prompt is the token ids of the model's
-# test reference (test/data/<model>_ref.txt, the first line).
+# The second argument chooses how each step is launched: `separate` (the default) is
+# `ModelState`'s default, separate launches for the junctions between blocks, recorded and
+# replayed as HIP graphs; `direct` the same launches made directly (`graphs = false`);
+# `persistent` the junctions as persistent kernels, launched directly. The prompt is the
+# token ids of the model's test reference (test/data/<model>_ref.txt, the first line). A
+# timed range includes the steps that record new graphs: at its start, and where attention
+# reaches another 64-position chunk (positions 64 and 1024 here).
 #
 # Each range is decoded twice from the same start and the second run timed, so every
 # kernel (the chunked attention starts at 65 positions) is compiled before timing.
@@ -19,11 +23,12 @@ const MODELS = Dict(
 )
 file, ref = MODELS[get(ARGS, 3, "31b")]
 kv_eltype = Dict("Float32" => Float32, "Float16" => Float16)[get(ARGS, 1, "Float16")]
-persistent = Dict("persistent" => true, "separate" => false)[get(ARGS, 2, "persistent")]
+mode = get(ARGS, 2, "separate")
+persistent, graphs = Dict("separate" => (false, true), "direct" => (false, false), "persistent" => (true, false))[mode]
 
 f = read_gguf(joinpath("/home/el_oso/Documents/claude/ornith15/models", file))
 m = load_model(f, ROCArray)
-st = ModelState(m, ROCArray; nctx = 2048, kv_eltype, persistent)
+st = ModelState(m, ROCArray; nctx = 2048, kv_eltype, persistent, graphs)
 ids = parse.(Int32, split(first(filter(l -> !startswith(l, "#"), readlines(joinpath(@__DIR__, "..", "..", "test", "data", ref)))), ','))
 
 function decode(start, n)
@@ -51,6 +56,6 @@ end
 greedy!(st); decode(p, 32)
 greedy!(st); long = decode(p, 32)
 println(
-    "$file, $kv_eltype cache, $(persistent ? "persistent" : "separate") junctions: $(round(short, digits = 2)) tokens/s at positions $(length(ids))–$(length(ids) + 63); ",
+    "$file, $kv_eltype cache, $mode launches: $(round(short, digits = 2)) tokens/s at positions $(length(ids))–$(length(ids) + 63); ",
     "$(round(long, digits = 2)) at $(p)–$(p + 31)"
 )
