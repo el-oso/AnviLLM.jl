@@ -942,6 +942,10 @@ GPUCompiler's `disk_cache` stores only kernels whose inferred code comes from a 
 image (`cache_file` in its `src/execution.jl`), so it does not cover these either. The
 workload adds about 33 s to the extension's precompilation.
 
+Time to first token of gemma-4-26B-A4B (`bench/remeasure/ttft.jl` under `time`, Julia's
+startup included, the file read into the page cache before each run): 30.0 and 30.1 s
+without the workload, 23.4 and 22.1 s with it.
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,
