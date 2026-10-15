@@ -1,0 +1,1275 @@
+# AnviLLM.jl — Design
+
+Quantized MoE expert-matvec kernels for GGUF models, written once in KernelAbstractions.jl
+and specialized per quantization format and per weight shape. Every performance figure in
+this document is backed by a log under `bench/results/`. Logs of the current kernels are in
+`bench/results/2026-10-11-kernel-fixes/` (written `fixes/…` below); all other paths are
+relative to `bench/results/2026-10-11-remeasure/` unless stated otherwise. Figures quoted
+from earlier sessions whose log survives are kept under `prior-session-artifacts/`; figures
+with no surviving log are not quoted.
+
+## 1. Scope and the question the package answers
+
+The package exists to test one premise: that a Julia compiler can produce the per-model,
+per-shape specialized kernels an LLM decode loop needs from a model's own GGUF metadata,
+with the human writing one generic kernel per quantization format instead of one hand-tuned
+kernel per model. The reference engine on this machine is llama.cpp's Vulkan backend
+(RADV), which already runs the target model well; the package's kernels are measured
+against the dispatches that backend actually issues.
+
+Hardware: one AMD Radeon AI PRO R9700 (gfx1201, RDNA4, 32 GB, ~640 GB/s). Target model:
+Ornith-1.5-35B-A3B (`qwen35moe`, 41 blocks of which 40 run in decode and one is the MTP
+`nextn` block; 256 experts, 8 used; `n_embd` 2048, expert FFN 512). Its routed expert
+tensors are `ffn_gate_exps`/`ffn_up_exps` in Q4_K (K=2048, M=512) and `ffn_down_exps` in
+Q4_K for 20 blocks and Q6_K for 21 (K=512, M=2048); the 21st Q6_K one belongs to the MTP
+block, so a decode token runs 20 of each.
+
+## 2. What exists
+
+- `src/contracts.jl`: the `AbstractQuantFormat` singletons (`Q4KFormat`, `Q6KFormat`,
+  `Q5KFormat`, `Q4_0Format`, `Q8_0Format`, `F32Format`), `quant_format` (ggml type to singleton, `nothing` when
+  unsupported), their per-format traits (`block_elems`, `block_bytes`, `weight_eltype`,
+  `chunks_per_block`, `workgroup`), and the format-generic public API
+  (`matvec_gather!`, `matvec_gather_routed!`, `matvec_gather2!`, which takes a format
+  singleton plus the buffers and validates every shape argument and the weight eltype
+  before dispatching). Q4_K launches use 64-thread workgroups, the others 256.
+- `src/quant/common.jl`: the one parametric `@kernel` set for every format — matvec-gather
+  (`y[:, slot] = W[ids[slot]]' * x`), a routing-weight-fused variant that stages one scaled
+  row per slot, and a gate+up fused variant that loads the activation once for two weight
+  matrices — plus the per-row lane tiling (`Lphys = min(width, nextpow(2, L))`,
+  `nreps = cld(L, Lphys)`, so a row's chunk count need not be a power of two or fit one
+  reduction group), the generic `@localmem` tree reduction, and the cross-expert combine
+  kernel whose slot count is a runtime argument.
+- `src/quant/generic.jl`: the layout descriptor (each format's block layout as trait data,
+  including Q4_K's branch-free `scale_min` unpacking) and `row_dot`/`row_dot2`, the one
+  row-dot implementation every format uses. No source file is specific to one format. Each
+  lane loads its next chunk's weights (`chunk_fetch`) before computing the current one
+  (`chunk_parts`), so two chunks' loads are in flight per lane: on gemma-4-31B's Q4_0
+  matrices this raised the matvec from 557 to 574 GB/s over a whole token (the R9700 reads
+  at most 637 GB/s); loading two or more chunks ahead, or several rows per wavefront, was
+  slower.
+- `ext/AnviLLMAMDGPUExt.jl` (weak dependency on AMDGPU): overrides the reduction width with
+  the device's `HIP.wavefrontsize` and the tree reduction with a `shfl_xor` butterfly.
+- `src/contracts.jl`: the `AbstractQuantFormat` contract (TypeContracts + StrictMode),
+  singletons `Q4KFormat`/`Q6KFormat`, `n_experts`, `check_expert_ids`.
+- `src/gguf_bridge.jl`: `load_expert_weights(f, name)` reads a tensor's raw bytes through
+  GGUFForge and returns the `Vector{UInt32}`/`Vector{UInt8}` the kernels expect;
+  `load_fused_weights(f, names)` concatenates tensors that share a type, `K` and expert
+  count into one matrix (per expert, each tensor's rows in turn), so tensors reading the
+  same input (q/k/v, gate/up) take one matvec launch instead of one each (§6.0).
+- `src/ops.jl`: the per-row and element-wise operations of a layer as KernelAbstractions
+  kernels:
+  - `dequant_rows!` (any format, built from the same format traits as the matvec; equal to
+    ggml's `dequantize_row_*` within a few ulp for Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, F32);
+  - `rmsnorm!`, and `residual_norm!`, which in one single-workgroup launch adds a normalized
+    sublayer output to the residual, scales it, and normalizes the result for the next
+    sublayer (each lane loads all its inputs first, so the kernel waits on memory once);
+  - `attn_heads!`: per-head norm and NEOX rotation of q and k, the weightless norm of v,
+    and the write of k and v to their cache slot, in one launch;
+  - `attention!`: one query position over the cache. Up to 64 positions, one workgroup per
+    query head; beyond, workgroups per (key/value head, 64-position chunk), so a grouped
+    key/value head is read once for all its query heads, then a combine launch. Caches
+    are rings (position `p` in slot `p % ns`) of any float type. On a backend with a
+    16×16 tile multiply (`has_mma_tile`; RDNA4 through AMDGPU.jl's `WMMA_RDNA4`) the
+    chunks' scores and weighted values run on it: each input enters as Float16 parts
+    that sum to it (`mma_parts`: one part for Float16, two for wider floats, 22
+    significant bits), accumulated in Float32, so a Float32 cache stays within 2e-6 of
+    a float64 reference (5e-7 without the tile multiply);
+  - `greedy!`: argmax on the device (two launches), so decoding copies 4 bytes per token
+    to the host instead of the logits.
+- Models as data: `src/model.jl`, `src/blocks.jl`, `src/recipes/`. A recipe
+  (`recipe(::Val{:gemma4}, file, to_device)`, chosen by `general.architecture` in
+  `load_model`) reads the file's metadata and tensors into blocks and returns a `Model`; it
+  contains no kernels and no forward code. Blocks are small types whose sizes and options
+  are type parameters (`Attention{S}` with an `AttentionSpec`, `GLU`), each a first
+  operation on the normalized input (writing `buf.y`), a middle, and a last matvec; a
+  layer is a tuple of `Sublayer`s (block, norm weights before and after, residual scale).
+  Layers of the same concrete type form a kind: the 31B has two (50 sliding-window, 10
+  global), stored as a tuple of vectors with the layer order, and `forward!` reaches each
+  layer through a chain of comparisons over the kinds, so each kind's code is compiled
+  once and called directly. The forward pass is written once: between two blocks a
+  junction runs the first block's last matvec, the residual step (`residual_norm!`) and
+  the next block's first operation (or the output head after the last layer).
+- Mixture of experts (gemma-4 26B-A4B): the feed-forward sublayer is
+  `Parallel(GLU, MoE, post_norm_1, post_norm_2)`, normalized with three weights at once
+  (`residual_norm!` with a tuple of weights writes one normalized copy per weight into
+  `ModelState.h`): the dense GLU reads the first, the experts the second, the router the
+  third (`ffn_gate_inp.scale / sqrt(n_embd)`). `MoE` runs on the device without host
+  synchronization: router matvec (F32), `route_topk!` (one workgroup: top-k by repeated
+  argmax, softmax renormalized over the k, times `ffn_down_exps.scale`), the experts'
+  fused gate/up rows by `matvec_gather!`, `glu_split!` for the GELU-gated halves, and the
+  down rows by `matvec_gather_routed!` (each expert's output scaled by its weight, then
+  summed). `norm_add!` then normalizes the two branches and sums them into the sublayer
+  output; the block has no last matvec of its own, so the junction after it starts at the
+  residual step. Layer 0's feed-forward sublayer, given llama.cpp's own input
+  (`attn_out-0`), equals a Float64 computation to 2e-7 with the same experts at all 13
+  prompt positions; llama.cpp's output there is 0.13–1.1% from the Float64 one, and
+  several positions have router margins (8th vs 9th logit) of 0.002–0.01, so its int8
+  activations can choose a different expert.
+- Hybrid recurrent models (`qwen35`, Qwen3.8-27B, `src/recipes/qwen35.jl`): 48 of 64
+  layers mix with `GatedDeltaNet` (the gated delta rule), every fourth with attention;
+  both sublayers are pre-norm only (`NoNorm()` as the output norm: the output is added to
+  the residual unnormalized). The general pieces this needed:
+  - a block's first operation may be a tuple of projections whose outputs follow one
+    another (`projections` stacks consecutive tensors of one format into one weight and
+    can reorder rows: qwen35's query projection gives queries and gate interleaved per
+    head, regrouped at load); `GLU` takes gate and up in different formats (then up runs
+    in the middle);
+  - `AttentionSpec` options: rotation of the first `rot` values of each head (qwen35's
+    multi-section rope is this for text, every section's position being the token's), no
+    value norm, a score scale (applied to q after its rotation, so the attention kernels
+    are unchanged), an output gate (`sigmoid`, given after the queries);
+  - `GatedDeltaNet{DeltaNetSpec}` with a `RecurrentState` (the convolution's last inputs
+    and the per-head state matrices, Float32): `conv_step!` (depthwise causal
+    convolution, SiLU), `l2norm!` on q and k, `delta_step!`, `rmsnorm!` per head with a
+    SiLU gate. `delta_step!` gives each lane one value column and a 16-row chunk of the
+    key dimension in registers (one read and one write of the state, partial sums through
+    workgroup memory): 23 µs per layer, from 62 µs with one lane per column walking all
+    128 rows.
+
+  Given llama.cpp's own layer inputs, a gated attention layer (3) and a delta-net layer
+  (0, all 12 prompt positions, recurrence included) are within 2.6e-7 and 3.1e-7 of
+  Float64 computations; llama.cpp's own outputs are 2.4% and 0.13% from them. Over the
+  whole pass, AnviLLM's top token equals llama.cpp's at every prompt position (top-5
+  within 0.118) and its 32 greedy tokens equal llama.cpp's, with either cache type and
+  either junction path. Against a Float64 forward pass of the whole model
+  (`bench/remeasure/qwen35_f64_reference.jl`, weights dequantized by ggml's C code,
+  `test/data/qwen35_27b_f64_ref.txt`): the 32 greedy tokens are the exact ones (llama.cpp's
+  too, on this prompt); the perplexity of DESIGN.md (3 chunks of 1024, no BOS) is 7.8577,
+  8.9591, 9.2606 for both to the fourth decimal; per scored position |Δ log p| has median
+  8.1e-7 and maximum 3.4e-5.
+- `src/junction.jl`: the junction as one persistent kernel, on a backend with device-scope
+  atomics (`has_grid_sync`; the AMDGPU extension provides it), with
+  `ModelState(...; persistent = true)`; separate launches are the default. The kernel has no
+  grid barriers: each wave takes items (rows, or 256-value ranges of the residual vector)
+  from per-stage counters and waits only for the previous stage's completed-item count, so
+  every wait is for work held by a running wave and no wait depends on how many workgroups
+  are resident. Stages: the last matvec; four partial sums per range (y1², x², x·y1n,
+  y1n²), which give both norms before x changes, as
+  sum(xn²) = scale² (sum(x²) + 2 s1 sum(x y1n) + s1² sum(y1n²)), combined in Float64; x and
+  h together; the next matvec (two rows per segment for one matrix, one for a gate/up pair).
+  64-thread workgroups, at most 12 per WGP. A block without a last matvec runs its junction
+  as separate launches. Deterministic, within 1e-7 of the separate launches.
+
+  It is not faster than separate launches. Per-token GPU time (events at every `observe`,
+  median of 32 tokens, two rounds): Qwen3.8-27B 33.89–33.90 ms against 33.65–33.81 as
+  separate launches, gemma-4-26B-A4B 7.55–7.79 against 7.36–7.55, gemma-4-31B 33.12–33.13
+  against 32.88. Per junction (Qwen, 35 layers cycled): 182.4 µs after the FFN against
+  184.6, 233.1 after the mixer against 227.2. Its norm stages alone take ~14 µs against
+  5.1 µs for one `residual_norm!` launch, which weighs most on the 26B. Measured and dropped:
+  partial sums folded into the last matvec (each 256-row range summed by the wave that
+  completes it; both junctions 10–13 µs slower, cause not found), more rows per item (Q = 2,
+  4: slower on all three models), grids from the occupancy HIP reports (up to 32 per WGP for
+  gemma-4's kernels: up to 25% slower), counters on separate cache lines (no change). An
+  earlier version with grid barriers (four 256-thread workgroups per WGP, one below HIP's
+  occupancy) was 2.5% faster than separate launches on the 31B and 2% slower on Qwen, but
+  its barriers wait for every workgroup of the grid and time out when fewer are resident
+  than launched: at HIP's six 256-thread workgroups per WGP, and with 64-thread
+  workgroups at 11 of HIP's 12. Hardware counters could
+  not be read: Ubuntu's ROCm 7.1 runtime has no `rocprofiler-register` hook, so
+  `rocprofv3` sees no kernels.
+- `ModelState` holds one sequence: each block's state (`state_for`: a key/value cache for
+  attention) and scratch buffers merged by name from what each block declares
+  (`buffers`). Each weight is a `QWeight` carrying its own format. q/k/v are one stacked
+  weight (one launch); gate and up run as one launch whose epilogue writes
+  `gelu(gate·x) * (up·x)` (`mv_id2!` with an epilogue function). Sliding-window layers
+  keep a ring of `window` cache slots, global layers one slot per position; caches hold
+  Float16 by default (`kv_eltype = Float32` keeps the pass within ~1e-5 of Float64). Checked against
+  llama.cpp's intermediates (`bench/remeasure/dump_layer_outputs.cpp`) on gemma-4-31B: each
+  layer, given llama.cpp's input, matches it to 0.4% (median; 1.8% worst), and a float64
+  CPU computation of the same layer to 5e-7, so the difference is llama.cpp's int8
+  activations in its matmuls. Over the 60 layers that difference compounds; the top token
+  agrees at every prompt position, the top-5 logits within 0.30, and greedy decoding for
+  19 tokens, until a near tie (top-2 margin 0.12). The ring cache gives bit-identical
+  logits to a cache of every position, checked to position 1149.
+
+  Against a Float64 CPU forward pass of the same model (`bench/remeasure/gemma4_f64_reference.jl`:
+  weights dequantized by ggml's C code, Float64 throughout, `test/data/gemma4_31b_f64_ref.txt`):
+  AnviLLM's 32 greedy tokens are the exact greedy tokens, its top logit within 7.6e-6 at
+  each step, while llama.cpp leaves the exact path at token 20, the near tie. The
+  perplexity of DESIGN.md by llama-perplexity's protocol (3 chunks of 1024, running
+  values):
+
+  | | chunk 1 | 2 | 3 |
+  |---|---|---|---|
+  | Float64 reference | 2246.24 | 2259.38 | 2486.35 |
+  | AnviLLM, F32 cache | 2246.24 | 2259.33 | 2486.33 |
+  | AnviLLM, F16 cache | 2245.30 | 2258.58 | 2485.56 |
+  | llama.cpp Vulkan | 1971.97 | 2084.01 | 2299.15 |
+  | llama.cpp ROCm | 2320.10 | 2312.63 | 2547.19 |
+
+  Per scored position, AnviLLM's log-probability of the next token is within 1.5e-5 of
+  the reference (median; 0.011 at most).
+
+  Decode speed on galen (warm, greedy on the device):
+
+  | context | AnviLLM (separate launches, the default) | AnviLLM, `persistent = true` | llama.cpp Vulkan | llama.cpp ROCm |
+  |---|---|---|---|---|
+  | positions 13–76 | 31.18–31.23 tokens/s (F16 cache), 31.19 (F32) | 29.77–31.30 (F16) | 30.9 (tg64) | 29.6 (tg64) |
+  | positions 1000–1031 | 29.05–29.09 (F16), 27.87 (F32) | 28.08–28.20 (F16) | 29.4 (tg64 `-d 1000`) | |
+
+  (`bench/remeasure/decode.jl`, a fresh process per run; llama.cpp commit f280b26,
+  `llama-bench -p 0 -n 64`. The F16 AnviLLM runs had the CPU clock fixed at 3.7 GHz
+  without boost; the F32 ones are from an earlier series.) With `persistent = true`,
+  reading the error flag at the start of each `forward!` costs 56 µs, about 0.1% of a
+  token.
+
+  Qwen3.8-27B (`ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf`, F16 cache, fresh process, CPU at
+  3.7 GHz without boost): 30.35–30.52 tokens/s at positions 12–75 with separate launches
+  and 29.06–29.10 at 1000–1031 (with the header loads, the combine kernel and the
+  fetch-all schedule below); with `persistent = true` 30.41–30.43, and 29.09–30.12 at
+  1000–1031, against 30.38–30.43 and 29.01–29.13 separate in the same series. The
+  1000-position figure varies by about ±0.5 tokens/s between runs of the
+  same code. llama.cpp Vulkan: 30.98 (tg64), 30.83 (`-d 1000`); ROCm 26.46 and 26.44. Its matvecs are Q4_K, Q5_K, Q6_K and
+  Q8_0, read at 476–568 GB/s (cycling all layers' matrices, by format and shape), below
+  the Q4_0 matvecs' rate, and the F32 projections (`ssm_alpha`/`ssm_beta`, 96
+  rows) at 181 GB/s.
+
+  Where the K-quant matvecs lose time, against a kernel that only reads the same weight
+  bytes (all of a shape's matrices cycled): Q4_K 17408→5120 takes 102.9 µs against 83.8;
+  with its per-chunk arithmetic replaced by a fold of the loaded words, 89.6 (the access
+  pattern); with the arithmetic kept but no activation loads, 91.2. So most of the loss is
+  the activations: each row rereads all of `x` from cache, 68 KB per row at K = 17408
+  against 9.8 KB of weights. `mv_id!` therefore computes `R` rows per segment, each
+  activation value loaded once for all of them (`row_dots`; each row's arithmetic is
+  `row_dot`'s, so results are bit-identical), with `R = 2` for Q4_K single-slot launches
+  at K ≥ 8192 (`rows_per_segment`): 104.4 → 91.8 µs. At K = 5120 two rows change Q4_K,
+  Q6_K and Q8_0 by under ±4%, and gemma-4's Q4_0 at K = 21504 not at all; four rows are
+  slower everywhere. Masking a word's nibbles at once, fused accumulation for Q4_K, and
+  segment widths chosen to minimize idle lanes measured no gain. Matrices with too few rows
+  to fill the device split each row's chunks across up to 8 segments (`split_segments`,
+  until 32 768 lanes are busy), their partial sums added through workgroup memory: the
+  96-row F32 projection 13.3 → 8.2–10.8 µs (summation order changes: 6e-8 relative).
+
+  Summed over every matrix a Qwen3.8-27B token reads (`model_survey.jl`'s cold times per
+  shape), the matvecs take 31.3 ms against 25.7 ms of streaming floor, and Q4_K holds 3.8 ms
+  of the difference, mostly its K = 5120 shapes at 73–82% of the floor. Q4_0 at the same
+  shape (5120 → 17408: the same 2880 weight bytes per row and the same activation reads)
+  runs at 91%, so the activations do not limit Q4_K there. A row of 80 Q4_K chunks fills
+  32-lane segments only 80 of 96 lane-passes; 16-lane segments (5 passes, none idle) make
+  the hot timings 21–24% faster (attn_gate 29.8 → 23.6 µs, ffn_gate 77.7 → 59.1) and leave
+  the cold ones unchanged (38.0 → 38.0, 96.1 → 97.4), so decode, which reads weights from
+  memory, is limited by how the weights are read rather than by the arithmetic. The same
+  argument applies to int8 activations, which reduce arithmetic and activation reads only.
+
+  Each Q4_K/Q5_K chunk reads its block's 16-byte header (`d`, `dmin`, the scales) as one
+  128-bit load behind an explicit bounds check (`header_words`), not as four checked 4-byte
+  reads: Qwen3.8-27B decode 29.55–29.71 → 30.25–30.31 tokens/s with separate launches
+  (28.21–28.22 → 28.83–28.84 at 1000 positions; interleaved fresh processes, CPU at 3.7 GHz),
+  outputs unchanged. The same treatment measured slower for Q6_K's scale bytes (one
+  2-byte-aligned 8-byte load: 29.62–29.74 against 29.90–30.33) and made no difference for
+  Q4_0's `d` on gemma-4-26B (143.3–143.6 against 143.9–146.1).
+
+  When a lane has at most `FETCH_ALL_MAX` (4) chunks of a row, `mv_id!` fetches all of
+  them before computing any, instead of one ahead (`row_dots` with `Val(nreps)`; the same
+  arithmetic in the same order, so the same results): Qwen3.8-27B 30.19–30.30 → 30.35–30.52
+  tokens/s (its K = 5120 rows are three chunks per lane), gemma-4-26B 144.1–145.2 →
+  144.3–146.3 (K = 2816, three chunks), three interleaved pairs each, every pair faster.
+
+  gemma-4-26B-A4B (F16 cache, fresh process per run):
+
+  | context | AnviLLM (separate launches, the default) | AnviLLM, `persistent = true` | llama.cpp Vulkan | llama.cpp ROCm |
+  |---|---|---|---|---|
+  | positions 13–76 | 143.98–146.29 tokens/s | 139.27–139.56 | 135.7 (tg64) | 96.2 (tg64) |
+  | positions 1000–1031 | 136.24–137.01 | 132.40 (one run gave 105.06) | 126.9 (tg64 `-d 1000`) | 99.7 |
+
+  (CPU at 3.7 GHz without boost for the AnviLLM runs. One run of the separate launches,
+  before the fetch-all schedule, gave 108.73 at 1000–1031, against 136.39–138.21 in the
+  others; it was not reproduced.)
+
+  Per token (6.9 ms) the host spends 2.7 ms issuing the separate launches, so the GPU
+  stays the limit.
+
+  Against the Float64 reference (`gemma4_f64_reference.jl 26b`): AnviLLM's 32 greedy
+  tokens are the exact ones (top logit within 5.7e-6 with an F32 cache, 0.053 with F16);
+  llama.cpp leaves the exact path at the third token (margin 0.45) and then repeats a
+  three-token loop. Perplexity of DESIGN.md (as it stood for that run; the 3 chunks of
+  1024 by llama-perplexity's protocol), reference vs AnviLLM with an F32 cache: 812.37 vs
+  812.37, 1220.77 vs 1222.34, 1351.05 vs 1352.21. The per-position |Δ log p| has median
+  1.7e-5; the 50 positions above 0.01 (at most 1.22) are all in chunk 2, from position
+  696 and in a run from 883, where AnviLLM's router margins between the 8th and 9th
+  expert are 3.7e-5 and 1.9e-6 (the two smallest near there): Float32 logits cannot
+  order such a near tie the way Float64 does, so that position's expert set differs, and
+  the positions after it read its different keys and values.
+
+  Per token, the matvecs take about 30 ms of the 32 ms at short context. At 1000 positions
+  attention takes about 3 ms (F16 cache) to 4 ms (F32). A sliding layer's attention alone,
+  repeated back to back, takes 46 µs with an F32 cache (33 MB read, close to the 637 GB/s
+  peak) and 43 µs with F16, whose score and value phases are limited by their loads rather
+  than by bytes (each lane reads the values one position per load, 8 loads per tile).
+
+  Past one 64-position chunk, `attention!` adds the chunks' partial results in a second
+  kernel. With Qwen3.8-27B's 24 query heads over 4 key/value heads (head size 256, F16
+  cache, back to back), that step took 4.0, 11.0 and 18.5 µs at 64, 1000 and 2000
+  positions when one workgroup per head ran three loops over the chunks; it takes 5.1–6.2
+  µs at 256–2000 positions with each workgroup taking 64 of a head's values, its lanes
+  finding the chunks' largest score and total weight together and splitting the chunks
+  four ways (`attention_combine_kernel!`): the whole attention at 1000 positions 26.2 →
+  21.6 µs, at 2000 38.2 → 25.8. Timing every sublayer of a Qwen token with GPU events
+  (`forward!`'s `observe`), a token's GPU time grows 0.33 ms from position 64 to 1000 with
+  it and 0.76 ms before; `decode.jl`'s 1000-position rate, which varies by about ±0.5
+  tokens/s between runs of the same code, does not resolve the difference (medians 28.93
+  and 28.88 tokens/s over five interleaved runs each).
+- `src/tokenizer.jl`: `GGUFTokenizer`, the gemma4 tokenizer built from GGUF metadata, giving
+  llama.cpp's token ids (checked on 70 cases in `test/data/gemma4_tokenizer_ref.txt` and on
+  a 64 MB, 19.8M-token corpus). Text is cut into units only between characters that are
+  adjacent in no vocabulary string, tested at spaces and common punctuation found by a
+  64-byte `vpmovmskb` scan (`llvmcall`); each unit is looked up in direct-mapped front
+  caches (keys and values in separate arrays, as in Gigatoken's SentencePiece encoder),
+  then a pair-probed table, then a shared seed holding the BPE of every vocabulary token,
+  then BPE: units of up to 128 bytes by `merge_short!` (described with the qwen35 scheme
+  below; it merges the 668k first-time units of a cold gemma4 pass in 301 ms, where the
+  general merge takes 454 ms), longer ones by a heap. Tables probed at random sit on 2 MiB
+  pages (`HugeVector`). The common path (a front hit) is written inline in the scan
+  loop; every other path is a `@noinline` tail call, so neither carries a GC frame or
+  spills; `@inbounds` is used only where the index is in range by construction (each site
+  states why) and the suite runs under `--check-bounds=yes`. Texts of 1 MiB or more are cut
+  after newline runs and tokenized on all threads. `tokenize!`/`detokenize!` are
+  allocation-free once warm, under the `AbstractTokenizer` contract in `src/contracts.jl`
+  (`test/tokenizer_tests.jl`); `src/precompile.jl` compiles the tokenizer at precompile time
+  with a synthetic vocabulary.
+
+  On galen's Ryzen 9 5900X (clock fixed at 3.7 GHz, boost off; processes pinned with
+  `taskset` to cores 6–11), against Gigatoken (Rust, commit fac0114, Python bindings
+  removed, gemma-4 `tokenizer.json`, `encode_raw_with` writing every id), on the 64 MB corpus
+  made valid UTF-8, where both give the same 19,769,748 ids (ours with
+  `parse_special = true`, after BOS), and against llama.cpp's `llama_tokenize`
+  (`bench/remeasure/tokenize_ref.cpp`), fresh processes (`bench/remeasure/tokenizer_speed.jl`):
+
+  | | ours | Gigatoken | llama.cpp |
+  |---|---|---|---|
+  | 1 thread, cold cache | 86.4–97.6 MB/s | 74.9–85.3 MB/s | ~2.2 MB/s |
+  | 1 thread, warm cache | 304–315 MB/s | 240–267 MB/s | |
+  | 6 threads, the same text again | 1,185–1,217 MB/s | 215–263 MB/s | |
+
+  With several threads each worker keeps its own workspace and always takes the same chunks
+  of a text (chunk w, w + n, ...), so a repeated text finds every unit cached and a warm call
+  that reuses its output vector allocates only its tasks (no GC).
+
+  Memory, measured on the 64 MB corpus (process RSS): the tokenizer's own tables take about
+  95 MiB (merges 16, seed 16, metadata-derived lookups). A single-task workspace has 17 MiB of
+  front caches and learned caches capped by a 64 MiB budget (`BPEWorkspace(tok; budget)`,
+  `learned_bytes`, `forget!`); each of the 16 parallel workers has 2.2 MiB of front caches
+  and a 16 MiB budget. With 16 threads, all workspaces together held 137 MiB and the chunk
+  buffers 75 MiB; process peak 864 MiB. `release!(tok)` drops the workspaces and chunk
+  buffers, unmaps their huge-page tables and calls `malloc_trim`, collecting them and
+  returning 186 MiB to the system (process RSS 864 → 678 MiB).
+
+  On an Apple M6 (arm64, macOS) the same code gives the same ids at 150 MB/s cold and
+  599 MB/s warm, single-threaded.
+
+  **Byte-level BPE (qwen35).** `GGUFTokenizer` picks its scheme from the GGUF metadata:
+  `tokenizer.ggml.model = "gemma4"` (space-marker BPE) or `"gpt2"` with
+  `tokenizer.ggml.pre = "qwen35"` (GPT-2 byte alphabet); any other combination is an error.
+  The pre-tokenizer reproduces llama.cpp's `unicode_regex_split_custom_qwen35` and its
+  Unicode tables (`src/tokenizer_unicode.jl`, generated by
+  `bench/remeasure/unicode_flags_gen.jl`). Word starts in ASCII text come from Gigatoken's
+  64-byte block bit-mask method; a scalar splitter handles everything else, and a test
+  checks that the two agree. Words are processed in batches of 256: a first pass splits
+  them, keys each word of up to 15 bytes and starts loading its cache slot; a second pass
+  looks the words up in a per-workspace cache whose entries hold up to 4 token ids, with a
+  branch-free hit test. A word longer than 15 bytes carries a key that no entry can match
+  (its length, above 15, in the top byte) instead of a zero key and a separate test: in the
+  package image the zero-key constants occupied registers in the lookup loops and cost 6%.
+  Misses go through the same learned caches as gemma4; first-time BPE of units of up to
+  128 bytes (both schemes) runs Gigatoken's short merge (a linked list in fixed arrays, a
+  scan for the lowest rank) over its pair-rank layout: a dense 2^11 × 2^11 grid of ranks
+  (16 MiB per tokenizer) and a flat table of 8-byte slots for all pairs, with symbols
+  numbered in merge order so that the grid holds the common pairs (for gemma4 the grid
+  answers 90% of the first lookups instead of 7% with vocabulary ids) and the merged
+  symbol read from the rank. BOS/EOS follow `add_bos_token`/`add_eos_token` (none
+  for Qwen). On the 64.5 MB mixed corpus the ids equal llama.cpp's (18,065,980 with special
+  tokens parsed, 18,066,082 without) and Gigatoken's; 102 reference cases in
+  `test/data/qwen35_tokenizer_ref.txt`.
+
+  Throughput on the same machine and conditions as the gemma4 table (3.7 GHz fixed,
+  pinned, fresh processes, runs interleaved with Gigatoken's; Gigatoken's
+  `encode_with_added_tokens_flat` writing every id, with the vocabulary converted by
+  `bench/remeasure/gguf_tokenizer_json.jl`):
+
+  | | ours | Gigatoken | llama.cpp |
+  |---|---|---|---|
+  | 1 thread, cold cache | 218.9–283.4 MB/s | 263.8–272.2 MB/s | ~2.4 MB/s |
+  | 1 thread, warm cache | 414–417 MB/s | 406–408 MB/s | |
+  | 6 threads, the same text again | 1,866–1,895 MB/s | 1,610–1,940 MB/s (medians) | |
+
+  Gigatoken's 6-thread passes vary widely within a run (0.42–2.1 GB/s); the medians of its
+  warm passes in three runs were 1.61, 1.94 and 1.93 GB/s, so on 6 threads ours is
+  0.96–1.18× Gigatoken. The low ends of the cold rows in both tables (ours 218.9 and
+  86.4–89.9, Gigatoken's 74.9) come from single runs whose own passes spread unusually
+  widely (ours 201–268 and 65–97 MB/s); in the other runs ours was 282.8–283.4 (qwen35) and
+  96.6–97.6 MB/s (gemma4) cold, Gigatoken's 263.8–272.2 and 82.6–85.3. The llama.cpp figures in both tables are from earlier runs that
+  were neither pinned nor at the fixed clock.
+- `test/`: TestItems suite on real tensors of five models against two oracles (a Julia
+  transcription of ggml's dequantizers, and ggml's own C dequantizers called from
+  `libggml-base` through `ccall`, `test/ggml_ref.jl`), argument validation, the contract
+  check, and an inlining check.
+- `bench/`: a reproducible environment and the scripts that produced this document's
+  numbers (`bench/remeasure/`).
+
+Not present: kernels for Q2_K/Q3_K or the IQ family; SSM kernels; an expert (MoE) gemma-4
+layer stack; batched prompt processing (prompts run one position at a time); sampling other
+than greedy; a second GPU vendor.
+
+## 3. Measurements
+
+### 3.1 Method
+
+All kernel timings: real Ornith weights loaded from the GGUF (`blk.5` for Q4_K gate/up/down,
+`blk.0` for Q6_K down), 8 expert slots per launch, GPU clocks raised by 3 s of streaming
+work before every timed block, then 5 repetitions × 4000 back-to-back launches timed with
+`AMDGPU.@elapsed` (GPU events); the number reported is the median per-launch time of the
+five. Two expert-selection protocols:
+
+- **cold**: 32 disjoint 8-expert sets covering all 256 experts, rotated one per launch, so
+  each launch streams weights the previous launches did not touch (the decode pattern; the
+  rotating working set is 151 MB per Q4_K matrix, 220 MB for Q6_K, beyond the 64 MB on-die
+  cache);
+- **hot**: one fixed 8-expert set reused on every launch (4.7 MB Q4_K / 6.9 MB Q6_K,
+  cache-resident).
+
+The whole cold/hot sequence runs twice and the second pass is quoted. Both implementations
+are run in the same process on the same buffers and their outputs compared over the whole
+output buffer: the Q4_K kernels match the pre-KA kernels to the bit (`pre-vs-current max
+rel diff: 0.0`); the Q6_K kernels sum in a different order and differ by at most 1.6e-7
+relative (`fixes/cmp_q6k_step2.log`). Script: `bench/remeasure/cmp.jl`.
+
+Two properties of this machine bound what the protocol can resolve:
+
+- **Host launch cost.** 4000 back-to-back launches of an empty kernel cost 9.9–10.1 µs
+  each through KernelAbstractions and 2.6–2.7 µs through `AMDGPU.@roc` on AMDGPU.jl 2.8.0
+  (`fixes/launch_cost.log`); host enqueue time and GPU time agree, so the loop is
+  host-bound. The cause: `AMDGPU.jl`'s `KA.launch_config(::KA.Kernel{ROCBackend}, ...)`
+  (`src/ROCKernels.jl`) reassigns `ndrange` and then builds an `ntuple` closure that
+  captures it, so Julia boxes it (`Union{Int64, Core.Box}`), and the dynamic dispatch
+  cascades through the rest of the launch path. CUDA.jl and Metal.jl's equivalent methods
+  never had this: both already pass `ndrange` straight through as the preliminary
+  workgroupsize instead of building a closure over it. Fixed upstream on AMDGPU.jl's
+  master branch (commit `2b298097`, PR #1115, merged 2026-10-01; not yet in a tagged
+  release — latest is v2.8.0).
+
+  Re-measured against that master, pinned locally via `bench/Project.toml`'s `[sources]`
+  entry, with the workgroupsize a compile-time constant on both paths — the same pattern
+  AnviLLM's own kernels use (`WG = workgroup(fmt)` in `src/quant/common.jl`'s launches, a
+  compile-time constant per format, not a runtime argument): KernelAbstractions and `@roc` land within noise
+  of each other, 1.87–1.88 µs host / 2.73–2.79 µs GPU
+  (`bench/remeasure/launch_cost_matched.jl`,
+  `bench/results/2026-10-11-amdgpu-master-launch-fix/launch_cost_matched.log`) — the ~7.4 µs
+  gap is gone, not just reduced. `launch_cost.jl` (the original reproduction script) sweeps
+  workgroupsize as a runtime function parameter instead, which still shows a ~1.0–1.3 µs
+  KA-vs-`@roc` gap after the fix
+  (`bench/results/2026-10-11-amdgpu-master-launch-fix/launch_cost.log`); that gap is real but
+  unrelated to the AMDGPU bug — KernelAbstractions needs the workgroupsize known at compile
+  time to take its cheapest kernel-construction path, and a runtime `WG` argument forecloses
+  that regardless of the launch_config fix. AnviLLM's actual launch wrappers never pass a
+  runtime workgroupsize, so this second cost should not apply to them, but that is not yet
+  confirmed against the real matvec/reduce kernels (§7).
+
+  The main package still declares AMDGPU as a weak/extension dependency pinned to the
+  registered v2.8.0 (`Project.toml`); the master override exists only in
+  `bench/Project.toml` and `test/Project.toml` until a release containing the fix ships.
+- **An intermittent slow state.** Some timed blocks of the single-matrix Q4_K launches run
+  at 20–33 µs instead of 10–16 µs, for the same code and buffers: one `cmp.jl q4k` run
+  measured the up/gate matvec at 12.51 µs cold in pass 1 and 20.13 µs in pass 2
+  (`fixes/cmp_q4k_branchless.log`); a repeat run measured 12.64 and 12.43
+  (`fixes/cmp_q4k_branchless_run2.log`); `fixes/clock_probe_branchless.log` measured the
+  same loop at 24.43 and then 10.48 µs in one process, with the shader clock at 2.6–3.3 GHz
+  in nearly every sample of both. The cause is not identified; the GPU's clock levels
+  cannot be pinned without root. Every kernel timing quoted below as a result comes from a
+  run whose two passes agree.
+
+"pre-KA" is the hand-written `@roc` kernel generation preserved in
+`bench/remeasure/preka.jl`: the lane tiling, loads and arithmetic the package's kernels had
+before the changes in §3.5, dispatched directly through `AMDGPU.@roc`, reduced with
+`shfl_xor` inside the body, no host-side argument validation. "current" is the package as
+loaded (KernelAbstractions kernels, the AMDGPU extension's shuffle reduction, host
+validation).
+
+Host load (1-minute average, printed at the start and end of each log) was 0.3–3.7 during
+the runs in `fixes/`; the launch loop is single-threaded on a 24-thread host.
+
+### 3.2 End-to-end baseline (llama.cpp, Vulkan)
+
+Invocation, run twice back to back; the first run starts from an idle GPU and doubles as
+the clock warm-up:
+
+    /home/el_oso/Documents/claude/llama.cpp/build-vulkan/bin/llama-bench \
+        -m /home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf \
+        -ngl 99 -fa 1 -p 0 -n 128 -r 5
+
+| run | tg128 | log |
+|---|---|---|
+| 1 (from idle) | 123.98 ± 5.39 tok/s | `llama_bench_tg128_fa1_run1.log` |
+| **2 (clocks warm)** | **131.24 ± 0.43 tok/s** | `llama_bench_tg128_fa1_run2.log` |
+
+Build `f280b26`, flash attention on, no prompt phase, 128 generated tokens, 5 repetitions.
+Per-token budget at the warm figure: **7620 µs**. (Surviving earlier logs for context:
+tg64 128.13 ± 0.80 with default `fa`, `prior-session-artifacts/ornith_vk_bench_f280b26.log`;
+tg128 98.08 ± 0.50 with the perf logger attached, `prior-session-artifacts/bench_moe.out`.)
+
+### 3.3 What Vulkan dispatches for the MoE core
+
+`prior-session-artifacts/perflog_moe.txt` is a `GGML_VK_PERF_LOGGER=1` capture of a tg128
+run (385 per-token timing blocks; the first block is the warm-up token at 28.6 ms and is
+excluded). Per-dispatch GPU times, median over blocks of each block's mean:
+
+| Vulkan dispatch | per token | median µs |
+|---|---|---|
+| `MUL_MAT_ID_VEC q4_K m=512 n=8 k=2048` (gate or up, unfused) | 80 | 11.32 (min 11.20, max 12.59) |
+| `MUL_MAT_ID_MUL MUL_MAT_ID_VEC q4_K m=2048 n=8 k=512` (down, routing scale fused) | 20 | 13.13 |
+| `MUL_MAT_ID_MUL MUL_MAT_ID_VEC q6_K m=2048 n=8 k=512` (down, routing scale fused) | 20 | 18.80 |
+| `MULTI_ADD` (cross-expert combine and other adds) | 80 | 3.88 (mean) |
+
+Per token: logged GPU time median 8862 µs; the three `MUL_MAT_ID` families sum to 1544 µs
+(17.4 % of logged GPU time); adding every `MULTI_ADD` gives 1854 µs (20.9 %). Median
+dispatch count 1483 per token. The logger run decoded at 98.08 tok/s against 131.24 without
+it, so these per-dispatch times include the logger's own per-dispatch cost; they are the
+only per-dispatch incumbent numbers available and are used as such.
+
+The device banner in every Vulkan log reads `AMD Radeon AI PRO R9700 (RADV GFX1201) …
+warp size: 64`, printed by ggml's own device query.
+
+### 3.4 Kernel timings, cold and hot
+
+µs per launch (per pair for the gate+up rows), Ornith shapes, real weights, second pass of
+`fixes/cmp_q4k_final.log` and `fixes/cmp_q6k_step2.log`. "Floor" is the cold time of a
+streaming-read kernel that reads the same number of bytes (4.72 MB per Q4_K matrix's 8
+experts, 6.82 MB for Q6_K) with four independent 16-byte loads per thread, at its best grid
+of the five tried (`hip-vs-vulkan/hip_floor2.log`).
+
+| kernel | pre-KA cold | current cold | floor cold | pre-KA hot | current hot | Vulkan (§3.3) |
+|---|---|---|---|---|---|---|
+| Q4_K up/gate, one matrix (K=2048, M=512) | 14.53 | 12.11 | 12.2 | 11.47 | 10.67 | 11.32 |
+| Q4_K down, one matrix (K=512, M=2048) | 14.61 | 13.91 | 12.2 | 9.84 | 9.87 | 13.13 (scale fused) |
+| Q4_K gate+up, fused, one dispatch | 23.84 | 21.40 | | 15.69 | 14.64 | 22.64 (two dispatches) |
+| Q4_K gate+up, two dispatches | 29.22 | 24.42 | | 23.14 | 21.33 | 22.64 |
+| Q4_K down, routed + combine (2 dispatches) | 18.42 | 18.82 | | 12.91 | 17.93 | 13.13 + 3.88 = 17.01 |
+| Q6_K down, one matrix (K=512, M=2048) | 33.02 | 15.93 | 15.6 | 32.48 | 14.27 | 18.80 (scale fused) |
+| Q6_K down, routed + combine (2 dispatches) | 36.45 | 21.09 | | 35.34 | 19.56 | 18.80 + 3.88 = 22.68 |
+
+Read-out:
+
+- In the decode (cold) pattern the Q4_K up/gate matvec runs at the streaming floor (12.11
+  vs 12.2 µs) and the Q6_K matvec 0.3 µs above it (15.93 vs 15.6). Q4_K down is 1.7 µs
+  above the floor.
+- Against Vulkan's logged dispatches: Q6_K is faster (15.93 vs 18.80 single, 21.09 vs
+  22.68 routed), the fused gate+up dispatch is faster than Vulkan's unfused pair (21.40 vs
+  22.64), and the remaining single-matrix Q4_K rows are slower: up/gate by 0.8 µs (12.11 vs
+  11.32), down by 0.8 µs (13.91 vs 13.13, which includes Vulkan's routing scale), the
+  routed path by 1.8 µs (18.82 vs 17.01).
+- The current kernels beat the pre-KA kernels in every cold row except the two-launch Q4_K
+  routed path (18.82 vs 18.42): the kernel code is faster, and each extra KA launch costs
+  host time (§3.1). The pre-KA kernels carry the older arithmetic, so this column no longer
+  isolates the cost of the port.
+- Hot rows are bounded below by the ~10 µs KA launch cost (§3.1), so they do not measure
+  kernel time; the routed paths, two KA launches each, show it most (17.93 and 19.56 µs
+  hot against 12.91 for two `@roc` launches). Vulkan's numbers come from a real decode,
+  i.e. the cold pattern, so hot-vs-Vulkan is not a like-for-like comparison.
+- **The Q4_K routed path's hot number, decomposed** (`bench/remeasure/rw_regression_probe.jl`,
+  `fixes/rw_regression_probe.log`): splitting the combine into its two dispatches and timing
+  each alone, at the same K=512/M=2048/nu=4 shape, pre-KA vs current —
+
+  | step | pre-KA | current |
+  |---|---|---|
+  | matvec-with-rw alone | 7.1 | 11.0 |
+  | reduce alone | 3.2 | 8.3 |
+  | sum of parts | 10.3 | 19.2 |
+  | measured combo | 10.1 | 18.1 |
+
+  Both steps cost more, by almost exactly the per-launch KA/`@roc` gap already named in
+  §3.1/§7 (≈3.9 µs and ≈5.1 µs — this is where that gap lands, not a defect from this
+  session's Q6_K/Q4_K arithmetic changes, which touch neither kernel's dispatch mechanics).
+  Ruled out directly rather than assumed: specializing the reduce kernel's slot count back to
+  a compile-time `Val` (undoing the earlier, deliberate runtime-`NU` fix) changes nothing —
+  8.56 µs `Val`-specialized vs 8.24 µs with the runtime argument, so the cost is the KA launch
+  itself, not the loop bound. A fused single-dispatch alternative (atomic-add each slot's
+  scaled row directly into `yout`, skipping `ystage`/the separate reduce) was costed, not
+  built: it still needs `yout` zeroed before the atomic adds (concurrent atomic adds and a
+  plain write to the same location race, so every slot must write atomically, which needs a
+  zeroed accumulator first), and `fill!(yout, 0f0)` alone measures 4.0 µs — about half of the
+  reduce dispatch it would replace, for a projected ≈15 µs combo against today's 18.1,
+  while trading a sequential same-order sum for an atomic, order-unspecified one. A ~17 %
+  gain against a real correctness-sensitive rewrite is not a clean win; not pursued.
+
+  Re-measured against AMDGPU.jl master with the launch_config fix (§3.1, §7):
+  `bench/results/2026-10-11-amdgpu-master-launch-fix/cmp_q4k.log`. The Q4_K down
+  routed+reduce hot case — the regression this decomposition explains — now measures 13.2–
+  13.23 µs current against 12.7–13.05 µs pre-KA, both passes: the gap from the fix-table
+  above (18.1 current vs 10.1 pre-KA, a ~8 µs regression) is gone, down to ~0.2–0.5 µs,
+  consistent with closing the per-launch KA/`@roc` gap for both of this path's dispatches.
+  `pre-vs-current max rel diff: 0.0` on every row in that log — no numeric change, only
+  dispatch cost. The atomic-combine alternative's ≈17 % projected gain was computed against
+  the 18.1 µs pre-fix number and would be smaller now; it was already not pursued, and this
+  removes the main reason anyone would revisit it.
+
+### 3.5 What moved the kernels to the floor
+
+Each step below was followed by `Pkg.test()` (42 of 42 passing: `fixes/pkgtest_step1.log`,
+`fixes/pkgtest_step2.log`, `fixes/pkgtest_step3.log`) and a full `cmp.jl` run. Register and
+load counts are from the device code (`bench/remeasure/isa_dump.jl`), saved under
+`fixes/isa/` and summarized in `fixes/isa_summary.log`. Cold / hot µs, second pass.
+
+| kernel | before | Q6_K: Int32 offset, vector x loads | Q6_K: packed-word work split | Q4_K: branchless `scale_min` | Q4_K: 64-thread workgroups |
+|---|---|---|---|---|---|
+| Q6_K down | 35.80 / 34.29 | 23.88 / 20.84 | 15.93 / 14.27 | | |
+| Q6_K routed | 39.96 / 39.19 | 28.45 / 25.36 | 21.09 / 19.56 | | |
+| Q4_K up/gate | 16.06 / 11.94 | | | 12.43 / 10.76 | 12.11 / 10.67 |
+| Q4_K down | 15.97 / 10.39 | | | 14.34 / 10.09 | 13.91 / 9.87 |
+| Q4_K gate+up fused | 25.98 / 16.24 | | | 21.56 / 14.70 | 21.40 / 14.64 |
+| Q4_K gate+up, two | 31.93 / 24.33 | | | 24.95 / 21.96 | 24.42 / 21.33 |
+| Q4_K routed | 22.37 / 18.03 | | | 19.28 / 18.04 | 18.82 / 17.93 |
+
+Logs, in column order: `cmp_q6k.log` and `fixes/cmp_q4k_before.log`;
+`fixes/cmp_q6k_step1.log`; `fixes/cmp_q6k_step2.log`; `fixes/cmp_q4k_branchless_run2.log`;
+`fixes/cmp_q4k_final.log`.
+
+- **Q6_K arithmetic width and activation loads.** The 6-bit offset is subtracted as an
+  `Int32` (an untyped `32` promoted the subtraction to `Int64`: 16 `sitofp i64` per lane,
+  now 0), and the 16 activations are four aligned 128-bit loads through the raw pointer
+  instead of 16 bounds-checked `x[i]` reads (`check_matvec_args` validates the x span on
+  the host). VGPRs 85 → 72; `icmp` in the optimized IR 34 → 18. The bounds-checked loads
+  of the superblock's `d` field stay: they are the device trap for an out-of-range expert
+  id, and `bench/remeasure/trap_check.jl` confirms ids 256, -1 and 10^6 raise a GPU kernel
+  exception on all four Q4_K/Q6_K launch wrappers while in-range ids complete
+  (`fixes/trap_check_step1.log`, `_step2`, `_step3`; now also a gated `@testitem`, §5).
+- **Q6_K isolation.** A stub of the step-1 kernel with the same loads (confirmed in its
+  ISA), grid, tiling and reduction, but an xor of the loaded words in place of the
+  dequantize-and-dot arithmetic, ran at 15.68 µs cold / 12.88 hot against the real
+  kernel's 24.18 / 20.99 (`fixes/q6k_stub.log`, `bench/remeasure/q6k_stub.jl`): the
+  memory traffic alone sits at the floor, so the remaining cost was arithmetic and lane
+  tiling.
+- **Q6_K work split.** Each lane previously produced one output group and read 16 `ql` and
+  16 `qh` bytes, so every `ql` byte was loaded by 2 lanes and every `qh` byte by 4. Each
+  lane now covers 4 positions in all four groups (§2), reading 8 + 4 weight bytes once;
+  VGPRs 72 → 41. The three weight words are `load i32, align 2` in the IR, and the backend
+  emits `global_load_b32` for them (gfx1201 accepts unaligned global loads); half of all
+  superblocks start at an address ≡ 2 (mod 4), and the tests and the whole-buffer
+  comparison in `cmp.jl` cover them.
+- **Q4_K `scale_min`.** `jj` varies across neighboring lanes, so the `jj < 4` branch was
+  divergent. Selecting between both formulas removes 4 of 33 conditional branches and 7 of
+  18 full load waits (`s_wait_loadcnt 0x0`); VGPRs rise 96 → 103, which lowers the
+  occupancy bound from 16 to 12 waves per SIMD. Results are bit-identical.
+- **Q4_K workgroup size** (`bench/remeasure/q4k_groupsize.jl`,
+  `fixes/q4k_groupsize_branchless.log`; per-thread work fixed, 64 to 1024 threads per
+  workgroup, 2048 to 128 workgroups). Cold, second pass: up/gate 12.40 / 12.30 / 12.51 /
+  13.11 / 13.75 µs for 64 / 128 / 256 / 512 / 1024 threads; down 14.18 / 14.35 / 14.61 /
+  14.77 / 15.76; fused 21.44 / 21.47 / 21.59 / 21.90 / 23.14. Hot, the single-matrix rows
+  are 11.5–11.8 µs at every size and the fused row 14.7–14.9 µs up to 256 threads, 15.4
+  and 16.7 at 512 and 1024. In both passes 64 threads gives the lowest cold time for down
+  and fused and is within 0.35 µs of the lowest (128 threads) for up/gate. The same
+  sweep with the branching `scale_min` (`fixes/q4k_groupsize.log`, and
+  `fixes/q4k_groupsize_64only.log` for 64 threads alone in a fresh process) put every
+  single-matrix launch at sizes other than 256 at 31–33 µs cold and 28 µs hot, with ISA
+  identical apart from the workgroup
+  constants (`fixes/isa_wg64_vs_wg256_branching.log`); that is the magnitude of the slow
+  state in §3.1, and the branchless sweep does not show it.
+
+### 3.6 Gate+up fusion against the incumbent
+
+Fusing gate and up into one dispatch beats the package's own two dispatches: 21.40 vs
+24.42 µs cold (1.14×), 14.64 vs 21.33 µs hot (1.46×) (`fixes/cmp_q4k_final.log`). It also
+beats the pair it would replace in Vulkan's decode, 22.64 µs (§3.3), by 5.5 %. The original
+hand-written fused kernel (24.29 µs cold, `prior-session-artifacts/q4k_fusion_run1.log`)
+was 7.6 % slower than that pair: 24.29 / 22.58 = 1.076.
+
+The remaining Q4_K gap to Vulkan is in the single-matrix rows (0.8 µs each, §3.4). For the
+up/gate shape Vulkan uses a different algorithm: on an AMD device with integer dot products
+(`int dot: 1` in its banner) and K ≥ 2048 it quantizes the activation to q8_1 and runs an
+integer-dot matvec (MMVQ); it never does so for Q6_K on AMD, nor for K = 512
+(`ggml_vk_should_use_mmvq` in llama.cpp's `ggml-vulkan.cpp`). The down matvecs therefore
+compare like for like and the up/gate one does not. An MMVQ path for Q4_K is identified and
+not built.
+
+### 3.7 How much end-to-end speed the MoE core can buy
+
+Let f be the share of per-token time spent in the dispatches these kernels replace. From
+§3.3, f = 1854 / 8862 = 0.209 of logged GPU time (0.174 without the `MULTI_ADD` combine).
+Amdahl's bound for replacing that fraction with a kernel of zero cost:
+
+    S_max = 1 / (1 − f) = 1 / 0.791 = 1.264        (1.211 with f = 0.174)
+
+so the ceiling on end-to-end decode speed from any MoE-core kernel alone is **+26 %**:
+131.24 → at most 166 tok/s. Projecting the measured kernels the same way (scale f onto the
+7620 µs token, replace that 1594 µs slice by the kernels' per-token totals: 40 fused
+gate+up pairs + 20 Q4_K routed + 20 Q6_K routed, from the second pass of
+`fixes/cmp_q4k_final.log` and `fixes/cmp_q6k_step2.log`):
+
+| MoE core | per token | projected tok/s | vs baseline |
+|---|---|---|---|
+| Vulkan (logged, rescaled) | 1594 µs | 131.2 | — |
+| AnviLLM current, cold | 1654 µs | 130.2 | −0.8 % |
+| AnviLLM current, hot | 1335 µs | 135.8 | +3.5 % |
+| AnviLLM pre-KA, cold | 2051 µs | 123.8 | −5.7 % |
+| zero-cost kernel (Amdahl ceiling) | 0 | 165.9 | +26 % |
+
+This is an arithmetic projection, not a measured decode: it assumes everything outside the
+MoE core is unchanged and that per-dispatch GPU times add linearly. Its use is to bound what
+the kernel work can achieve, and the bound is modest. A milestone that swaps these kernels
+into llama.cpp's decode loop (§7, M3) is therefore an integration and correctness exercise
+whose speed upside is capped at +26 % even in the limit and projects to −0.8 % with
+today's kernels in the decode pattern; it is still worth doing for a real measured
+number, provided it is not described as a speed milestone.
+
+### 3.8 Compile latency on the shipped kernels
+
+`bench/remeasure/compile_latency.jl`, log `compile_latency.log` (measured on the kernel
+source before the changes in §3.5, not re-measured since). Package load (AMDGPU + AnviLLM
++ extension) 2.1 s. First call of a launch wrapper at a shape it has not seen:
+
+| | first kernel in the process | later new (K, M, xstride) | repeat, same shape | slot count 8 → 4 |
+|---|---|---|---|---|
+| `launch!` | 1.94 s | 0.25–0.30 s | 0.1–1.9 ms | no recompile |
+| first use of each other wrapper | 0.45–0.83 s | 0.29–0.43 s | 0.1–3.5 ms | no recompile |
+
+The 1.9 s first call includes backend and LLVM initialization; a new shape of an
+already-compiled kernel costs 0.25–0.45 s; the slot count is a runtime argument and
+recompiles nothing. (The earlier toy-kernel measurement in
+`prior-session-artifacts/compile_latency_toykernel.log`, 2.10 s then 0.40 s per shape, was
+of a different kernel and is superseded.)
+
+How many shapes a realistic model set needs (`bench/remeasure/shape_keys.jl`,
+`shape_keys.log`): over the ten GGUF files on this machine, every Q4_K/Q6_K weight tensor
+maps to one of **53** distinct (type, K, M, expert-axis) keys, 9–17 per model; a key needs
+at most two `xstride` variants and at most five wrapper kinds. Two of the ten files
+(`gemma-4-26B-A4B` and `gemma-4-31B`, despite their `Q4_K_XL` names) contain only Q4_0 and
+F32 tensors, for which the package has no kernel. At 0.3 s per specialization the whole set
+of 53 keys compiles in well under a minute of process time, and one model in seconds; this
+is paid once per process. GPUCompiler also ships an on-disk kernel cache behind the
+`disk_cache` preference (default off; its effect here has not been measured). Compile
+latency is therefore not a bottleneck that justifies new caching machinery (§6.3).
+
+### 3.9 Host allocation per launch
+
+Steady state, after compilation (`compile_latency.log`, same kernel source as §3.8):
+`launch!` 2672 B, `launch2!` 2960 B, `launch_rw!` 4704 B, `launch_q6k!` 2688 B,
+`launch_rw_q6k!` 4720 B per call; the host-side argument checks alone 0 B. The allocation is
+in the KernelAbstractions/AMDGPU dispatch path: a dispatch-only wrapper with the checks
+removed trips StrictMode's same allocation heuristic and the check helpers pass it
+(`bench/remeasure/strict_findings.jl`, `strict_findings.log`). At ~2.7 KB and one launch
+per 10–40 µs this is tens of MB/s of garbage per stream, which a decode loop built on these
+wrappers would have to tolerate or remove. The same dispatch path costs about 10 µs of host
+time per launch (§3.1).
+
+### 3.10 A dispatch-size penalty in the ROCm stack
+
+A one-dimensional dispatch whose thread count is a multiple of 65536 takes over 20 µs on
+this machine regardless of its work; a few threads more and it is back to its normal cost.
+A plain HIP C++ copy kernel reproduces it (`bench/remeasure/dispatch_band.hip`), so the
+cause is below AMDGPU.jl: Ubuntu's ROCm 7.1 runtime, the kernel driver or the GPU firmware.
+Per-launch times of that copy kernel:
+
+| workgroup | threads | time | threads | time |
+|---|---|---|---|---|
+| 256 | 65 536 (256 groups) | 22.3 µs | 65 792 (257 groups) | 3.3 µs |
+| 256 | 131 072 (512 groups) | 23.4 µs | 131 328 (513 groups) | 3.6 µs |
+| 64 | 65 536 (1024 groups) | 22.2 µs | 65 600 (1025 groups) | 3.3 µs |
+
+For workgroups of 256 or more threads the slow band extends a little below each multiple
+(253–256 groups of 256; at least 126–128 groups of 512); for 32–128 it is the multiple alone.
+Gemma-4's dense `attn_q` (Q4_0, M = 4096, one slot: 512 workgroups of 256) measured 33.3 µs
+cold before the fix and 16.7 µs after it. The launch code now pads the x-dimension
+workgroup count past any multiple of 65536 threads it would land within 2048 threads of
+(`padded_groups`, `src/quant/common.jl`); the extra workgroups' rows are past `M`.
+
+Two-dimensional grids are affected when their total thread count is 65 536: an empty
+kernel on a grid of 4096 × 16 threads takes 23.5 µs, on 4352 × 16 or 4096 × 17 about 4 µs,
+and on 4096 × 32 3.6 µs. `attention!`'s chunk kernels at 16 chunks of 16 key/value heads
+land there, so they add one idle column of workgroups (`padded_groups`). Ornith's
+eight-slot launches sit exactly on such multiples in x (Q4_K down: 1024 groups of
+64; Q6_K down: 256 groups of 256) but total 8 × 65 536 threads and are unaffected: adding a workgroup
+changed none of their `cmp.jl` timings, so §3.4's figures stand. The intermittent slow
+state in §3.1 is a different effect, since it varies run to run for one shape while this
+one is fixed per shape.
+
+Unexplained and separate: with 64-thread workgroups, gemma's `attn_q` stays slow (28 µs)
+even when padded, and M = 4097 with 64-thread workgroups takes 21.5 µs against 11.8 µs with
+128, although the HIP copy kernel is fast at those counts. Q4_K's dense launches use
+64-thread workgroups, so large dense Q4_K tensors need measuring.
+
+### 3.11 Every weight tensor of ten models
+
+`bench/remeasure/model_survey.jl` takes a GGUF file and runs every weight tensor (two or
+more dimensions) through AnviLLM: a matvec on the GPU, up to 8 expert slots, checked on
+sampled rows against ggml's own C dequantization (`test/ggml_ref.jl`), then a cold and hot
+time for each distinct shape. Over the ten local models (`model_survey.log`, one process
+per model):
+
+| model | weight tensors | run and checked | max rel. error vs ggml | not run |
+|---|---|---|---|---|
+| Ornith-1.5-35B | 514 | 484 | 3.8e-6 | 30 conv (K = 4) |
+| Ornith-1.5-9B | 274 | 250 | 2.1e-6 | 24 conv |
+| Qwen3.8-27B-pi | 546 | 498 | 4.8e-6 | 48 conv |
+| Qwen3.8-27B-thinkingcap-abliterated | 554 | 506 | 5.2e-6 | 48 conv |
+| Swift-1.5-27B | 554 | 506 | 4.5e-6 | 48 conv |
+| Swift-1.5-27B UD | 554 | 426 | 3.9e-6 | 48 conv; 70 IQ4_XS, 6 IQ4_NL, 3 Q3_K, 1 IQ3_S |
+| ThinkingCap-27B | 554 | 506 | 5.0e-6 | 48 conv |
+| gemma-4-26B-A4B | 296 | 296 | 8.5e-7 | — |
+| gemma-4-31B | 411 | 411 | 1.1e-6 | — |
+| gemma4-v2-Q6_K | 329 | 329 | 8.3e-7 | — |
+
+The "conv" tensors are `ssm_conv1d` weights (K = 4): a depthwise convolution's taps, not a
+matrix-vector product, so not a matvec kernel's job. Every tensor that is a matvec runs,
+except in the one model that uses the IQ types and Q3_K.
+
+Timing per distinct shape, ThinkingCap-27B (dense; µs per launch, one slot;
+`model_survey_thinkingcap_master_clean.log`):
+
+| type | K | M | cold | hot | floor | floor/cold |
+|---|---|---|---|---|---|---|
+| Q4_0 | 5120 | 17408 | 89.7 | 56.8 | 78.3 | 87% |
+| Q4_0 | 17408 | 5120 | 92.3 | 60.0 | 78.3 | 85% |
+| Q4_K | 5120 | 17408 | 95.9 | 80.0 | 78.3 | 82% |
+| Q4_K | 17408 | 5120 | 116.9 | 107.6 | 78.3 | 67% |
+| Q5_K | 17408 | 5120 | 164.7 | 158.5 | 95.7 | 58% |
+| Q6_K | 5120 | 17408 | 124.2 | 106.7 | 114.2 | 92% |
+| Q6_K | 17408 | 5120 | 130.3 | 103.9 | 114.2 | 88% |
+| Q8_0 | 5120 | 17408 | 158.2 | 155.3 | 148.0 | 94% |
+| Q8_0 | 17408 | 5120 | 160.5 | 159.0 | 148.0 | 92% |
+| Q4_K | 5120 | 248320 | 1257.6 | 1257.8 | 1117.4 | 89% |
+| Q6_K | 5120 | 248320 | 1673.5 | 1673.8 | 1629.6 | 97% |
+
+Large dense shapes run at 80–97% of the streaming floor, except Q4_K and Q5_K at large K
+(17408): 67% and 58%, and slow even hot, so not memory-bound there. Those two are the
+formats launched with 64-thread workgroups, measured as best only on Ornith's expert shapes
+(§3.5). Small shapes (M ≤ 1024, or the 48-row F32 `ssm_alpha`) are bounded by the ~4 µs
+launch cost, not by bytes.
+
+Two candidate causes of the Q4_K/Q5_K gap at K = 17408 were measured (with AMDGPU.jl
+v2.8.0 plus the `launch_config` fix, §3.12; `kquant_wg.log`, `kquant_fma_ab_*.log`):
+
+- **Workgroup size** (`bench/remeasure/kquant_wg.jl`): 64, 128 and 256 threads are within
+  1% of each other on every shape, dense and expert. Not the cause.
+- **Plain versus fused accumulation.** `AffineMin` accumulates the inner dot with separate
+  multiply and add, the other rules with `muladd`. Fusing it
+  (`kquant_fma_variant.diff`) cuts K = 17408 by 15% (Q4_K 118.4 → 101.3 µs cold) and 13%
+  (Q5_K 166.2 → 145.1), changes the dense shapes at K ≤ 12288 by −8% to +5%, and makes
+  Ornith-35B's eight-slot expert launches 2.3× slower cold (12.2 → 28.8 µs and
+  12.4 → 28.4 µs) while their hot times stay put. The fused kernel uses fewer registers
+  (95 versus 100 VGPRs), raising occupancy from 12 to 16 waves; why that hurts the expert
+  pattern is not established. Not shipped: Ornith's experts are most of its decode time.
+  Fusing only the per-sub-group combine and min terms changes nothing.
+
+### 3.12 An intermittent device trap introduced by AMDGPU.jl #1115
+
+On AMDGPU.jl master, the ThinkingCap-27B survey (§3.11) aborts in most runs with a GPU
+kernel exception raised partway through a timing loop: thousands of identical
+`matvec_gather!` launches of a dense Q4_K tensor, one of which fails a bounds check (the
+two checked reads in the compiled kernel are `ids[slot + 1]` and each block's first weight
+read). The same launch, buffers and ids succeed before and after it; no ECC errors are
+reported (`ras/umc_err_count` is 0); every correctness check in the same runs passes. A
+loop of the same launches alone (200 000 of them) does not trap: it needs the survey's
+history of loading and freeing hundreds of tensors first. The survey now synchronizes and
+checks the device's exception flag after each step (`checkpoint`), since AMDGPU.jl reports
+a trap at the next launch, whichever kernel that is.
+
+Surveys of ThinkingCap-27B that trapped, by AMDGPU.jl build, each in its own process with
+the same dependencies (`bench/results/2026-10-12-formats/trap_ab/`):
+
+| AMDGPU.jl | trapped |
+|---|---|
+| v2.8.0 (registered) | 0 of 10 |
+| v2.8.0 plus only the `launch_config` boxing fix | 0 of 10 |
+| f0d05021, the commit before #1115 | 0 of 10 |
+| 2b298097, #1115 "Launch args no tuple limits" | 3 of 10 |
+| 6f37fdfb, fd7292e1 (later commits) | 2 of 7 each |
+| master (8e8e3fe3) | 6 of 8 |
+| master with the launch argument boxes forced onto the heap (`heap_boxes_patch.diff`) | 9 of 10 |
+
+So #1115 introduced it, and neither of its two obvious candidates is the cause on its own:
+the `launch_config` boxing fix (clean when backported alone) and the stack allocation of
+the launch argument boxes (still trapping with heap boxes; the compiled launch path also
+fills the boxes before `hipModuleLaunchKernel` and keeps them live across it). What
+remains is #1115's restructured launch path: KernelAbstractions launches calling
+`Runtime.launch_tuple` with a `prepend(ctx, args)` tuple, and the tuple-based argument
+conversion in `hip-execution.jl` and `@roc`. The mechanism is not identified. A `git
+bisect` with three clean runs per verdict was misled by the lower trap rate of
+intermediate commits and blamed #1116; ten runs per commit were needed.
+
+The project's `test/` and `bench/` environments track AMDGPU.jl master for #1115's
+launch-cost fix (§3.1). v2.8.0 with only the `launch_config` fix backported has the same
+launch cost and has not trapped.
+
+## 4. Two wavefront facts that are both true
+
+- RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,
+  §3.3); the Vulkan shaders that produce §3.3's numbers run under that subgroup size.
+- HIP reports a **wavefront of 32** for the same card (`AMDGPU.HIP.wavefrontsize`, printed
+  at the top of `cmp_q4k.log`/`cmp_q6k.log`; `Wave Size: 32` in
+  `prior-session-artifacts/Ornith-1.5-35B-Q4_K_M_hip_bench.log`), and forcing the `@roc`
+  kernels to wave64 measured slower (`q4k_fusion_run1.log`: 14.37 → 15.11 µs cold up/gate,
+  14.24 → 15.05 µs cold down).
+
+These describe different code paths on one device and do not contradict each other. The
+package's reduction width follows the HIP value through the AMDGPU extension, so its
+reduction segments never exceed 32 lanes; the RADV figure is a fact about the incumbent's
+shaders, not a lever for this package.
+
+## 5. What is verified, and by what
+
+- **Correctness oracle.** The test suite's `RefCPU` module (`test/refcpu_setup.jl`) is a
+  scalar transcription of ggml's `dequantize_row_q4_K` / `dequantize_row_q6_K` into Julia,
+  accumulated in Float64. It shares no vector loads, lane tiling or reduction order with the
+  kernels, so it checks that machinery; it does share the scale/min bit-unpacking
+  expressions with the kernels (they are the same formulas), so it is not independent of
+  that arithmetic. A fully independent check exists outside the suite: ggml's own C
+  `dequantize_row_*` (compiled from a small C program against `libggml-base`) produced the
+  Float32 reference dumps the hand-written kernels were validated against. Every kernel
+  matches `RefCPU` to better than 1e-4 relative error on sampled rows; over whole output
+  buffers the current Q4_K kernels reproduce the pre-KA kernels bit for bit and the Q6_K
+  kernels agree with them to 1.6e-7 relative (§3.1). That independent check is now in the
+  suite and in the model survey: `test/ggml_ref.jl` calls ggml's compiled
+  `dequantize_row_*` from `libggml-base` through `ccall`, and every supported format agrees
+  with it on real tensors to 1e-5 of the largest output (`bench/remeasure/model_survey.jl`
+  checks every runnable tensor of a model this way).
+- **StrictMode gating.** `StrictMode.checks_enabled()` is `true` under `Pkg.test()`
+  (StrictMode ≥ 0.4 defaults to enabled; no preference in this repository overrides it; the
+  test log prints `StrictMode: checks ENABLED — reporting tier`; 54 of 54 tests pass on
+  the current source, `fixes/pkgtest_final.log`), and both StrictMode test items assert
+  `StrictMode.assert_enabled()` so a disarmed run fails instead of passing vacuously.
+  Within `@verify_strict`, type stability gates (throws); allocation freedom and owned
+  scratch are value-free IR heuristics that report (warn) and both fire on every
+  `matvec_gather*!` call, consistent with §3.9. The proof tier (`StrictModeTest`, which
+  runs AllocCheck and JET) cannot be installed next to the GPU stack: AllocCheck 0.2
+  requires GPUCompiler 0.27–1.23 and AMDGPU 2.8.0 requires GPUCompiler ≥ 2.2.3 (Pkg
+  resolver log). So "type stable" is an automated gate; "allocation-free" is a reported
+  heuristic plus the direct `@allocated` measurement in §3.9, and the measurement says the
+  wrappers allocate.
+- **Shape generalization.** QwenPi's dense `ffn_gate` (K=5120, M=17408; 20 superblocks per
+  row, not a power of two) is a test item; `tiling` is what makes it correct.
+- **Argument validation.** Every launch checks K, M, xstride, the slot count, and every
+  buffer length against the span the launch touches, before dispatch; `DenseVector`
+  arguments reject views and offset arrays at dispatch. Out-of-range expert ids trap on the
+  device (bounds-checked header loads precede the unchecked loads of the same superblock):
+  the `@testitem "launch wrappers trap on out-of-range expert ids (no host check)"`
+  (`test/quant_tests.jl`, `tags = [:gpu_trap]`) runs every Q4_K and Q6_K launch wrapper with
+  ids 256, -1 and 10^6 against a 256-expert tensor, with `check_expert_ids` deliberately not
+  called, and asserts each raises — a gated regression test, not just the standalone script
+  it started as (`bench/remeasure/trap_check.jl`, kept as a quick manual check). Placed last
+  in its file: a GPU Kernel Exception leaves a `SharedSignalPool` signal leaked on this
+  toolchain (seen independently of this test too, §9), and isolating it to the end of the
+  run keeps that leak from landing in front of an unrelated item on a reused test worker.
+  `check_expert_ids` gives a named error at the cost of one device-to-host copy.
+
+## 6. Proposed directions (proposals, not decisions)
+
+### 6.0 Quantization format as data
+
+`QUANT_FORMAT_DESIGN.md` scopes making the format axis declarative (a layout descriptor
+plus a schedule record on `AbstractQuantFormat`) instead of two hand-written kernel files.
+Its Phase 0 (factor the kernel bodies over the singleton, no descriptor) is done: `src/
+quant/common.jl` holds one parametric `mv_id!`/`mv_id2!`/`mv_id_rw!` kernel set and launch
+functions, driven by `chunks_per_block(fmt)`, `workgroup(fmt)`, `block_bytes(fmt)` and a
+generic `row_dot`/`row_dot2` dispatching to the untouched `q4k_row_dot`/`q6k_row_dot`
+arithmetic (`src/contracts.jl`, `src/quant/q4k.jl`, `src/quant/q6k.jl`). Verified
+bit-identical and performance-identical to the pre-refactor kernels: a fixed-seed synthetic
+snapshot (`bench/remeasure/phase0_snapshot.jl`) matches byte-for-byte, `Pkg.test()` is
+54/54 unchanged, and a real-model `cmp.jl q4k` re-run shows `max rel diff: 0.0` with cold/
+hot numbers matching the pre-refactor baseline within noise.
+
+Phase 1 (the layout descriptor itself, `src/quant/generic.jl`) is done, with a mixed,
+measured outcome rather than a forced win:
+
+- **Q4_K**: `generic_row_dot`/`generic_row_dot2`, built from the descriptor and the
+  default derived schedule, matched the hand-written kernel's output bit-for-bit and its
+  timing within noise at every shape measured (up/gate, down, gate+up fused —
+  `bench/remeasure/generic_cmp.jl` before it was trimmed, see below). `src/contracts.jl`'s
+  `row_dot`/`row_dot2` for `Q4KFormat` now dispatch to the generic implementation, and the
+  hand-written `q4k_row_dot`/`q4k_row_dot2` were deleted, along with `src/quant/q4k.jl`
+  itself: its constants became `block_bytes`/`workgroup` trait values, `scale_min` moved
+  into `generic.jl`, and the format-named launch wrappers (`launch!`, `launch2!`,
+  `launch_rw!`, `launch_q6k!`, `launch_rw_q6k!`) gave way to the contract's
+  format-generic `matvec_gather*` API, which now also checks the weight buffer's eltype
+  against `weight_eltype(fmt)`.
+- **Q6_K**: the generic path is correct (bit-identical output) but missed the suite's 5%
+  performance bar by ~6.5%, both on the default schedule and with the one schedule
+  override tried (a branch-free rewrite of `group_word`, still in `src/quant/generic.jl`).
+  Q6_K nonetheless ships on the generic path too: `q6k_row_dot` and `src/quant/q6k.jl` were
+  removed so that no format-specific row-dot code remains. The hand-written kernel survives
+  only as the performance reference in `bench/remeasure/generic_cmp.jl`, which measures the
+  current cost: 16.6 vs 15.6–15.8 µs cold, 15.0 vs 13.9–14.0 µs hot (6–8%), output
+  bit-identical. Closing that gap inside the generic layer (e.g. by `@generated`
+  specialization of the descriptor) is open work.
+
+So "automatic and correct" holds for both formats; "automatic and competitive" holds for
+Q4_K and not yet for Q6_K, the qualified claim `QUANT_FORMAT_DESIGN.md` §5.3 scoped in
+advance rather than assumed.
+
+Closing the Q6_K gap, measured with `generic_cmp.jl` (µs per launch, pass 2):
+
+| change to the generic path | cold | hot |
+|---|---|---|
+| none (hand-written reference: 15.8 cold, 14.1–14.3 hot) | 16.6 | 15.0 |
+| scale decode hoisted out of the sub-group loop | 16.7 | 15.1 |
+| hoisted, scale bytes read unchecked (shipped) | 16.9 | 14.5 |
+| scales read after each sub-group's dot | 18.0 | 15.8 |
+| activations as explicit 128-bit loads | 16.9 | 14.5 |
+
+The shipped form is at parity hot. Cold, the two kernels have the same register count (41),
+occupancy, code size and instruction mix to within a few instructions, and the same loads
+issued within four instructions of each other; host dispatch and benchmark order are ruled
+out. The remaining 1 µs cold gap is unexplained. Hardware counters were not available: the
+distribution's HSA runtime does not link `rocprofiler-register`, so rocprofiler-sdk sees no
+dispatch, and with the runtime bundled in Reactant's ROCm artifact (which does) the process
+aborts with heap corruption at HSA initialization. The unchecked scale reads are covered by
+the one checked read of each block (`superscale`): `w` holds whole blocks and `base` is
+block-aligned. Julia's `@generated` was considered for specializing the descriptor and not
+used: a generator may only call methods defined before it, which a format added later
+would violate; `ntuple(f, Val(n))` gives the same compile-time unrolling.
+
+Phase 2 is done for Q4_0, Q8_0, Q5_K and F32: each is a singleton, its traits, one
+`quant_format` method and its layout-descriptor methods, with no change to the kernels,
+after two prerequisite generalizations: the block size became a trait (`block_elems`;
+Q4_0, Q8_0 and F32 use 32-value blocks of 18, 34 and 128 bytes), and so did the number of
+elements per loaded word (`elems_per_word`: 4 for the quantized formats, 1 for F32). Q5_K
+reuses Q4_K's scales, sub-blocks and value rule and adds one high bit per value from its
+`qh` bytes; F32 has no scale and a `Plain` value rule. All pass both oracles on real tensors (gemma-4's Q4_0 expert `ffn_down_exps` with K = 704, dense
+Q4_0 and Q8_0 tensors), and Q4_0 is within reach of Vulkan on gemma-4-26B's shapes
+(`format_cmp.jl`; Vulkan from `GGML_VK_PERF_LOGGER=1 llama-bench -n 32`, median over
+blocks; 256-thread workgroups, the best or tied-best of 64–512 for every shape):
+
+| Q4_0 tensor | cold | hot | floor | Vulkan |
+|---|---|---|---|---|
+| `ffn_gate_up_exps` (K 2816, M 1408, 8 slots) | 36.2 | 26.0 | 27.9 | 36.1 |
+| `ffn_down_exps` (K 704, M 2816, 8 slots) | 25.5 | 22.5 | 13.9 | 21.1 |
+| `ffn_gate` (K 2816, M 2112) | 11.9 | 9.0 | 5.2 | 9.75 |
+| `ffn_down` (K 2112, M 2816) | 13.1 | 9.7 | 5.2 | 11.0 |
+| `attn_q` (K 2816, M 4096) | 16.7 | 12.1 | 10.1 | 17.8 |
+| `attn_output` (K 4096, M 2816) | 17.0 | 11.7 | 10.1 | 15.5 |
+
+Q8_0 runs at 88–94% of the streaming floor on ThinkingCap-27B's large dense shapes (§3.11).
+
+**An integer-dot path for Q4_0** (`bench/remeasure/q4_0_intdot_proto.jl`, a prototype, not
+part of the package). Quantizing the activations to int8 in 32-value blocks (scale, and
+sum of quants), as ggml's MMVQ path does, turns each Q4_0 block's dot product into eight
+`v_dot4_i32_iu8` instructions (`llvm.amdgcn.sudot4`: unsigned nibbles times signed int8)
+and one `d_w · d_x · (Σ − 8 Σq_x)` per block. Run through the same `@kernel` launch on
+gemma-4-26B's four dense Q4_0 shapes (`q4_0_intdot_proto.log`, three fresh processes;
+medians of the three, µs; Vulkan from §6.0's table):
+
+| tensor | float cold | int8 cold | Vulkan | float hot | int8 hot |
+|---|---|---|---|---|---|
+| ffn_gate | 11.43 | 10.18 | 9.75 | 8.96 | 6.30 |
+| ffn_down | 13.15 | 10.33 | 11.0 | 9.76 | 6.55 |
+| attn_q | 16.74 | 16.74 | 17.8 | 12.31 | 8.78 |
+| attn_output | 16.96 | 14.86 | 15.5 | 12.11 | 8.34 |
+
+It is faster than the float path hot on every shape (by 29–33%) and cold on three, ties it
+cold on attn_q, and is faster than Vulkan's logged dispatch cold on three of the four (not
+ffn_gate). Its outputs differ from the float path's by 0.31–0.52% of the largest output,
+identical in every run.
+
+On real activations (`q4_0_intdot_real.jl`, `q4_0_intdot_vulkanway.log`): the inputs llama.cpp
+feeds each of gemma-4-26B's weights for one 192-token prompt, saved by
+`dump_matmul_inputs.cpp`, and compared with the Float64 product of ggml's dequantized
+weights. Over every Q4_0 weight, the float path's relative L2 error per output vector is
+at most 2.1e-7; the int8 path's has medians of 0.45–0.93% per kind of weight and
+reaches 5.0% (blk.26.attn_q); the largest error of six of the ten kinds is at the
+prompt's first token.
+
+llama.cpp's Vulkan backend takes this path on AMD for every quantized type except Q6_K
+(and Q8_0 outside GCN) when K ≥ 2048 (`ggml_vk_should_use_mmvq`), packs the activations in
+a separate dispatch, and reuses the packed vector for consecutive matmuls that read the
+same input (`prealloc_y_last_tensor_used`): q/k/v, and gate/up, whose inputs the dump
+shows are identical. Done the same way here (`pack_q8!`, eight work-items per block),
+packing costs 4.0 µs per vector, against 3.1 µs for a trivial kernel launch
+(`q4_0_intdot_pack_floor.log`), and is still slower than the float path, cold:
+
+| launches | float | pack + int8 |
+|---|---|---|
+| attn_q + attn_k + attn_v, one packing | 37.4 | 40.4 |
+| ffn_gate + ffn_up, one packing | 23.5 | 24.7 |
+| ffn_gate alone | 11.6 | 14.1 |
+| ffn_gate_up_exps (8 slots) | 36.2 | 37.9 |
+| ffn_down_exps (8 slots, 8 vectors packed) | 25.9 | 24.8 |
+
+The int8 matvec alone saves 0.1–5.0 µs per shape (none on attn_q), less than one packing
+per group in every case but ffn_down_exps.
+
+The launches, not the kernel bodies, set most of what is left (`launch_levers.jl`,
+`launch_levers.log`, cold). A kernel that only reads a buffer takes 8.6 µs for 3.2 MiB
+in one launch, 13.7 µs for 6.2 MiB and 25.5 µs for 12.4 MiB: about 2 µs per launch plus
+about 550 GB/s, not 640. Weights that share an input, concatenated row-wise into one Q4_0
+matrix, need one launch instead of several, with outputs identical to the separate
+launches (`load_fused_weights` builds that matrix; its testitem checks the identity on
+gemma-4's q/k/v and gate/up and on Ornith's expert gate/up with eight slots):
+
+| launches | float, separate | float, one launch | int8 (packed x), separate | int8 (packed x), one launch | read-only floor |
+|---|---|---|---|---|---|
+| attn_q + attn_k + attn_v | 37.5 | 27.9 | 36.3 | 25.7 | 25.5 |
+| ffn_gate + ffn_up | 23.5 | 17.6 | 20.3 | 15.7 | 14.6 |
+
+With the packing launch added (4.0 µs), int8 is still behind float in one launch (29.7
+against 28.2, 20.0 against 17.6; `q4_0_intdot_lds.log`). Packing inside the matvec
+instead (`q4_0_intdot_lds.jl`: each workgroup quantizes x into local memory, then computes
+its eight rows) gives the same outputs bit for bit and is slower still, 15.2 µs against
+11.7 for ffn_gate alone and 41.8 against 28.2 for q/k/v, because every workgroup repeats
+the packing. The same structure applies to
+every format whose quants are small integers; adopting it means an activation-quantization
+step per input vector and accepting ggml's int8-activation accuracy, both decisions not
+yet taken.
+
+In two of twelve fresh-process runs of the prototype, the last shape's comparison printed
+`NaN`; six further iterations in one process (`q4_0_intdot_proto_loop.log`) and three
+further fresh processes (`q4_0_intdot_proto.log`), all instrumented to report non-finite
+and all-zero outputs, showed neither. Whether those two runs produced all-zero outputs from
+both paths (the comparison is then 0/0) or non-finite values is not known.
+
+
+
+### 6.1 Format selection from GGUF metadata
+
+Built: `quant_format(ggml_type)` maps a tensor's ggml type to its format singleton, or
+`nothing`; each format registers one `quant_format(::Val{:TYPE})` method beside its type, so
+adding a format edits no central table. `load_expert_weights` reads any supported tensor as
+its format's `weight_eltype` and throws an `ArgumentError` naming the tensor and type
+otherwise. Across the ten local models, the 2-D weight tensors are Q4_K 2051, Q6_K 772,
+Q4_0 693, F32 557, Q8_0 238, Q5_K 195, IQ4_XS 70, IQ4_NL 6, Q3_K 3, IQ3_S 1. Q4_K, Q5_K,
+Q6_K, Q4_0, Q8_0 and F32 are supported; the rest appear only in one model (Swift UD). Not yet built: the fuzz gate over non-power-of-two (K, M) named in M2.
+
+### 6.2 Cross-vendor extension structure
+
+The format axis (singleton) and the vendor axis (extension) are kept orthogonal: kernel
+bodies and launch wrappers in the package, one extension per vendor overriding only the
+reduction width and the reduction step. Only AMD has run any of this code. Whether
+`@device_override` composes the same way under CUDA.jl or Metal.jl, and whether their
+shuffle primitives close the same gap the AMDGPU shuffle closed here, are questions for
+when that hardware is available; nothing in this document claims portability beyond
+"written against a vendor-neutral API".
+
+### 6.3 Generated-code caching: proposed not to build
+
+A mechanism that generates and caches per-shape kernel source through `eval` was
+anticipated to avoid repeated compile cost. §3.8 measures that cost on the real kernels:
+0.25–0.45 s per shape, 53 shapes across every model on this machine, paid once per process,
+with an unmeasured on-disk cache already available in GPUCompiler. The proposal is to drop
+this direction unless a measured need appears; it would also sit outside what
+`TypeContracts.@verify` can check (dynamic code loading is excluded from its scope), so it
+would need its own empirical gate.
+
+### 6.4 Dead-code elimination inside load-time specialization ("mechanism 2")
+
+This mechanism depends on `n_expert_used == n_expert`, which is false for Ornith (8 ≠ 256)
+and for any model whose routing is sparse. Its **retirement is proposed** on that ground and
+is pending the user's decision; it has not been retired by anyone with the standing to do
+so, and no measurement bears on it.
+
+### 6.5 Other proposals carried forward
+
+- Speculative decoding inside AnviLLM: proposed cut; use a model's shipped MTP head and
+  existing n-gram drafting elsewhere.
+- `juliac --trim` compatibility: proposed cut; config-driven dispatch needs dynamic
+  dispatch.
+- MoE expert SSD paging, multi-GPU, a llama.cpp plugin packaging, further dispatch-fusion
+  work: deferred until a measured decode profile motivates them.
+
+## 7. Open questions and milestones
+
+- **KA launch cost** — closed (§3.1, §3.4, M1). Root-caused to a boxing bug in AMDGPU.jl's
+  `launch_config` for `ROCBackend`, fixed upstream on master (not yet released). Confirmed
+  both on the isolated empty-kernel case (gap closes entirely at 1.87–1.88 µs host, with
+  the workgroupsize a compile-time constant) and on the real Q4_K down routed+reduce hot
+  case, which `rw_regression_probe.jl`'s decomposition had traced to this exact gap: it now
+  measures 13.2 µs against pre-KA's 12.7–13.05 µs, down from the 17.98 µs regression
+  (`bench/results/2026-10-11-amdgpu-master-launch-fix/cmp_q4k.log`). Q6_K shows no
+  regression either: cold numbers (15.6–15.8 µs) match the already-established floor and
+  routed+reduce improves slightly (20.9 vs the previously documented 21.09), with
+  `pre-vs-current max rel diff` at 1.3–1.6e-7, matching the already-documented
+  summation-order difference, not a new one
+  (`bench/results/2026-10-11-amdgpu-master-launch-fix/cmp_q6k.log`). Not yet re-run:
+  `rw_regression_probe.jl`'s own per-step decomposition — it should still hold given the
+  mechanism is the same, but has no fresh log.
+- **The intermittent slow state** (§3.1): single-matrix Q4_K blocks that run 2–3× slower for
+  the same code and buffers; cause unknown.
+- **The Q4_K gap to Vulkan** (§3.4, §3.6): 0.8 µs on the up/gate matvec, where Vulkan uses
+  an integer-dot (MMVQ) algorithm, and 0.8 µs on down, where it does not; Q4_K down is
+  1.7 µs above the streaming floor.
+- **Host allocation per launch** (§3.9): whether the decode loop can tolerate it, or
+  whether the dispatch path has to bypass the allocating layer.
+- **Oracle independence** (§5) — closed: the suite checks every format against ggml's
+  compiled C dequantizers.
+- **IQ4_XS, IQ4_NL, Q3_K, IQ3_S**: the formats still missing (§6.1), all in one model.
+- **The AMDGPU.jl #1115 trap** (§3.12): its mechanism, and whether the project's environments
+  should track v2.8.0 plus the `launch_config` backport instead of master until it is fixed.
+- **Q4_K and Q5_K at K = 17408** (§3.11): 67% and 58% of the streaming floor, slow hot as
+  well as cold; neither workgroup size nor fused accumulation closes it without costing the
+  MoE shapes.
+- **64-thread workgroups on large dense grids** (§3.10): slow for a reason the ROCm dispatch
+  penalty does not explain.
+- **The Q6_K cold gap** (§6.0): about 1 µs per launch behind the hand-written reference.
+- **Q4_0 against Vulkan** (§6.0): 10–20% behind on four of gemma-4-26B's six shapes with the
+  float path; an int8-activation integer-dot prototype was faster than Vulkan on three of
+  four dense shapes, but only with the activations already packed. Packed once per shared
+  input as Vulkan does, it is still slower than the float path on every group but
+  ffn_down_exps, and on real activations its error reaches 5% (§6.0). Vulkan's logged
+  run reports `int dot: 1`, so its dispatches on the dense shapes (all K ≥ 2048) are int8
+  ones and the comparison above is float against int8. Whether to adopt it, as an option, is open.
+- **Two unexplained `NaN` comparisons** in the integer-dot prototype runs (§6.0).
+
+Milestones, in order, each with what would count as done:
+
+- **M0 — commit.** `git log` is empty; the index holds a stale snapshot (§8).
+- **M1 — characterize, then close, the KA launch cost. Done.** Root-caused to a boxing bug
+  in AMDGPU.jl's own `launch_config` method, not KernelAbstractions.jl, not RADV/ROCm, and
+  not either kernel's arithmetic (§3.1, §7); fixed upstream (AMDGPU.jl master, commit
+  `2b298097`). Confirmed on this machine at two levels: the empty-kernel gap closes
+  entirely when the workgroupsize is compile-time-known (§3.1), and the real regression it
+  caused — the Q4_K down routed+reduce hot case, 12.86→17.98 µs — is gone, re-measured at
+  13.2 µs against pre-KA's 12.7–13.05 µs (§3.4), with `pre-vs-current max rel diff: 0.0` so
+  no numeric change occurred. `AnviLLM.jl`'s own `Project.toml` still pins the registered
+  v2.8.0 as a weak dependency; the master override lives only in `bench/Project.toml` and
+  `test/Project.toml` until AMDGPU.jl tags a release containing the fix.
+- **M2 — the format selector** (§6.1) over Ornith and QwenPi, refusing every tensor it has
+  no kernel for, with a fuzz gate over non-power-of-two (K, M) against the oracle.
+  **Done.** `quant_format` and `bench/remeasure/model_survey.jl` run every weight tensor of
+  all ten local models, refusing by name what has no kernel (§3.11); the fuzz testitem runs
+  six random (K, M, slots, xstride) cases per format on random weights against ggml's C
+  dequantizers, K drawn as any multiple of the block size.
+- **M3 — one measured end-to-end number** by swapping these kernels into llama.cpp's decode
+  loop for the MoE-FFN sublayer only. Expected result per §3.7: within 1 % of the baseline
+  with today's kernels, with a hard ceiling of +26 % for any MoE kernel. Its value is a real
+  measurement in place of a projection and an integration test of the launch path; it is
+  not a speed milestone.
+- **M4 — Q6_K to within reach of Vulkan's 18.8 µs**, measured by `cmp.jl q6k`: met, 15.93 µs
+  cold (§3.4).
+- **M5 — one new format** (Q4_0 is the obvious candidate) added as one singleton plus its
+  methods, with no change elsewhere, as the test of the contract's claim. **Done** for Q4_0
+  and Q8_0 (§6.0), after one prerequisite change: the block size became a trait
+  (`block_elems`), since both use 32-value blocks.
+- **M6 — a second vendor**, correctness only, when hardware exists.
+
+## 8. Repository state
+
+No commit exists. The index holds a snapshot of ten paths (`.gitignore`, `Project.toml`,
+`src/AnviLLM.jl`, `src/gguf_bridge.jl`, `src/quant/{common,q4k,q6k}.jl`,
+`test/Project.toml`, `test/refcpu.jl`, `test/runtests.jl`); nine of them differ from the
+working tree and `test/refcpu.jl` no longer exists there. `ext/`, `src/contracts.jl`,
+`test/quant_tests.jl`, `test/refcpu_setup.jl`, `bench/` and this file are untracked.
+`../GGUFForge.jl`, which this package depends on by path, is not a git repository.
+
+## 9. Reproducing the numbers
+
+    cd AnviLLM.jl
+    julia --startup-file=no --project=bench bench/remeasure/cmp.jl q4k
+    julia --startup-file=no --project=bench bench/remeasure/cmp.jl q6k
+    julia --startup-file=no --project=bench bench/remeasure/q6k_stub.jl
+    julia --startup-file=no --project=bench bench/remeasure/q4k_groupsize.jl [WG ...]
+    julia --startup-file=no --project=bench bench/remeasure/launch_cost.jl
+    julia --startup-file=no --project=bench bench/remeasure/launch_cost_matched.jl
+    julia --startup-file=no --project=bench bench/remeasure/generic_cmp.jl
+    julia --startup-file=no --project=bench bench/remeasure/format_cmp.jl
+    julia --startup-file=no --project=bench bench/remeasure/model_survey.jl /path/to/*.gguf
+    julia --startup-file=no --project=bench bench/remeasure/kquant_wg.jl [WG ...]
+    julia --startup-file=no --project=bench bench/remeasure/q4_0_intdot_proto.jl
+    bench/remeasure/vk_perflog_medians.sh <GGML_VK_PERF_LOGGER log>
+    hipcc --offload-arch=gfx1201 -O2 -o dispatch_band bench/remeasure/dispatch_band.hip && ./dispatch_band
+    julia --startup-file=no -t 2 --project=bench bench/remeasure/clock_probe.jl
+    julia --startup-file=no --project=bench bench/remeasure/trap_check.jl
+    julia --startup-file=no --project=bench bench/remeasure/rw_regression_probe.jl
+    julia --startup-file=no --project=bench bench/remeasure/isa_dump.jl <outdir>
+    julia --startup-file=no --project=bench bench/remeasure/compile_latency.jl
+    julia --startup-file=no --project=bench bench/remeasure/shape_keys.jl /path/to/models
+    <llama.cpp>/build-vulkan/bin/llama-bench -m <Ornith gguf> -ngl 99 -fa 1 -p 0 -n 128 -r 5
+
+Run the GPU scripts one at a time; run `llama-bench` twice and quote the second run. The
+Vulkan per-dispatch table comes from `GGML_VK_PERF_LOGGER=1 llama-bench … -n 128` with the
+first timing block discarded.

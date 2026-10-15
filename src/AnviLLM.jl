@@ -1,0 +1,30 @@
+module AnviLLM
+
+using KernelAbstractions
+using KernelAbstractions: @kernel, @index, @localmem, @synchronize
+using GGUFForge
+using PrecompileTools: @setup_workload, @compile_workload
+
+include("quant/common.jl")
+include("contracts.jl")
+include("quant/generic.jl")
+include("gguf_bridge.jl")
+include("ops.jl")
+include("model.jl")
+include("blocks.jl")
+include("junction.jl")
+include("recipes/gemma4.jl")
+include("recipes/qwen35.jl")
+include("tokenizer.jl")
+include("precompile.jl")
+
+export load_expert_weights, load_fused_weights
+export dequant_rows!, rmsnorm!, rope_neox!, attention!, attention_scratch_length, residual_norm!, attn_heads!, greedy!
+export QWeight, forward!
+export load_model, Model, ModelState, Sublayer, OutputHead, NoNorm, AttentionSpec, Attention, GLU, MoE, Parallel, DeltaNetSpec, GatedDeltaNet
+export AbstractQuantFormat, Q4KFormat, Q5KFormat, Q6KFormat, Q4_0Format, Q8_0Format, F32Format, quant_format
+export block_bytes, block_elems, matvec_gather!, matvec_gather_routed!, matvec_gather2!
+export n_experts, check_expert_ids
+export AbstractTokenizer, GGUFTokenizer, tokenize, tokenize!, detokenize, detokenize!, is_eog, release!
+
+end # module AnviLLM

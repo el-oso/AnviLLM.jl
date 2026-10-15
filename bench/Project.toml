@@ -1,0 +1,17 @@
+[deps]
+AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
+AnviLLM = "45591fc9-6922-4e16-a14a-6bc36f7a8639"
+GGUFForge = "89730939-f9c1-4f5e-8c07-c188a4890faa"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+StrictMode = "0e98b4f4-d0e6-42ac-af0a-707c24852f32"
+
+[sources]
+AMDGPU = {path = "/home/el_oso/Documents/claude/upstream/AMDGPU.jl"}
+AnviLLM = {path = "/home/el_oso/Documents/claude/AnviLLM.jl"}
+GGUFForge = {path = "/home/el_oso/Documents/claude/GGUFForge.jl"}
+
+[compat]
+Libdl = "1"

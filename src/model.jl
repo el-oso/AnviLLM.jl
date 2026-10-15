@@ -1,0 +1,349 @@
+# A model is data: a recipe (src/recipes/) reads a GGUF file into blocks (src/blocks.jl),
+# and the forward pass below is written once for any sequence of them. A loaded model's
+# type records its distinct layer types, so each kind of layer compiles to its own direct
+# calls while the layers themselves stay in vectors.
+
+"""
+    QWeight(data, fmt, K, M)
+
+A weight matrix on the device: `M` rows of `K` values in quantization format `fmt`.
+"""
+struct QWeight{W, F <: AbstractQuantFormat}
+    data::W
+    fmt::F
+    K::Int
+    M::Int
+end
+
+# Loads tensor `name` of `f` and moves it to the device with `to_device`.
+function QWeight(f::GGUFForge.GGUFFile, name::AbstractString, to_device)
+    w, dt, K, M = load_expert_weights(f, name)
+    return QWeight(to_device(w), quant_format(dt), K, M)
+end
+
+# Tensors `names` stacked into one weight (`load_fused_weights`): one matvec computes their
+# outputs one after another.
+function QWeight(f::GGUFForge.GGUFFile, names::AbstractVector{<:AbstractString}, to_device)
+    w, dt, K, Ms = load_fused_weights(f, names)
+    return QWeight(to_device(w), quant_format(dt), K, sum(Ms))
+end
+
+"""
+    projections(f::GGUFForge.GGUFFile, specs, to_device) -> Tuple of QWeight
+
+The 2-D tensors `specs`, in order, as weights whose outputs follow one another; each spec
+is a tensor name, or `name => rows` with `rows` the tensor's 0-based rows in the order
+wanted. Consecutive tensors of the same type and width are stacked into one weight (one
+launch).
+"""
+function projections(f::GGUFForge.GGUFFile, specs, to_device)
+    parts = map(specs) do s
+        name, rows = s isa Pair ? (s.first, s.second) : (s, nothing)
+        w, dt, K, M = load_expert_weights(f, name)
+        if !isnothing(rows)
+            sort(rows) == 0:(M - 1) || throw(ArgumentError(lazy"rows for $name must reorder 0:$(M - 1)"))  # noidiom
+            len = length(w) ÷ M
+            w2 = similar(w)
+            for (j, r) in enumerate(rows)
+                copyto!(w2, (j - 1) * len + 1, w, r * len + 1, len)
+            end
+            w = w2
+        end
+        (w, dt, K, M)
+    end
+    groups = Vector{Vector{eltype(parts)}}()
+    for p in parts
+        if !isempty(groups) && last(groups)[1][2] === p[2] && last(groups)[1][3] == p[3]
+            push!(last(groups), p)
+        else
+            push!(groups, [p])
+        end
+    end
+    return Tuple(QWeight(to_device(reduce(vcat, first.(g))), quant_format(g[1][2]), g[1][3], sum(p -> p[4], g)) for g in groups)
+end
+
+# The dense matvec y[1:M] = W x[1:K]; `ids` holds the single expert id 0.
+function matvec!(y, w::QWeight, x, ids)
+    matvec_gather!(w.fmt, y, w.data, x, ids, w.K, w.M, 0)
+    return y
+end
+
+# y[1:M] = act.(G x) .* (U x), in one launch; `g` and `u` have the same format and shape.
+function glu_matvec!(y, g::QWeight, u::QWeight, x, ids, act)
+    check_weight_eltype(g.fmt, g.data, u.data)
+    launch_mv_id2!(g.fmt, y, y, g.data, u.data, x, ids, g.K, g.M, 0, act)
+    return y
+end
+
+"""
+    Matvec(w)
+    GatedMatvec(gate, up, act)
+
+The first operation of a block on its input `h`: `y = W h`, or `y = act.(G h, U h)` with
+both products in one launch.
+"""
+struct Matvec{W <: QWeight}
+    w::W
+end
+
+struct GatedMatvec{W <: QWeight, A}
+    gate::W
+    up::W
+    act::A
+end
+
+rows(op::Matvec) = op.w.M
+rows(op::GatedMatvec) = op.gate.M
+apply!(y, op::Matvec, x, ids) = matvec!(y, op.w, x, ids)
+apply!(y, op::GatedMatvec, x, ids) = glu_matvec!(y, op.gate, op.up, x, ids, op.act)
+rows(::Nothing) = 0
+apply!(y, ::Nothing, x, ids) = nothing
+
+"""
+    Sublayer(block, pre, post, scale)
+
+One residual step: `x = (x + rmsnorm(block(rmsnorm(x) .* pre)) .* post) * scale`. `pre`
+may be a tuple of weights: the block then reads one normalized copy per weight (in
+`ModelState.h`, one after another; its first operation reads the first).
+"""
+struct Sublayer{B, P <: Tuple, V}
+    block::B
+    pre::P
+    post::V
+    scale::Float32
+    Sublayer(block::B, pre::P, post::V, scale) where {B, P <: Tuple, V} = new{B, P, V}(block, pre, post, scale)
+end
+Sublayer(block, pre, post, scale) = Sublayer(block, (pre,), post, scale)
+
+"""
+    OutputHead(w, pre, softcap)
+
+The step after the last layer: `logits = w (rmsnorm(x) .* pre)`, then
+`softcap * tanh(logits / softcap)` unless `softcap` is zero.
+"""
+struct OutputHead{W <: QWeight, V}
+    w::W
+    pre::V
+    softcap::Float32
+end
+
+head(s::Sublayer) = head(s.block)
+head(o::OutputHead) = Matvec(o.w)
+
+"""
+    Model(layers; embed, embed_scale, output, eps, ids0)
+
+A loaded model. Each layer is a tuple of [`Sublayer`](@ref)s; layers of the same concrete
+type form a kind, stored together in `kinds` (a tuple of vectors), and `order` lists each
+layer's `(kind, index)`. Built by [`load_model`](@ref) from a recipe.
+"""
+struct Model{K <: Tuple, E <: QWeight, O <: OutputHead, I}
+    kinds::K
+    order::Vector{Tuple{Int, Int}}
+    embed::E
+    embed_scale::Float32
+    output::O
+    nembd::Int
+    eps::Float32
+    ids0::I                 # [0]: the expert id of a dense weight
+end
+
+function Model(layers::AbstractVector; embed::QWeight, embed_scale::Real, output::OutputHead, eps::Real, ids0)
+    isempty(layers) && throw(ArgumentError("a model needs at least one layer"))
+    types = unique(map(typeof, layers))
+    kinds = Tuple(collect(T, filter(l -> typeof(l) === T, layers)) for T in types)
+    counts = zeros(Int, length(types))
+    order = map(layers) do l
+        k = findfirst(T -> T === typeof(l), types)
+        counts[k] += 1
+        (k, counts[k])
+    end
+    return Model(kinds, collect(Tuple{Int, Int}, order), embed, Float32(embed_scale), output, embed.K, Float32(eps), ids0)
+end
+
+nlayers(m::Model) = length(m.order)
+
+# `f(kinds[k][j], states[k][j])`, as a chain of comparisons over the model's few kinds, so
+# each kind's call is compiled once and made directly.
+@inline function with_layer(f, m::Model, states::Tuple, i::Integer)
+    k, j = m.order[i]
+    return with_kind(f, m.kinds, states, k, j)
+end
+@inline with_kind(f, kinds::Tuple, states::Tuple, k, j) =
+    isone(k) ? f(first(kinds)[j], first(states)[j]) : with_kind(f, Base.tail(kinds), Base.tail(states), k - 1, j)
+with_kind(f, ::Tuple{}, ::Tuple{}, k, j) = throw(ArgumentError(lazy"layer kind out of range"))
+
+"""
+    ModelState(m::Model, to_device; nctx = 4096, kv_eltype = Float16, persistent = false)
+
+One sequence's state for `forward!` with model `m`, for positions `0:nctx-1`: each
+block's per-sequence state (key/value caches hold `kv_eltype` values; `Float16` rounds
+each to 11 significant bits, `Float32` keeps the forward pass within ~1e-5 of a Float64
+computation), and scratch buffers sized for the largest layer. `row` holds the current
+token id on the device; `greedy!(st)` sets it to the next one.
+
+With `persistent = true` (on a backend with device-scope atomics), each junction between
+blocks that ends in a matvec runs as one persistent kernel (src/junction.jl), not
+bit-identical to the separate launches (its sums are split into items); on the R9700 it
+measured 0.2–3% slower than separate launches (DESIGN.md). If one of its waits gives up,
+the step's logits contain NaN and the next `forward!` throws.
+"""
+struct ModelState{C <: Tuple, B <: NamedTuple, V, I, S}
+    states::C
+    buf::B
+    x::V
+    h::V
+    o::V
+    logits::V
+    pos::I
+    row::I
+    bestv::V
+    besti::I
+    nctx::Int
+    sync::S
+end
+
+function ModelState(
+        m::Model, to_device; nctx::Integer = 4096, kv_eltype::Type{<:AbstractFloat} = Float16,
+        persistent::Bool = false,
+    )
+    nctx > 0 || throw(ArgumentError(lazy"nctx = $nctx must be positive"))
+    persistent && !has_grid_sync(get_backend(m.ids0)) &&
+        throw(ArgumentError(lazy"persistent = true needs device-scope atomics, which $(get_backend(m.ids0)) does not provide"))
+    states = map(m.kinds) do layers
+        [map(s -> state_for(s.block, Int(nctx), kv_eltype, to_device), layer) for layer in layers]
+    end
+    # Each block names the buffers it needs, as a length (Float32) or `(eltype, length)`.
+    lens = Dict{Symbol, Tuple{DataType, Int}}()
+    ncopies = 1
+    for (layers, ss) in zip(m.kinds, states), (layer, ls) in zip(layers, ss), (s, st) in zip(layer, ls)
+        ncopies = max(ncopies, length(s.pre))
+        for (name, spec) in pairs(buffers(s.block, st))
+            T, n = spec isa Integer ? (Float32, Int(spec)) : (spec[1], Int(spec[2]))
+            T0, n0 = get(lens, name, (T, 0))
+            T0 === T || throw(ArgumentError(lazy"buffer $name is asked for as $T0 and as $T"))
+            lens[name] = (T, max(n0, n))
+        end
+    end
+    names = Tuple(sort!(collect(keys(lens))))
+    z(n) = to_device(zeros(Float32, n))
+    buf = NamedTuple{names}(map(n -> to_device(zeros(lens[n]...)), names))
+    return ModelState(
+        states, buf, z(m.nembd), z(ncopies * m.nembd), z(m.nembd), z(m.output.w.M), to_device(Int32[0]), to_device(Int32[0]),
+        z(GREEDY_GROUPS), to_device(zeros(Int32, GREEDY_GROUPS)), Int(nctx), persistent ? GridSync(to_device) : nothing,
+    )
+end
+
+# Where the next step's first operation writes: `buf.y` for a block, the logits for the
+# output head.
+head_output(st::ModelState, s::Sublayer) = view(st.buf.y, 1:rows(head(s)))
+head_output(st::ModelState, ::OutputHead) = st.logits
+
+# The tail matvec of `s` on its input `a`, the residual step, and the first operation of
+# the next step `nxt` (a `Sublayer` or the `OutputHead`) on the normalized result: as one
+# persistent kernel (src/junction.jl) when the state has a `GridSync`, otherwise as
+# separate launches.
+junction!(st::ModelState, m::Model, s::Sublayer, a, nxt) = junction!(st.sync, st, m, s, a, nxt)
+
+function junction!(::Nothing, st::ModelState, m::Model, s::Sublayer, a, nxt)
+    tail!(st, m, tail_weight(s.block), a)
+    residual_norm!(st.x, st.h, st.o, s.post, nxt.pre, s.scale, m.eps)
+    apply!(head_output(st, nxt), head(nxt), st.h, m.ids0)
+    return nothing
+end
+
+# A block without a last matvec (`tail_weight` is `nothing`) has written `st.o` itself.
+tail!(st::ModelState, m::Model, w::QWeight, a) = matvec!(st.o, w, a, m.ids0)
+tail!(::ModelState, ::Model, ::Nothing, a) = nothing
+
+# The normalized copies of `x`, one per weight of `ws`, into `h` one after another.
+@inline norm_copies!(h, x, ::Tuple{}, eps, n, j) = nothing
+@inline function norm_copies!(h, x, ws::Tuple, eps, n, j)
+    rmsnorm!(view(h, (j * n + 1):((j + 1) * n)), x, first(ws), eps, n)
+    return norm_copies!(h, x, Base.tail(ws), eps, n, j + 1)
+end
+
+# The sublayers of layer `i` in turn; on entry `buf.y` holds the first one's head output.
+@inline function run_sublayers!(st, m, subs::Tuple{Any, Any, Vararg}, ss::Tuple, i, pos, observe)
+    s = first(subs)
+    a = middle!(s.block, first(ss), st, m, pos)
+    observe(middle_name(s.block), i - 1, something(a, st.o))
+    junction!(st, m, s, a, subs[2])
+    observe(residual_name(s.block), i - 1, st.x)
+    return run_sublayers!(st, m, Base.tail(subs), Base.tail(ss), i, pos, observe)
+end
+
+@inline function run_sublayers!(st, m, subs::Tuple{Any}, ss::Tuple{Any}, i, pos, observe)
+    s = only(subs)
+    a = middle!(s.block, only(ss), st, m, pos)
+    observe(middle_name(s.block), i - 1, something(a, st.o))
+    if i < nlayers(m)
+        with_layer((layer, _) -> junction!(st, m, s, a, first(layer)), m, st.states, i + 1)
+    else
+        junction!(st, m, s, a, m.output)
+    end
+    observe(residual_name(s.block), i - 1, st.x)
+    return nothing
+end
+
+"""
+    forward!(st, m, token, pos; observe = (name, layer, x) -> nothing) -> logits
+    forward!(st, m, pos; observe) -> logits
+
+Runs token `token` (or, without it, the token in `st.row`) at position `pos` (0-based)
+through model `m`, adding to the sequence state `st`, and returns the logits
+(`st.logits`). `observe` is called with intermediate results, named as in llama.cpp's
+graph ("inp_scaled", "kqv_out", "attn_out", "l_out", "result_output"), for checking against
+a reference.
+"""
+function forward!(st::ModelState, m::Model, token::Integer, pos::Integer; observe = (name, layer, x) -> nothing)
+    0 <= token < m.embed.M || throw(ArgumentError(lazy"token $token outside the vocabulary 0:$(m.embed.M - 1)"))
+    fill!(st.row, token)
+    return forward!(st, m, pos; observe)
+end
+
+function forward!(st::ModelState, m::Model, pos::Integer; observe = (name, layer, x) -> nothing)
+    0 <= pos < st.nctx || throw(ArgumentError(lazy"position $pos outside the state's 0:$(st.nctx - 1)"))
+    check_sync!(st.sync)
+    n = m.nembd
+    fill!(st.pos, pos)
+    # st.row is in range: checked by the token method, or chosen by greedy! among the rows.
+    launch_dequant_rows!(m.embed.fmt, st.x, m.embed.data, st.row, n)
+    st.x .*= m.embed_scale
+    observe("inp_scaled", -1, st.x)
+    with_layer(m, st.states, 1) do layer, _
+        s = first(layer)
+        norm_copies!(st.h, st.x, s.pre, m.eps, n, 0)
+        apply!(head_output(st, s), head(s), st.h, m.ids0)
+    end
+    for i in eachindex(m.order)
+        with_layer((layer, ss) -> run_sublayers!(st, m, layer, ss, i, pos, observe), m, st.states, i)
+    end
+    c = m.output.softcap
+    iszero(c) || (st.logits .= c .* tanh.(st.logits ./ c))
+    observe("result_output", -1, st.logits)
+    return st.logits
+end
+
+"""
+    greedy!(st::ModelState) -> st.row
+
+Sets the current token (`st.row`) to the argmax of `st.logits`, on the device.
+"""
+greedy!(st::ModelState) = greedy!(st.row, st.logits, st.bestv, st.besti)
+
+"""
+    load_model(f::GGUFForge.GGUFFile, to_device) -> Model
+
+The model in GGUF file `f`, its weights moved to the device by `to_device` (e.g.
+`ROCArray`), built by the recipe registered for its `general.architecture`. Throws
+`ArgumentError` for an architecture without a recipe, or for a tensor type AnviLLM has no
+kernel for.
+"""
+function load_model(f::GGUFForge.GGUFFile, to_device)
+    arch = get(f.metadata, "general.architecture", nothing)
+    arch isa AbstractString || throw(ArgumentError(lazy"the GGUF has no general.architecture: $(repr(arch))"))
+    return recipe(Val(Symbol(arch)), f, to_device)
+end
+
+recipe(::Val{A}, f, to_device) where {A} = throw(ArgumentError(lazy"no recipe for architecture $A"))

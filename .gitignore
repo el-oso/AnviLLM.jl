@@ -1,0 +1,5 @@
+Manifest.toml
+test/Manifest.toml
+bench/Manifest.toml
+.julia_history
+bench/results/

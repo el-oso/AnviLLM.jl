@@ -1,0 +1,56 @@
+# Decode speed: greedy tokens per second right after the test prompt (64 tokens) and at
+# positions 1000–1031, with the next token chosen on the device and read back (4 bytes)
+# every token.
+#
+#   julia --project=bench bench/remeasure/decode.jl [Float32|Float16] [persistent|separate] [31b|26b|qwen27b]
+#
+# The second argument chooses how the junctions between blocks run (`ModelState`'s
+# `persistent`); the default is persistent. The prompt is the token ids of the model's
+# test reference (test/data/<model>_ref.txt, the first line).
+#
+# Each range is decoded twice from the same start and the second run timed, so every
+# kernel (the chunked attention starts at 65 positions) is compiled before timing.
+using AnviLLM, GGUFForge, AMDGPU
+
+const MODELS = Dict(
+    "31b" => ("gemma-4-31B-it-qat-UD-Q4_K_XL.gguf", "gemma4_31b_ref.txt"),
+    "26b" => ("gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "gemma4_26b_ref.txt"),
+    "qwen27b" => ("ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf", "qwen35_27b_ref.txt"),
+)
+file, ref = MODELS[get(ARGS, 3, "31b")]
+kv_eltype = Dict("Float32" => Float32, "Float16" => Float16)[get(ARGS, 1, "Float16")]
+persistent = Dict("persistent" => true, "separate" => false)[get(ARGS, 2, "persistent")]
+
+f = read_gguf(joinpath("/home/el_oso/Documents/claude/ornith15/models", file))
+m = load_model(f, ROCArray)
+st = ModelState(m, ROCArray; nctx = 2048, kv_eltype, persistent)
+ids = parse.(Int32, split(first(filter(l -> !startswith(l, "#"), readlines(joinpath(@__DIR__, "..", "..", "test", "data", ref)))), ','))
+
+function decode(start, n)
+    AMDGPU.synchronize()
+    t0 = time_ns()
+    for i in 0:(n - 1)
+        Array(st.row)
+        forward!(st, m, start + i)
+        greedy!(st)
+    end
+    AMDGPU.synchronize()
+    return n / ((time_ns() - t0) / 1.0e9)
+end
+
+for (t, id) in enumerate(ids)
+    forward!(st, m, id, t - 1)
+end
+greedy!(st); decode(length(ids), 64)
+greedy!(st); short = decode(length(ids), 64)
+p = length(ids) + 64
+while p < 1000
+    forward!(st, m, ids[p % length(ids) + 1], p)
+    global p += 1
+end
+greedy!(st); decode(p, 32)
+greedy!(st); long = decode(p, 32)
+println(
+    "$file, $kv_eltype cache, $(persistent ? "persistent" : "separate") junctions: $(round(short, digits = 2)) tokens/s at positions $(length(ids))–$(length(ids) + 63); ",
+    "$(round(long, digits = 2)) at $(p)–$(p + 31)"
+)

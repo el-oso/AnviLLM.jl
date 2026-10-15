@@ -1,0 +1,238 @@
+# Plan: full Julia inference, gemma-4
+
+Status: steps 0–6 done for the 31B (dense; greedy decoding equals a Float64 reference for
+32 tokens). Generic architectures: migration steps 1, 2 and 2b done (the recipe-built
+model reproduces the former `Gemma4Model` bit for bit over 3000 positions at the same
+speed; 31.18–31.23 tokens/s at short context and 29.05–29.09 at 1000 positions with the
+F16 cache, against llama.cpp Vulkan's 30.9 and 29.4). Step 3
+(gemma-4 26B-A4B as the same recipe with `MoE` and `Parallel` blocks) done: greedy
+decoding equals an extended Float64 reference for 32 tokens (llama.cpp leaves it at the
+third); 143.98–146.29 tokens/s at short context and 136.24–137.01 at 1000 positions (llama.cpp
+Vulkan 135.7 and 126.9). Step 4 (`qwen35`) done as a recipe with general blocks
+(`GatedDeltaNet`, attention options, pre-norm-only sublayers, multi-projection first
+operations): greedy decoding equals a Float64 reference for 32 tokens (perplexity equal
+to the fourth decimal), and its byte-level BPE tokenizer equals llama.cpp's on a 64.5 MB
+corpus. Decode speed: see DESIGN.md (K-quant matvecs: two rows per pass at large K,
+split-K for small row counts).
+
+## Remaining work, in order
+
+1. **Persistent junction: closed.** It runs as stages fed by work counters, with no grid
+   barriers (no wait depends on how many workgroups are resident), and is correct, but it
+   did not beat separate launches: equal on Qwen3.8-27B, 3–4% slower on gemma-4-26B-A4B
+   and up to 5% slower on gemma-4-31B in `decode.jl`. Separate launches are the default;
+   `ModelState(...; persistent = true)` keeps it available. Hardware counters, which
+   would show why its norm stages cost ~14 µs against 5.1 µs for one `residual_norm!`,
+   are not readable with this system's ROCm (DESIGN.md).
+2. **HIP graphs** for the per-token launch sequence, measured against the current launches.
+3. **Startup time**: a `PrecompileTools` workload covering model loading and one forward
+   pass (today it covers the tokenizer only).
+4. **The silent first launch.** In a process where a large model has run and been freed,
+   the first launch of a kernel sometimes writes nothing and reports nothing
+   (`bench/remeasure/first_launch_repro.jl` lists what is ruled out). Find the cause and
+   fix it, or make it fail loudly.
+5. **Batched prefill.** The prompt in chunks of tokens instead of one token at a time:
+   - quantized matrix–matrix products (dequantized tiles through the WMMA units the
+     attention kernel uses), checked against ggml like the matvecs;
+   - causal attention over a chunk, with the chunk's keys and values written to the cache;
+   - recurrent mixers (`GatedDeltaNet`) and the convolution token by token within a chunk;
+   - every block's chunk path checked against the one-token path (the same logits within
+     a tolerance) and against the Float64 references; prefill speed measured against
+     llama.cpp's `-p` numbers.
+
+## Goal
+
+Generate text with gemma-4 entirely through AnviLLM's GPU kernels on galen (R9700),
+matching llama.cpp layer by layer, then measure tokens/s against llama.cpp Vulkan.
+
+- **Milestone 1:** gemma-4-31B (dense), `gemma-4-31B-it-qat-UD-Q4_K_XL.gguf`.
+- **Milestone 2:** gemma-4-26B-A4B (MoE), `gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf`.
+
+## What the files contain (checked, every tensor)
+
+- **31B:** every weight matrix is Q4_0, including `token_embd` (tied LM head). Norms,
+  `rope_freqs` and `layer_output_scale` are F32. All types have a kernel today.
+- **26B-A4B:** the same, plus `ffn_gate_up_exps` / `ffn_down_exps` (Q4_0, 128 experts),
+  `ffn_gate_inp` (F32 router), `ffn_gate_inp.scale`, `ffn_down_exps.scale`, and the extra
+  norms `pre_ffw_norm_2`, `post_ffw_norm_1/2`.
+- **Neither** has per-layer embeddings (`embedding_length_per_layer_input = 0`) or shared
+  KV layers.
+
+## Forward pass, per token (from llama.cpp `src/models/gemma4.cpp`)
+
+1. `x = embed(token) * sqrt(n_embd)`: dequantize one Q4_0 row.
+2. Per layer `il` (60 for the 31B):
+   - `h = rmsnorm(x) * attn_norm`
+   - `q = Wq h`, reshaped into heads, `rmsnorm(q) * q_norm`, RoPE.
+   - On layers that have K/V: `k = Wk h`, `rmsnorm(k) * k_norm`, RoPE; `v = Wv h`, or
+     `v = k` (before norm/RoPE) where `attn_v` is absent (the 10 global layers of the
+     31B); `v = rmsnorm(v)` with no weight.
+   - Append k, v to the cache. Attention with scale 1.0 and GQA.
+   - `a = rmsnorm(Wo attn) * post_attention_norm`, then `x1 = x + a`.
+   - FFN: `f = rmsnorm(x1) * ffn_norm`; `g = Wdown(gelu(Wgate f) .* (Wup f))`;
+     `x = (x1 + rmsnorm(g) * post_ffw_norm) * layer_output_scale`.
+3. `logits = 30 * tanh((Wemb (rmsnorm(x) * output_norm)) / 30)`.
+
+Per-layer parameters come from GGUF metadata. For a sliding-window layer
+(`sliding_window_pattern[il]`):
+- window 1024;
+- head dim 256;
+- RoPE base 1e4, no frequency factors.
+
+For a global layer:
+- head dim 512;
+- RoPE base 1e6, with `rope_freqs` factors;
+- fewer KV heads (31B: 4 vs 16).
+
+RoPE is NEOX style (`llama_model_rope_type`). GELU is ggml's tanh approximation,
+which is still to be confirmed against the ggml source in step 2.
+
+## Steps
+
+0. **Tokenizer, in Julia, from the GGUF metadata.** The gemma4 tokenizer (llama.cpp
+   `llama-vocab.cpp`, pre-type GEMMA4) is BPE with ranked merges
+   (`tokenizer.ggml.merges`, 514,906 entries) on raw UTF-8:
+   - match control/user-defined tokens (`token_type`) as whole strings first;
+   - replace spaces with `▁`;
+   - split only into runs of newlines and runs of non-newlines; a run of newlines that
+     is itself a token stays whole;
+   - BPE merges by rank within each piece;
+   - bytes with no token fall back to `<0xXX>` tokens;
+   - BOS (id 2) is always prepended.
+
+   Decoding maps ids to strings, `▁` back to a space, and `<0xXX>` back to bytes. The
+   test checks exact token-id equality with `llama-tokenize` (built at
+   `llama.cpp/build/bin`) on a fixed multilingual and code corpus, plus a decode
+   round-trip. `llama-tokenize` is used only by the test, as the reference.
+1. **Reference dumps.** Extend `bench/remeasure/dump_matmul_inputs.cpp` (or add a sibling
+   tool) to save named intermediate tensors from the eval callback (`attn_norm-N`,
+   `Qcur_pos-N`, `attn_out-N`, `l_out-N`, `result_output`) for a short prompt, plus the
+   prompt's token ids. Run it for the 31B.
+2. **Generic ops, each a KA kernel with a testitem against the dumps:**
+   - RMSNorm with an optional weight, per row (the q/k heads and the full vector);
+   - NEOX RoPE with optional frequency factors;
+   - GELU-gated product;
+   - residual add plus scale;
+   - row dequantize, used for the embedding;
+   - logit softcap;
+   - greedy argmax.
+3. **Attention for one query token:**
+   - a KV cache per layer: a ring buffer of `sliding_window` positions on SWA layers,
+     and a full context on global layers (`n_ctx` is a constructor argument);
+   - a decode-attention kernel: GQA, head dim 256 and 512, scale 1.0, numerically
+     stable softmax.
+
+   This is the largest new kernel.
+4. **Model loading:**
+   - read hyperparameters from metadata into a struct;
+   - load the weights to the GPU, using `load_fused_weights` for q/k/v (or q/k on
+     layers without `attn_v`) and for gate/up.
+5. **Forward pass** composed from steps 2–4. Check it layer by layer against the step 1
+   dumps (relative error per layer, reported, with a tolerance in the test).
+6. **Generation loop:**
+   - process the prompt one token at a time, then greedy decoding;
+   - check that the generated token ids equal llama.cpp's greedy output for the same
+     prompt over N tokens.
+7. **Measure** tokens/s (decode) against llama.cpp Vulkan on the same prompt. Profile
+   the per-token time split by kernel. Only after this, optimize: int8 written by the
+   norm kernel, HIP graphs, and fusing the norm into the matvec.
+8. **Milestone 2 (26B-A4B):**
+   - add the router: rmsnorm, scale, `ffn_gate_inp.scale`, F32 matvec, softmax, top-8,
+     renormalize;
+   - run the expert FFN through `matvec_gather!` / `matvec_gather_routed!` with
+     `ffn_down_exps.scale`;
+   - add the extra norms;
+   - then repeat steps 5–7.
+
+## Generic architectures: models as data (approved)
+
+No hand-written type or forward pass per architecture. A loaded model's type is computed
+from its GGUF file, and the compiler generates its forward pass.
+
+### What varies (from the files on disk)
+
+| | gemma-4 31B | gemma-4 26B-A4B | Qwen3.8-27B (`qwen35`) |
+|---|---|---|---|
+| layer kinds | sliding / global attention | sliding / global attention | recurrent mixer (3 of 4), full attention (1 of 4) |
+| attention | q/k norm, weightless v norm, v may be k, NEOX rope on all dims, rope factors on global | same | q/k norm, output gate (q projection carries it), rope on 64 of 256 dims in sections |
+| FFN | GELU-GLU | GELU-GLU in parallel with 128 experts (top 8, router with scales), each with its own norms | SiLU-GLU |
+| norms | pre and post around attention and FFN, layer output scale | plus `pre_ffw_norm_2`, `post_ffw_norm_1/2` | pre only |
+| other | embedding scaled by sqrt(n), logit soft-cap, tied output | same | separate output weight, a next-token-prediction (MTP) layer |
+
+So a layer kind is not a set of flags on one block: mixers differ in kind and in the
+state they keep (a key/value ring or a fixed-size recurrent state), and FFNs can be
+compositions.
+
+### Structure
+
+- **Blocks** are small parametric types whose parameters are an isbits spec (sizes and
+  options): `RMSNorm{Spec}`, `Attention{Spec}` (heads, key/value heads, head size,
+  q/k/v norms, values-are-keys, rope spec, window or global, output gate),
+  `GLU{Act, Spec}`, `MoE{Spec}` (experts, top-k, router scales), `Parallel{A, B}`
+  (two FFN branches summed), and later `GatedDeltaNet{Spec}` for `qwen35`. Each block
+  holds its own weights (`QWeight`s, norm vectors) and declares its per-sequence state
+  (`state_for(block, nctx, kv_eltype)`: a ring cache, a recurrent state, or nothing).
+- **A layer** is `Layer{Mixer, FFN, Norms}`: `x = (x + post(mixer(pre(x)))) ...` written
+  once, generic in its parts.
+- **The model** is `Model{Kinds, Head}`: a tuple of the distinct layer kinds (two for
+  gemma-4) holding per-kind vectors of layers, the layer → kind pattern, the embedding
+  and the output head. Concrete types throughout, built from the file at load time.
+- **`forward!`** is generic: embedding, then for each layer a static branch over the
+  small tuple of kinds (`@generated` if-chain, so each kind's code is compiled once and
+  the call is direct), then the head. 60 layers do not become 60 type parameters.
+- **Fusions** stay: they are methods on adjacent block types (post-norm + residual +
+  next pre-norm → `residual_norm!`; q/k/v with a shared input → one stacked weight;
+  norm + rope + cache write → `attn_heads!`; gate + up + activation → `glu_matvec!`).
+  A model whose blocks match a fusion gets it; others get the unfused ops.
+- **Recipes** are the only per-architecture code: `recipe(::Val{:gemma4}, file)` reads
+  metadata keys and tensor names and returns the block specs and tensor roles. It is
+  declarative (no kernels, no forward code), tens of lines per architecture, registered
+  by `general.architecture`.
+
+### Migration and checks
+
+1. Generic model with the gemma-4 dense recipe. It must reproduce the current
+   `Gemma4Model` bit for bit (the test prompt, 3000 positions of DESIGN.md), pass the
+   Float64-reference test, and decode at the same speed (±1%).
+2. Remove `Gemma4Model`, `Gemma4State` and `layer!`.
+2b. The junction "tail matvec → residual norm → next head matvec" as one persistent kernel
+   (grid barriers between phases, row blocks claimed from an atomic counter, a grid sized
+   from the kernel's occupancy, a barrier timeout raising an error), on backends with
+   device-scope atomics; the separate launches elsewhere. Not bit-identical (the norm's
+   sums are split across workgroups): it must pass the Float64-reference test, give the
+   same 32 greedy tokens, and decode faster than step 1 in a fresh process.
+3. gemma-4 26B-A4B (step 8) as a recipe plus `MoE` and `Parallel` blocks, checked
+   against llama.cpp and an extended Float64 reference.
+4. `qwen35` needs a new mixer (gated delta-net recurrence), the attention output gate
+   and sectioned rope: a later step.
+
+## Julia-specific choices
+
+Each of these is kept only if a measurement shows it helps:
+- **Shapes as type parameters.** Head dim, KV heads, window, `n_embd` and similar are
+  passed as `Val`s (as the matvec already does). Each kernel compiles for the model's
+  exact sizes, with unrolled loops and no runtime shape branches.
+- **One generic kernel, many fused variants.** The row reduction (RMSNorm) and the
+  elementwise ops take the epilogue as a function argument. Julia compiles each
+  combination into its own kernel, for example norm → weight → residual add → scale.
+  No variant is written by hand.
+- **Layer kinds as types.** Sliding-window and global layers are different concrete
+  types, so the choice of cache layout, RoPE and attention kernel is made by dispatch
+  when the model is loaded, not inside kernels.
+- **Tokenizer data structures.** Merges are keyed on token-id pairs
+  (`Dict{Tuple{Int32,Int32},Int32}`), not strings. The text is walked over
+  `codeunits`/`SubString` without per-piece allocation, and the code is type-stable.
+- **Startup time.** A `PrecompileTools` workload covers loading and one forward pass,
+  so that first-token latency is not compilation.
+
+## Decisions needed
+
+- **Scope of M1.** One sequence, batch 1. Greedy sampling only. Batched prompt
+  processing is remaining-work item 5.
+
+## Out of scope
+
+- Multimodal input.
+- MTP / speculative decoding.
+- Sampling other than greedy.
+- Formats other than those in the two files.

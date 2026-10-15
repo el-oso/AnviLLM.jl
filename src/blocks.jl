@@ -1,0 +1,398 @@
+# Blocks: what a sublayer computes from its normalized input (`ModelState.h`, one copy
+# per norm weight of the sublayer). Every block is a first operation on the first copy
+# (`head`, writing `buf.y`; `nothing` if it has none), a middle
+# (`middle!(block, state, st, m, pos)`, returning the input of the last matvec, or
+# `nothing` when it has written the block's output to `st.o` itself), and a last matvec
+# (`tail_weight`, or `nothing`) whose output is the sublayer's output. The forward pass
+# joins each block's last matvec, the residual step and the next block's first operation
+# (`junction!`), the same way for any pair of blocks.
+#
+# A block also declares its per-sequence state (`state_for`: a key/value cache, or
+# `nothing`) and the scratch buffers it needs (`buffers`: by name, a length of Float32s or
+# `(eltype, length)`, merged by name across the model into `ModelState.buf`).
+
+"""
+    AttentionSpec(hd, nh, nkv, window, values_are_keys, rope_base;
+                  rot = hd, vnorm = true, scale = 1, gated = false)
+
+The shape and options of an attention block: `nh` query heads and `nkv` key/value heads
+of `hd` values; `window` positions attended (0: every earlier position); `values_are_keys`
+when the values are the keys before their norm and rotation (no value projection); NEOX
+rotation of each head's first `rot` values with base `rope_base`; values normalized
+(without a weight) when `vnorm`; scores scaled by `scale`; with `gated`, the output
+multiplied by `sigmoid` of a gate that the projections give after the queries.
+"""
+struct AttentionSpec
+    hd::Int
+    nh::Int
+    nkv::Int
+    window::Int
+    values_are_keys::Bool
+    rope_base::Float32
+    rot::Int
+    vnorm::Bool
+    scale::Float32
+    gated::Bool
+end
+AttentionSpec(hd, nh, nkv, window, values_are_keys, rope_base; rot = hd, vnorm = true, scale = 1, gated = false) =
+    AttentionSpec(hd, nh, nkv, window, values_are_keys, rope_base, rot, vnorm, scale, gated)
+
+# Rows the projections give: queries, the gate (if any), keys, values (unless they are the keys).
+projection_rows(s::AttentionSpec) = s.hd * (s.nh * (s.gated ? 2 : 1) + s.nkv * (s.values_are_keys ? 1 : 2))
+
+"""
+    Attention{S}(proj, wo, q_norm, k_norm, factors)
+
+Grouped-query attention of one position over a key/value cache, with spec `S` (an
+[`AttentionSpec`](@ref)) as a type parameter. `proj` is a weight or a tuple of weights
+whose outputs, one after another, are the queries, the gate (with `S.gated`), the keys
+and the values (unless `S.values_are_keys`); q and k are normalized per head with
+weights `q_norm`/`k_norm` and rotated, scaled by `factors` (or `nothing`).
+"""
+struct Attention{S, P <: Tuple, W <: QWeight, V, F}
+    proj::P
+    wo::W
+    q_norm::V
+    k_norm::V
+    factors::F
+    function Attention{S}(proj::P, wo::W, q_norm::V, k_norm::V, factors::F) where {S, P <: Tuple, W <: QWeight, V, F}
+        S isa AttentionSpec || throw(ArgumentError(lazy"the spec must be an AttentionSpec, got $(typeof(S))"))
+        rows = sum(w -> w.M, proj)
+        rows == projection_rows(S) ||
+            throw(DimensionMismatch(lazy"the projections give $rows rows; the spec needs $(projection_rows(S))"))
+        wo.K == S.hd * S.nh || throw(DimensionMismatch(lazy"wo takes $(wo.K) values, the heads give $(S.hd * S.nh)"))
+        return new{S, P, W, V, F}(proj, wo, q_norm, k_norm, factors)
+    end
+end
+Attention{S}(proj::QWeight, wo, q_norm, k_norm, factors) where {S} = Attention{S}((proj,), wo, q_norm, k_norm, factors)
+
+spec(::Attention{S}) where {S} = S
+head(a::Attention) = Matvec(first(a.proj))
+tail_weight(a::Attention) = a.wo
+middle_name(::Attention) = "kqv_out"
+residual_name(::Attention) = "attn_out"
+
+# The projections after the first (which the junction ran as the block's first operation),
+# each on the first normalized copy of the input, into `y` after the ones before.
+function rest_projections!(y, proj::Tuple, st, m)
+    off = first(proj).M
+    n = first(proj).K
+    for w in Base.tail(proj)
+        matvec!(view(y, (off + 1):(off + w.M)), w, view(st.h, 1:n), m.ids0)
+        off += w.M
+    end
+    return y
+end
+
+"""
+    KVCache(k, v, nslots)
+
+Keys and values of `nslots` positions, as rings: position `p` in slot `p % nslots`.
+"""
+struct KVCache{C}
+    k::C
+    v::C
+    nslots::Int
+end
+
+function state_for(a::Attention, nctx::Int, kv_eltype, to_device)
+    s = spec(a)
+    ns = iszero(s.window) ? nctx : min(nctx, s.window)
+    z() = to_device(zeros(kv_eltype, s.hd * s.nkv * ns))
+    return KVCache(z(), z(), ns)
+end
+
+buffers(a::Attention, c::KVCache) =
+    (y = projection_rows(spec(a)), att = spec(a).hd * spec(a).nh, scores = attention_scratch_length(c.nslots, spec(a).nh, spec(a).hd))
+
+function middle!(a::Attention, c::KVCache, st, m, pos)
+    buf = st.buf
+    s = spec(a)
+    rest_projections!(buf.y, a.proj, st, m)
+    nq = s.hd * s.nh
+    nk = s.hd * s.nkv
+    ko = s.gated ? 2nq : nq
+    q = view(buf.y, 1:nq)
+    k = view(buf.y, (ko + 1):(ko + nk))
+    v = s.values_are_keys ? k : view(buf.y, (ko + nk + 1):(ko + 2nk))
+    attn_heads!(
+        q, k, v, c.k, c.v, a.q_norm, a.k_norm, a.factors, st.pos, s.rope_base, m.eps, s.hd, s.nh, s.nkv;
+        rot = s.rot, vnorm = s.vnorm, qscale = s.scale,
+    )
+    att = view(buf.att, 1:nq)
+    first = iszero(s.window) ? 0 : max(0, pos - s.window + 1)
+    attention!(att, q, c.k, c.v, buf.scores, first, pos, s.hd, s.nh, s.nkv, c.nslots)
+    s.gated && (att .*= sigmoid.(view(buf.y, (nq + 1):(2nq))))
+    return att
+end
+
+"""
+    GLU(gate, up, down, act)
+
+A gated feed-forward block: `down (act.(gate h, up h))`. With `gate` and `up` in the same
+format the first two products run in one launch; otherwise `up` runs in the block's middle.
+"""
+struct GLU{G <: QWeight, U <: QWeight, D <: QWeight, A}
+    gate::G
+    up::U
+    down::D
+    act::A
+    function GLU(gate::G, up::U, down::D, act::A) where {G <: QWeight, U <: QWeight, D <: QWeight, A}
+        gate.K == up.K && gate.M == up.M ||
+            throw(DimensionMismatch(lazy"gate is $(gate.M)×$(gate.K), up $(up.M)×$(up.K)"))
+        down.K == gate.M || throw(DimensionMismatch(lazy"down takes $(down.K) values, gate gives $(gate.M)"))
+        return new{G, U, D, A}(gate, up, down, act)
+    end
+end
+
+# Whether gate and up can share one launch.
+paired(g::GLU) = typeof(g.gate) === typeof(g.up)
+
+head(g::GLU) = paired(g) ? GatedMatvec(g.gate, g.up, g.act) : Matvec(g.gate)
+tail_weight(g::GLU) = g.down
+middle_name(::GLU) = "ffn_act"
+residual_name(::GLU) = "l_out"
+state_for(::GLU, nctx::Int, kv_eltype, to_device) = nothing
+buffers(g::GLU, ::Nothing) = (y = (paired(g) ? 1 : 2) * g.gate.M,)
+
+function middle!(g::GLU, ::Nothing, st, m, pos)
+    M = g.gate.M
+    y = view(st.buf.y, 1:M)
+    if !paired(g)
+        u = view(st.buf.y, (M + 1):2M)
+        matvec!(u, g.up, view(st.h, 1:g.up.K), m.ids0)
+        y .= g.act.(y, u)
+    end
+    return y
+end
+
+@inline gelu_tanh(x::Float32) = 0.5f0 * x * (1.0f0 + tanh(0.7978845608f0 * x * (1.0f0 + 0.044715f0 * x * x)))
+@inline gelu_glu(g, u) = gelu_tanh(g) * u
+
+"""
+    MoE(router, gate_up, down, escale, act, k, x_copy, r_copy)
+
+A mixture of experts on one position. The router (`router.M` experts) maps the sublayer's
+normalized copy `r_copy` to logits; the `k` largest are taken, weighted by their softmax
+renormalized over those `k` (`route_topk!`). Each selected expert `e` computes
+`escale[e] * down_e(act.(g, u))` where `[g; u] = gate_up_e h` (`h` the normalized copy
+`x_copy`; `escale` may be `nothing`), and the weighted outputs are summed. `gate_up` and
+`down` hold every expert's matrix one after another.
+"""
+struct MoE{R <: QWeight, W <: QWeight, S, A}
+    router::R
+    gate_up::W
+    down::W
+    escale::S
+    act::A
+    k::Int
+    x_copy::Int
+    r_copy::Int
+    function MoE(router::R, gate_up::W, down::W, escale::S, act::A, k::Integer, x_copy::Integer, r_copy::Integer) where {R <: QWeight, W <: QWeight, S, A}
+        E = router.M
+        n = router.K
+        gate_up.K == n && down.M == n ||
+            throw(DimensionMismatch(lazy"router takes $n values, gate_up $(gate_up.K), down gives $(down.M)"))
+        gate_up.M == 2 * down.K || throw(DimensionMismatch(lazy"gate_up gives $(gate_up.M) values per expert, down takes 2 × $(down.K)"))
+        for (name, w) in (("gate_up", gate_up), ("down", down))
+            ne = n_experts(w.fmt, w.data, w.K, w.M)
+            ne == E || throw(DimensionMismatch(lazy"$name holds $ne experts, the router scores $E"))
+        end
+        isnothing(escale) || length(escale) == E || throw(DimensionMismatch(lazy"escale has $(length(escale)) values for $E experts"))
+        1 <= k <= E || throw(ArgumentError(lazy"cannot route to $k of $E experts"))
+        return new{R, W, S, A}(router, gate_up, down, escale, act, k, x_copy, r_copy)
+    end
+end
+
+head(::MoE) = nothing
+tail_weight(::MoE) = nothing
+middle_name(::MoE) = "ffn_moe_out"
+residual_name(::MoE) = "l_out"
+state_for(::MoE, nctx::Int, kv_eltype, to_device) = nothing
+
+function buffers(moe::MoE, ::Nothing)
+    E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
+    return (logits = E, ids = (Int32, k), rw = k, gu = 2F * k, act = F * k, stage = n * k)
+end
+
+# The block's output into `out`.
+function moe!(out, moe::MoE, st, m)
+    E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
+    copy_view(j) = view(st.h, ((j - 1) * n + 1):(j * n))
+    logits = view(st.buf.logits, 1:E)
+    ids = view(st.buf.ids, 1:k)
+    rw = view(st.buf.rw, 1:k)
+    matvec!(logits, moe.router, copy_view(moe.r_copy), m.ids0)
+    route_topk!(ids, rw, logits, moe.escale)
+    gu = view(st.buf.gu, 1:(2F * k))
+    matvec_gather!(moe.gate_up.fmt, gu, moe.gate_up.data, copy_view(moe.x_copy), ids, n, 2F, 0)
+    a = view(st.buf.act, 1:(F * k))
+    glu_split!(a, gu, F, moe.act)
+    matvec_gather_routed!(moe.down.fmt, view(st.buf.stage, 1:(n * k)), out, moe.down.data, a, ids, rw, F, n, F)
+    return out
+end
+
+middle!(moe::MoE, ::Nothing, st, m, pos) = (moe!(st.o, moe, st, m); nothing)
+
+"""
+    Parallel(a, b, post_a, post_b)
+
+Two blocks on the same sublayer input, their outputs normalized and summed:
+`rmsnorm(a(h)) .* post_a .+ rmsnorm(b(h)) .* post_b`. The first operation of `a` is the
+first operation of the whole block; `b` has none of its own (it reads the normalized
+copies it names, as `MoE` does).
+"""
+struct Parallel{A, B, V}
+    a::A
+    b::B
+    post_a::V
+    post_b::V
+    function Parallel(a::A, b::B, post_a::V, post_b::V) where {A, B, V}
+        isnothing(head(b)) || throw(ArgumentError("the second block of a Parallel must not have a first operation of its own"))
+        return new{A, B, V}(a, b, post_a, post_b)
+    end
+end
+
+head(p::Parallel) = head(p.a)
+tail_weight(::Parallel) = nothing
+middle_name(::Parallel) = "ffn_moe_combined"
+residual_name(::Parallel) = "l_out"
+state_for(p::Parallel, nctx::Int, kv_eltype, to_device) =
+    (state_for(p.a, nctx, kv_eltype, to_device), state_for(p.b, nctx, kv_eltype, to_device))
+
+function buffers(p::Parallel, (sa, sb))
+    n = length(p.post_a)
+    return merge_buffers(merge_buffers(buffers(p.a, sa), buffers(p.b, sb)), (branch_a = n, branch_b = n))
+end
+
+# Buffer requests by name; a name in both keeps the larger length.
+function merge_buffers(x::NamedTuple, y::NamedTuple)
+    spec(s) = s isa Integer ? (Float32, Int(s)) : (s[1], Int(s[2]))
+    names = Tuple(union(keys(x), keys(y)))
+    vals = map(names) do k
+        haskey(x, k) || return y[k]
+        haskey(y, k) || return x[k]
+        (Tx, nx), (Ty, ny) = spec(x[k]), spec(y[k])
+        Tx === Ty || throw(ArgumentError(lazy"buffer $k is asked for as $Tx and as $Ty"))
+        (Tx, max(nx, ny))
+    end
+    return NamedTuple{names}(vals)
+end
+
+# A branch's output into `y`: its middle, then its last matvec.
+function branch!(y, blk, s, st, m, pos)
+    a = middle!(blk, s, st, m, pos)
+    matvec!(y, tail_weight(blk), a, m.ids0)
+    return y
+end
+branch!(y, moe::MoE, ::Nothing, st, m, pos) = moe!(y, moe, st, m)
+
+function middle!(p::Parallel, (sa, sb), st, m, pos)
+    n = length(p.post_a)
+    ya = view(st.buf.branch_a, 1:n)
+    yb = view(st.buf.branch_b, 1:n)
+    branch!(ya, p.a, sa, st, m, pos)
+    branch!(yb, p.b, sb, st, m, pos)
+    norm_add!(st.o, ya, p.post_a, yb, p.post_b, m.eps)
+    return nothing
+end
+
+"""
+    DeltaNetSpec(nk, nv, dk, dv, kw)
+
+The shape of a gated delta-net mixer: `nk` key heads of `dk` values (queries alike), `nv`
+value heads of `dv` values (value head `h` reads key head `h % nk`), and a causal
+convolution of width `kw` over the queries, keys and values.
+"""
+struct DeltaNetSpec
+    nk::Int
+    nv::Int
+    dk::Int
+    dv::Int
+    kw::Int
+end
+
+conv_channels(s::DeltaNetSpec) = 2 * s.nk * s.dk + s.nv * s.dv
+projection_rows(s::DeltaNetSpec) = conv_channels(s) + s.nv * s.dv + 2 * s.nv
+
+"""
+    GatedDeltaNet{S}(proj, conv, dt_bias, a, norm, out)
+
+A recurrent mixer (the gated delta rule, one position at a time), with spec `S` (a
+[`DeltaNetSpec`](@ref)) as a type parameter. `proj` is a weight or a tuple of weights whose
+outputs, one after another, are the queries, keys and values (`conv_channels(S)`), the
+output gate `z` (`nv × dv`), and the per-head `beta` and `alpha` (`nv` each). The queries,
+keys and values go through the causal convolution `conv` (`kw` taps per channel) and
+SiLU; queries and keys are L2-normalized per head; `delta_step!` updates the state with
+decay `exp(softplus(alpha + dt_bias) * a)` and `sigmoid(beta)`; its output is normalized
+per value head times `norm`, times `silu(z)`, and projected by `out`.
+"""
+struct GatedDeltaNet{S, P <: Tuple, W <: QWeight, V}
+    proj::P
+    conv::V
+    dt_bias::V
+    a::V
+    norm::V
+    out::W
+    function GatedDeltaNet{S}(proj::P, conv::V, dt_bias::V, a::V, norm::V, out::W) where {S, P <: Tuple, W <: QWeight, V}
+        S isa DeltaNetSpec || throw(ArgumentError(lazy"the spec must be a DeltaNetSpec, got $(typeof(S))"))
+        iszero(S.nv % S.nk) || throw(ArgumentError(lazy"$(S.nv) value heads do not share $(S.nk) key heads evenly"))
+        rows = sum(w -> w.M, proj)
+        rows == projection_rows(S) || throw(DimensionMismatch(lazy"the projections give $rows rows; the spec needs $(projection_rows(S))"))
+        length(conv) == S.kw * conv_channels(S) || throw(DimensionMismatch(lazy"conv has $(length(conv)) taps; $(conv_channels(S)) channels of $(S.kw) need $(S.kw * conv_channels(S))"))
+        length(dt_bias) == length(a) == S.nv || throw(DimensionMismatch(lazy"dt_bias and a need $(S.nv) values"))
+        length(norm) == S.dv || throw(DimensionMismatch(lazy"norm needs $(S.dv) values"))
+        out.K == S.nv * S.dv || throw(DimensionMismatch(lazy"out takes $(out.K) values, the heads give $(S.nv * S.dv)"))
+        return new{S, P, W, V}(proj, conv, dt_bias, a, norm, out)
+    end
+end
+GatedDeltaNet{S}(proj::QWeight, args...) where {S} = GatedDeltaNet{S}((proj,), args...)
+
+spec(::GatedDeltaNet{S}) where {S} = S
+head(d::GatedDeltaNet) = Matvec(first(d.proj))
+tail_weight(d::GatedDeltaNet) = d.out
+middle_name(::GatedDeltaNet) = "final_output"
+residual_name(::GatedDeltaNet) = "attn_residual"
+
+"""
+    RecurrentState(conv, s)
+
+A recurrent mixer's per-sequence state: the convolution's previous inputs and the delta
+rule's matrices.
+"""
+struct RecurrentState{C}
+    conv::C
+    s::C
+end
+
+state_for(d::GatedDeltaNet, nctx::Int, kv_eltype, to_device) =
+let S = spec(d)
+    RecurrentState(to_device(zeros(Float32, (S.kw - 1) * conv_channels(S))), to_device(zeros(Float32, S.nv * S.dk * S.dv)))
+end
+
+buffers(d::GatedDeltaNet, ::RecurrentState) =
+let S = spec(d)
+    (y = projection_rows(S), mix = conv_channels(S), att = S.nv * S.dv)
+end
+
+function middle!(d::GatedDeltaNet, r::RecurrentState, st, m, pos)
+    S = spec(d)
+    buf = st.buf
+    rest_projections!(buf.y, d.proj, st, m)
+    C = conv_channels(S)
+    nq = S.nk * S.dk
+    nvd = S.nv * S.dv
+    mix = view(buf.mix, 1:C)
+    conv_step!(mix, view(buf.y, 1:C), r.conv, d.conv, S.kw, silu)
+    l2norm!(view(mix, 1:2nq), view(mix, 1:2nq), m.eps, S.dk)
+    att = view(buf.att, 1:nvd)
+    z = view(buf.y, (C + 1):(C + nvd))
+    beta = view(buf.y, (C + nvd + 1):(C + nvd + S.nv))
+    alpha = view(buf.y, (C + nvd + S.nv + 1):(C + nvd + 2S.nv))
+    delta_step!(
+        att, r.s, view(mix, 1:nq), view(mix, (nq + 1):2nq), view(mix, (2nq + 1):C),
+        alpha, beta, d.dt_bias, d.a, S.nk, S.nv, S.dk, S.dv,
+    )
+    rmsnorm!(att, att, d.norm, m.eps, S.dv; gate = z, act = silu)
+    return att
+end

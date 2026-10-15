@@ -1,0 +1,133 @@
+# AMDGPU extension: overrides AnviLLM's generic cross-lane reduction width with this
+# card's real hardware wavefront size, instead of the vendor-agnostic default of 32, and
+# its generic shared-memory tree reduction with a register-only wavefront shuffle, which
+# pays no `@synchronize` barrier cost, provides `mma_tile` through RDNA4's matrix
+# multiply instruction, and the grid barriers, row claims and occupancy query of the
+# persistent junction kernel.
+module AnviLLMAMDGPUExt
+
+using AnviLLM: AnviLLM
+using AMDGPU: AMDGPU, ROCBackend
+
+# Read per call rather than memoized: `AMDGPU.device()` is the task's current device, and
+# a process can hold devices with different wavefront widths (32 on RDNA, 64 on CDNA), so
+# the width must follow whichever device the kernel is dispatched to. `HIP.wavefrontsize`
+# is a field of the `HIPDevice` AMDGPU caches at initialization, not a driver query, so the
+# whole call costs a few nanoseconds.
+AnviLLM.default_reduction_width(::ROCBackend) = Int(AMDGPU.HIP.wavefrontsize(AMDGPU.device()))
+
+# Butterfly (XOR) shuffle reduction of `acc` across the calling lane's `Lphys`-wide
+# wavefront segment. Valid because `plane` is the lane's 0-based position *within its own
+# segment* and segments never straddle a wavefront boundary (`Lphys` is capped at the
+# wavefront width, by `tiling` in `common.jl`) — so XORing the hardware lane id by a power
+# of two in `1:Lphys÷2` only ever pairs lanes inside the same segment. After the loop,
+# every lane in the segment holds the full segment sum (the classic shuffle all-reduce
+# property), not only the `plane == 0` lane — a stronger guarantee than the generic
+# `@localmem` path makes, but callers only ever read the `plane == 0` result, so both
+# methods satisfy the same contract. `buf`/`li` are unused: no shared memory or barrier is
+# needed.
+@inline function AnviLLM.tree_reduce!(buf, li, plane, Lphys, acc, ::ROCBackend)
+    o = Lphys ÷ 2
+    while o >= 1
+        acc += AMDGPU.Device.shfl_xor(acc, Int32(o))
+        o ÷= 2
+    end
+    return acc
+end
+
+const WMMA = AMDGPU.Device.WMMA_RDNA4
+
+# RDNA4 (gfx12) has the 16×16×16 Float16 → Float32 tile multiply with `mma_tile`'s lane layout.
+AnviLLM.has_mma_tile(::ROCBackend) = startswith(AMDGPU.HIP.gcn_arch(AMDGPU.device()), "gfx12")
+
+@inline function AnviLLM.mma_tile(a::NTuple{8, Float16}, b::NTuple{8, Float16}, c::NTuple{8, Float32}, ::ROCBackend)
+    d = WMMA.mma(WMMA.FragmentA{Float16}(map(VecElement, a)), WMMA.FragmentB{Float16}(map(VecElement, b)), WMMA.FragmentC_F32(map(VecElement, c)))
+    return map(v -> v.value, d.data)
+end
+
+# --- Work counters for the persistent junction kernel (src/junction.jl) -------------------
+
+const UA = AMDGPU.UnsafeAtomics
+
+AnviLLM.has_grid_sync(::ROCBackend) = true
+
+const KA = AnviLLM.KernelAbstractions
+
+# The occupancy HIP reports for the kernel exactly as `ROCBackend` compiles it for these
+# argument types (the same `@roc` call as its launch, so the compilation is shared).
+function AnviLLM.resident_groups(kern::KA.Kernel{ROCBackend}, args::Tuple, groupsize::Integer)
+    ndrange, _, iterspace, _ = KA.launch_config(kern, groupsize, nothing)
+    ctx = KA.mkcontext(kern, ndrange, iterspace)
+    hk = AMDGPU.@roc launch = false maxthreads = groupsize kern.f(ctx, args...)
+    n = Ref{Cint}()
+    AMDGPU.HIP.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(n, hk.fun, groupsize, 0)
+    mps = AMDGPU.HIP.attribute(AMDGPU.device(), AMDGPU.HIP.hipDeviceAttributeMultiprocessorCount)
+    return Int(n[]), Int(mps)
+end
+
+# Polls of a completion counter before a wait gives up (each after a short sleep, on the
+# order of a second in all). The work it waits for was claimed by running waves, so it only
+# gives up if that work never ends. The sleeps keep the waiting waves' polls from crowding
+# the counters the working waves update.
+const WAIT_SPINS = 1 << 22
+
+# Each counter has a cache line of its own (`AnviLLM.COUNTER_STRIDE` words), so that waves
+# polling one do not contend with waves updating another.
+@inline counter(ctr, i) = pointer(ctr) + 4 * AnviLLM.COUNTER_STRIDE * (i - 1)
+
+# Lane 0 reads counter `i` and, if it is below `n`, takes the next index from it;
+# `claim_index` gives the answer to every lane of the wave. Nothing waits for the counter's
+# answer until `claim_index` reads it.
+@inline function AnviLLM.take_item!(ctr, i, n, lane, ::ROCBackend)
+    v = UInt32(n)
+    if iszero(lane)
+        p = counter(ctr, i)
+        if UA.load(p, UA.monotonic, UA.device) < UInt32(n)
+            v = UA.modify!(p, +, UInt32(1), UA.monotonic, UA.device)[1]
+        end
+    end
+    return v
+end
+@inline AnviLLM.claim_index(t::UInt32, ::ROCBackend) = Int(reinterpret(UInt32, AMDGPU.Device.readfirstlane(reinterpret(Cint, t))))
+
+# Publishes the wave's writes (device-scope release, executed by every lane) and counts one
+# completed item on counter `i`.
+@inline function AnviLLM.complete_item!(ctr, i, lane, ::ROCBackend)
+    UA.fence(UA.release, UA.device)
+    iszero(lane) && UA.modify!(counter(ctr, i), +, UInt32(1), UA.monotonic, UA.device)
+    return nothing
+end
+
+# Lane 0 polls counter `i` until it reaches `target`; the device-scope acquire then makes
+# the counted items' writes visible to the whole wave. False (and `err` set) if it gave up.
+@inline function AnviLLM.await_count!(ctr, i, target, err, lane, ::ROCBackend)
+    ok = Cint(1)
+    if iszero(lane)
+        spins = 0
+        while UA.load(counter(ctr, i), UA.monotonic, UA.device) < UInt32(target)
+            AMDGPU.Device.device_sleep(Int32(1))
+            spins += 1
+            if spins > WAIT_SPINS
+                ok = Cint(0)
+                UA.store!(pointer(err), UInt32(1), UA.monotonic, UA.device)
+                break
+            end
+        end
+    end
+    UA.fence(UA.acquire, UA.device)
+    return isone(AMDGPU.Device.readfirstlane(ok))
+end
+
+# Whether counter `i` has reached `n`, read once by lane 0, the same for every lane.
+@inline function AnviLLM.count_reached(ctr, i, n, lane, ::ROCBackend)
+    v = Cint(0)
+    iszero(lane) && UA.load(counter(ctr, i), UA.monotonic, UA.device) >= UInt32(n) && (v = Cint(1))
+    return isone(AMDGPU.Device.readfirstlane(v))
+end
+
+@inline function AnviLLM.clear_counters!(ctr, first, n, lane, ::ROCBackend)
+    lane < n && UA.store!(counter(ctr, first + lane), UInt32(0), UA.monotonic, UA.device)
+    return nothing
+end
+
+end # module AnviLLMAMDGPUExt

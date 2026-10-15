@@ -1,0 +1,236 @@
+using TypeContracts
+using StrictMode
+
+"""
+    AbstractQuantFormat
+
+Supertype of every GGUF quantization format AnviLLM can specialize a kernel for. A new
+format (a new model bringing a quant type not yet supported) adds one concrete singleton
+subtype and implements the [`@strict_contract`](@ref) below — the dispatch surface the
+rest of the package (load-time specialization, the GGUF bridge) drives generically rather
+than branching on the format by name.
+"""
+abstract type AbstractQuantFormat end
+
+"""
+    Q4KFormat <: AbstractQuantFormat
+
+GGUF's Q4_K: affine, per-sub-block 4-bit quantization, 144 bytes per 256-value superblock.
+"""
+struct Q4KFormat <: AbstractQuantFormat end
+
+"""
+    Q6KFormat <: AbstractQuantFormat
+
+GGUF's Q6_K: symmetric, per-sub-block 6-bit quantization, 210 bytes per 256-value
+superblock.
+"""
+struct Q6KFormat <: AbstractQuantFormat end
+
+"""
+    Q5KFormat <: AbstractQuantFormat
+
+GGUF's Q5_K: affine, per-sub-block 5-bit quantization (Q4_K's layout plus one high bit
+per value), 176 bytes per 256-value superblock.
+"""
+struct Q5KFormat <: AbstractQuantFormat end
+
+"""
+    Q4_0Format <: AbstractQuantFormat
+
+GGUF's Q4_0: one f16 scale per 32 values, 4-bit quants offset by 8; 18 bytes per block.
+"""
+struct Q4_0Format <: AbstractQuantFormat end
+
+"""
+    Q8_0Format <: AbstractQuantFormat
+
+GGUF's Q8_0: one f16 scale per 32 values, signed 8-bit quants; 34 bytes per block.
+"""
+struct Q8_0Format <: AbstractQuantFormat end
+
+"""
+    F32Format <: AbstractQuantFormat
+
+Unquantized 32-bit floats, as GGUF stores small matrices such as MoE router gates; handled
+in 32-value blocks of 128 bytes.
+"""
+struct F32Format <: AbstractQuantFormat end
+
+function block_bytes end
+function block_elems end
+function chunks_per_block end
+function workgroup end
+function matvec_gather! end
+function matvec_gather_routed! end
+function matvec_gather2! end
+
+"""
+    quant_format(ggml_type::Symbol) -> Union{AbstractQuantFormat, Nothing}
+
+The format singleton for a GGUF tensor's ggml type (as `GGUFForge.tensor_meta` reports
+it, e.g. `:Q4_K`), or `nothing` when AnviLLM has no kernel for that type. A format
+registers itself with a `quant_format(::Val{:TYPE})` method.
+"""
+quant_format(ggml_type::Symbol) = quant_format(Val(ggml_type))
+quant_format(::Val) = nothing
+quant_format(::Val{:Q4_K}) = Q4KFormat()
+quant_format(::Val{:Q6_K}) = Q6KFormat()
+quant_format(::Val{:Q5_K}) = Q5KFormat()
+quant_format(::Val{:Q4_0}) = Q4_0Format()
+quant_format(::Val{:Q8_0}) = Q8_0Format()
+quant_format(::Val{:Float32}) = F32Format()
+
+# Values per quantization block, and the block's size in bytes.
+block_elems(::Union{Q4KFormat, Q5KFormat, Q6KFormat}) = 256
+block_elems(::Union{Q4_0Format, Q8_0Format, F32Format}) = 32
+block_bytes(::Q4KFormat) = 144
+block_bytes(::Q5KFormat) = 176
+block_bytes(::Q6KFormat) = 210
+block_bytes(::Q4_0Format) = 18
+block_bytes(::Q8_0Format) = 34
+block_bytes(::F32Format) = 128
+
+# Element type of the device weight buffer the kernels index: Q4_K's and Q5_K's superblocks
+# (144 and 176 bytes) are read as little-endian words; every other format's block size is
+# not a multiple of 4, so its buffer is bytes. `load_expert_weights` returns buffers of
+# exactly this type.
+weight_eltype(::Union{Q4KFormat, Q5KFormat}) = UInt32
+weight_eltype(::Union{Q6KFormat, Q4_0Format, Q8_0Format}) = UInt8
+weight_eltype(::F32Format) = Float32
+
+# The kernels index `w` in `weight_eltype(fmt)` units, so a buffer of any other element
+# type passes the byte-size check yet reads the wrong addresses.
+function check_weight_eltype(fmt, ws...)
+    T = weight_eltype(fmt)
+    for w in ws
+        eltype(w) === T ||
+            throw(ArgumentError(lazy"$(nameof(typeof(fmt))) weights must be a buffer of $T, got $(eltype(w))"))
+    end
+    return nothing
+end
+
+# Logical chunks per block (`L = chunks_per_block(F) * NSB`): the unit one reduction lane
+# advances by. Q4_K's and Q5_K's chunk is a 64-element sub-block pair, two per 128-value
+# half; Q6_K's is 16 elements, 4 positions across 4 output groups; Q4_0's, Q8_0's and F32's
+# is the whole 32-value block.
+chunks_per_block(::Union{Q4KFormat, Q5KFormat}) = 4
+chunks_per_block(::Q6KFormat) = 16
+chunks_per_block(::Union{Q4_0Format, Q8_0Format, F32Format}) = 1
+
+# Threads per workgroup for this format's matvec launches; each workgroup covers
+# `workgroup(fmt) ÷ Lphys` rows of one expert slot, so it must be a multiple of the
+# reduction width. Q4_K's 64 was measured at Ornith's shapes by
+# `bench/remeasure/q4k_groupsize.jl`.
+workgroup(::Union{Q4KFormat, Q5KFormat}) = 64
+workgroup(::Q6KFormat) = 256
+workgroup(::Union{Q4_0Format, Q8_0Format, F32Format}) = 256
+
+# Q4_K rows reread the whole activation vector from cache, 4K bytes against 0.56K of
+# weights, and at large K computing two rows per pass (sharing those reads) pays. Measured
+# on the R9700 with qwen35's matrices, cycled so the weights come from memory: Q4_K
+# 17408→5120 104.4 → 91.8 µs; at K = 5120 within ±4%, as for Q6_K, Q8_0 and gemma-4's
+# Q4_0 at K = 21504; four rows slower on every shape (fewer waves fit). Single-slot
+# launches only: expert launches were not measured.
+rows_per_segment(::Q4KFormat, K, M, nu) = nu == 1 && K >= 8192 ? 2 : 1
+
+function matvec_gather!(fmt::AbstractQuantFormat, y::DenseVector, w::DenseVector, x::DenseVector, ids::DenseVector, K, M, xstride)
+    check_weight_eltype(fmt, w)
+    launch_mv_id!(fmt, y, w, x, ids, K, M, xstride)
+    return nothing
+end
+
+function matvec_gather_routed!(fmt::AbstractQuantFormat, ystage::DenseVector, yout::DenseVector, w::DenseVector, x::DenseVector, ids::DenseVector, rw::DenseVector, K, M, xstride)
+    check_weight_eltype(fmt, w)
+    launch_mv_id_rw!(fmt, ystage, yout, w, x, ids, rw, K, M, xstride)
+    return nothing
+end
+
+# Gate+up fusion: two weight matrices of the same format sharing one activation load.
+function matvec_gather2!(fmt::AbstractQuantFormat, y1::DenseVector, y2::DenseVector, w1::DenseVector, w2::DenseVector, x::DenseVector, ids::DenseVector, K, M, xstride)
+    check_weight_eltype(fmt, w1, w2)
+    launch_mv_id2!(fmt, y1, y2, w1, w2, x, ids, K, M, xstride)
+    return nothing
+end
+
+"""
+    n_experts(format::AbstractQuantFormat, w, K, M) -> Int
+
+Number of `M`-row × `K`-column expert matrices the weight buffer `w` holds in `format`
+(1 for an ordinary dense tensor). Throws `ArgumentError` when `w` is not a whole number of
+such matrices, which is the same check every kernel launch makes.
+"""
+function n_experts(format::AbstractQuantFormat, w::AbstractVector, K::Integer, M::Integer)
+    return expert_count(K, M, length(w) * sizeof(eltype(w)), block_bytes(format), block_elems(format))
+end
+
+"""
+    check_expert_ids(ids, n_expert)
+
+Throw an `ArgumentError` naming the first entry of `ids` outside `0:(n_expert - 1)`, the
+range of expert indices a weight buffer with `n_expert` experts can be gathered from (see
+[`n_experts`](@ref)). `ids` is read back to the host, so for a device array this is one
+device-to-host copy and a stream synchronization; it is not part of the kernel launches,
+which cost a few tens of microseconds each. The kernels themselves trap on the device for an
+out-of-range id (the weight accesses are bounds-checked), but the resulting
+`KernelException` does not say which id was wrong.
+"""
+function check_expert_ids(ids::AbstractVector{<:Integer}, n_expert::Integer)
+    for (i, e) in pairs(Array(ids))
+        0 <= e < n_expert ||
+            throw(ArgumentError(lazy"ids[$i] = $e is not an expert index in 0:$(n_expert - 1)"))
+    end
+    return nothing
+end
+
+# Host-side launch wrappers only: each sets up grid/group sizes and dispatches a
+# `KernelAbstractions` kernel object, itself a CPU-executed function and a real target for
+# StrictMode's type-stability and allocation guarantees. The `@kernel`-compiled kernel
+# *bodies* (`mv_id!`, `mv_id_rw!`, `mv_id2!`, src/quant/common.jl) run under GPUCompiler,
+# not ordinary Base inference/codegen, and are not meaningfully covered by this contract —
+# see the "AbstractQuantFormat contract" testitem in test/quant_tests.jl for what was
+# actually checked.
+#
+# Array arguments are `DenseVector`, not `AbstractVector`: every kernel reads its weights
+# and activations through raw `pointer` arithmetic that assumes contiguous storage starting
+# at index 1. `DenseArray` is the Base type that makes that promise (`Array`, `ROCArray`,
+# `CuArray`); a view, an `OffsetArray` or a `ReinterpretArray` is rejected at dispatch rather
+# than read through the wrong addresses.
+@strict_contract AbstractQuantFormat "A GGUF quantization format AnviLLM can dispatch a kernel for." begin
+    block_elems(::Self)::Int => "values per quantization block"
+    block_bytes(::Self)::Int => "bytes per quantization block"
+    matvec_gather!(::Self, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::Integer, ::Integer, ::Integer)::Nothing => "y[:, slot] := W[ids[slot]]' * x, for every slot"
+    matvec_gather_routed!(::Self, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::Integer, ::Integer, ::Integer)::Nothing => "as matvec_gather!, each slot prescaled by a routing weight and summed across slots into yout"
+    :optional
+    matvec_gather2!(::Self, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::Integer, ::Integer, ::Integer)::Nothing => "matvec_gather! for two same-format weight matrices sharing one activation load"
+end
+
+@verify Q4KFormat
+@verify Q5KFormat
+@verify Q6KFormat
+@verify Q4_0Format
+@verify Q8_0Format
+@verify F32Format
+
+"""
+    AbstractTokenizer
+
+Supertype of text tokenizers: text to token ids and back, as the model's reference
+implementation produces them. A new tokenizer kind implements the
+[`@strict_contract`](@ref) below.
+"""
+abstract type AbstractTokenizer end
+
+function tokenize! end
+function detokenize! end
+function is_eog end
+
+# `tokenize!` and `detokenize!` write into caller-owned buffers so that tokenizing a prompt
+# or streaming generated text costs no allocation once the buffers and the tokenizer's
+# caches are warm; `@verify_strict` checks that, and type stability, on representative
+# calls (test/tokenizer_tests.jl).
+@strict_contract AbstractTokenizer "A text tokenizer: text to token ids and back." begin
+    tokenize!(::Vector{Int32}, ::Self, ::String)::Vector{Int32} => "append BOS and the token ids of the text"
+    detokenize!(::Vector{UInt8}, ::Self, ::Vector{Int32})::Vector{UInt8} => "append the text of the token ids, as bytes"
+    is_eog(::Self, ::Int32)::Bool => "whether the token ends generation"
+end
