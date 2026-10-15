@@ -550,3 +550,37 @@ end
     m = nothing
     GC.gc(true)
 end
+
+@testitem "synthetic GGUF files: every recipe has them, and they load and run" begin
+    using AnviLLM, GGUFForge, AMDGPU
+
+    f = AnviLLM.synthetic_gguf(
+        Dict{String, Any}("general.architecture" => "none"),
+        [("a", :Q4_K, [256, 3]), ("b", :Float32, [5]), ("c", :Q8_0, [64, 2, 4])],
+    )
+    @test f isa typeof(read_gguf("/home/el_oso/Documents/claude/ornith15/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf"))
+    @test GGUFForge.tensor_meta(f, "a") == (dims = [3, 256], dtype = :Q4_K)
+    @test length(GGUFForge.raw_tensor_bytes(f, "a")) == 3 * 144
+    @test all(iszero, GGUFForge.raw_tensor_bytes(f, "c"))
+    @test length(GGUFForge.raw_tensor_bytes(f, "c")) == 2 * 4 * 2 * 34
+    @test collect(GGUFForge.tensor_data(f, "b")) == ones(Float32, 5)
+    @test_throws "AnviLLM has no kernel for ggml type Q2_K (tensor d)" AnviLLM.synthetic_gguf(Dict{String, Any}(), [("d", :Q2_K, [256])])
+
+    archs = AnviLLM.recipe_archs()
+    @test sort(archs) == [:gemma4, :qwen35]
+    for arch in archs
+        files = AnviLLM.synthetic_ggufs(Val(arch))
+        @test !isempty(files)
+        for f in files
+            m = load_model(f, ROCArray)
+            st = ModelState(m, ROCArray; nctx = 128)
+            for p in 0:65
+                forward!(st, m, Int32(1), p)
+                greedy!(st)
+            end
+            @test all(isfinite, Array(st.logits))
+            @test 0 <= only(Array(st.row)) < length(st.logits)
+        end
+    end
+    GC.gc(true)
+end

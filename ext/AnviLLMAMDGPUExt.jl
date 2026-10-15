@@ -3,11 +3,12 @@
 # its generic shared-memory tree reduction with a register-only wavefront shuffle, which
 # pays no `@synchronize` barrier cost, provides `mma_tile` through RDNA4's matrix
 # multiply instruction, the work counters and occupancy query of the persistent junction
-# kernel, and HIP graphs for recorded steps.
+# kernel, HIP graphs for recorded steps, and a precompile workload that runs every recipe.
 module AnviLLMAMDGPUExt
 
 using AnviLLM: AnviLLM
 using AMDGPU: AMDGPU, ROCBackend
+using PrecompileTools: @setup_workload, @compile_workload
 
 # Read per call rather than memoized: `AMDGPU.device()` is the task's current device, and
 # a process can hold devices with different wavefront widths (32 on RDNA, 64 on CDNA), so
@@ -154,6 +155,31 @@ end
 @inline function AnviLLM.clear_counters!(ctr, first, n, lane, ::ROCBackend)
     lane < n && UA.store!(counter(ctr, first + lane), UInt32(0), UA.monotonic, UA.device)
     return nothing
+end
+
+
+# --- Precompile workload -------------------------------------------------------------------
+
+# Loads each recipe's synthetic files (src/synthetic.jl) and runs 66 token steps on them,
+# when this system has a usable AMD GPU: what compiles here is what does not depend on a
+# model's sizes (they are the synthetic ones), and is then cached with the extension.
+# Positions 0–65 include the step that records each graph and, at 64, attention's second
+# chunk.
+@setup_workload begin
+    files = [f for arch in AnviLLM.recipe_archs() for f in AnviLLM.synthetic_ggufs(Val(arch))]
+    @compile_workload begin
+        if AMDGPU.functional()
+            for f in files
+                m = AnviLLM.load_model(f, AMDGPU.ROCArray)
+                st = AnviLLM.ModelState(m, AMDGPU.ROCArray; nctx = 128)
+                for p in 0:65
+                    AnviLLM.forward!(st, m, Int32(1), p)
+                    AnviLLM.greedy!(st)
+                end
+                AMDGPU.synchronize()
+            end
+        end
+    end
 end
 
 end # module AnviLLMAMDGPUExt

@@ -760,7 +760,7 @@ at most two `xstride` variants and at most five wrapper kinds. Two of the ten fi
 F32 tensors, for which the package has no kernel. At 0.3 s per specialization the whole set
 of 53 keys compiles in well under a minute of process time, and one model in seconds; this
 is paid once per process. GPUCompiler also ships an on-disk kernel cache behind the
-`disk_cache` preference (default off; its effect here has not been measured). Compile
+`disk_cache` preference (default off; it does not cover kernels compiled at run time, §3.13). Compile
 latency is therefore not a bottleneck that justifies new caching machinery (§6.3).
 
 ### 3.9 Host allocation per launch
@@ -913,6 +913,34 @@ intermediate commits and blamed #1116; ten runs per commit were needed.
 The project's `test/` and `bench/` environments track AMDGPU.jl master for #1115's
 launch-cost fix (§3.1). v2.8.0 with only the `launch_config` fix backported has the same
 launch cost and has not trapped.
+
+### 3.13 Startup
+
+`bench/remeasure/startup.jl` times each phase of a fresh process. The weights come from
+SATA SSDs (about 500 MB/s here), so reading a 14–17 GB file that is not in the page
+cache takes about 30 s of `load_model`, which no compilation change affects. A 26B load
+from the page cache takes 10 s, 1.3 s of it the upload to the device.
+
+The rest is compilation. The AMDGPU extension's precompile workload loads each recipe's
+synthetic GGUF files (`synthetic_ggufs` beside each recipe, built by `synthetic_gguf` in
+`src/synthetic.jl`: small sizes, every quantized format in each weight's place) and runs
+66 token steps on them, when the system has a usable GPU. Compile-related time of a fresh
+process (`load_model`'s compilation, `ModelState`, the first step, the first `greedy!` and
+position 64, where attention takes a second chunk), without and with the workload:
+
+| model | without | with |
+|---|---|---|
+| gemma-4-26B-A4B | 18.1 s | 9.6 s |
+| Qwen3.8-27B | 22.2 s | 14.5 s |
+| gemma-4-31B | 13.9 s | 8.2 s |
+
+What remains is specialized on the model's sizes: `--trace-compile` of a 26B start lists
+mostly kernel launches whose types carry the sizes (`Val` arguments, static workgroup
+sizes) and methods on the model's own layer types (`Attention{AttentionSpec(hd=256, ...)}`),
+which a synthetic model cannot produce, plus the GPU code generation for those kernels.
+GPUCompiler's `disk_cache` stores only kernels whose inferred code comes from a package
+image (`cache_file` in its `src/execution.jl`), so it does not cover these either. The
+workload adds about 33 s to the extension's precompilation.
 
 ## 4. Two wavefront facts that are both true
 
@@ -1166,7 +1194,7 @@ when that hardware is available; nothing in this document claims portability bey
 A mechanism that generates and caches per-shape kernel source through `eval` was
 anticipated to avoid repeated compile cost. §3.8 measures that cost on the real kernels:
 0.25–0.45 s per shape, 53 shapes across every model on this machine, paid once per process,
-with an unmeasured on-disk cache already available in GPUCompiler. The proposal is to drop
+and GPUCompiler's on-disk cache does not cover kernels compiled at run time (§3.13). The proposal is to drop
 this direction unless a measured need appears; it would also sit outside what
 `TypeContracts.@verify` can check (dynamic code loading is excluded from its scope), so it
 would need its own empirical gate.

@@ -28,8 +28,10 @@ split-K for small row counts).
    attention's chunk counts stay the same (the default with separate launches); logits
    equal the direct launches' exactly; decode 5.7–5.9% faster on gemma-4-26B-A4B, 1–2% on
    Qwen3.8-27B, 0.6–1.5% on gemma-4-31B (DESIGN.md).
-3. **Startup time**: a `PrecompileTools` workload covering model loading and one forward
-   pass (today it covers the tokenizer only).
+3. **Startup time: done.** The AMDGPU extension's precompile workload runs each recipe on
+   synthetic GGUF files; compile time at startup drops from 18.1 to 9.6 s (gemma-4-26B-A4B),
+   22.2 to 14.5 s (Qwen3.8-27B) and 13.9 to 8.2 s (gemma-4-31B). The rest is specialized
+   on the model's sizes, and reading a file not in the page cache takes ~30 s (DESIGN.md).
 4. **The silent first launch.** In a process where a large model has run and been freed,
    the first launch of a kernel sometimes writes nothing and reports nothing
    (`bench/remeasure/first_launch_repro.jl` lists what is ruled out). Find the cause and

@@ -51,3 +51,57 @@ function recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device)
     out = haskey(f.index, "output.weight") ? q("output.weight") : embd
     return Model(layers; embed = embd, embed_scale = 1, output = OutputHead(out, v32("output_norm.weight"), 0.0f0), eps, ids0 = to_device(Int32[0]))
 end
+
+# Three delta-net layers then one attention layer, twice, each layer's weights in the next
+# quantization format.
+function synthetic_ggufs(::Val{:qwen35})
+    n, nh, nkv, hd, ff, nvocab = 256, 2, 1, 128, 512, 512
+    ng, nv, ds, kc = 2, 4, 128, 4
+    nl = 8
+    recurrent = [L % 4 != 3 for L in 0:(nl - 1)]
+    md = Dict{String, Any}(
+        "general.architecture" => "qwen35",
+        "qwen35.embedding_length" => UInt32(n), "qwen35.block_count" => UInt32(nl),
+        "qwen35.attention.head_count" => UInt32(nh), "qwen35.attention.head_count_kv" => UInt32(nkv),
+        "qwen35.attention.key_length" => UInt32(hd), "qwen35.attention.value_length" => UInt32(hd),
+        "qwen35.attention.layer_norm_rms_epsilon" => 1.0f-6, "qwen35.attention.recurrent_layers" => recurrent,
+        "qwen35.rope.dimension_count" => UInt32(64), "qwen35.rope.freq_base" => 1.0f7,
+        "qwen35.ssm.conv_kernel" => UInt32(kc), "qwen35.ssm.group_count" => UInt32(ng),
+        "qwen35.ssm.inner_size" => UInt32(nv * ds), "qwen35.ssm.state_size" => UInt32(ds),
+        "qwen35.ssm.time_step_rank" => UInt32(nv),
+    )
+    ts = Tuple{String, Symbol, Vector{Int}}[]
+    t(name, dtype, dims...) = push!(ts, (name, dtype, collect(dims)))
+    for L in 0:(nl - 1)
+        p = "blk.$L."
+        w = SYNTHETIC_FORMATS[mod1(L + 1, length(SYNTHETIC_FORMATS))]
+        if recurrent[L + 1]
+            nconv = 2ng * ds + nv * ds
+            t(p * "attn_qkv.weight", w, n, nconv)
+            t(p * "attn_gate.weight", w, n, nv * ds)
+            t(p * "ssm_beta.weight", :Float32, n, nv)
+            t(p * "ssm_alpha.weight", :Float32, n, nv)
+            t(p * "ssm_conv1d.weight", :Float32, kc, nconv)
+            t(p * "ssm_dt.bias", :Float32, nv)
+            t(p * "ssm_a", :Float32, nv)
+            t(p * "ssm_norm.weight", :Float32, ds)
+            t(p * "ssm_out.weight", w, nv * ds, n)
+        else
+            t(p * "attn_q.weight", w, n, 2nh * hd)
+            t(p * "attn_k.weight", w, n, nkv * hd)
+            t(p * "attn_v.weight", w, n, nkv * hd)
+            t(p * "attn_output.weight", w, nh * hd, n)
+            t(p * "attn_q_norm.weight", :Float32, hd)
+            t(p * "attn_k_norm.weight", :Float32, hd)
+        end
+        t(p * "attn_norm.weight", :Float32, n)
+        t(p * "post_attention_norm.weight", :Float32, n)
+        t(p * "ffn_gate.weight", w, n, ff)
+        t(p * "ffn_up.weight", w, n, ff)
+        t(p * "ffn_down.weight", w, ff, n)
+    end
+    t("output_norm.weight", :Float32, n)
+    t("token_embd.weight", :Q4_K, n, nvocab)
+    t("output.weight", :Q6_K, n, nvocab)
+    return [synthetic_gguf(md, ts)]
+end
