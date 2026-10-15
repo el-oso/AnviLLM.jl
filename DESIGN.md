@@ -970,6 +970,100 @@ Time to first token, four threads, the runs with the file (nearly) all in the pa
 With one Julia thread the 26B takes 15.5 s. Of the 26B's 13.4 s, 2.3 s is loading the
 packages and most of the rest is the step's compilation; llama.cpp ships compiled kernels.
 
+### 3.14 Freed memory and zeroed uploads
+
+A ROCm bug on the R9700 (gfx1201): after a large amount of written device memory is freed
+through HIP's stream-ordered allocator, small buffers uploaded from pageable host memory
+read back correctly at first, then all of them turn to zeros at once. Nothing reports an
+error. It reproduces in plain HIP C++ with no Julia involved
+(`bench/remeasure/rocm_free_repro.cpp`; the Julia form is `rocm_free_repro.jl`).
+`settle_frees!` (below) prevents it; why it does is not known.
+
+**The sequence.** `hipMallocAsync` 4 × 256 MiB, write them (`hipMemsetD32Async`, or a
+copy), `hipFreeAsync` them, synchronize. Then allocate 20 buffers of 1200·k bytes
+(k = 1…20) from the same pool and upload each from a `malloc`'d host array
+(`hipMemcpyHtoDAsync`). Every buffer reads back correctly after its own upload, until the
+upload of buffer 14 (16 800 bytes, the first one over 16 KiB): it zeroes buffers 1–13, which
+are all of the memory allocated so far (offsets 0x100–0x1bf00 of a new allocation, about
+112 KB). Buffer 14 and the later ones keep their data, and a buffer uploaded again
+afterwards keeps it too (`rocm_free_when.cpp` prints the state after each upload). The
+zeros are in device memory: kernels read them, a read into pinned host memory reads them,
+and buffers filled with a pattern before their upload also end up zero, so the upload
+writes zeros or its data never lands. The value written into the freed memory (1.5) never
+appears.
+
+**What decides it** (C++ reproducer, 3–20 runs each; "fails" = buffers 1–13 zero):
+
+| variant | result |
+|---|---|
+| as above | fails, every run |
+| the 1 GiB allocated but never written | passes |
+| the 1 GiB not freed | passes |
+| `hipMalloc` / `hipFree` instead of the stream-ordered pool | passes |
+| upload from `hipHostMalloc` (pinned) memory | passes |
+| synchronize after every upload | fails |
+| the 1 GiB written by a copy instead of a memset | fails (2 of 3) |
+| no 4-byte memset before the uploads | fails |
+| copies kept off the DMA engine (`HSA_ENABLE_SDMA=0`) | fails |
+| one 4 KiB `hipHostMalloc`/`hipHostFree` after the frees | passes |
+| one 4 KiB `hipMalloc`/`hipFree` after the frees and a synchronize | passes |
+| a 4 KiB `hipMalloc`/`hipFree` right after each free, no synchronize | fails |
+| a 4 KiB `hipHostMalloc`/`hipHostFree` right after each free | passes |
+| HIP's API log on (`AMD_LOG_LEVEL=3`) | passes (timing) |
+
+In Julia (`rocm_free_repro.jl`, through AMDGPU.jl) it needs a synchronize after the frees to
+fail reliably (7 of 10 runs with it); without one it failed 0 of 10 when AnviLLM was loaded
+first.
+
+**Where it reproduces.** R9700 (gfx1201): ROCm 7.1.0 (Ubuntu 26.04) on kernels 7.0.0-34 and
+7.0.0-38; ROCm 7.2.3 (AMD's `noble` packages) on 7.0.0-38; ROCm 7.14 preview libraries on
+7.0.0-38; and all three on mainline kernel 7.2.6. Radeon 860M iGPU (gfx1152): passes with
+ROCm 7.1 and 7.14 on 7.0.0-34, and with ROCm 7.2.4 on 7.2.8, so an iGPU cannot test a fix.
+
+**How it showed up here.** A test item running after the 26B test item failed with its
+inputs zero: the 26B item frees about 16 GB, HIP returns much of it to the driver (the pool
+releases freed memory when the freed bytes exceed the used ones, whatever the release
+threshold), and the next item's small uploads hit the sequence above. The kernel launch was
+blamed at first because the zeroing coincided with loading a new kernel module; it also
+happened during a garbage collection, and in an idle process polling the buffers. The
+recorded-graph commit changed the test sequence enough that the failure stopped (6 of 10
+runs before it, 0 of 10 after) without changing its cause.
+
+**Hypotheses, none verified.**
+- Stale GPU address translations: the pool hands out the freed virtual range again (seen in
+  the addresses), the GPU still translates it to the old pages, uploads and reads agree with
+  each other, and whatever the first staged copy over 16 KiB does flushes the translations,
+  after which the new pages (zero) show. Never-written memory has no cached translations,
+  which fits the passing "never written" variant; new mappings (a pinned or device
+  allocation) would flush early, which fits the passing flushes. It does not explain why a
+  device allocation right after each free does not help.
+- State inside HIP's copy path: pageable copies over 16 KiB take a different staging path
+  (`DmaBlitManager::getBuffer` in CLR's `rocblit.cpp`) than smaller ones (`sdmaCopyThreshold_`
+  from `GPU_FORCE_BLIT_COPY_SIZE`); the first use of that path after the release may reset or
+  reuse something that aliases the new buffers.
+- Release timing: CLR's `MemoryPool::FreeMemory` (`hip_mempool_impl.cpp`) releases free
+  allocations to the device allocator from inside a later free; the bug needs the frees to
+  have completed (the synchronize), which suggests the release itself matters.
+
+**Next experiments, if this is picked up.** Build CLR from `rocm-systems` with logging around
+`EraseAllocation`, the staging buffer acquisition and the >16 KiB path, and record which
+allocations and mappings happen between the frees and buffer 14's upload; vary the
+threshold with `GPU_FORCE_BLIT_COPY_SIZE` and the staging size with
+`GPU_STAGING_BUFFER_SIZE` and see whether the failing upload moves; check with the amdgpu
+driver's TLB-flush tracepoints (needs root) whether a flush coincides with buffer 14's
+upload; try `hipMemPoolTrimTo` and a pool with `hipMemPoolAttrReleaseThreshold` raised, to
+see whether the release-on-free path is required.
+
+**What AnviLLM does.** `settle_frees!(backend)` synchronizes the device and makes one 4 KiB
+pinned host allocation and free (about 0.1 ms; nothing on other backends). `release!` calls
+it after freeing a state, and `load_model` before uploading anything. It is measured to
+prevent the zeroing in the sequence above (0 of 10 runs, 7 of 10 without). It does not cover
+memory the garbage collector frees later at an arbitrary point, such as a model that is
+dropped while another is loaded and used. Adding it to AMDGPU.jl's own free path would
+cover every free, but costs 90–100 µs per free (15 µs without), and the variant without a
+synchronize (a device allocation after each free) does not prevent the bug, so it was not
+proposed there.
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,

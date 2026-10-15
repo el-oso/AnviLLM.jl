@@ -35,10 +35,11 @@ split-K for small row counts).
    through reused host buffers, with one step compiling beside the copies, brings time to
    first token to 13.4 s (gemma-4-26B-A4B), 12.2 s (gemma-4-31B) and 17.1 s (Qwen3.8-27B),
    against 3–4 s for llama.cpp (DESIGN.md).
-4. **The silent first launch.** In a process where a large model has run and been freed,
-   the first launch of a kernel sometimes writes nothing and reports nothing
-   (`bench/remeasure/first_launch_repro.jl` lists what is ruled out). Find the cause and
-   fix it, or make it fail loudly.
+4. **The silent first launch: worked around.** It was a ROCm bug, not a launch problem:
+   after a large free, small uploads turn to zeros (DESIGN.md §3.14, reproduced in plain
+   HIP C++ with ROCm 7.1–7.14 on kernels 7.0 and 7.2). `release!` and `load_model` call
+   `settle_frees!`, which prevents it in the reproducer; why it does, and memory freed later
+   by the garbage collector, are open. A report to ROCm is not filed yet.
 5. **Batched prefill.** The prompt in chunks of tokens instead of one token at a time:
    - quantized matrix–matrix products (dequantized tiles through the WMMA units the
      attention kernel uses), checked against ggml like the matvecs;

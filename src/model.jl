@@ -399,7 +399,8 @@ greedy!(st::ModelState) = greedy!(st.row, st.logits, st.bestv, st.besti)
 The model in GGUF file `f`, its weights moved to the device by `to_device` (e.g.
 `ROCArray`), built by the recipe registered for its `general.architecture`. Throws
 `ArgumentError` for an architecture without a recipe, or for a tensor type AnviLLM has no
-kernel for.
+kernel for. It calls [`settle_frees!`](@ref) before uploading, for device memory freed
+before the call.
 
 With `warm`, the launches of one token step of a throwaway `ModelState` with `nctx` and
 `kv_eltype` run while the weights are copied to the device, on another thread when Julia
@@ -414,6 +415,7 @@ function load_model(
     )
     arch = get(f.metadata, "general.architecture", nothing)
     arch isa AbstractString || throw(ArgumentError(lazy"the GGUF has no general.architecture: $(repr(arch))"))
+    settle_frees!(get_backend(to_device(UInt8[])))
     loader = WeightLoader(to_device; deferred = warm)
     m = recipe(Val(Symbol(arch)), f, loader)
     warm || return m
@@ -453,8 +455,18 @@ function release!(st::ModelState)
     free_arrays!(st.buf)
     foreach(free_arrays!, (st.x, st.h, st.o, st.logits, st.pos, st.row, st.bestv, st.besti))
     isnothing(st.sync) || foreach(free_arrays!, (st.sync.ctr, st.sync.err, st.sync.part))
+    settle_frees!(get_backend(st.x))
     return nothing
 end
+
+"""
+    settle_frees!(backend)
+
+Called after device memory is freed and before anything is uploaded to the device again;
+nothing on most backends. On AMD GPUs, small uploads made after a large free can be zeroed
+later (DESIGN.md, "Freed memory and zeroed uploads"), which this prevents.
+"""
+settle_frees!(::KernelAbstractions.Backend) = nothing
 
 free_arrays!(a::AbstractArray) = isbitstype(eltype(a)) ? KernelAbstractions.unsafe_free!(a) : foreach(free_arrays!, a)
 free_arrays!(t::Union{Tuple, NamedTuple}) = foreach(free_arrays!, t)

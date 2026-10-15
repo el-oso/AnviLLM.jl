@@ -78,6 +78,18 @@ function AnviLLM.spawn_on_device(f, ::ROCBackend)
     return Threads.@spawn (AMDGPU.device!(dev); f())
 end
 
+# Device-wide synchronization, then a 4 KiB pinned host allocation and free: with both, the
+# small uploads that follow a large `hipFreeAsync` keep their data (bench/remeasure/
+# rocm_free_repro.cpp; without them they read back as zeros, ROCm 7.1–7.14 on gfx1201). Why
+# this prevents it is not known (DESIGN.md, "Freed memory and zeroed uploads").
+function AnviLLM.settle_frees!(::ROCBackend)
+    HIP.device_synchronize()
+    p = Ref{Ptr{Cvoid}}()
+    HIP.hipHostMalloc(p, 4096, 0)
+    HIP.hipHostFree(p[])
+    return nothing
+end
+
 # --- Work counters for the persistent junction kernel (src/junction.jl) -------------------
 
 const UA = AMDGPU.UnsafeAtomics

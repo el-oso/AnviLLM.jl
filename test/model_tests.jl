@@ -635,3 +635,21 @@ end
     end
     GC.gc(true)
 end
+
+@testitem "small uploads after a large free keep their data (settle_frees!)" begin
+    using AnviLLM, AMDGPU
+
+    # 1 GiB written and freed, then small uploads: without `settle_frees!` the first ~112 KB
+    # of them read back as zeros on gfx1201 (ROCm 7.1–7.14) in most runs
+    # (bench/remeasure/rocm_free_repro.cpp).
+    big = [AMDGPU.fill(1.5f0, 256 << 20) for _ in 1:4]
+    AMDGPU.synchronize()
+    foreach(AMDGPU.unsafe_free!, big)
+    AMDGPU.synchronize()
+    AnviLLM.settle_frees!(ROCBackend())
+    AMDGPU.zeros(Float32, 1)
+    hosts = [fill(Float32(k) + 0.5f0, 300k) for k in 1:20]
+    up = [ROCArray(h) for h in hosts]
+    AMDGPU.synchronize()
+    @test all(k -> Array(up[k]) == hosts[k], 1:20)
+end
