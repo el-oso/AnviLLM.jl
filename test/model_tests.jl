@@ -584,3 +584,54 @@ end
     end
     GC.gc(true)
 end
+
+@testitem "weights uploaded in chunks, load_model with and without its warm step, release!" begin
+    using AnviLLM, GGUFForge, AMDGPU
+
+    f = AnviLLM.synthetic_gguf(
+        Dict{String, Any}(), [("a", :Q4_K, [256, 7]), ("b", :Q8_0, [64, 5]), ("c", :Float32, [3, 11])],
+    )
+    raw(n) = GGUFForge.raw_tensor_bytes(f, n)
+    copy!(raw("a"), rand(UInt8, length(raw("a"))))
+    copy!(raw("b"), rand(UInt8, length(raw("b"))))
+    # Rows 4:6 then 0:3 of `a`, all of `b`: pieces of several sizes, each split over chunks
+    # of the staging buffers (8 and 40 bytes) or in one (64 MiB).
+    pieces = [AnviLLM.row_pieces(raw("a"), 7, [4, 5, 6, 0, 1, 2, 3]); [raw("b")]]
+    want = AnviLLM.host_weights(UInt8, pieces)
+    @test want == [raw("a")[(4 * 144 + 1):end]; raw("a")[1:(4 * 144)]; raw("b")]
+    for staging in (8, 40, AnviLLM.STAGING_BYTES)
+        l = AnviLLM.WeightLoader(ROCArray; staging)
+        @test Array(AnviLLM.upload(l, UInt8, pieces)) == want
+    end
+    @test Array(AnviLLM.upload(ROCArray, Float32, [raw("c")])) == ones(Float32, 33)
+    l = AnviLLM.WeightLoader(ROCArray; deferred = true, staging = 40)
+    d = AnviLLM.upload(l, UInt8, pieces)
+    @test length(l.copies) == 1
+    AnviLLM.copy_weights!(l)
+    @test Array(d) == want && isempty(l.copies)
+    @test_throws "a piece of 3 bytes is not a whole number of UInt32" AnviLLM.upload(ROCArray, UInt32, [view(raw("b"), 1:3), view(raw("b"), 1:1)])
+
+    # A model loaded with and without the warm step has the same weights (random bytes,
+    # read back from the device) and computes the same logits (NaN where the random scales
+    # give it); releasing a state leaves the model usable.
+    for g in AnviLLM.synthetic_ggufs(Val(:gemma4))
+        copy!(g.data, rand(UInt8, length(g.data)))
+        results = map((false, true)) do warm
+            m = load_model(g, ROCArray; warm, nctx = 128)
+            st = ModelState(m, ROCArray; nctx = 128)
+            for p in 0:2
+                forward!(st, m, Int32(p), p)
+            end
+            out = (Array(m.embed.data), Array(m.output.w.data), Array(st.logits))
+            release!(st)
+            a = Array(forward!(ModelState(m, ROCArray; nctx = 128), m, Int32(0), 0))
+            b = Array(forward!(ModelState(m, ROCArray; nctx = 128), m, Int32(0), 0))
+            @test isequal(a, b)
+            out
+        end
+        @test results[1][1] == results[2][1] == AnviLLM.host_weights(UInt8, [GGUFForge.raw_tensor_bytes(g, "token_embd.weight")])
+        @test results[1][2] == results[2][2]
+        @test isequal(results[1][3], results[2][3])
+    end
+    GC.gc(true)
+end

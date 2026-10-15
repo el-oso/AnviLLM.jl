@@ -31,7 +31,10 @@ split-K for small row counts).
 3. **Startup time: done.** The AMDGPU extension's precompile workload runs each recipe on
    synthetic GGUF files; compile time at startup drops from 18.1 to 9.6 s (gemma-4-26B-A4B),
    22.2 to 14.5 s (Qwen3.8-27B) and 13.9 to 8.2 s (gemma-4-31B). The rest is specialized
-   on the model's sizes, and reading a file not in the page cache takes ~30 s (DESIGN.md).
+   on the model's sizes, and reading a file not in the page cache takes ~30 s. Loading
+   through reused host buffers, with one step compiling beside the copies, brings time to
+   first token to 13.4 s (gemma-4-26B-A4B), 12.2 s (gemma-4-31B) and 17.1 s (Qwen3.8-27B),
+   against 3–4 s for llama.cpp (DESIGN.md).
 4. **The silent first launch.** In a process where a large model has run and been freed,
    the first launch of a kernel sometimes writes nothing and reports nothing
    (`bench/remeasure/first_launch_repro.jl` lists what is ruled out). Find the cause and

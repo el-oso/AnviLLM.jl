@@ -72,6 +72,12 @@ end
 
 AnviLLM.replay!(exec::HIP.HIPGraphExec, ::ROCBackend) = (HIP.launch(exec); nothing)
 
+# A new task starts on the default device; this one takes the caller's.
+function AnviLLM.spawn_on_device(f, ::ROCBackend)
+    dev = AMDGPU.device()
+    return Threads.@spawn (AMDGPU.device!(dev); f())
+end
+
 # --- Work counters for the persistent junction kernel (src/junction.jl) -------------------
 
 const UA = AMDGPU.UnsafeAtomics

@@ -11,7 +11,7 @@ const MODELS = Dict(
     "qwen27b" => "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf",
 )
 f = read_gguf(joinpath("/home/el_oso/Documents/claude/ornith15/models", MODELS[get(ARGS, 1, "26b")]))
-m = load_model(f, ROCArray)
+m = load_model(f, ROCArray; nctx = 2048)
 st = ModelState(m, ROCArray; nctx = 2048)
 forward!(st, m, Int32(2), 0)
 greedy!(st)

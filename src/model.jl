@@ -15,17 +15,17 @@ struct QWeight{W, F <: AbstractQuantFormat}
     M::Int
 end
 
-# Loads tensor `name` of `f` and moves it to the device with `to_device`.
+# Loads tensor `name` of `f` onto the device with `to_device` (see `upload`).
 function QWeight(f::GGUFForge.GGUFFile, name::AbstractString, to_device)
-    w, dt, K, M = load_expert_weights(f, name)
-    return QWeight(to_device(w), quant_format(dt), K, M)
+    raw, _, fmt, K, M = tensor_layout(f, name)
+    return QWeight(upload(to_device, weight_eltype(fmt), (raw,)), fmt, K, M)
 end
 
 # Tensors `names` stacked into one weight (`load_fused_weights`): one matvec computes their
 # outputs one after another.
 function QWeight(f::GGUFForge.GGUFFile, names::AbstractVector{<:AbstractString}, to_device)
-    w, dt, K, Ms = load_fused_weights(f, names)
-    return QWeight(to_device(w), quant_format(dt), K, sum(Ms))
+    pieces, _, fmt, K, Ms = fused_pieces(f, names)
+    return QWeight(upload(to_device, weight_eltype(fmt), pieces), fmt, K, sum(Ms))
 end
 
 """
@@ -39,27 +39,23 @@ launch).
 function projections(f::GGUFForge.GGUFFile, specs, to_device)
     parts = map(specs) do s
         name, rows = s isa Pair ? (s.first, s.second) : (s, nothing)
-        w, dt, K, M = load_expert_weights(f, name)
-        if !isnothing(rows)
-            sort(rows) == 0:(M - 1) || throw(ArgumentError(lazy"rows for $name must reorder 0:$(M - 1)"))  # noidiom
-            len = length(w) ÷ M
-            w2 = similar(w)
-            for (j, r) in enumerate(rows)
-                copyto!(w2, (j - 1) * len + 1, w, r * len + 1, len)
-            end
-            w = w2
-        end
-        (w, dt, K, M)
+        raw, dt, fmt, K, M = tensor_layout(f, name)
+        isnothing(rows) && return (fmt, K, M, [raw])
+        sort(rows) == 0:(M - 1) || throw(ArgumentError(lazy"rows for $name must reorder 0:$(M - 1)"))  # noidiom
+        return (fmt, K, M, row_pieces(raw, M, rows))
     end
     groups = Vector{Vector{eltype(parts)}}()
     for p in parts
-        if !isempty(groups) && last(groups)[1][2] === p[2] && last(groups)[1][3] == p[3]
+        if !isempty(groups) && last(groups)[1][1] === p[1] && last(groups)[1][2] == p[2]
             push!(last(groups), p)
         else
             push!(groups, [p])
         end
     end
-    return Tuple(QWeight(to_device(reduce(vcat, first.(g))), quant_format(g[1][2]), g[1][3], sum(p -> p[4], g)) for g in groups)
+    return Tuple(
+        QWeight(upload(to_device, weight_eltype(g[1][1]), reduce(vcat, last.(g))), g[1][1], g[1][2], sum(p -> p[3], g))
+            for g in groups
+    )
 end
 
 # The dense matvec y[1:M] = W x[1:K]; `ids` holds the single expert id 0.
@@ -398,17 +394,77 @@ Sets the current token (`st.row`) to the argmax of `st.logits`, on the device.
 greedy!(st::ModelState) = greedy!(st.row, st.logits, st.bestv, st.besti)
 
 """
-    load_model(f::GGUFForge.GGUFFile, to_device) -> Model
+    load_model(f::GGUFForge.GGUFFile, to_device; warm = true, nctx = 4096, kv_eltype = Float16) -> Model
 
 The model in GGUF file `f`, its weights moved to the device by `to_device` (e.g.
 `ROCArray`), built by the recipe registered for its `general.architecture`. Throws
 `ArgumentError` for an architecture without a recipe, or for a tensor type AnviLLM has no
 kernel for.
+
+With `warm`, the launches of one token step of a throwaway `ModelState` with `nctx` and
+`kv_eltype` run while the weights are copied to the device, on another thread when Julia
+has more than one, so that the compilation a first step needs overlaps the copying; the
+step is then run once more as `forward!` runs it (recorded, where the state records
+steps). A state made with the same `nctx` and `kv_eltype` then starts compiled (attention
+kernels are specialized on the cache size). The weights are zeroed first, so that the
+step beside the copies reads zeros and copied values only.
 """
-function load_model(f::GGUFForge.GGUFFile, to_device)
+function load_model(
+        f::GGUFForge.GGUFFile, to_device; warm::Bool = true, nctx::Integer = 4096, kv_eltype::Type{<:AbstractFloat} = Float16,
+    )
     arch = get(f.metadata, "general.architecture", nothing)
     arch isa AbstractString || throw(ArgumentError(lazy"the GGUF has no general.architecture: $(repr(arch))"))
-    return recipe(Val(Symbol(arch)), f, to_device)
+    loader = WeightLoader(to_device; deferred = warm)
+    m = recipe(Val(Symbol(arch)), f, loader)
+    warm || return m
+    backend = get_backend(m.ids0)
+    for (dst, _) in loader.copies
+        fill!(dst, zero(eltype(dst)))
+    end
+    KernelAbstractions.synchronize(backend)
+    # The step's launches run directly beside the copies, and are recorded (`forward!`) only
+    # after them: a HIP stream capture forbids other threads' copies and synchronizations.
+    step = spawn_on_device(backend) do
+        st = ModelState(m, to_device; nctx, kv_eltype)
+        fill!(st.row, 0)
+        fill!(st.pos, 0)
+        launch_step!(st, m, 0, no_observe)
+        greedy!(st)
+        KernelAbstractions.synchronize(backend)
+        st
+    end
+    copy_weights!(loader)
+    st = fetch(step)::ModelState
+    forward!(st, m, Int32(0), 0)
+    greedy!(st)
+    KernelAbstractions.synchronize(backend)
+    release!(st)
+    return m
 end
+
+"""
+    release!(st::ModelState) -> nothing
+
+Frees the device memory of `st`'s caches and buffers now, instead of when the garbage
+collector finalizes them; `st` must not be used afterwards.
+"""
+function release!(st::ModelState)
+    free_arrays!(st.states)
+    free_arrays!(st.buf)
+    foreach(free_arrays!, (st.x, st.h, st.o, st.logits, st.pos, st.row, st.bestv, st.besti))
+    isnothing(st.sync) || foreach(free_arrays!, (st.sync.ctr, st.sync.err, st.sync.part))
+    return nothing
+end
+
+free_arrays!(a::AbstractArray) = isbitstype(eltype(a)) ? KernelAbstractions.unsafe_free!(a) : foreach(free_arrays!, a)
+free_arrays!(t::Union{Tuple, NamedTuple}) = foreach(free_arrays!, t)
+free_arrays!(::Nothing) = nothing
+
+"""
+    spawn_on_device(f, backend) -> Task
+
+`Threads.@spawn f()`, with `f`'s launches going to the calling task's device.
+"""
+spawn_on_device(f, ::KernelAbstractions.Backend) = Threads.@spawn f()
 
 recipe(::Val{A}, f, to_device) where {A} = throw(ArgumentError(lazy"no recipe for architecture $A"))

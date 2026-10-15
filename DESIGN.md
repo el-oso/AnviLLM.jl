@@ -916,15 +916,25 @@ launch cost and has not trapped.
 
 ### 3.13 Startup
 
-`bench/remeasure/startup.jl` times each phase of a fresh process. The weights come from
-SATA SSDs (about 500 MB/s here), so reading a 14–17 GB file that is not in the page
-cache takes about 30 s of `load_model`, which no compilation change affects. A 26B load
-from the page cache takes 10 s, 1.3 s of it the upload to the device.
+`bench/remeasure/startup.jl` times each phase of a fresh process, `bench/remeasure/ttft.jl`
+(run under `time`) the whole of it up to the first token. The weights come from SATA SSDs
+(about 500 MB/s here), so reading a 14–17 GB file that is not in the page cache takes
+about 30 s, which nothing below affects; with 30 GB of memory, one model's file at a time
+stays cached, and not always all of it (the runs below that started with part of the file
+on disk took 25–55 s, with or without the changes).
 
-The rest is compilation. The AMDGPU extension's precompile workload loads each recipe's
-synthetic GGUF files (`synthetic_ggufs` beside each recipe, built by `synthetic_gguf` in
-`src/synthetic.jl`: small sizes, every quantized format in each weight's place) and runs
-66 token steps on them, when the system has a usable GPU. Compile-related time of a fresh
+**Loading.** `load_model` copies each weight from the mapped file into one of two reused
+64 MiB host buffers and from there to the device (`WeightLoader` in `src/gguf_bridge.jl`):
+no copy of the whole model is made in host memory. Device copies straight from the mapped
+pages were as fast (14.2 GB in 1.15–1.6 s) but stalled a process that loaded models after
+a large one had run (the main thread spinning in a HIP call, the GPU idle; the same test
+sequence passed with the host-copy loader and with the staging buffers); the cause was not
+identified. Copying a 26B from the page cache takes 2.9 s.
+
+**Compilation.** The AMDGPU extension's precompile workload loads each recipe's synthetic
+GGUF files (`synthetic_ggufs` beside each recipe, built by `synthetic_gguf` in
+`src/synthetic.jl`: small sizes, every quantized format in each weight's place) and runs 66
+token steps on them, when the system has a usable GPU. Compile-related time of a fresh
 process (`load_model`'s compilation, `ModelState`, the first step, the first `greedy!` and
 position 64, where attention takes a second chunk), without and with the workload:
 
@@ -936,15 +946,29 @@ position 64, where attention takes a second chunk), without and with the workloa
 
 What remains is specialized on the model's sizes: `--trace-compile` of a 26B start lists
 mostly kernel launches whose types carry the sizes (`Val` arguments, static workgroup
-sizes) and methods on the model's own layer types (`Attention{AttentionSpec(hd=256, ...)}`),
-which a synthetic model cannot produce, plus the GPU code generation for those kernels.
-GPUCompiler's `disk_cache` stores only kernels whose inferred code comes from a package
-image (`cache_file` in its `src/execution.jl`), so it does not cover these either. The
-workload adds about 33 s to the extension's precompilation.
+sizes, the cache size `nctx`) and methods on the model's own layer types
+(`Attention{AttentionSpec(hd=256, ...)}`), which a synthetic model cannot produce, plus the
+GPU code generation for those kernels. GPUCompiler's `disk_cache` stores only kernels whose
+inferred code comes from a package image (`cache_file` in its `src/execution.jl`), so it
+does not cover these either. The workload adds about 35 s to the extension's
+precompilation.
 
-Time to first token of gemma-4-26B-A4B (`bench/remeasure/ttft.jl` under `time`, Julia's
-startup included, the file read into the page cache before each run): 30.0 and 30.1 s
-without the workload, 23.4 and 22.1 s with it.
+**Overlap.** `load_model` (`warm = true`) allocates and zeroes the weights, then runs the
+launches of one token step of a throwaway state with the caller's `nctx` and `kv_eltype` on
+another thread while the copies run, and records that step's graph after them (a HIP
+stream capture forbids other threads' copies).
+
+Time to first token, four threads, the runs with the file (nearly) all in the page cache
+(llama.cpp's HIP build, `llama-simple -n 1`, for comparison):
+
+| model | before (workload only) | `load_model` as above | llama.cpp HIP |
+|---|---|---|---|
+| gemma-4-26B-A4B | 25.8 s | 13.4 s | 2.9–3.2 s |
+| gemma-4-31B | 24.8 s | 12.2–12.4 s | 4.0–4.3 s |
+| Qwen3.8-27B | 31.3–32.9 s | 17.1–19.2 s | 3.8–4.0 s |
+
+With one Julia thread the 26B takes 15.5 s. Of the 26B's 13.4 s, 2.3 s is loading the
+packages and most of the rest is the step's compilation; llama.cpp ships compiled kernels.
 
 ## 4. Two wavefront facts that are both true
 

@@ -100,6 +100,8 @@ struct KVCache{C}
     nslots::Int
 end
 
+free_arrays!(c::KVCache) = (free_arrays!(c.k); free_arrays!(c.v))
+
 function state_for(a::Attention, nctx::Int, kv_eltype, to_device)
     s = spec(a)
     ns = iszero(s.window) ? nctx : min(nctx, s.window)
@@ -378,6 +380,8 @@ struct RecurrentState{C}
     conv::C
     s::C
 end
+
+free_arrays!(r::RecurrentState) = (free_arrays!(r.conv); free_arrays!(r.s))
 
 state_for(d::GatedDeltaNet, nctx::Int, kv_eltype, to_device) =
 let S = spec(d)

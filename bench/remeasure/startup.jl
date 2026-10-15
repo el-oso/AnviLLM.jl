@@ -18,7 +18,7 @@ file = MODELS[get(ARGS, 1, "26b")]
 phase(f) = (t = time(); r = f(); AMDGPU.synchronize(); (r, time() - t))
 
 f, t_read = phase(() -> read_gguf(joinpath("/home/el_oso/Documents/claude/ornith15/models", file)))
-m, t_load = phase(() -> load_model(f, ROCArray))
+m, t_load = phase(() -> load_model(f, ROCArray; nctx = 2048))
 st, t_state = phase(() -> ModelState(m, ROCArray; nctx = 2048))
 _, t_first = phase(() -> forward!(st, m, Int32(2), 0))
 _, t_second = phase(() -> forward!(st, m, Int32(2), 1))
