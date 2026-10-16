@@ -6,7 +6,7 @@ using StrictMode
 
 Supertype of every GGUF quantization format AnviLLM can specialize a kernel for. A new
 format (a new model bringing a quant type not yet supported) adds one concrete singleton
-subtype and implements the [`@strict_contract`](@ref) below — the dispatch surface the
+subtype and implements the TypeContracts `@strict_contract` below — the dispatch surface the
 rest of the package (load-time specialization, the GGUF bridge) drives generically rather
 than branching on the format by name.
 """
@@ -217,7 +217,7 @@ end
 
 Supertype of text tokenizers: text to token ids and back, as the model's reference
 implementation produces them. A new tokenizer kind implements the
-[`@strict_contract`](@ref) below.
+TypeContracts `@strict_contract` below.
 """
 abstract type AbstractTokenizer end
 

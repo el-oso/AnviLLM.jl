@@ -53,7 +53,7 @@ end
 """
     PieceTable
 
-Open-addressed table of [`CachedPiece`](@ref)s in a [`HugeVector`](@ref).
+Open-addressed table of `CachedPiece`s in a `HugeVector`.
 """
 mutable struct PieceTable
     buf::HugeVector{CachedPiece}
