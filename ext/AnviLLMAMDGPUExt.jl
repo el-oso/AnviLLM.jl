@@ -1,9 +1,10 @@
 # AMDGPU extension: overrides AnviLLM's generic cross-lane reduction width with this
 # card's real hardware wavefront size, instead of the vendor-agnostic default of 32, and
 # its generic shared-memory tree reduction with a register-only wavefront shuffle, which
-# pays no `@synchronize` barrier cost, provides `mma_tile` through RDNA4's matrix
-# multiply instruction, the work counters and occupancy query of the persistent junction
-# kernel, HIP graphs for recorded steps, and a precompile workload that runs every recipe.
+# pays no `@synchronize` barrier cost, provides lane exchanges (`lane_xor`, by DPP within
+# rows of 16 lanes) and `mma_tile` through RDNA4's matrix multiply instruction, the work
+# counters and occupancy query of the persistent junction kernel, HIP graphs for recorded
+# steps, and a precompile workload that runs every recipe.
 module AnviLLMAMDGPUExt
 
 using AnviLLM: AnviLLM
@@ -37,6 +38,22 @@ AnviLLM.default_reduction_width(::ROCBackend) = Int(AMDGPU.HIP.wavefrontsize(AMD
 end
 
 @inline AnviLLM.lane_xor(v::Float32, mask, ::ROCBackend) = AMDGPU.Device.shfl_xor(v, Int32(mask))
+@inline AnviLLM.lane_xor(v::Float32, ::Val{M}, b::ROCBackend) where {M} = AnviLLM.lane_xor(v, M, b)
+
+# Masks below 16 stay within a row of 16 lanes, which DPP's row_xmask (dpp_ctrl 0x160 + mask)
+# exchanges as an operand of a vector instruction instead of through local memory.
+for M in (1, 2, 4, 8)
+    ir = """
+    declare i32 @llvm.amdgcn.update.dpp.i32(i32, i32, i32 immarg, i32 immarg, i32 immarg, i1 immarg)
+    define i32 @entry(i32 %v) #0 {
+      %r = call i32 @llvm.amdgcn.update.dpp.i32(i32 0, i32 %v, i32 $(0x0160 + M), i32 15, i32 15, i1 false)
+      ret i32 %r
+    }
+    attributes #0 = { alwaysinline }
+    """
+    @eval @inline AnviLLM.lane_xor(v::Float32, ::Val{$M}, ::ROCBackend) =
+        reinterpret(Float32, Base.llvmcall(($ir, "entry"), Int32, Tuple{Int32}, reinterpret(Int32, v)))
+end
 
 const WMMA = AMDGPU.Device.WMMA_RDNA4
 

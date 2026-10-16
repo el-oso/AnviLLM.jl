@@ -231,7 +231,7 @@ function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
         rot = s.rot, vnorm = s.vnorm, qscale = s.scale,
     )
     att = view(pre.att, 1:(nq * T))
-    chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window)
+    chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window, pre.parts)
     if s.gated
         ar = reshape(att, nq, T)
         ar .*= sigmoid.(view(reshape(y, R, T), (nq + 1):(2nq), :))

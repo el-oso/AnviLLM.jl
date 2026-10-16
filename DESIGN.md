@@ -1312,6 +1312,10 @@ heads), 512 positions, by the chunk's first position, results bit-identical:
 Qwen3.8-27B prompts went from 986 to 1003 tokens/s at 512 tokens and from 941 to 977 at
 2048 (1 part; llama.cpp 1020 and 1012).
 
+Chunk attention takes `prefill_parts` parts of its inputs too (`chunk_attention!`'s `parts`):
+with one, 0.31 against 0.38 ms from position 0 and 1.36 against 1.64 from 1536, its output
+5.4e-3–5.8e-3 (relative to the largest value) from two parts'.
+
 `ModelState`'s `prefill_parts` is 1 by default: the faster choice, faster than llama.cpp's
 prompt path on gemma-4-31B and gemma-4-26B-A4B, and still giving the Float64 reference's
 greedy continuation on every test prompt (§3.16–3.18). Two parts remain for comparing a
@@ -1381,6 +1385,7 @@ A `GatedDeltaNet` runs a chunk with its projections as `matmul!`, then:
   | 8 lanes per column, 16 positions staged in local memory | 1.49 ms |
   | the same, sums of halves in the dot products | 1.32 ms (10 runs; the rows above 5 runs, in another session) |
   | the same, the staged rows read without bounds checks | 1.22 ms (against 1.36 in the same session) |
+  | the same, the lane exchanges by DPP (`row_xmask`) instead of `ds_bpermute` (random inputs of the same shapes) | 1.15 ms (against 1.23, bit-identical) |
   | block by block (the WY form, blocks of 16 positions; Float32 arithmetic, random inputs of the same shapes; 1.17 ms for the kernel above on the same inputs) | 2.82 ms |
   | 4 lanes per column (32 rows) / 16 lanes (8 rows) | 1.74 ms / 2.8 ms |
   | 4 columns per lane | 1.67 ms (the tuples are put in memory, through a host call) |
