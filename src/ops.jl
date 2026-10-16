@@ -1530,3 +1530,184 @@ function delta_step!(
     )
     return o
 end
+
+# The input of channel `c` at position `p` of the chunk: from `x`, or for `p < 0` from the
+# state's rows (oldest first, row `KW - 1 + p` for position `p`).
+@inline conv_input(x, state, p, c, ldx, C, KW) = p < 0 ? state[(KW - 1 + p) * C + c] : x[p * ldx + c]
+
+# Lane `(t, c)` takes channel `c` at position `t`: every position's inputs are known, so the
+# positions need no order. The sums are formed as in `conv_step_kernel!`.
+@kernel function conv_chunk_kernel!(yqk, yv, x, state, w, act, T, ldx, ::Val{C}, ::Val{CQK}, ::Val{KW}) where {C, CQK, KW}
+    g = @index(Global, Linear) - 1
+    t, c0 = divrem(g, C)
+    c = c0 + 1
+    if t < T
+        acc = 0.0f0
+        for j in 1:(KW - 1)
+            acc = muladd(conv_input(x, state, t - KW + j, c, ldx, C, KW), w[(c - 1) * KW + j], acc)
+        end
+        acc = muladd(x[t * ldx + c], w[c * KW], acc)
+        if c <= CQK
+            yqk[t * CQK + c] = act(acc)
+        else
+            yv[t * (C - CQK) + c - CQK] = act(acc)
+        end
+    end
+end
+
+# After `conv_chunk_kernel!`: each channel's state becomes its last `KW - 1` inputs.
+@kernel function conv_state_kernel!(state, x, T, ldx, ::Val{C}, ::Val{KW}) where {C, KW}
+    c = @index(Global, Linear)
+    if c <= C
+        last = ntuple(r -> conv_input(x, state, T - KW + r, c, ldx, C, KW), Val(KW - 1))
+        for r in 1:(KW - 1)
+            state[(r - 1) * C + c] = last[r]
+        end
+    end
+end
+
+"""
+    conv_chunk!(yqk, yv, x, state, w, kw, act, T; ldx, nqk) -> yqk
+
+`conv_step!` over `T` positions in order: position `t`'s `C` channels are
+`x[t * ldx .+ (1:C)]` (`C = length(state) ÷ (kw - 1)`); its outputs' first `nqk` channels
+go to `yqk[t * nqk .+ (1:nqk)]` and the rest to `yv[t * (C - nqk) .+ (1:(C - nqk))]`.
+`state` then holds the last `kw - 1` positions' inputs.
+"""
+function conv_chunk!(
+        yqk::DenseVector{Float32}, yv::DenseVector{Float32}, x::DenseVector{Float32}, state::DenseVector{Float32}, w::DenseVector{Float32},
+        kw::Integer, act, T::Integer; ldx::Integer, nqk::Integer,
+    )
+    kw >= 2 || throw(ArgumentError(lazy"convolution width $kw must be at least 2"))
+    C, rem = divrem(length(state), kw - 1)
+    iszero(rem) && length(w) == kw * C && 0 <= nqk <= C && ldx >= C ||
+        throw(DimensionMismatch(lazy"state of $(length(state)), w of $(length(w)), nqk = $nqk and ldx = $ldx do not fit $C channels of width $kw"))
+    length(x) >= (T - 1) * ldx + C && length(yqk) >= T * nqk && length(yv) >= T * (C - nqk) ||
+        throw(DimensionMismatch(lazy"x, yqk or yv is too short for $T positions"))
+    backend = get_backend(x)
+    conv_chunk_kernel!(backend, 256)(yqk, yv, x, state, w, act, Int(T), Int(ldx), Val(Int(C)), Val(Int(nqk)), Val(Int(kw)); ndrange = C * T)
+    conv_state_kernel!(backend, 256)(state, x, Int(T), Int(ldx), Val(Int(C)), Val(Int(kw)); ndrange = C)
+    return yqk
+end
+
+# A workgroup takes `JB` value columns of head `h`, `IC` adjacent lanes per column, each lane
+# holding `DK ÷ IC` of its column's rows of state in registers from the chunk's first
+# position to its last. The workgroup stages `TB` positions at a time in local memory: their
+# queries, keys and values, and the head's decay and `sigmoid(beta)`, each computed once;
+# within a block no lane waits on a barrier or a load from device memory, the partial dot
+# products of a column's lanes meeting by lane exchanges.
+@inline scale_state(s::NTuple{N}, c) where {N} = ntuple(i -> s[i] * c, Val(N))
+@inline update_state(s::NTuple{N}, k::NTuple{N}, d) where {N} = ntuple(i -> muladd(k[i], d, s[i]), Val(N))
+@inline dot_state(s::NTuple{N}, x::NTuple{N}) where {N} = pairwise_sum(ntuple(i -> s[i] * x[i], Val(N)))
+# A sum of halves: a chain of `log2(N)` additions rather than `N`.
+@inline pairwise_sum(t::Tuple{Any}) = t[1]
+@inline function pairwise_sum(t::NTuple{N}) where {N}
+    h = N ÷ 2
+    return pairwise_sum(ntuple(i -> t[i], Val(h))) + pairwise_sum(ntuple(i -> t[h + i], Val(N - h)))
+end
+@inline rows_at(x, off, ::Val{N}) where {N} = ntuple(i -> x[off + i], Val(N))
+@inline function xor_sum(v, ::Val{IC}, backend) where {IC}
+    o = 1
+    while o < IC
+        v += lane_xor(v, o, backend)
+        o <<= 1
+    end
+    return v
+end
+
+@kernel function delta_chunk_kernel!(
+        o, state, qk, v, y, T, ldy, ao, bo, dt_bias, a, ::Val{NK}, ::Val{NV}, ::Val{DK}, ::Val{DV}, ::Val{JB}, ::Val{IC}, ::Val{TB}, backend
+    ) where {NK, NV, DK, DV, JB, IC, TB}
+    li = @index(Local, Linear)
+    g = @index(Group, Linear) - 1
+    WG = JB * IC
+    qks = @localmem Float32 (TB * 2DK,)
+    gates = @localmem Float32 (2TB,)
+    vs = @localmem Float32 (TB * JB,)
+    h, jb = divrem(g, DV ÷ JB)
+    jl, ic = divrem(li - 1, IC)
+    j = jb * JB + jl + 1
+    R = DK ÷ IC
+    i0 = ic * R
+    sb = h * DK * DV + j
+    qb = (h % NK) * DK
+    s = load_rows(state, sb, i0, 1.0f0, Val(DV), Val(DK ÷ IC))
+    for t0 in 0:TB:(T - 1)
+        n = min(TB, T - t0)
+        # Position `t0 + tt`'s queries then keys at `tt * 2DK`, its decay and `sigmoid(beta)` at
+        # `2tt`, its values at `tt * JB`.
+        for e in (li - 1):WG:(n * 2DK - 1)
+            tt, r = divrem(e, 2DK)
+            half, i = divrem(r, DK)
+            qks[e + 1] = qk[(t0 + tt) * 2NK * DK + half * NK * DK + qb + i + 1]
+        end
+        for e in (li - 1):WG:(2n - 1)
+            tt, which = divrem(e, 2)
+            yt = (t0 + tt) * ldy + h + 1
+            gates[e + 1] = iszero(which) ? exp(softplus(y[yt + ao] + dt_bias[h + 1]) * a[h + 1]) : sigmoid(y[yt + bo])
+        end
+        for e in (li - 1):WG:(n * JB - 1)
+            tt, c = divrem(e, JB)
+            vs[e + 1] = v[(t0 + tt) * NV * DV + h * DV + jb * JB + c + 1]
+        end
+        @synchronize
+        for tt in 0:(n - 1)
+            t = t0 + tt
+            qv = rows_at(qks, tt * 2DK + i0, Val(DK ÷ IC))
+            kv = rows_at(qks, tt * 2DK + DK + i0, Val(DK ÷ IC))
+            s = scale_state(s, gates[2tt + 1])
+            sk = xor_sum(dot_state(s, kv), Val(IC), backend)
+            d = (vs[tt * JB + jl + 1] - sk) * gates[2tt + 2]
+            s = update_state(s, kv, d)
+            acc = xor_sum(dot_state(s, qv), Val(IC), backend)
+            if iszero(ic)
+                o[t * NV * DV + h * DV + j] = acc / sqrt(Float32(DK))
+            end
+        end
+        @synchronize
+    end
+    store_rows!(state, sb, i0, s, Val(DV))
+end
+
+"""
+    delta_chunk!(o, state, qk, v, y, T, ldy, ao, bo, dt_bias, a, nk, nv, dk, dv) -> o
+
+`delta_step!` over `T` positions in order. Position `t` reads its queries and keys from
+`qk[t * 2nk * dk .+ (1:2nk * dk)]` (queries first), its values from `v[t * nv * dv .+ (1:nv * dv)]`,
+and its per-head `alpha` and `beta` from `y[t * ldy + ao .+ (1:nv)]` and `y[t * ldy + bo .+ (1:nv)]`;
+its output goes to `o[t * nv * dv .+ (1:nv * dv)]`. On a backend without `mma_tile` (and the
+lane exchanges that come with it) it runs `delta_step!` once per position.
+"""
+function delta_chunk!(
+        o::DenseVector{Float32}, state::DenseVector{Float32}, qk::DenseVector{Float32}, v::DenseVector{Float32}, y::DenseVector{Float32},
+        T::Integer, ldy::Integer, ao::Integer, bo::Integer, dt_bias::DenseVector{Float32}, a::DenseVector{Float32},
+        nk::Integer, nv::Integer, dk::Integer, dv::Integer
+    )
+    iszero(nv % nk) || throw(ArgumentError(lazy"$nv value heads do not share $nk key heads evenly"))
+    length(qk) >= T * 2nk * dk && length(v) >= T * nv * dv && length(o) >= T * nv * dv ||
+        throw(DimensionMismatch(lazy"qk, v or o is too short for $T positions"))
+    length(y) >= (T - 1) * ldy + max(ao, bo) + nv || throw(DimensionMismatch(lazy"y is too short for $T positions"))
+    length(state) == nv * dk * dv || throw(DimensionMismatch(lazy"state needs $nv × $dk × $dv values, has $(length(state))"))
+    length(dt_bias) == length(a) == nv || throw(DimensionMismatch(lazy"dt_bias and a need $nv values"))
+    backend = get_backend(o)
+    W = default_reduction_width(backend)
+    # Lanes per column: 16 rows of state each, as many as a wavefront holds; up to 256 lanes.
+    ic = min(W, nextpow(2, cld(dk, 16)))
+    jb = gcd(dv, 256 ÷ ic)
+    if !has_mma_tile(backend) || !iszero(dk % ic) || !iszero(jb * ic % W)
+        nq, nvd = nk * dk, nv * dv
+        for t in 0:(T - 1)
+            yt(off) = view(y, (t * ldy + off + 1):(t * ldy + off + nv))
+            delta_step!(
+                view(o, (t * nvd + 1):((t + 1) * nvd)), state, view(qk, (2t * nq + 1):((2t + 1) * nq)), view(qk, ((2t + 1) * nq + 1):((2t + 2) * nq)),
+                view(v, (t * nvd + 1):((t + 1) * nvd)), yt(ao), yt(bo), dt_bias, a, nk, nv, dk, dv,
+            )
+        end
+        return o
+    end
+    delta_chunk_kernel!(backend, jb * ic)(
+        o, state, qk, v, y, Int(T), Int(ldy), Int(ao), Int(bo), dt_bias, a, Val(Int(nk)), Val(Int(nv)), Val(Int(dk)), Val(Int(dv)), Val(jb), Val(ic), Val(16), backend;
+        ndrange = nv * dv * ic
+    )
+    return o
+end

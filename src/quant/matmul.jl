@@ -69,15 +69,20 @@ end
 @inline mm_col(::Nothing, t) = t
 @inline mm_col(cols, t) = Int(cols[t + 1])
 
+# Activation `i` of `x`, or with a pair `(u, f)`, `f(x[i], u[i])`.
+@inline mm_value(x, ::Nothing, i) = x[i]
+@inline mm_value(x, (u, f), i) = f(x[i], u[i])
+
 # `xp[(q * T + t) * KT + i]`: part `q` of column `t`'s value `i` (1-based) in pass order, `KT`
 # values per column, zero past the row's last chunk; column `t` is `x`'s column `mm_col(cols, t)`.
-@kernel function mm_pack_kernel!(xp, x, cols, T, fmt, ::Val{K}, ::Val{KT}, ::Val{P}) where {K, KT, P}
+# With a pair `(u, f)` the activations are `f.(x, u)`.
+@kernel function mm_pack_kernel!(xp, x, pair, cols, T, fmt, ::Val{K}, ::Val{KT}, ::Val{P}) where {K, KT, P}
     g = @index(Global, Linear) - 1
     tok, i = divrem(g, KT)
     if tok < T
         p, u = divrem(i, mm_kp(P))
         k, valid = mm_kpos(fmt, u, p, mm_chunks(fmt, K), mm_kp(P))
-        v = valid ? x[mm_col(cols, tok) * K + k + 1] : 0.0f0
+        v = valid ? mm_value(x, pair, mm_col(cols, tok) * K + k + 1) : 0.0f0
         hi = Float16(v)
         xp[tok * KT + i + 1] = hi
         if P == 2
@@ -191,7 +196,7 @@ activations multiplied by a `fmt` matrix.
 matmul_scratch_length(fmt::AbstractQuantFormat, K::Integer, T::Integer; parts::Integer = 2) = parts * T * mm_packed_length(fmt, K, parts)
 
 """
-    matmul!(y, w, x, fmt, K, M; parts = 2, packed = nothing, ldy = M, yoff = 0) -> y
+    matmul!(y, w, x, fmt, K, M; parts = 2, packed = nothing, ldy = M, yoff = 0, pair = nothing) -> y
 
 `y[:, t] = W * x[:, t]` for every token `t`, where `W` is the `M × K` weight matrix stored in
 `fmt` in `w` (row `r`'s blocks at `r * K ÷ block_elems(fmt)`, as for `matvec_gather!`), `x`
@@ -200,6 +205,8 @@ column `t` of the product.
 Weights and activations enter the tile multiplies as `parts` `Float16` values each (1 or 2;
 2 keeps about 22 significant bits); sums are `Float32`. On a backend without `mma_tile` it
 runs the matvec once per column instead. Throws `ArgumentError` for mismatched sizes.
+With `pair = (u, f)` the activations are `f.(x, u)` (`u` of `x`'s length), formed as they are
+converted, as for a gated feed-forward block's last product.
 
 `packed`, a device vector of at least [`matmul_scratch_length`](@ref) `Float16` values,
 holds the activations converted for the tile multiplies. Without it each call allocates and
@@ -208,11 +215,13 @@ frees one, and calls [`settle_frees!`](@ref) after freeing it.
 function matmul!(
         y::DenseVector{Float32}, w::DenseVector, x::DenseVector{Float32}, fmt::AbstractQuantFormat, K::Integer, M::Integer;
         parts::Integer = 2, packed::Union{Nothing, DenseVector{Float16}} = nothing, ldy::Integer = M, yoff::Integer = 0,
+        pair::Union{Nothing, Tuple{DenseVector{Float32}, Any}} = nothing,
     )
     nsb, rem = divrem(K, block_elems(fmt))
     K > 0 && iszero(rem) || throw(ArgumentError(lazy"K = $K is not a positive multiple of $(block_elems(fmt))"))
     T, xrem = divrem(length(x), K)
     iszero(xrem) || throw(ArgumentError(lazy"x has $(length(x)) values, not a whole number of columns of K = $K"))
+    isnothing(pair) || length(first(pair)) == length(x) || throw(DimensionMismatch(lazy"the pair's u has $(length(first(pair))) values, x $(length(x))"))
     ldy >= M && yoff >= 0 || throw(ArgumentError(lazy"ldy = $ldy must be at least M = $M and yoff = $yoff not negative"))
     length(y) >= (T - 1) * ldy + yoff + M || throw(ArgumentError(lazy"y has $(length(y)) values but $T columns of M = $M need $((T - 1) * ldy + yoff + M)"))
     sizeof(w) >= M * nsb * block_bytes(fmt) || throw(ArgumentError(lazy"w has $(sizeof(w)) bytes but $M rows need $(M * nsb * block_bytes(fmt))"))
@@ -224,7 +233,7 @@ function matmul!(
     if has_mma_tile(backend) && default_reduction_width(backend) == 32
         KT = mm_packed_length(fmt, K, parts)
         xp = isnothing(packed) ? similar(x, Float16, need) : packed
-        mm_pack_kernel!(backend, 256)(xp, x, nothing, Int(T), fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
+        mm_pack_kernel!(backend, 256)(xp, x, pair, nothing, Int(T), fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
         WG = mm_workgroup(MM_TM, MM_TN, MM_NTW)
         mm_kernel!(backend, (WG, 1))(
             y, w, xp, nothing, fmt, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN), Val(MM_NTW), backend;
@@ -237,7 +246,8 @@ function matmul!(
     else
         ldy == M && iszero(yoff) || throw(ArgumentError(lazy"a strided y (ldy, yoff) needs mma_tile, which $backend does not provide"))
         ids = KernelAbstractions.zeros(backend, Int32, T)
-        launch_mv_id!(fmt, y, w, x, ids, K, M, K)
+        xa = isnothing(pair) ? x : last(pair).(x, first(pair))
+        launch_mv_id!(fmt, y, w, xa, ids, K, M, K)
     end
     return y
 end
@@ -269,7 +279,7 @@ function matmul_experts!(
     has_mma_tile(backend) && default_reduction_width(backend) == 32 ||
         throw(ArgumentError(lazy"matmul_experts! needs mma_tile, which $backend does not provide"))
     KT = mm_packed_length(fmt, K, parts)
-    mm_pack_kernel!(backend, 256)(packed, x, gather ? slots.tok : nothing, S, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = S * KT)
+    mm_pack_kernel!(backend, 256)(packed, x, nothing, gather ? slots.tok : nothing, S, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = S * KT)
     WG = mm_workgroup(MM_TM, MM_TN_E, MM_NTW)
     mm_kernel!(backend, (WG, 1))(
         y, w, packed, slots.tiles, fmt, S, Int(M), 0, Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN_E), Val(MM_NTW), backend;

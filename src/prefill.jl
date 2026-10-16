@@ -66,6 +66,14 @@ function chunk_buffers(moe::MoE, chunk)
     return (logits = E * chunk, ids = (Int32, S), rw = S, gu = 2F * S, act = F * S, stage = n * S)
 end
 
+chunk_rows(d::GatedDeltaNet) = projection_rows(spec(d))
+chunk_att(d::GatedDeltaNet) = spec(d).nv * spec(d).dv
+chunk_weights(d::GatedDeltaNet) = (d.proj..., d.out)
+chunk_buffers(d::GatedDeltaNet, chunk) =
+let S = spec(d)
+    (qk = 2 * S.nk * S.dk * chunk, mixv = S.nv * S.dv * chunk, z = S.nv * S.dv * chunk)
+end
+
 chunk_rows(p::Parallel) = max(chunk_rows(p.a), chunk_rows(p.b))
 chunk_att(p::Parallel) = max(chunk_att(p.a), chunk_att(p.b))
 chunk_experts(p::Parallel) = max.(chunk_experts(p.a), chunk_experts(p.b))
@@ -96,23 +104,41 @@ end
 chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, x, T; ldy = w.M, yoff = 0) =
     matmul!(y, w.data, view(x, 1:(w.K * T)), w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff)
 
+# A gated block's activations `act.(x, u)`, formed by the product that takes them.
+struct Gated{V, A}
+    x::V
+    u::V
+    act::A
+end
+chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, a::Gated, T; ldy = w.M, yoff = 0) =
+    matmul!(y, w.data, view(a.x, 1:(w.K * T)), w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff, pair = (view(a.u, 1:(w.K * T)), a.act))
+
 # The first projection, into each token's column of `projection_rows` values.
-chunk_head!(pre::PrefillBuffers, a::Attention, T) = chunk_matmul!(pre, pre.y, first(a.proj), pre.h, T; ldy = projection_rows(spec(a)))
+# The first projection, into each token's column of `chunk_rows` values.
+chunk_head!(pre::PrefillBuffers, b::Union{Attention, GatedDeltaNet}, T) = chunk_matmul!(pre, pre.y, first(b.proj), pre.h, T; ldy = chunk_rows(b))
 
-chunk_head!(pre::PrefillBuffers, p::Parallel, T) = chunk_head!(pre, p.a, T)
-
-# `act.(gate h, up h)` into the first `gate.M * T` values of `y`.
-function chunk_head!(pre::PrefillBuffers, g::GLU, T)
-    M = g.gate.M
-    yg = view(pre.y, 1:(M * T))
-    yu = view(pre.y, (M * T + 1):(2M * T))
-    chunk_matmul!(pre, yg, g.gate, pre.h, T)
-    chunk_matmul!(pre, yu, g.up, pre.h, T)
-    yg .= g.act.(yg, yu)
+# The projections after the first, into each token's column of `chunk_rows` values after it.
+function chunk_rest_projections!(pre::PrefillBuffers, b, T)
+    off = first(b.proj).M
+    for w in Base.tail(b.proj)
+        chunk_matmul!(pre, pre.y, w, pre.h, T; ldy = chunk_rows(b), yoff = off)
+        off += w.M
+    end
     return nothing
 end
 
-chunk_middle!(g::GLU, ::Nothing, st, m, p, T) = view(st.pre.y, 1:(g.gate.M * T))
+chunk_head!(pre::PrefillBuffers, p::Parallel, T) = chunk_head!(pre, p.a, T)
+
+# `gate h` and `up h` into the first `2 gate.M * T` values of `y`.
+function chunk_head!(pre::PrefillBuffers, g::GLU, T)
+    M = g.gate.M
+    chunk_matmul!(pre, view(pre.y, 1:(M * T)), g.gate, pre.h, T)
+    chunk_matmul!(pre, view(pre.y, (M * T + 1):(2M * T)), g.up, pre.h, T)
+    return nothing
+end
+
+chunk_middle!(g::GLU, ::Nothing, st, m, p, T) =
+    Gated(view(st.pre.y, 1:(g.gate.M * T)), view(st.pre.y, (g.gate.M * T + 1):(2g.gate.M * T)), g.act)
 
 chunk_middle!(moe::MoE, ::Nothing, st, m, p, T) = (chunk_moe!(view(st.pre.o, 1:(moe.router.K * T)), moe, st, m, T); nothing)
 
@@ -125,6 +151,30 @@ function chunk_middle!(par::Parallel, (sa, sb), st, m, p, T)
     chunk_branch!(yb, par.b, sb, st, m, p, T)
     norm_add!(view(pre.o, 1:(n * T)), ya, par.post_a, yb, par.post_b, m.eps; n)
     return nothing
+end
+
+# The delta net over the chunk, position by position within each kernel: the convolution
+# (`conv_chunk!`, queries and keys apart from values), the queries' and keys' norms, the
+# delta rule (`delta_chunk!`), and the gated norm.
+function chunk_middle!(d::GatedDeltaNet, r::RecurrentState, st, m, p, T)
+    S = spec(d)
+    pre = st.pre
+    chunk_rest_projections!(pre, d, T)
+    R = projection_rows(S)
+    C = conv_channels(S)
+    nq = S.nk * S.dk
+    nvd = S.nv * S.dv
+    y = view(pre.y, 1:(R * T))
+    qk = view(pre.buf.qk, 1:(2nq * T))
+    v = view(pre.buf.mixv, 1:(nvd * T))
+    conv_chunk!(qk, v, y, r.conv, d.conv, S.kw, silu, T; ldx = R, nqk = 2nq)
+    l2norm!(qk, qk, m.eps, S.dk)
+    att = view(pre.att, 1:(nvd * T))
+    delta_chunk!(att, r.s, qk, v, y, T, R, C + nvd + S.nv, C + nvd, d.dt_bias, d.a, S.nk, S.nv, S.dk, S.dv)
+    z = view(pre.buf.z, 1:(nvd * T))
+    reshape(z, nvd, T) .= view(reshape(y, R, T), (C + 1):(C + nvd), :)
+    rmsnorm!(att, att, d.norm, m.eps, S.dv; gate = z, act = silu)
+    return att
 end
 
 # A branch's output over the chunk into `y`: its middle, then its last product.
@@ -170,11 +220,7 @@ function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
     pre = st.pre
     s = spec(a)
     R = projection_rows(s)
-    off = first(a.proj).M
-    for w in Base.tail(a.proj)
-        chunk_matmul!(pre, pre.y, w, pre.h, T; ldy = R, yoff = off)
-        off += w.M
-    end
+    chunk_rest_projections!(pre, a, T)
     nq = s.hd * s.nh
     nk = s.hd * s.nkv
     ko = s.gated ? 2nq : nq

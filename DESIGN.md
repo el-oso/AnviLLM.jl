@@ -1299,6 +1299,62 @@ bits, coarser than one `Float16` part.
 | 2 parts | 2000 | 1831 |
 | llama.cpp HIP (`-p`) | 2477 | 2387 |
 
+### 3.18 Prompt chunks through delta nets
+
+A `GatedDeltaNet` runs a chunk with its projections as `matmul!`, then:
+
+- `conv_chunk!`: one lane per position and channel (a position's inputs are all known, so
+  positions need no order), then one lane per channel for the new state; equal to
+  `conv_step!` position by position, bit for bit. 0.235 ms per layer when one lane took a
+  channel through the chunk's 512 positions in order, 0.165 ms this way.
+- the queries' and keys' `l2norm!` over the whole chunk at once.
+- `delta_chunk!`: the delta rule position by position. A workgroup takes 32 value columns of
+  one head, 8 lanes per column with 16 rows of state each in registers from the chunk's first
+  position to its last; the workgroup stages 16 positions at a time in local memory (queries,
+  keys, values, and the head's decay and `sigmoid(beta)` computed once per position), and a
+  column's 8 partial dot products meet by lane exchanges. Measured per layer on Qwen3.8-27B
+  (48 heads of 128 × 128), 512 positions:
+
+  | layout | per layer |
+  |---|---|
+  | `delta_step!`'s layout looped over positions, 5 barriers per position | 1.66 ms |
+  | 1 lane per column, 128 rows in registers | 24.8 ms (the tuple is put in memory, through a host call) |
+  | 8 lanes per column, lane exchanges, inputs from device memory | 3.27 ms |
+  | the same, the next position's inputs loaded ahead | 2.15 ms |
+  | 8 lanes per column, 16 positions staged in local memory | 1.49 ms |
+  | the same, sums of halves in the dot products | 1.32 ms (10 runs; the rows above 5 runs, in another session) |
+  | 4 lanes per column (32 rows) / 16 lanes (8 rows) | 1.74 ms / 2.8 ms |
+  | 4 columns per lane | 1.67 ms (the tuples are put in memory, through a host call) |
+
+  Without the lane exchanges the staged kernel took 1.35 ms; without the exponentials 1.46
+  ms against 2.13 (before they were computed once per position): the remaining time is
+  neither. Its multiply-adds come to about 2 TFLOP/s.
+- the gated norm over the chunk.
+
+A `GLU`'s last product forms `act.(gate, up)` as it converts its input (`matmul!`'s `pair`),
+instead of a pass over the chunk writing them first (0.19 ms per layer on Qwen3.8-27B).
+
+On Qwen3.8-27B, the 12-token test prompt, then the 32-token greedy continuation:
+
+| cache, parts | last logits from `forward!` | top logits from the Float64 reference | continuation |
+|---|---|---|---|
+| Float32, 2 | 1.2e-4 | 4.4e-5 | equal |
+| Float16, 2 | 6.7e-4 | 6.3e-4 | equal |
+| Float16, 1 | 4.1e-3 | 1.4e-3 | equal |
+
+**Speed** on Qwen3.8-27B, `chunk = 512`, Float16 cache, random token ids, warm, median of 3:
+
+| | 512-token prompt | 2048-token prompt |
+|---|---|---|
+| 1 part | 971 tokens/s | 928 |
+| 2 parts | 442 | 431 |
+| llama.cpp HIP (`-p`) | 1020 | 1012 |
+
+A 512-token chunk with 1 part took 531 ms: 384 ms of products (71 TFLOP/s), 72 ms of
+`delta_chunk!` (48 layers), 20 ms of residual norms (128), 12 ms of the GLU activations
+(since folded into the products), 21 ms of the delta nets' other operations, 18 ms of
+attention (16 layers).
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,

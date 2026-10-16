@@ -57,7 +57,11 @@ split-K for small row counts).
      continuation equal to the Float64 reference with 1 or 2 parts; 3544 tokens/s at 512
      tokens with 1 part, 2000 with 2, against llama.cpp's 2477 (2991, 1831 and 2387 at
      2048). Done.
-   - recurrent mixers (`GatedDeltaNet`) and the convolution token by token within a chunk;
+   - recurrent mixers (`GatedDeltaNet`): the convolution over all of a chunk's positions at
+     once, the delta rule position by position in one kernel (`delta_chunk!`, §3.18);
+     greedy continuation equal to the Float64 reference with 1 or 2 parts; 971 tokens/s at
+     512 tokens with 1 part, 442 with 2, against llama.cpp's 1020 (928, 431 and 1012 at
+     2048). Still to do: `delta_chunk!` (72 ms of a 531 ms chunk).
    - every block's chunk path checked against the one-token path (the same logits within
      a tolerance) and against the Float64 references; prefill speed measured against
      llama.cpp's `-p` numbers.

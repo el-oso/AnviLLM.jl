@@ -598,6 +598,58 @@ end
     @test Array(hdv) ≈ rms(Float64.(xr .+ o)) .* w2 rtol = 1.0e-5
 end
 
+
+@testitem "conv_chunk! and delta_chunk! equal conv_step! and delta_step! position by position" begin
+    using AnviLLM, AMDGPU, Random
+    using AnviLLM: conv_step!, conv_chunk!, delta_step!, delta_chunk!, silu
+
+    rng = MersenneTwister(29)
+    # Positions in columns of `ld` values (the projections' layout): `C` convolution
+    # channels, then per value head an alpha and a beta.
+    C, kw, nqk, ld = 300, 4, 100, 320
+    w = ROCArray(randn(rng, Float32, kw * C))
+    s0 = randn(rng, Float32, (kw - 1) * C)
+    for T in (2, 37)
+        x = ROCArray(randn(rng, Float32, ld * T))
+        sa, qa, va = ROCArray(s0), AMDGPU.zeros(Float32, nqk * T), AMDGPU.zeros(Float32, (C - nqk) * T)
+        conv_chunk!(qa, va, x, sa, w, kw, silu, T; ldx = ld, nqk)
+        sb, out = ROCArray(s0), AMDGPU.zeros(Float32, C)
+        ref = Float32[]
+        for t in 0:(T - 1)
+            conv_step!(out, view(x, (t * ld + 1):(t * ld + C)), sb, w, kw, silu)
+            append!(ref, Array(out))
+        end
+        ref = reshape(ref, C, T)
+        @test Array(qa) == vec(ref[1:nqk, :])
+        @test Array(va) == vec(ref[(nqk + 1):C, :])
+        @test Array(sa) == Array(sb)
+    end
+
+    # 37 positions (two blocks of 16 and a partial one), 2 key heads shared by 6 value heads.
+    nk, nv, dk, dv, T = 2, 6, 128, 32, 37
+    nq, nvd = nk * dk, nv * dv
+    st0 = randn(rng, Float32, nv * dk * dv) .* 0.1f0
+    qk = randn(rng, Float32, 2nq * T) .* 0.1f0
+    v = randn(rng, Float32, nvd * T)
+    ldy, ao, bo = 20, 3, 10
+    y = randn(rng, Float32, ldy * T)
+    dt, a = ROCArray(randn(rng, Float32, nv)), ROCArray(-rand(rng, Float32, nv))
+    sa, oa = ROCArray(st0), AMDGPU.zeros(Float32, nvd * T)
+    delta_chunk!(oa, sa, ROCArray(qk), ROCArray(v), ROCArray(y), T, ldy, ao, bo, dt, a, nk, nv, dk, dv)
+    sb, ob = ROCArray(st0), AMDGPU.zeros(Float32, nvd)
+    ref = Float32[]
+    for t in 0:(T - 1)
+        yt(off) = ROCArray(y[(t * ldy + off + 1):(t * ldy + off + nv)])
+        delta_step!(
+            ob, sb, ROCArray(qk[(2t * nq + 1):((2t + 1) * nq)]), ROCArray(qk[((2t + 1) * nq + 1):((2t + 2) * nq)]),
+            ROCArray(v[(t * nvd + 1):((t + 1) * nvd)]), yt(ao), yt(bo), dt, a, nk, nv, dk, dv,
+        )
+        append!(ref, Array(ob))
+    end
+    @test Array(oa) ≈ ref rtol = 1.0e-5
+    @test Array(sa) ≈ Array(sb) rtol = 1.0e-5
+    @test_throws "too short" delta_chunk!(oa, sa, ROCArray(qk), ROCArray(v), ROCArray(y), T + 1, ldy, ao, bo, dt, a, nk, nv, dk, dv)
+end
 @testitem "qwen35 (Qwen3.8-27B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" begin
     using AnviLLM, GGUFForge, AMDGPU
 
@@ -656,6 +708,38 @@ end
     # llama.cpp's int8 activations move its logits (a gated attention layer, given llama.cpp's
     # own input, is 2.4% from a Float64 computation for llama.cpp and 3e-7 for AnviLLM).
     @test maximum(worst) < 0.3f0     # measured 0.118
+    # The prompt in chunks (`prefill!`, the delta nets token by token within a chunk): the
+    # last position's logits against `forward!`, then the greedy continuation against the
+    # Float64 reference. Chunks of 4 and 16 split the prompt differently.
+    st1 = ModelState(m, ROCArray; nctx = 64, kv_eltype = Float32)
+    for (t, id) in enumerate(prompt_ids)
+        forward!(st1, m, id, t - 1)
+    end
+    lf = Array(st1.logits)
+    release!(st1)
+    function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
+        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+        lg = Array(prefill!(st, m, prompt_ids))
+        dfwd = maximum(abs.(lg .- lf))
+        @test dfwd < tol_fwd
+        gen = Int32[]
+        top = Float32[]
+        pos = length(prompt_ids)
+        for _ in eachindex(ref_ids)
+            push!(gen, Int32(argmax(lg) - 1))
+            push!(top, maximum(lg))
+            lg = Array(forward!(st, m, gen[end], pos))
+            pos += 1
+        end
+        @test gen == ref_ids
+        @test maximum(abs.(top .- ref_top)) < tol_ref
+        release!(st)
+        return nothing
+    end
+    check_chunks(Float32, 2, 4, 1.0e-3, 1.0e-3)       # measured 1.2e-4 and 4.4e-5
+    check_chunks(Float32, 2, 16, 1.0e-3, 1.0e-3)
+    check_chunks(Float16, 2, 16, 1.0e-2, 1.0e-2)      # measured 6.7e-4 and 6.3e-4
+    check_chunks(Float16, 1, 16, 5.0e-2, 5.0e-2)      # measured 4.1e-3 and 1.4e-3
     # The model's device memory must be free for the next test item in this worker.
     m = nothing
     GC.gc(true)
