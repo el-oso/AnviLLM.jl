@@ -1,0 +1,285 @@
+# The HTTP endpoints and the `anvillm` command line.
+
+mutable struct Responder
+    http::HTTP.Stream
+    started::Bool # whether the status line and headers have been sent
+end
+
+function begin_response(r::Responder, status, type; length = nothing)
+    HTTP.setstatus(r.http, status)
+    HTTP.setheader(r.http, "Content-Type" => type)
+    isnothing(length) || HTTP.setheader(r.http, "Content-Length" => string(length))
+    HTTP.startwrite(r.http)
+    return r.started = true
+end
+
+function send_json!(r::Responder, status, data)
+    body = JSON.json(data)
+    begin_response(r, status, "application/json"; length = ncodeunits(body))
+    write(r.http, body)
+    return nothing
+end
+
+function start_sse!(r::Responder)
+    HTTP.setheader(r.http, "Cache-Control" => "no-cache")
+    return begin_response(r, 200, "text/event-stream")
+end
+
+function sse!(r::Responder, text::AbstractString)
+    isempty(text) || write(r.http, text)
+    return nothing
+end
+
+function chat_completions(e::Engine, r::Responder, body)
+    spec = gen_spec(body)
+    id = random_id("chatcmpl-")
+    differ = ReplyDiffer()
+    if !spec.stream
+        c = complete(e, body, spec)
+        advance!(differ, c.reply)
+        return send_json!(r, 200, chat_response(id, e.alias, c.reply, differ.ids, c.finish, c.prompt_tokens, c.completion_tokens))
+    end
+    emit(reply) = (d = advance!(differ, reply); isempty(d) || sse!(r, sse(chunk_json(id, e.alias, d))))
+    function begin_stream(_)
+        start_sse!(r)
+        return sse!(r, sse(chunk_json(id, e.alias, obj("role" => "assistant", "content" => nothing))))
+    end
+    c = complete(e, body, spec; on_start = begin_stream, on_reply = emit)
+    emit(c.reply)
+    sse!(r, sse(chunk_json(id, e.alias, obj(), openai_finish(c.finish, c.reply))))
+    spec.include_usage && sse!(r, sse(usage_chunk_json(id, e.alias, c.prompt_tokens, c.completion_tokens)))
+    return sse!(r, sse("[DONE]"))
+end
+
+function messages(e::Engine, r::Responder, anthropic_body)
+    body = anthropic_to_openai(anthropic_body)
+    spec = gen_spec(body)
+    id = random_id("msg_")
+    differ = ReplyDiffer()
+    stop_reason(c) = isnothing(c.stop_string) ? anthropic_stop_reason(c.finish, c.reply) : "stop_sequence"
+    if !spec.stream
+        c = complete(e, body, spec)
+        advance!(differ, c.reply)
+        return send_json!(r, 200, message_response(id, e.alias, c.reply, differ.ids, c.finish, c.stop_string, c.prompt_tokens, c.completion_tokens))
+    end
+    stream = AnthropicStream(id, e.alias)
+    emit(reply) = sse!(r, block_events!(stream, advance!(differ, reply)))
+    function begin_stream(prompt_tokens)
+        start_sse!(r)
+        return sse!(r, message_start(stream, prompt_tokens))
+    end
+    c = complete(e, body, spec; on_start = begin_stream, on_reply = emit)
+    emit(c.reply)
+    return sse!(r, message_stop(stream, stop_reason(c), c.stop_string, c.completion_tokens))
+end
+
+function models(e::Engine, r::Responder)
+    entry = obj("id" => e.alias, "object" => "model", "created" => round(Int, time()), "owned_by" => "anvillm")
+    return send_json!(r, 200, obj("object" => "list", "data" => Any[entry]))
+end
+
+function request_body(http::HTTP.Stream)
+    body = try
+        JSON.parse(String(read(http)))
+    catch e
+        throw(bad_request("the request body is not valid JSON: " * sprint(showerror, e)))
+    end
+    body isa AbstractDict || throw(bad_request("the request body must be a JSON object"))
+    return body
+end
+
+function authorized(http::HTTP.Stream, api_key)
+    isnothing(api_key) && return true
+    HTTP.header(http, "x-api-key") == api_key && return true
+    return HTTP.header(http, "Authorization") == "Bearer " * api_key
+end
+
+function error_response(e)
+    e isa ApiError && return e
+    e isa ChatTemplateError && return bad_request(e.message)
+    e isa ArgumentError && return bad_request(e.msg)
+    return ApiError(500, "server_error", sprint(showerror, e))
+end
+
+function handle(e::Engine, api_key, http::HTTP.Stream)
+    r = Responder(http, false)
+    target = http.message.target
+    path = first(split(target, '?'))
+    anthropic = path == "/v1/messages"
+    try
+        method = http.message.method
+        if method == "GET" && path in ("/health", "/v1/health")
+            read(http)
+            return send_json!(r, 200, obj("status" => "ok"))
+        end
+        authorized(http, api_key) || throw(ApiError(401, "authentication_error", "invalid API key"))
+        if method == "GET" && path in ("/v1/models", "/models")
+            read(http)
+            models(e, r)
+        elseif method == "POST" && path in ("/v1/chat/completions", "/chat/completions")
+            chat_completions(e, r, request_body(http))
+        elseif anthropic && method == "POST"
+            messages(e, r, request_body(http))
+        else
+            read(http)
+            throw(ApiError(404, "not_found_error", "no endpoint $method $path"))
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        err isa Base.IOError && return nothing # the client went away
+        apierr = error_response(err)
+        apierr.status >= 500 && @error "request failed" exception = (err, catch_backtrace())
+        payload = anthropic ? anthropic_error(apierr) : openai_error(apierr)
+        try
+            if r.started
+                sse!(r, anthropic ? sse("error", payload) : sse(payload))
+            else
+                send_json!(r, apierr.status, payload)
+            end
+        catch
+        end
+    end
+    return nothing
+end
+
+"""
+    ModelServer
+
+A running server: the [`Engine`](@ref) and the HTTP listener. `close` stops the listener
+and frees the sequence state.
+"""
+struct ModelServer
+    engine::Engine
+    http::HTTP.Server
+    host::String
+    port::Int
+end
+
+function Base.close(s::ModelServer)
+    close(s.http)
+    close(s.engine)
+    return nothing
+end
+
+Base.wait(s::ModelServer) = wait(s.http)
+
+"""
+    serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
+          alias = nothing, api_key = nothing) -> ModelServer
+
+Load the GGUF model at `model_path` and serve it on `host:port`: `GET /health`,
+`GET /v1/models`, `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic),
+streaming and not. One request runs at a time. With `api_key`, requests need it as a bearer
+token or `x-api-key`.
+"""
+function serve(
+        model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
+        chunk::Integer = 512, alias = nothing, api_key = nothing,
+    )
+    return serve(Engine(model_path; ctx, chunk, alias); host, port, api_key)
+end
+
+"""
+    serve(engine::Engine; host = "127.0.0.1", port = 8080, api_key = nothing) -> ModelServer
+
+Serve an already loaded model; see the method that loads one.
+"""
+function serve(engine::Engine; host::AbstractString = "127.0.0.1", port::Integer = 8080, api_key = nothing)
+    http = HTTP.serve!(h -> handle(engine, api_key, h), host, port; stream = true, verbose = -1)
+    return ModelServer(engine, http, String(host), Int(port))
+end
+
+# --- command line ---------------------------------------------------------------------------
+
+const USAGE = """
+usage: anvillm serve MODEL.gguf [options]
+
+Serve a GGUF model on the GPU with an OpenAI-compatible chat API (/v1/chat/completions,
+/v1/models) and an Anthropic-compatible one (/v1/messages).
+
+options:
+  --host HOST      address to listen on (default 127.0.0.1)
+  --port PORT      port to listen on (default 8080)
+  --ctx N          context length in tokens (default 32768)
+  --chunk N        prompt tokens processed per pass (default 512)
+  --alias NAME     model name in the API (default: the file name without extension)
+  --api-key KEY    require this key as a bearer token or x-api-key header
+  --help           show this text
+"""
+
+"""
+    parse_serve_args(args) -> (path, options)
+
+Parse the arguments after `serve`. Throws `ArgumentError` for unknown options, missing
+values and values that are not numbers.
+"""
+function parse_serve_args(args)
+    options = Dict{Symbol, Any}()
+    path = nothing
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key)
+    numeric = (:port, :ctx, :chunk)
+    i = firstindex(args)
+    while i <= lastindex(args)
+        arg = args[i]
+        if startswith(arg, "--")
+            parts = split(arg, '='; limit = 2)
+            name = parts[1]
+            haskey(flags, name) || throw(ArgumentError("unknown option $name"))
+            if length(parts) == 2
+                value = parts[2]
+            else
+                i < lastindex(args) || throw(ArgumentError("$name needs a value"))
+                i += 1
+                value = args[i]
+            end
+            key = flags[name]
+            if key in numeric
+                n = tryparse(Int, value)
+                (isnothing(n) || n < 1) && throw(ArgumentError("$name needs a positive integer, got \"$value\""))
+                options[key] = n
+            else
+                options[key] = String(value)
+            end
+        elseif isnothing(path)
+            path = arg
+        else
+            throw(ArgumentError("unexpected argument $arg"))
+        end
+        i += 1
+    end
+    isnothing(path) && throw(ArgumentError("serve needs a model file"))
+    return path, options
+end
+
+"""
+    run_cli(args) -> Int
+
+The `anvillm` command: `anvillm serve MODEL.gguf [options]`. Returns the exit status.
+"""
+function run_cli(args::Vector{String})
+    if isempty(args) || args[1] in ("--help", "-h", "help")
+        print(isempty(args) ? stderr : stdout, USAGE)
+        return isempty(args) ? 2 : 0
+    end
+    args[1] == "serve" || (println(stderr, "anvillm: unknown command $(args[1])\n\n", USAGE); return 2)
+    ("--help" in args || "-h" in args) && (print(USAGE); return 0)
+    path, options = try
+        parse_serve_args(args[2:end])
+    catch e
+        e isa ArgumentError || rethrow()
+        println(stderr, "anvillm: ", e.msg, "\nrun `anvillm --help` for usage")
+        return 2
+    end
+    isfile(path) || (println(stderr, "anvillm: no such file: $path"); return 1)
+    println(stderr, "loading $path")
+    server = serve(path; options...)
+    println(stderr, "serving \"", server.engine.alias, "\" on http://", server.host, ":", server.port, "/v1")
+    try
+        wait(server)
+    catch e
+        e isa InterruptException || rethrow()
+    finally
+        close(server)
+    end
+    return 0
+end

@@ -4,14 +4,24 @@ version = "0.1.0"
 authors = ["el-oso <15278831+el-oso@users.noreply.github.com>"]
 
 [deps]
+AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
 AnviLLM = "45591fc9-6922-4e16-a14a-6bc36f7a8639"
+GGUFForge = "89730939-f9c1-4f5e-8c07-c188a4890faa"
+HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
 Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 
 [sources]
+AMDGPU = {path = "/home/el_oso/Documents/claude/upstream/AMDGPU.jl"}
 AnviLLM = {path = ".."}
+GGUFForge = {path = "../../../../../GGUFForge.jl"}
 
 [compat]
+AMDGPU = "2"
+GGUFForge = "0.1"
+HTTP = "1.10"
 JSON = "1.7"
 Printf = "1.11.0"
 julia = "1.12"
+
+[apps.anvillm]

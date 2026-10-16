@@ -1,0 +1,397 @@
+# The wire formats: request parsing, the Anthropic-to-OpenAI request mapping, response
+# bodies, and the stream events of both APIs.
+
+"""
+    ApiError(status, type, message)
+
+An error to report to the client as an HTTP `status` with an error body.
+"""
+struct ApiError <: Exception
+    status::Int
+    type::String
+    message::String
+end
+
+bad_request(message) = ApiError(400, "invalid_request_error", message)
+
+obj(pairs...) = JSON.Object{String, Any}(pairs...)
+
+# --- requests -------------------------------------------------------------------------------
+
+"""
+    GenSpec
+
+What a request asks of the generation loop: sampling settings, seed, `max_tokens` (negative:
+until the context is full), stop strings, the tools whose calls are parsed (name to
+parameter schema), and the streaming options.
+"""
+struct GenSpec
+    sampling::SamplingParams
+    seed::UInt64
+    max_tokens::Int
+    stops::Vector{String}
+    tools::Dict{String, Any}
+    stream::Bool
+    include_usage::Bool
+end
+
+function number_field(body, key, default)
+    v = get(body, key, nothing)
+    isnothing(v) && return default
+    v isa Real && !(v isa Bool) || throw(bad_request("'$key' must be a number"))
+    return v
+end
+
+"""
+    gen_spec(body) -> GenSpec
+
+Read the generation settings of an OpenAI chat-completions request body. Absent sampling
+settings take llama-server's defaults; a request without `seed` gets a random one.
+"""
+function gen_spec(body::AbstractDict)
+    d = SamplingParams()
+    sampling = SamplingParams(;
+        temperature = number_field(body, "temperature", d.temperature),
+        top_k = round(Int, number_field(body, "top_k", d.top_k)),
+        top_p = number_field(body, "top_p", d.top_p),
+        min_p = number_field(body, "min_p", d.min_p),
+        repeat_penalty = number_field(body, "repeat_penalty", d.repeat_penalty),
+        frequency_penalty = number_field(body, "frequency_penalty", d.frequency_penalty),
+        presence_penalty = number_field(body, "presence_penalty", d.presence_penalty),
+    )
+    seed = number_field(body, "seed", -1)
+    seed = seed < 0 ? rand(UInt64) : UInt64(seed)
+    max_tokens = round(Int, number_field(body, "max_completion_tokens", number_field(body, "max_tokens", -1)))
+    stop = get(body, "stop", nothing)
+    stops = stop isa AbstractString ? [String(stop)] : stop isa AbstractVector && all(x -> x isa AbstractString, stop) ? String.(stop) :
+        isnothing(stop) ? String[] : throw(bad_request("'stop' must be a string or an array of strings"))
+    tools = Dict{String, Any}()
+    if get(body, "tool_choice", "auto") != "none"
+        for tool in get(body, "tools", Any[])
+            fn = get(tool, "function", nothing)
+            fn isa AbstractDict && haskey(fn, "name") || throw(bad_request("each tool needs a function with a name"))
+            tools[String(fn["name"])] = get(fn, "parameters", obj())
+        end
+    end
+    options = get(body, "stream_options", nothing)
+    include_usage = options isa AbstractDict && get(options, "include_usage", false) === true
+    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage)
+end
+
+# Text of an Anthropic content that is a string or an array of text blocks.
+function block_text(content)
+    content isa AbstractString && return String(content)
+    content isa AbstractVector || return ""
+    return join((String(b["text"]) for b in content if get(b, "type", nothing) == "text"))
+end
+
+"""
+    anthropic_to_openai(body) -> JSON.Object
+
+The OpenAI chat-completions request equivalent to an Anthropic Messages request, as
+llama.cpp maps it: `system` becomes a system message; `text` blocks become content;
+`thinking` blocks `reasoning_content`; `tool_use` blocks `tool_calls`; `tool_result` blocks
+`tool` messages after the message that held them; `tools[].input_schema` becomes
+`function.parameters`; `stop_sequences` becomes `stop`.
+"""
+function anthropic_to_openai(body::AbstractDict)
+    messages = Any[]
+    system = get(body, "system", nothing)
+    isnothing(system) || push!(messages, obj("role" => "system", "content" => block_text(system)))
+    msgs = get(body, "messages", nothing)
+    msgs isa AbstractVector || throw(bad_request("'messages' is required"))
+    for msg in msgs
+        content = get(msg, "content", nothing)
+        if !(content isa AbstractVector)
+            push!(messages, msg)
+            continue
+        end
+        parts, reasoning, calls, results = Any[], "", Any[], Any[]
+        for block in content
+            type = get(block, "type", "")
+            if type == "text"
+                push!(parts, block)
+            elseif type == "thinking"
+                reasoning *= String(get(block, "thinking", ""))
+            elseif type == "tool_use"
+                push!(
+                    calls, obj(
+                        "id" => get(block, "id", ""), "type" => "function",
+                        "function" => obj("name" => get(block, "name", ""), "arguments" => JSON.json(get(block, "input", obj()))),
+                    )
+                )
+            elseif type == "tool_result"
+                push!(results, obj("role" => "tool", "tool_call_id" => get(block, "tool_use_id", ""), "content" => block_text(get(block, "content", ""))))
+            end
+        end
+        if !isempty(parts) || !isempty(calls) || !isempty(reasoning)
+            m = obj("role" => get(msg, "role", "user"), "content" => isempty(parts) ? "" : parts)
+            isempty(calls) || (m["tool_calls"] = calls)
+            isempty(reasoning) || (m["reasoning_content"] = reasoning)
+            push!(messages, m)
+        end
+        append!(messages, results)
+    end
+    out = obj("messages" => messages, "max_tokens" => get(body, "max_tokens", 4096))
+    tools = get(body, "tools", nothing)
+    if tools isa AbstractVector
+        out["tools"] = Any[
+            obj(
+                "type" => "function",
+                "function" => obj(
+                    "name" => get(t, "name", ""), "description" => get(t, "description", ""),
+                    "parameters" => get(t, "input_schema", obj()),
+                )
+            ) for t in tools
+        ]
+    end
+    choice = get(body, "tool_choice", nothing)
+    if choice isa AbstractDict
+        type = get(choice, "type", "")
+        type == "auto" && (out["tool_choice"] = "auto")
+        type in ("any", "tool") && (out["tool_choice"] = "required")
+        type == "none" && (out["tool_choice"] = "none")
+    end
+    haskey(body, "stop_sequences") && (out["stop"] = body["stop_sequences"])
+    for key in ("temperature", "top_p", "top_k", "stream", "chat_template_kwargs")
+        haskey(body, key) && (out[key] = body[key])
+    end
+    return out
+end
+
+# --- replies as the streams see them -------------------------------------------------------
+
+random_id(prefix) = prefix * join(rand("0123456789abcdefghijklmnopqrstuvwxyz", 24))
+
+"""
+    ReplyDelta
+
+What a reply gained since the previous one: `reasoning` and `content` text, and for tool
+calls `(index, id, name, arguments)` where `name` is empty after the call's first mention.
+"""
+struct ReplyDelta
+    reasoning::String
+    content::String
+    calls::Vector{@NamedTuple{index::Int, id::String, name::String, arguments::String}}
+end
+
+Base.isempty(d::ReplyDelta) = isempty(d.reasoning) && isempty(d.content) && isempty(d.calls)
+
+"""
+    ReplyDiffer()
+
+Turns the successive parses of a growing reply into [`ReplyDelta`](@ref)s and gives each
+tool call an id.
+"""
+mutable struct ReplyDiffer
+    prev::ParsedReply
+    ids::Vector{String}
+end
+ReplyDiffer() = ReplyDiffer(ParsedReply("", "", ToolCall[]), String[])
+
+function grown(old::String, new::String, what)
+    startswith(new, old) || error("the reply's $what changed instead of growing")
+    return slice(new, ncodeunits(old) + 1, ncodeunits(new))
+end
+
+"""
+    advance!(d::ReplyDiffer, reply::ParsedReply) -> ReplyDelta
+
+The change from the previous reply to `reply`, which becomes the previous reply.
+"""
+function advance!(d::ReplyDiffer, reply::ParsedReply)
+    old = d.prev
+    length(reply.calls) >= length(old.calls) || error("the reply lost a tool call")
+    calls = @NamedTuple{index::Int, id::String, name::String, arguments::String}[]
+    for (k, call) in pairs(reply.calls)
+        if k > length(old.calls)
+            push!(d.ids, random_id("call_"))
+            push!(calls, (index = k, id = d.ids[k], name = call.name, arguments = call.arguments))
+        else
+            args = grown(old.calls[k].arguments, call.arguments, "tool call arguments")
+            isempty(args) || push!(calls, (index = k, id = d.ids[k], name = "", arguments = args))
+        end
+    end
+    delta = ReplyDelta(grown(old.reasoning, reply.reasoning, "reasoning"), grown(old.content, reply.content, "content"), calls)
+    d.prev = reply
+    return delta
+end
+
+# --- OpenAI -------------------------------------------------------------------------------
+
+tool_call_json(id, call) = obj("id" => id, "type" => "function", "function" => obj("name" => call.name, "arguments" => call.arguments))
+
+openai_finish(finish, reply) = finish === :length ? "length" : isempty(reply.calls) ? "stop" : "tool_calls"
+
+usage_json(prompt, completion) = obj("prompt_tokens" => prompt, "completion_tokens" => completion, "total_tokens" => prompt + completion)
+
+"""
+    chat_response(id, model, reply, ids, finish, usage) -> JSON.Object
+
+An OpenAI `chat.completion` object.
+"""
+function chat_response(id, model, reply::ParsedReply, ids, finish, prompt_tokens, completion_tokens)
+    message = obj("role" => "assistant", "content" => reply.content)
+    isempty(reply.reasoning) || (message["reasoning_content"] = reply.reasoning)
+    isempty(reply.calls) || (message["tool_calls"] = Any[tool_call_json(ids[k], c) for (k, c) in pairs(reply.calls)])
+    return obj(
+        "id" => id, "object" => "chat.completion", "created" => round(Int, time()), "model" => model,
+        "choices" => Any[obj("index" => 0, "message" => message, "finish_reason" => openai_finish(finish, reply))],
+        "usage" => usage_json(prompt_tokens, completion_tokens),
+    )
+end
+
+"""
+    chunk_json(id, model, delta, finish = nothing) -> JSON.Object
+
+An OpenAI `chat.completion.chunk` object; `delta` is a [`ReplyDelta`](@ref) or an object.
+"""
+function chunk_json(id, model, delta::ReplyDelta, finish = nothing)
+    d = obj()
+    isempty(delta.reasoning) || (d["reasoning_content"] = delta.reasoning)
+    isempty(delta.content) || (d["content"] = delta.content)
+    if !isempty(delta.calls)
+        d["tool_calls"] = map(delta.calls) do c
+            entry = obj("index" => c.index - 1)
+            isempty(c.name) || (entry["id"] = c.id; entry["type"] = "function")
+            fn = obj()
+            isempty(c.name) || (fn["name"] = c.name)
+            isempty(c.arguments) || (fn["arguments"] = c.arguments)
+            isempty(fn) || (entry["function"] = fn)
+            entry
+        end
+    end
+    return chunk_json(id, model, d, finish)
+end
+
+chunk_json(id, model, delta::JSON.Object, finish = nothing) = obj(
+    "id" => id, "object" => "chat.completion.chunk", "created" => round(Int, time()), "model" => model,
+    "choices" => Any[obj("index" => 0, "delta" => delta, "finish_reason" => finish)],
+)
+
+usage_chunk_json(id, model, prompt, completion) = obj(
+    "id" => id, "object" => "chat.completion.chunk", "created" => round(Int, time()), "model" => model,
+    "choices" => Any[], "usage" => usage_json(prompt, completion),
+)
+
+sse(data) = string("data: ", data isa AbstractString ? data : JSON.json(data), "\n\n")
+sse(event, data) = string("event: ", event, "\ndata: ", JSON.json(data), "\n\n")
+
+openai_error(e::ApiError) = obj("error" => obj("code" => e.status, "message" => e.message, "type" => e.type))
+
+# --- Anthropic ----------------------------------------------------------------------------
+
+function anthropic_stop_reason(finish, reply)
+    finish === :length && return "max_tokens"
+    return isempty(reply.calls) ? "end_turn" : "tool_use"
+end
+
+function parse_arguments(arguments)
+    try
+        return JSON.parse(arguments)
+    catch
+        return obj()
+    end
+end
+
+"""
+    message_response(id, model, reply, ids, finish, stop_string, prompt, completion)
+
+An Anthropic `message` object: `thinking`, `text` and `tool_use` content blocks.
+"""
+function message_response(id, model, reply::ParsedReply, ids, finish, stop_string, prompt_tokens, completion_tokens)
+    content = Any[]
+    isempty(reply.reasoning) || push!(content, obj("type" => "thinking", "thinking" => reply.reasoning, "signature" => ""))
+    isempty(reply.content) || push!(content, obj("type" => "text", "text" => reply.content))
+    for (k, c) in pairs(reply.calls)
+        push!(content, obj("type" => "tool_use", "id" => ids[k], "name" => c.name, "input" => parse_arguments(c.arguments)))
+    end
+    return obj(
+        "id" => id, "type" => "message", "role" => "assistant", "content" => content, "model" => model,
+        "stop_reason" => isnothing(stop_string) ? anthropic_stop_reason(finish, reply) : "stop_sequence",
+        "stop_sequence" => stop_string,
+        "usage" => obj("input_tokens" => prompt_tokens, "output_tokens" => completion_tokens),
+    )
+end
+
+anthropic_error(e::ApiError) = obj("type" => "error", "error" => obj("type" => e.type, "message" => e.message))
+
+"""
+    AnthropicStream(id, model)
+
+The state of an Anthropic Messages stream: which content block is open. Its methods return
+the text of the events to send.
+"""
+mutable struct AnthropicStream
+    id::String
+    model::String
+    kind::Symbol # open block: :none, :thinking, :text or :tool
+    tool::Int # index of the open tool call
+    nblocks::Int
+end
+AnthropicStream(id, model) = AnthropicStream(id, model, :none, 0, 0)
+
+function message_start(s::AnthropicStream, prompt_tokens)
+    message = obj(
+        "id" => s.id, "type" => "message", "role" => "assistant", "content" => Any[], "model" => s.model,
+        "stop_reason" => nothing, "stop_sequence" => nothing,
+        "usage" => obj("input_tokens" => prompt_tokens, "output_tokens" => 0),
+    )
+    return sse("message_start", obj("type" => "message_start", "message" => message))
+end
+
+function close_block!(s::AnthropicStream)
+    s.kind === :none && return ""
+    out = ""
+    if s.kind === :thinking
+        delta = obj("type" => "signature_delta", "signature" => "")
+        out *= sse("content_block_delta", obj("type" => "content_block_delta", "index" => s.nblocks - 1, "delta" => delta))
+    end
+    s.kind = :none
+    return out * sse("content_block_stop", obj("type" => "content_block_stop", "index" => s.nblocks - 1))
+end
+
+function open_block!(s::AnthropicStream, kind, block; tool = 0)
+    s.kind === kind && s.tool == tool && return ""
+    out = close_block!(s)
+    s.kind, s.tool = kind, tool
+    s.nblocks += 1
+    return out * sse("content_block_start", obj("type" => "content_block_start", "index" => s.nblocks - 1, "content_block" => block))
+end
+
+block_delta(s, delta) = sse("content_block_delta", obj("type" => "content_block_delta", "index" => s.nblocks - 1, "delta" => delta))
+
+"""
+    block_events!(s::AnthropicStream, delta::ReplyDelta) -> String
+
+The events for a reply's growth: blocks open in the order their content first appears, and
+close when another kind of content starts.
+"""
+function block_events!(s::AnthropicStream, d::ReplyDelta)
+    out = ""
+    if !isempty(d.reasoning)
+        out *= open_block!(s, :thinking, obj("type" => "thinking", "thinking" => ""))
+        out *= block_delta(s, obj("type" => "thinking_delta", "thinking" => d.reasoning))
+    end
+    if !isempty(d.content)
+        out *= open_block!(s, :text, obj("type" => "text", "text" => ""))
+        out *= block_delta(s, obj("type" => "text_delta", "text" => d.content))
+    end
+    for c in d.calls
+        out *= open_block!(s, :tool, obj("type" => "tool_use", "id" => c.id, "name" => c.name, "input" => obj()); tool = c.index)
+        isempty(c.arguments) || (out *= block_delta(s, obj("type" => "input_json_delta", "partial_json" => c.arguments)))
+    end
+    return out
+end
+
+"""
+    message_stop(s::AnthropicStream, stop_reason, stop_string, completion_tokens) -> String
+
+The events that close the open block and the message.
+"""
+function message_stop(s::AnthropicStream, stop_reason, stop_string, completion_tokens)
+    delta = obj("stop_reason" => stop_reason, "stop_sequence" => stop_string)
+    return close_block!(s) *
+        sse("message_delta", obj("type" => "message_delta", "delta" => delta, "usage" => obj("output_tokens" => completion_tokens))) *
+        sse("message_stop", obj("type" => "message_stop"))
+end

@@ -1,10 +1,36 @@
+"""
+    AnviLLMServer
+
+An OpenAI- and Anthropic-compatible chat server around an AnviLLM model, with Jinja chat
+templates, reasoning and tool-call parsing. [`serve`](@ref) starts it; the `anvillm`
+command (`anvillm serve MODEL.gguf`) does so from the shell.
+"""
 module AnviLLMServer
 
+using AMDGPU: ROCArray
+using AnviLLM: Model, ModelState, GGUFTokenizer, SamplingParams, Sampler, forward!, prefill!, reset!, sample!,
+    detokenize!, is_eog, release!, load_model
+import AnviLLM
+using GGUFForge: read_gguf
+import HTTP
 import JSON
 import Printf
 
 include("chat_template.jl")
+include("text.jl")
+include("reply.jl")
+include("api.jl")
+include("engine.jl")
+include("server.jl")
 
 export ChatTemplate, ChatTemplateError, render, template_context
+export serve, ModelServer, Engine, complete
+
+# The `anvillm` command (the package's Pkg app).
+function (@main)(args)
+    status = run_cli(String.(args))
+    iszero(status) || exit(status)
+    return nothing
+end
 
 end
