@@ -14,14 +14,21 @@
 # `s`'s values from `obase + s * sstride` on. The default `sstride` puts them at the
 # positions `chunk_parts` reads activations from; `sstride = words_per_subgroup(fmt) *
 # elems_per_word(fmt)` packs the chunk's values together.
-@inline function chunk_values!(fmt::AbstractQuantFormat, out, w, base, j, obase, sstride = subgroup_xstride(fmt))
+@inline chunk_values!(fmt::AbstractQuantFormat, out, w, base, j, obase, sstride = subgroup_xstride(fmt)) =
+    chunk_store!(fmt, out, chunk_load(fmt, w, base, j), obase, sstride)
+
+# Everything `chunk_values!` reads from the weights for chunk `j` of the block at `base`: the
+# super-scales, each sub-group's scale and minimum, and the quant words.
+@inline chunk_load(fmt::AbstractQuantFormat, w, base, j) =
+    (superscale(fmt, w, base), ntuple(i -> decode_sub(fmt, w, base, j, i - 1), Val(nsubgroups(fmt))), load_words(fmt, w, base, j))
+
+# The values of a chunk loaded by `chunk_load`, written as `chunk_values!` writes them.
+@inline function chunk_store!(fmt::AbstractQuantFormat, out, (dd, scmn, words), obase, sstride = subgroup_xstride(fmt))
     rule = value_rule(fmt)
     nsg = nsubgroups(fmt)
     nwp = words_per_subgroup(fmt)
     epw = elems_per_word(fmt)
-    d, dmin = superscale(fmt, w, base)
-    scmn = ntuple(i -> decode_sub(fmt, w, base, j, i - 1), Val(nsg))
-    words = load_words(fmt, w, base, j)
+    d, dmin = dd
     for s in 0:(nsg - 1)
         sc, mn = scmn[s + 1]
         o = obase + s * sstride

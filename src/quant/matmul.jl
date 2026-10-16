@@ -127,17 +127,52 @@ end
     return acc
 end
 
+# The weights this lane writes for pass `p`, loaded (`chunk_load`): job `jj` is chunk `go` of
+# tile row `rr` for `job = li - 1 + (jj - 1) * WG < TM * CPP`. Jobs past the last row or chunk
+# load the tile's first chunk instead, and write zeros.
+@inline function mm_loads(fmt, w, p, li, r0, e0, M, ::Val{K}, ::Val{P}, ::Val{TM}, ::Val{WG}) where {K, P, TM, WG}
+    NSB = K ÷ block_elems(fmt)
+    CPP = mm_kp(P) ÷ mm_chunk_values(fmt)
+    return ntuple(Val(cld(TM * CPP, WG))) do jj
+        job = li - 1 + (jj - 1) * WG
+        rr, go = divrem(job, CPP)
+        g = p * CPP + go
+        valid = job < TM * CPP && r0 + rr < M && g < mm_chunks(fmt, K)
+        sb, j = divrem(valid ? g : 0, chunks_per_block(fmt))
+        (valid, chunk_load(fmt, w, ((e0 + (valid ? r0 + rr : r0)) * NSB + sb) * block_stride(fmt), j))
+    end
+end
+
+# The loaded weights into local memory, each job's chunk at its row and place in the pass.
+@inline function mm_stores!(ws, fmt, loads::NTuple{NJ}, li, ::Val{P}, ::Val{TM}, ::Val{WG}) where {NJ, P, TM, WG}
+    CV = mm_chunk_values(fmt)
+    CPP = mm_kp(P) ÷ CV
+    ntuple(Val(NJ)) do jj
+        job = li - 1 + (jj - 1) * WG
+        if job < TM * CPP
+            rr, go = divrem(job, CPP)
+            obase = rr * mm_kpad(P) + go * CV
+            valid, ld = loads[jj]
+            if valid
+                chunk_store!(fmt, ws, ld, obase, mm_group_values(fmt))
+            else
+                for i in 1:CV
+                    ws[obase + i] = 0.0f0
+                end
+            end
+        end
+        nothing
+    end
+    return nothing
+end
+
 @kernel function mm_kernel!(y, w, xp, tiles, fmt, T, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{P}, ::Val{TM}, ::Val{TN}, ::Val{NTW}, backend) where {K, M, KT, P, TM, TN, NTW}
     li = @index(Local, Linear)
     gm, gt = @index(Group, NTuple)
     e0, t0, tend, live = mm_tile(tiles, gt, T, M, TN)
     WG = mm_workgroup(TM, TN, NTW)
-    NSB = K ÷ block_elems(fmt)
-    NCH = mm_chunks(fmt, K)
-    CV = mm_chunk_values(fmt)
     KP = mm_kp(P)
     KPAD = mm_kpad(P)
-    CPP = KP ÷ CV
     r0 = (gm - 1) * TM
     wave, lane = divrem(li - 1, 32)
     wn, wm = divrem(wave, TM ÷ 32)
@@ -152,23 +187,14 @@ end
     toks = mm_tokens(t0 + wn * 16 * NTW + r, tend, Val(NTW))
     acc = ntuple(_ -> zero8(), Val(2 * NTW))
     # Workgroups past the last tile run no passes and store nothing (the whole workgroup together).
-    for p in 0:(live ? KT ÷ KP - 1 : -1)
-        # Weights: chunk `go` of row `rr`, or zeros past the last row or chunk.
-        for job in (li - 1):WG:(TM * CPP - 1)
-            rr, go = divrem(job, CPP)
-            row = r0 + rr
-            g = p * CPP + go
-            obase = rr * KPAD + go * CV
-            if row < M && g < NCH
-                sb, j = divrem(g, chunks_per_block(fmt))
-                chunk_values!(fmt, ws, w, ((e0 + row) * NSB + sb) * block_stride(fmt), j, obase, mm_group_values(fmt))
-            else
-                for i in 1:CV
-                    ws[obase + i] = 0.0f0
-                end
-            end
-        end
+    # The weights of the next pass are loaded before this pass's multiplies, which hide the
+    # loads' latency, and written to local memory after them.
+    NP = live ? KT ÷ KP : 0
+    loads = mm_loads(fmt, w, 0, li, r0, e0, M, Val(K), Val(P), Val(TM), Val(WG))
+    for p in 0:(NP - 1)
+        mm_stores!(ws, fmt, loads, li, Val(P), Val(TM), Val(WG))
         @synchronize
+        p + 1 < NP && (loads = mm_loads(fmt, w, p + 1, li, r0, e0, M, Val(K), Val(P), Val(TM), Val(WG)))
         # A sum restarted every pass: `mma_tile`'s own accumulation loses accuracy over long
         # chains (measured: error growing with K, 9e-5 at K = 17408 against 3e-6 this way).
         pass = mm_pass(ntuple(_ -> zero8(), Val(2 * NTW)), ws, (wm * 32 + r) * KPAD + 8 * half, xp, toks, T, KT, p * KP + 8 * half, Val(P), backend)

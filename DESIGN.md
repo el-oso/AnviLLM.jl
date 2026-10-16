@@ -1192,6 +1192,42 @@ The compiled kernel uses 197 registers (occupancy 7 per SIMD); the multiplies of
 issue all 16 of its activation loads, then the 32 tile multiplies. Why the multiply phase
 runs at about 87 TFLOP/s against `mma_tile`'s 172 from registers is not known.
 
+**The next pass's weights loaded ahead.** `chunk_values!` is `chunk_store!` of `chunk_load`:
+the kernel loads the next pass's chunks into registers (`mm_loads`) before multiplying the
+current pass, and decodes them into local memory (`mm_stores!`) after it. Qwen3.8-27B's
+products at 512 tokens with one part, one session, results bit-identical:
+
+| weight | loaded during the pass | loaded ahead |
+|---|---|---|
+| Q4_K 12288 × 5120 | 1.069 ms | 0.989 |
+| Q4_K 17408 × 5120 | 1.514 ms | 1.351 |
+| Q4_K 5120 × 17408 | 1.611 ms | 1.444 |
+| Q6_K 17408 × 5120 | 1.516 ms | 1.339 |
+| Q6_K 10240 × 5120 | 0.868 ms | 0.774 |
+| Q6_K 6144 × 5120 | 0.531 ms | 0.484 |
+| Q6_K 5120 × 17408 | 1.571 ms | 1.420 |
+| Q8_0 6144 × 5120 | 0.424 ms | 0.449 |
+| Q8_0 10240 × 5120 | 0.698 ms | 0.734 |
+| Q8_0 5120 × 6144 | 0.439 ms | 0.467 |
+
+Q8_0 is 5–6% slower this way; both compile to about 200 registers at occupancy 7, and why
+Q8_0 differs is not known. Over Qwen3.8-27B's products the K-quants dominate.
+
+**Chunk size and llama.cpp's batch** (Qwen3.8-27B, one part, tokens/s; llama.cpp
+`llama-bench -b 2048 -ub <batch> -mmp 0`, its prompt in micro-batches of `-ub`):
+
+| chunk or `-ub` | AnviLLM, 512 tokens | llama.cpp, 512 | AnviLLM, 2048 tokens | llama.cpp, 2048 |
+|---|---|---|---|---|
+| 256 | 959 | | 941 | |
+| 512 (before loading ahead) | 1014 | 1016 | 992 | 1010 |
+| 1024 (before loading ahead) | | 1028 | 1022 | 1053 |
+| 2048 (before loading ahead) | | 1023 | 1026 | 1052 |
+| 512 | 1080 | 1016 | 1061 | 1010 |
+| 2048 | | 1023 | 1094 | 1052 |
+
+Enqueueing a 512-token chunk takes the host 3.4–3.8 ms against 510 ms on the device, so the
+launches never wait for the host.
+
 **8-bit integer products** (measured, not adopted): RDNA4's 16×16×16 `iu8` tile multiply
 runs at 334 TOPS from registers against 168 TFLOP/s for `Float16` (same benchmark, four
 independent sums per wavefront). A product kernel on that instruction
