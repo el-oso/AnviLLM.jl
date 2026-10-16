@@ -63,10 +63,10 @@ split-K for small row counts).
      512 tokens with 1 part, 442 with 2, against llama.cpp's 1020 (928, 431 and 1012 at
      2048). Still to do: `delta_chunk!` (72 ms of a 531 ms chunk).
    - Qwen3.8-27B is 3–7% behind llama.cpp with 1 part (986 and 941 tokens/s at 512 and 2048
-     tokens). Two pieces, both to do: (a) an opt-in 8-bit integer product path, weights'
-     quants and activations rounded to 8 bits per block as llama.cpp's MMQ does, through
-     RDNA4's 8-bit tile multiplies; (b) the delta rule block by block (the WY form: within a
-     block of positions, the updates as triangular solves and matrix products).
+     tokens). Tried: (a) 8-bit integer products through RDNA4's iu8 tile multiplies (twice
+     `Float16`'s rate from registers), prototype 3.22 ms against 1.5 for `matmul!` on the
+     largest product (§3.15); (b) the delta rule block by block (WY form) in Float32, 2.82 ms
+     per layer against 1.17 (§3.18). Neither adopted; both kept in bench/remeasure.
    - every block's chunk path checked against the one-token path (the same logits within
      a tolerance) and against the Float64 references; prefill speed measured against
      llama.cpp's `-p` numbers.

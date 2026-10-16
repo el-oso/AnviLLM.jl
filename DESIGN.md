@@ -1192,6 +1192,23 @@ The compiled kernel uses 197 registers (occupancy 7 per SIMD); the multiplies of
 issue all 16 of its activation loads, then the 32 tile multiplies. Why the multiply phase
 runs at about 87 TFLOP/s against `mma_tile`'s 172 from registers is not known.
 
+**8-bit integer products** (measured, not adopted): RDNA4's 16×16×16 `iu8` tile multiply
+runs at 334 TOPS from registers against 168 TFLOP/s for `Float16` (same benchmark, four
+independent sums per wavefront). A product kernel on that instruction
+(bench/remeasure/int8_product_proto.jl: int8 weights and activations, a scale per row and
+per token for each 32 values, sums in `Int32` per 32 values then scaled into `Float32`;
+within 9e-8 of a Float64 product) took, on the 17408 × 5120 × 512 shape above:
+
+| variant | time |
+|---|---|
+| as written | 3.22 ms |
+| without the per-32 scaling (wrong sums: the floor of the multiplies and loads) | 2.53 ms |
+| fragments read as unchecked 8-byte loads | 9.13 ms |
+
+against 1.46–1.51 ms for `matmul!` with one `Float16` part. Each block of 32 values costs a
+conversion, a multiply and an add per sum on top of the two tile multiplies, and the
+staged weights need no decoding here (a real format would add it).
+
 ### 3.16 Prompt chunks
 
 `prefill!(st, m, tokens, pos)` runs a prompt `chunk` positions at a time, for states made
