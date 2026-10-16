@@ -1316,6 +1316,17 @@ Chunk attention takes `prefill_parts` parts of its inputs too (`chunk_attention!
 with one, 0.31 against 0.38 ms from position 0 and 1.36 against 1.64 from 1536, its output
 5.4e-3–5.8e-3 (relative to the largest value) from two parts'.
 
+Each lane keeps its query row's fragments (`HD ÷ 16` tiles of its `parts`) for all of the
+row's keys instead of reading them for every 16 keys: per Qwen3.8-27B layer, one part,
+bit-identical, measured in one session:
+
+| from position | queries read per 16 keys | queries kept |
+|---|---|---|
+| 0 | 0.33 ms | 0.26 |
+| 512 | 0.73 ms | 0.56 |
+| 1024 | 1.19 ms | 0.87 |
+| 1536 | 1.65 ms | 1.22 |
+
 `ModelState`'s `prefill_parts` is 1 by default: the faster choice, faster than llama.cpp's
 prompt path on gemma-4-31B and gemma-4-26B-A4B, and still giving the Float64 reference's
 greedy continuation on every test prompt (§3.16–3.18). Two parts remain for comparing a
@@ -1403,7 +1414,8 @@ A `GatedDeltaNet` runs a chunk with its projections as `matmul!`, then:
   the outputs alone). In Float32 the block form does as much arithmetic as the position-by-
   position kernel plus serial work per block; it can only gain with the state's products on
   the tile multiplies, the state split into `Float16` parts.
-- the gated norm over the chunk.
+- the gated norm over the chunk, reading the output gate `z` from each position's column of
+  projections (`rmsnorm!`'s `gate_cols`) instead of a copy of it.
 
 A `GLU`'s last product forms `act.(gate, up)` as it converts its input (`matmul!`'s `pair`),
 instead of a pass over the chunk writing them first (0.19 ms per layer on Qwen3.8-27B).

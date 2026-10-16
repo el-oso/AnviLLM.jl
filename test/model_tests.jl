@@ -567,6 +567,15 @@ end
     rmsnorm!(yd, ROCArray(x), ROCArray(wn), 1.0f-6, 128; gate = ROCArray(g), act = silu)
     rms(u) = u ./ sqrt(sum(abs2, u) / length(u) + 1.0e-6)
     @test Array(yd) ≈ reduce(vcat, [rms(Float64.(x[r])) .* wn .* (g[r] .* sig.(g[r])) for r in ((i - 1) * 128 .+ (1:128) for i in 1:3)]) rtol = 1.0e-5
+    # The gate read from columns of 400 values, 3 groups per column from value 7 on: the
+    # same as the contiguous gate holding those values.
+    x6, zc = randn(rng, Float32, 6 * 128), randn(rng, Float32, 2 * 400)
+    gcont = reduce(vcat, [zc[(g ÷ 3) * 400 + 7 + (g % 3) * 128 .+ (1:128)] for g in 0:5])
+    y1, y2 = AMDGPU.zeros(Float32, 6 * 128), AMDGPU.zeros(Float32, 6 * 128)
+    rmsnorm!(y1, ROCArray(x6), ROCArray(wn), 1.0f-6, 128; gate = ROCArray(gcont), act = silu)
+    rmsnorm!(y2, ROCArray(x6), ROCArray(wn), 1.0f-6, 128; gate = ROCArray(zc), act = silu, gate_cols = (400, 7, 3))
+    @test Array(y1) == Array(y2)
+    @test_throws "does not fit" rmsnorm!(y2, ROCArray(x6), nothing, 1.0f-6, 128; gate = ROCArray(zc), gate_cols = (400, 7, 4))
 
     # Rotation of the first 64 of 256 values, unnormalized values, a query scale.
     hd, nh, nkv, rot, base, pos = 256, 2, 1, 64, 1.0e7, 9

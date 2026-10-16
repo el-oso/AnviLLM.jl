@@ -76,7 +76,7 @@ end
 # --- RMSNorm --------------------------------------------------------------------------
 
 # With `gate`, each output is also multiplied by `act(gate[...])` at the same index.
-@kernel function rmsnorm_kernel!(y, x, weight, gate, act, eps, ::Val{N}, ::Val{WG}, ::Val{W}, backend) where {N, WG, W}
+@kernel function rmsnorm_kernel!(y, x, weight, gate, gcols, act, eps, ::Val{N}, ::Val{WG}, ::Val{W}, backend) where {N, WG, W}
     li = @index(Local, Linear)
     gi = @index(Group, Linear)
     buf = @localmem Float32 (WG,)
@@ -89,7 +89,7 @@ end
     end
     scale = 1.0f0 / sqrt(group_sum!(buf, part, li, acc, Val(WG), Val(W), backend) / N + eps)
     for i in li:WG:N
-        y[base + i] = gated(scaled(x[base + i] * scale, weight, i), gate, act, base + i)
+        y[base + i] = gated(scaled(x[base + i] * scale, weight, i), gate, act, gate_index(gcols, gi - 1, i, N))
     end
 end
 
@@ -97,6 +97,10 @@ end
 @inline scaled(v, w, i) = v * w[i]
 @inline gated(v, ::Nothing, act, i) = v
 @inline gated(v, g, act, i) = v * act(g[i])
+# Where group `g`'s value `i` of the gate is: right after the group's values, or with
+# `(ld, off, G)`, in column `g ÷ G` of `ld` values, after `off` and `g % G` groups.
+@inline gate_index(::Nothing, g, i, N) = g * N + i
+@inline gate_index((ld, off, G), g, i, N) = (g ÷ G) * ld + off + (g % G) * N + i
 
 """
     NoNorm()
@@ -108,22 +112,31 @@ struct NoNorm end
 @inline scaled(v, ::NoNorm, i) = v
 
 """
-    rmsnorm!(y, x, weight, eps, n; gate = nothing, act = identity) -> y
+    rmsnorm!(y, x, weight, eps, n; gate = nothing, act = identity, gate_cols = nothing) -> y
 
 Root-mean-square normalization of each consecutive group of `n` values of `x` (a full
 hidden vector, or one attention head): `y = x / sqrt(mean(x^2) + eps) .* weight`, or
 without the weight when `isnothing(weight)`; with `gate`, also `.* act.(gate)`. `y` may be
-`x`.
+`x`. With `gate_cols = (ld, off, G)`, the gate of the groups is not laid out like `x` but in
+columns of `ld` values, `G` groups per column, the first after `off`.
 """
-function rmsnorm!(y::DenseVector{Float32}, x::DenseVector{Float32}, weight, eps::Real, n::Integer; gate = nothing, act = identity)
+function rmsnorm!(y::DenseVector{Float32}, x::DenseVector{Float32}, weight, eps::Real, n::Integer; gate = nothing, act = identity, gate_cols = nothing)
     n > 0 && iszero(length(x) % n) || throw(ArgumentError(lazy"length(x) = $(length(x)) is not a multiple of n = $n"))
     length(y) == length(x) || throw(DimensionMismatch(lazy"y has $(length(y)) values, x $(length(x))"))
     isnothing(weight) || length(weight) == n || throw(DimensionMismatch(lazy"weight has $(length(weight)) values, n = $n"))
-    isnothing(gate) || length(gate) == length(x) || throw(DimensionMismatch(lazy"gate has $(length(gate)) values, x $(length(x))"))
+    ngroups = length(x) ÷ n
+    if isnothing(gate_cols)
+        isnothing(gate) || length(gate) == length(x) || throw(DimensionMismatch(lazy"gate has $(length(gate)) values, x $(length(x))"))
+    else
+        ld, off, G = gate_cols
+        !isnothing(gate) && G > 0 && iszero(ngroups % G) && off + G * n <= ld && length(gate) >= (ngroups ÷ G - 1) * ld + off + G * n ||
+            throw(DimensionMismatch(lazy"a gate in columns of $ld values from $off, $G groups of $n each, does not fit $ngroups groups and $(length(gate)) values"))
+        gate_cols = (Int(ld), Int(off), Int(G))
+    end
     backend = get_backend(x)
     W = default_reduction_width(backend)
     wg = clamp(nextpow(2, n), W, 256)
-    rmsnorm_kernel!(backend, wg)(y, x, weight, gate, act, Float32(eps), Val(Int(n)), Val(wg), Val(W), backend; ndrange = wg * (length(x) ÷ n))
+    rmsnorm_kernel!(backend, wg)(y, x, weight, gate, gate_cols, act, Float32(eps), Val(Int(n)), Val(wg), Val(W), backend; ndrange = wg * (length(x) ÷ n))
     return y
 end
 
@@ -1253,16 +1266,19 @@ function lane_xor end
     return aligned ? vload8(y, i0) : load8(y, i0)
 end
 
+# This lane's query fragments of row `gr`, every tile of 16 dimensions, as their `P` parts:
+# read once for all of the row's keys.
+@inline chunk_queries(y, R, qo, gr, G, kvh, T, half, ::Val{HD}, ::Val{AL}, ::Val{P}) where {HD, AL, P} =
+    ntuple(i -> tile_parts(chunk_query8(y, R, qo, gr, G, kvh, T, HD, 16 * (i - 1) + 8 * half, Val(AL)), Val(P)), Val(HD ÷ 16))
+
 # Scores of 16 keys (rows; this lane's key `kb`) against 16 query rows (columns; this lane's
-# row `gr`): `mma_tile` over the head's dimensions, every input as its `mma_parts`.
-@inline function chunk_scores(y, R, qo, kcache, kb, kvh, gr, G, T, ::Val{HD}, ::Val{NKV}, ::Val{NS}, ::Val{AL}, ::Val{P}, half, backend) where {HD, NKV, NS, AL, P}
-    s = zero8()
-    kbase = ((kb % NS) * NKV + kvh) * HD + 8 * half
-    for d0 in 0:16:(HD - 1)
-        s = mma_parts_sum(tile_parts(vload8(kcache, kbase + d0), Val(P)), tile_parts(chunk_query8(y, R, qo, gr, G, kvh, T, HD, d0 + 8 * half, Val(AL)), Val(P)), s, backend)
-    end
-    return s
+# fragments `qf`): `mma_tile` over the head's dimensions, tile by tile in order.
+@inline function chunk_scores(qf, kcache, kb, kvh, half, ::Val{HD}, ::Val{NKV}, ::Val{NS}, ::Val{P}, backend) where {HD, NKV, NS, P}
+    return scores_from(zero8(), qf, kcache, ((kb % NS) * NKV + kvh) * HD + 8 * half, Val(P), backend)
 end
+@inline scores_from(s, ::Tuple{}, kcache, kb0, ::Val, backend) = s
+@inline scores_from(s, qf::Tuple, kcache, kb0, ::Val{P}, backend) where {P} =
+    scores_from(mma_parts_sum(tile_parts(vload8(kcache, kb0), Val(P)), first(qf), s, backend), Base.tail(qf), kcache, kb0 + 16, Val(P), backend)
 
 # The output tiles `o` (dimension tiles `NO * ds .+ (0:NO-1)` of the lane's query row),
 # rescaled by `a` and plus the weights `p` of 16 keys from `kb` times their values: each
@@ -1322,8 +1338,9 @@ end
         z = 0.0f0
         o = ntuple(_ -> zero8(), Val(NO))
         kb = first_position(p0 + t_lo, window)
+        qf = chunk_queries(y, R, qo, row0 + r, G, kvh, T, half, Val(HD), Val(AL), Val(P))
         while kb <= kmax
-            s = chunk_scores(y, R, qo, kcache, min(kb + r, kmax), kvh, row0 + r, G, T, Val(HD), Val(NKV), Val(NS), Val(AL), Val(P), half, backend)
+            s = chunk_scores(qf, kcache, min(kb + r, kmax), kvh, half, Val(HD), Val(NKV), Val(NS), Val(P), backend)
             s = chunk_mask(s, kb + 8 * half, pfirst, min(plast, kmax))
             mn = max(m, chunk_max(s, backend))
             a = mn == -Inf32 ? 1.0f0 : exp(m - mn)
