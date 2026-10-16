@@ -71,17 +71,50 @@ split-K for small row counts).
    - every block's chunk path checked against the one-token path (the same logits within
      a tolerance) and against the Float64 references; prefill speed measured against
      llama.cpp's `-p` numbers.
+6. **Serving coding agents.** Clients: pi and opencode first
+   (both speak OpenAI's chat completions with streaming and tool calls), Anthropic's
+   Messages API second. One model per server process, one request at a time.
+   - **(a) Chat templates.** The GGUF files carry Jinja templates (`tokenizer.chat_template`:
+     9K characters for qwen35, 19K for gemma4; `namespace()`, `for`/`if`/`set`, `loop.*`,
+     `tojson`, `trim`, `is defined`, `startswith`, `split`, `raise_exception`). A Jinja-subset
+     interpreter in Julia renders them; checked against llama.cpp's rendering of the same
+     conversations (with tools, tool results, system prompts) for every model.
+   - **(b) Sampling** on the device next to `greedy!`: temperature, top-k, top-p, min-p,
+     repetition and presence penalties, a seed. Checked against exact distributions on
+     fixed logits.
+   - **(c) Server** on HTTP.jl directly (no web framework), JSON.jl for requests and tool
+     arguments: `/v1/chat/completions` (streaming by server-sent events and not),
+     `/v1/models`, Anthropic `/v1/messages` (its streaming events); stop strings, token
+     counts, streamed text cut only at UTF-8 character boundaries, Qwen's thinking as
+     `reasoning_content`. It lives in its own package, `AnviLLMServer` (a directory of this
+     repository), depending on AnviLLM, HTTP and JSON, so the library keeps neither
+     dependency. The package declares a Pkg app named `anvillm` (`[apps]`, a `@main` entry
+     point), installed with `pkg> app add`/`app develop` into `~/.julia/bin`:
+     `anvillm serve model.gguf --port 8080`. Checked by running pi and opencode against
+     it, with their configurations documented.
+   - **(d) Tool calls**: the model's tool-call output (as its template defines it: qwen35's
+     `<tool_call>` JSON, gemma4's format) parsed into the APIs' structured calls, while
+     streaming too; tool results back through the template.
+   - **(e) Prefix reuse**: a request whose tokens extend a previous one's continues from that
+     state instead of recomputing it. Attention caches roll back by position; the recurrent
+     state (`GatedDeltaNet`) and sliding-window rings cannot roll back, so the server keeps
+     snapshots at the end of each prompt and each answer. Checked: the same logits as
+     recomputing.
+   - **(f) Long context**: prompt and decode speed and memory at 8K, 32K, 64K and 128K tokens
+     on the three models, against llama.cpp; then whatever is slow there.
+   - **(g) Speculative decoding** with the models' own next-token-prediction layer (qwen35:
+     `nextn_predict_layers = 1`, now skipped by the recipe): draft tokens with it, check them
+     in one chunk pass, keep the agreed prefix. Greedy output must equal decoding without
+     drafts token for token; with sampling, acceptance by the standard rejection rule.
+   Order: (a), (b), (c), (d) make the server usable from pi and opencode; then (e), (f), (g).
 
 ## Backlog (after the remaining work)
 
 Features llama.cpp has that AnviLLM lacks (from a comparison of llama.cpp with Ollama;
 AnviLLM already loads a GGUF file from any path with no import step):
 
-- **Sampling settings.** Temperature, top-k, top-p (and min-p, repetition penalties) on
-  the device, next to `greedy!`, selectable per request.
-- **A server.** An HTTP endpoint (llama.cpp's `llama-server` speaks the OpenAI chat
-  API), with a chat template from the GGUF metadata; a web page for chatting and for the
-  sampling settings.
+- **A web page** served by `anvillm serve` for chatting and for the sampling settings
+  (the sampling and the API endpoints are item 6).
 - **A benchmark tool.** One command measuring prompt processing and generation
   separately at given lengths, repeated, after warm-up, reporting mean and spread (as
   `llama-bench` does), in place of the separate scripts in `bench/remeasure`.
