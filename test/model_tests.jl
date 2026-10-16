@@ -118,7 +118,7 @@ end
 end
 
 @testitem "gemma-4-31B forward pass matches llama.cpp (real GGUF)" begin
-    using AnviLLM, GGUFForge, AMDGPU
+    using AnviLLM, GGUFForge, AMDGPU, Random
 
     const GEMMA = "/home/el_oso/Documents/claude/ornith15/models/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"
     # llama.cpp's prompt ids, greedy continuation and per-position top-5 logits
@@ -245,6 +245,19 @@ end
     check_chunks(Float32, 2, 16, 1.0e-3, 1.0e-3)
     check_chunks(Float16, 2, 16, 5.0e-2, 5.0e-2)      # measured 7.3e-3 and 4.5e-3
     check_chunks(Float16, 1, 16, 5.0e-2, 5.0e-2)      # measured 2.2e-2 from the reference
+    # A prompt longer than the sliding window (1024): chunks of 512 attend through the wider
+    # rings. Measured for 1300 tokens: 1.4e-2 (largest logit 22), the same top token.
+    toks = Int32.(rand(MersenneTwister(5), 1000:200000, 1100))
+    st1 = ModelState(m, ROCArray; nctx = 1200, kv_eltype = Float32)
+    for (t, id) in enumerate(toks)
+        forward!(st1, m, id, t - 1)
+    end
+    st2 = ModelState(m, ROCArray; nctx = 1200, kv_eltype = Float32, chunk = 512, prefill_parts = 2)
+    lg = Array(prefill!(st2, m, toks))
+    @test maximum(abs.(lg .- Array(st1.logits))) < 5.0e-2
+    @test argmax(lg) == argmax(Array(st1.logits))
+    release!(st1)
+    release!(st2)
     st_plain, st_chunk = ModelState(m, ROCArray; nctx = 64), ModelState(m, ROCArray; nctx = 64, chunk = 4)
     @test_throws "no chunk buffers" prefill!(st_plain, m, prompt_ids)
     @test_throws "outside the state's 0:63" prefill!(st_chunk, m, prompt_ids, 60)

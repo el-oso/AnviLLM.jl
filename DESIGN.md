@@ -1202,7 +1202,11 @@ maximum and sum for an online softmax, which rescales the running output by
 product's second input. Each tile's product starts from zero and is added in `Float32`. A
 head of 512 dimensions is split between two wavefronts, each keeping 16 output tiles.
 A first version, with 16 query rows per workgroup, 64-key blocks shared by its four
-wavefronts and the softmax on 16 lanes, took 1.25–1.6 times as long. Against `attention!` for each position it differs by 3.0e-6–3.6e-6
+wavefronts and the softmax on 16 lanes, took 1.25–1.6 times as long. A third version, in
+which the four wavefronts of a workgroup step through the same keys and stage each 16-key
+tile of keys and values in local memory (values then read across keys from there, not
+gathered from the cache), gave the same results and took 2.4–3.2 times as long (160–660 ms
+per chunk); where that time went was not measured. Against `attention!` for each position it differs by 3.0e-6–3.6e-6
 (head sizes 128–512, 2–6 query heads per key/value head, a sliding window, and contexts up
 to 1000). For a head size of 512 the difference is 1.1e-5; there the chunk kernel is 1.4e-5
 from a Float64 attention and `attention!` 8.7e-6.
@@ -1219,9 +1223,16 @@ Columns: the largest last-token logit difference from `forward!` over the same t
 | Float16, 2 | 7.3e-3 | 4.5e-3 |
 | Float16, 1 | — | 2.2e-2 |
 
-`forward!` with a Float32 cache is 7.6e-6 from Float64, and with a Float16 cache 7.1e-3. Why
-the chunk path with a Float16 cache and 2 parts is 30 times further from `forward!` than with
-a Float32 cache has not been examined.
+`forward!` with a Float32 cache is 7.6e-6 from Float64, and with a Float16 cache 7.1e-3. With
+a Float16 cache and 2 parts the chunk path is 30 times further from `forward!` than with a
+Float32 cache. In the first layer's caches 249 of 53248 keys differ between the two paths, by
+one or two `Float16` steps, the rest being equal: consistent with differences near 1e-6
+changing the rounding of a cached value by a step (about 5e-4), which then propagates; not
+shown beyond that.
+
+A 1300-token prompt (longer than the 1024-position window) in chunks of 512, Float32 cache,
+2 parts: last-token logits 1.4e-2 from `forward!` (largest 22), the same top token and the
+same next token.
 
 **Speed** on the 31B, `chunk = 512`, Float16 cache, random token ids, warm:
 
