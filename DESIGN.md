@@ -1108,7 +1108,8 @@ dequantization is mostly hidden behind the multiplies, which take most of the ti
 +3%), and dropping the per-pass sum with one part (fewer registers, 198 instead of 245, but
 1.27 ms instead of 1.06).
 
-Current speed, 512 tokens:
+Single products with 4 wavefronts of 32 rows × 64 tokens (the layout before the one below),
+512 tokens:
 
 | weight | 1 part | 2 parts |
 |---|---|---|
@@ -1117,6 +1118,23 @@ Current speed, 512 tokens:
 | Qwen `ffn_down` (Q5_K, 5120 × 17408) | 2.70 ms, 34 | 4.13 ms, 22 |
 | Qwen `ffn_gate` (Q4_K, 17408 × 5120) | 2.42 ms, 38 | 3.86 ms, 24 |
 
+**Wavefront layout.** All of a 512-token chunk's products on the 31B (30 TFLOP), by rows
+per workgroup and 16-token tiles per wavefront (`MM_NTW`); every layout gave the same
+bits:
+
+| rows, token tiles | wavefronts | 1 part | 2 parts |
+|---|---|---|---|
+| 64, 4 | 4 | 854 ms, 35 TFLOP/s | 1623 ms, 18.5 |
+| **64, 2** | **8** | **518 ms, 58** | **1200 ms, 25** |
+| 64, 1 | 16 | 587 ms, 51 | 1535 ms, 20 |
+| 128, 2 | 16 | 549 ms, 55 | 1247 ms, 24 |
+| 128, 4 | 8 | 801 ms, 38 | 1486 ms, 20 |
+| 128, 1 | 32 | 724 ms, 41 | 1811 ms, 17 |
+
+In its machine code the 4-tile layout issues a pass's 16 activation loads, then waits on
+them before its 32 multiplies, and uses about 245 registers per lane (occupancy 5–6). Why
+the 2-tile layout does better was not examined; more wavefronts to hide those waits is the
+likely reason.
 The kernel uses 240–253 registers per lane (occupancy 5–6) and reports 260 bytes of
 scratch. Whether that scratch is only the bounds-error path has not been checked.
 
@@ -1194,14 +1212,24 @@ a Float32 cache has not been examined.
 
 | | 512-token prompt | 2048-token prompt |
 |---|---|---|
-| 1 part | 522 tokens/s | 448 |
-| 2 parts | 292 | 267 |
+| 1 part | 790 tokens/s | 637 |
+| 2 parts | 383 | 342 |
 | llama.cpp (§3.15) | 645 | 604 |
 | `forward!` per token | about 31 | about 31 |
 
-The products are most of the time, by estimate: a 512-token chunk needs about 31 TFLOP of
-them, which at the 33–42 TFLOP/s measured for single products (§3.15) is 0.75–0.95 s of the
-0.98 s. The split was not measured.
+A chunk at positions 0–511 with 1 part takes 648 ms: 518 ms of products and 83 ms of chunk
+attention (each kind timed alone over all 60 layers), 47 ms for the rest. Chunk attention grows with
+the positions a chunk attends:
+
+| chunk from position | chunk attention | global layers (10) | sliding layers (50) |
+|---|---|---|---|
+| 0 | 83 ms | 23 | 60 |
+| 512 | 213 ms | 61 | 151 |
+| 1024 | 294 ms | 100 | 193 |
+| 1536 | 332 ms | 139 | 194 |
+
+Counting its multiply-adds, that is 4–5 TFLOP/s. In the kernel the softmax runs on 16 of a
+workgroup's 128 lanes, and each workgroup takes only 16 query rows per key/value load.
 
 ## 4. Two wavefront facts that are both true
 

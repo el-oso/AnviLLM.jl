@@ -13,8 +13,9 @@
 const MM_TM = 64
 const MM_TN = 128
 const MM_KP = 64
-# Wavefronts take 32 rows by 64 tokens each.
-mm_workgroup(TM) = TM ÷ 32 * (MM_TN ÷ 64) * 32
+# 16-token tiles per wavefront: a wavefront takes 32 rows by `16 * MM_NTW` tokens.
+const MM_NTW = 2
+mm_workgroup(TM, NTW) = TM ÷ 32 * (MM_TN ÷ (16 * NTW)) * 32
 # Each stored weight row is padded by 8 values (16 bytes), so that the 16 rows a tile reads
 # at once start in different local-memory banks.
 const MM_KPAD = MM_KP + 8
@@ -76,17 +77,17 @@ end
     end
 end
 
-# The token at `t` and the next 3 tiles' (16 apart), clamped to the last token `T - 1`.
-@inline mm_tokens(t, T) = ntuple(j -> min(t + 16 * (j - 1), T - 1), Val(4))
+# The token at `t` and the next `NTW - 1` tiles' (16 apart), clamped to the last token `T - 1`.
+@inline mm_tokens(t, T, ::Val{NTW}) where {NTW} = ntuple(j -> min(t + 16 * (j - 1), T - 1), Val(NTW))
 
-# B fragments of the 4 token tiles: each token's 8 packed values after `off`, per part.
-@inline mm_bfrags(xp, toks, T, KT, off, ::Val{P}) where {P} =
-    ntuple(j -> ntuple(q -> vload8(xp, ((q - 1) * T + toks[j]) * KT + off), Val(P)), Val(4))
+# B fragments of the token tiles: each token's 8 packed values after `off`, per part.
+@inline mm_bfrags(xp, toks::NTuple{NTW}, T, KT, off, ::Val{P}) where {NTW, P} =
+    ntuple(j -> ntuple(q -> vload8(xp, ((q - 1) * T + toks[j]) * KT + off), Val(P)), Val(NTW))
 
-# The 2 × 4 tiles of a wavefront, `acc[4i + j + 1] += A_i * B_j`.
-@inline function mm_step(acc, a1, a2, b, backend)
-    return ntuple(Val(8)) do t
-        i, j = divrem(t - 1, 4)
+# The 2 × `NTW` tiles of a wavefront, `acc[NTW * i + j + 1] += A_i * B_j`.
+@inline function mm_step(acc::NTuple{N}, a1, a2, b::NTuple{NTW}, backend) where {N, NTW}
+    return ntuple(Val(N)) do t
+        i, j = divrem(t - 1, NTW)
         mma_parts_sum(iszero(i) ? a1 : a2, b[j + 1], acc[t], backend)
     end
 end
@@ -102,10 +103,10 @@ end
     return acc
 end
 
-@kernel function mm_kernel!(y, w, xp, fmt, T, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{P}, ::Val{TM}, backend) where {K, M, KT, P, TM}
+@kernel function mm_kernel!(y, w, xp, fmt, T, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{P}, ::Val{TM}, ::Val{NTW}, backend) where {K, M, KT, P, TM, NTW}
     li = @index(Local, Linear)
     gm, gt = @index(Group, NTuple)
-    WG = mm_workgroup(TM)
+    WG = mm_workgroup(TM, NTW)
     NSB = K ÷ block_elems(fmt)
     NCH = mm_chunks(fmt, K)
     CV = mm_chunk_values(fmt)
@@ -122,8 +123,8 @@ end
     ws = PartsStore{P}(P == 2 ? (wh, wl) : (wh,))
     # This lane's token in each of the wavefront's 4 token tiles, the last real token for
     # tiles past `T` (their sums are not stored).
-    toks = mm_tokens(t0 + wn * 64 + r, T)
-    acc = ntuple(_ -> zero8(), Val(8))
+    toks = mm_tokens(t0 + wn * 16 * NTW + r, T, Val(NTW))
+    acc = ntuple(_ -> zero8(), Val(2 * NTW))
     for p in 0:(KT ÷ MM_KP - 1)
         # Weights: chunk `go` of row `rr`, or zeros past the last row or chunk.
         for job in (li - 1):WG:(TM * CPP - 1)
@@ -143,13 +144,13 @@ end
         @synchronize
         # A sum restarted every pass: `mma_tile`'s own accumulation loses accuracy over long
         # chains (measured: error growing with K, 9e-5 at K = 17408 against 3e-6 this way).
-        pass = mm_pass(ntuple(_ -> zero8(), Val(8)), ws, (wm * 32 + r) * MM_KPAD + 8 * half, xp, toks, T, KT, p * MM_KP + 8 * half, Val(P), backend)
+        pass = mm_pass(ntuple(_ -> zero8(), Val(2 * NTW)), ws, (wm * 32 + r) * MM_KPAD + 8 * half, xp, toks, T, KT, p * MM_KP + 8 * half, Val(P), backend)
         acc = map((s, q) -> map(+, s, q), acc, pass)
         @synchronize
     end
-    for i in 0:1, j in 0:3
-        tok = t0 + wn * 64 + 16 * j + r
-        c = acc[i * 4 + j + 1]
+    for i in 0:1, j in 0:(NTW - 1)
+        tok = t0 + wn * 16 * NTW + 16 * j + r
+        c = acc[i * NTW + j + 1]
         for k in 1:8
             row = r0 + wm * 32 + 16 * i + 8 * half + k - 1
             if row < M && tok < T
@@ -202,9 +203,9 @@ function matmul!(
         KT = mm_packed_length(fmt, K)
         xp = isnothing(packed) ? similar(x, Float16, need) : packed
         mm_pack_kernel!(backend, 256)(xp, x, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
-        WG = mm_workgroup(MM_TM)
+        WG = mm_workgroup(MM_TM, MM_NTW)
         mm_kernel!(backend, (WG, 1))(
-            y, w, xp, fmt, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), backend;
+            y, w, xp, fmt, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_NTW), backend;
             ndrange = (cld(M, MM_TM) * WG, cld(T, MM_TN)),
         )
         if isnothing(packed)
