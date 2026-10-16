@@ -1,0 +1,16 @@
+{
+  "chat_template_kwargs": {"enable_thinking": false},
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_time",
+        "description": "Get the current time.",
+        "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}}
+      }
+    }
+  ],
+  "messages": [
+    {"role": "user", "content": "What time is it in UTC?"}
+  ]
+}

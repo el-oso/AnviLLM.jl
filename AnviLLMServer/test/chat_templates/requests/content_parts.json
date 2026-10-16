@@ -1,0 +1,8 @@
+{
+  "messages": [
+    {"role": "system", "content": [{"type": "text", "text": "You are terse."}, {"type": "text", "text": "Answer in one line."}]},
+    {"role": "user", "content": [{"type": "text", "text": "First part."}, {"type": "text", "text": "Second part."}]},
+    {"role": "assistant", "content": [{"type": "text", "text": "Noted."}]},
+    {"role": "user", "content": [{"type": "text", "text": "Go on."}]}
+  ]
+}

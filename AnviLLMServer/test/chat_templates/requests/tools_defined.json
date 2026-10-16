@@ -1,0 +1,49 @@
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {"type": "string", "description": "City name, e.g. Paris"},
+            "unit": {"type": "string", "enum": ["celsius", "fahrenheit"], "description": "Temperature unit"}
+          },
+          "required": ["city"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "search_files",
+        "description": "Search files in the workspace.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "pattern": {"type": "string", "description": "Glob pattern"},
+            "max_results": {"type": "integer", "description": "Upper bound on results"},
+            "include_hidden": {"type": "boolean"},
+            "paths": {"type": "array", "items": {"type": "string"}, "description": "Directories to search"},
+            "options": {
+              "type": "object",
+              "description": "Extra options",
+              "properties": {
+                "case_sensitive": {"type": "boolean"},
+                "depth": {"type": "number"}
+              },
+              "required": ["depth"]
+            }
+          },
+          "required": ["pattern", "paths"]
+        }
+      }
+    }
+  ],
+  "messages": [
+    {"role": "system", "content": "You can call tools."},
+    {"role": "user", "content": "What is the weather in Paris?"}
+  ]
+}

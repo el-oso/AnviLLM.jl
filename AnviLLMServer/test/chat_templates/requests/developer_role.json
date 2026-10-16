@@ -1,0 +1,6 @@
+{
+  "messages": [
+    {"role": "developer", "content": "Follow the style guide."},
+    {"role": "user", "content": "Hello."}
+  ]
+}

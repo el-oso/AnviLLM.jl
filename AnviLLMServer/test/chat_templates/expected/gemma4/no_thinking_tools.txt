@@ -1,0 +1,7 @@
+<|turn>system
+<|tool>declaration:get_time{description:<|"|>Get the current time.<|"|>,parameters:{properties:{tz:{type:<|"|>STRING<|"|>}},type:<|"|>OBJECT<|"|>}}<tool|><turn|>
+<|turn>user
+What time is it in UTC?<turn|>
+<|turn>model
+<|channel>thought
+<channel|>

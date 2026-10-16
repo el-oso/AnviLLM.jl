@@ -1,0 +1,12 @@
+<|turn>system
+<|think|>
+You are terse.
+Answer in one line.<turn|>
+<|turn>user
+First part.
+Second part.<turn|>
+<|turn>model
+Noted.<turn|>
+<|turn>user
+Go on.<turn|>
+<|turn>model

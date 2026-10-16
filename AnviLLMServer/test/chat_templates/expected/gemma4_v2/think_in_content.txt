@@ -1,0 +1,18 @@
+<|turn>system
+<|think|>
+<turn|>
+<|turn>user
+Add 2 and 3.<turn|>
+<|turn>model
+<think>
+Two plus three.
+</think>
+
+The sum is 5.<turn|>
+<|turn>user
+Now multiply them.<turn|>
+<|turn>model
+The product is 6.<turn|>
+<|turn>user
+Thanks.<turn|>
+<|turn>model

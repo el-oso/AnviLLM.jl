@@ -1,0 +1,16 @@
+<|turn>system
+<|think|>
+You are a helpful assistant.<turn|>
+<|turn>user
+Hi!<turn|>
+<|turn>model
+Hello! How can I help?<turn|>
+<|turn>user
+Tell me a joke.<turn|>
+<|turn>model
+Why did the chicken cross the road?
+
+To get to the other side.<turn|>
+<|turn>user
+Another one, please. Use unicode: café → 日本語.<turn|>
+<|turn>model

@@ -1,0 +1,10 @@
+<|turn>system
+<|think|>
+<|tool>declaration:get_weather{description:<|"|>Get the current weather for a city.<|"|>,parameters:{properties:{city:{type:<|"|>STRING<|"|>}},required:[<|"|>city<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><|tool>declaration:run_query{description:<|"|>Run a structured query.<|"|>,parameters:{properties:{columns:{items:{type:<|"|>STRING<|"|>},type:<|"|>ARRAY<|"|>},filters:{properties:{},type:<|"|>OBJECT<|"|>},limit:{type:<|"|>INTEGER<|"|>},table:{type:<|"|>STRING<|"|>}},required:[<|"|>table<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><turn|>
+<|turn>user
+Compare Paris weather with the stored records.<turn|>
+<|turn>model
+<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|><|tool_call>call:run_query{columns:[<|"|>a<|"|>,<|"|>b<|"|>],filters:{note:<|"|>café<|"|>,ok:true,ratio:0.5,year:2024},limit:5,table:<|"|>records<|"|>}<tool_call|><|tool_response>response:get_weather{value:<|"|>Sunny, 21 C<|"|>}<tool_response|><|tool_response>response:run_query{value:<|"|>3 rows<|"|>}<tool_response|>Let me look both up.Paris is sunny at 21 C and the query returned 3 rows.<turn|>
+<|turn>user
+Summarize in one line.<turn|>
+<|turn>model

@@ -1,0 +1,9 @@
+{
+  "add_generation_prompt": false,
+  "messages": [
+    {"role": "system", "content": "You are a helpful assistant."},
+    {"role": "user", "content": "Hi!"},
+    {"role": "assistant", "content": "Hello!"},
+    {"role": "user", "content": "Bye."}
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "messages": [
+    {"role": "system", "content": "You are a helpful assistant."},
+    {"role": "user", "content": "Hi!"},
+    {"role": "assistant", "content": "Hello! How can I help?"},
+    {"role": "user", "content": "Tell me a joke."},
+    {"role": "assistant", "content": "Why did the chicken cross the road?\n\nTo get to the other side."},
+    {"role": "user", "content": "Another one, please. Use unicode: café → 日本語."}
+  ]
+}

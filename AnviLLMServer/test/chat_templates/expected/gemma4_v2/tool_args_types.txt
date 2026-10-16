@@ -1,0 +1,11 @@
+<|turn>system
+<|think|>
+<|tool>declaration:write_file{description:<|"|>Write a file.<|"|>,parameters:{properties:{content:{type:<|"|>STRING<|"|>},meta:{properties:{author:{type:<|"|>STRING<|"|>}},type:<|"|>OBJECT<|"|>},mode:{type:<|"|>INTEGER<|"|>},overwrite:{type:<|"|>BOOLEAN<|"|>},path:{type:<|"|>STRING<|"|>},tags:{items:{type:<|"|>STRING<|"|>},type:<|"|>ARRAY<|"|>}},required:[<|"|>path<|"|>,<|"|>content<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><turn|>
+<|turn>user
+Write the file.<turn|>
+<|turn>model
+<|tool_call>call:write_file{content:<|"|>line 1
+line 2 with "quotes" and café<|"|>,meta:{author:<|"|>me<|"|>,f:1.5,n:},mode:420,overwrite:true,path:<|"|>a/b.txt<|"|>,tags:[<|"|>x<|"|>,<|"|>y<|"|>]}<tool_call|><|tool_response>response:write_file{value:<|"|>ok<|"|>}<tool_response|>Writing.<turn|>
+<|turn>user
+Done?<turn|>
+<|turn>model

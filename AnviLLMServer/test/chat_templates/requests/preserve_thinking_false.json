@@ -1,0 +1,10 @@
+{
+  "chat_template_kwargs": {"preserve_thinking": false},
+  "messages": [
+    {"role": "user", "content": "What is 2 + 2?"},
+    {"role": "assistant", "reasoning_content": "2 + 2 = 4.", "content": "4."},
+    {"role": "user", "content": "And 3 + 3?"},
+    {"role": "assistant", "reasoning_content": "3 + 3 = 6.", "content": "6."},
+    {"role": "user", "content": "Thanks."}
+  ]
+}

@@ -1,0 +1,27 @@
+<|im_start|>system
+Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>
+<|im_start|>user
+Add 2 and 3.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+<think>
+Two plus three.
+</think>
+
+The sum is 5.<|im_end|>
+<|im_start|>user
+Now multiply them.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+<|channel>thought
+Multiply.<channel|>The product is 6.<|im_end|>
+<|im_start|>user
+Thanks.<|im_end|>
+<|im_start|>assistant
+<think>

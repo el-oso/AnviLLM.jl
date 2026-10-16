@@ -1,0 +1,6 @@
+<|turn>system
+<|think|>
+Follow the style guide.<turn|>
+<|turn>user
+Hello.<turn|>
+<|turn>model

@@ -1,0 +1,44 @@
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city.",
+        "parameters": {
+          "type": "object",
+          "properties": {"city": {"type": "string"}},
+          "required": ["city"]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "run_query",
+        "description": "Run a structured query.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "table": {"type": "string"},
+            "limit": {"type": "integer"},
+            "filters": {"type": "object"},
+            "columns": {"type": "array", "items": {"type": "string"}}
+          },
+          "required": ["table"]
+        }
+      }
+    }
+  ],
+  "messages": [
+    {"role": "user", "content": "Compare Paris weather with the stored records."},
+    {"role": "assistant", "reasoning_content": "I need the weather and the records.", "content": "Let me look both up.", "tool_calls": [
+      {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}},
+      {"id": "call_b", "type": "function", "function": {"name": "run_query", "arguments": "{\"table\": \"records\", \"limit\": 5, \"filters\": {\"year\": 2024, \"ok\": true, \"ratio\": 0.5, \"note\": \"café\"}, \"columns\": [\"a\", \"b\"]}"}}
+    ]},
+    {"role": "tool", "tool_call_id": "call_a", "content": "Sunny, 21 C"},
+    {"role": "tool", "tool_call_id": "call_b", "content": [{"type": "text", "text": "3 rows"}]},
+    {"role": "assistant", "content": "Paris is sunny at 21 C and the query returned 3 rows."},
+    {"role": "user", "content": "Summarize in one line."}
+  ]
+}

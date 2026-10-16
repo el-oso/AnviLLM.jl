@@ -1,0 +1,21 @@
+<|im_start|>user
+Add 2 and 3.<|im_end|>
+<|im_start|>assistant
+<think>
+Two plus three.
+</think>
+
+The sum is 5.<|im_end|>
+<|im_start|>user
+Now multiply them.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+<|channel>thought
+Multiply.<channel|>The product is 6.<|im_end|>
+<|im_start|>user
+Thanks.<|im_end|>
+<|im_start|>assistant
+<think>

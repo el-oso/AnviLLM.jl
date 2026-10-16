@@ -1,0 +1,6 @@
+<|turn>system
+<|think|>
+<|tool>declaration:get_time{description:<|"|>Get the current time.<|"|>,parameters:{type:<|"|>OBJECT<|"|>}}<tool|><turn|>
+<|turn>user
+What time is it?<turn|>
+<|turn>model

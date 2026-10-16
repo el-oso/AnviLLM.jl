@@ -1,0 +1,20 @@
+<|im_start|>user
+What is 2 + 2?<|im_end|>
+<|im_start|>assistant
+<think>
+2 + 2 = 4.
+</think>
+
+4.<|im_end|>
+<|im_start|>user
+And 3 + 3?<|im_end|>
+<|im_start|>assistant
+<think>
+3 + 3 = 6.
+</think>
+
+6.<|im_end|>
+<|im_start|>user
+Thanks.<|im_end|>
+<|im_start|>assistant
+<think>

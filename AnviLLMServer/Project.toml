@@ -1,0 +1,17 @@
+name = "AnviLLMServer"
+uuid = "afaec439-fbf0-4685-980d-5335f5571dbb"
+version = "0.1.0"
+authors = ["el-oso <15278831+el-oso@users.noreply.github.com>"]
+
+[deps]
+AnviLLM = "45591fc9-6922-4e16-a14a-6bc36f7a8639"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+
+[sources]
+AnviLLM = {path = ".."}
+
+[compat]
+JSON = "1.7"
+Printf = "1.11.0"
+julia = "1.12"

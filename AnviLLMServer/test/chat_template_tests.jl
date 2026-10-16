@@ -1,0 +1,340 @@
+@testitem "chat templates render byte for byte as llama.cpp (real GGUF)" begin
+    using AnviLLMServer, GGUFForge, JSON
+
+    models = "/home/el_oso/Documents/claude/ornith15/models"
+    dir = joinpath(@__DIR__, "chat_templates")
+    # template name => GGUF file that carries the template (see chat_templates/generate.jl)
+    templates = [
+        "ornith" => "Ornith-1.5-9B-Q4_K_M.gguf",
+        "qwen35" => "Qwen3.8-27B-pi-Q4_K_M.gguf",
+        "gemma4" => "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
+        "gemma4_v2" => "gemma4-v2-Q6_K.gguf",
+    ]
+    requests = sort([splitext(f)[1] for f in readdir(joinpath(dir, "requests")) if endswith(f, ".json")])
+
+    for (name, gguf) in templates
+        path = joinpath(models, gguf)
+        if !isfile(path)
+            @info "skipping chat template $name: $path not found"
+            continue
+        end
+        meta = read_gguf(path).metadata
+        tokens = meta["tokenizer.ggml.tokens"]
+        token_text(key) = haskey(meta, key) ? String(tokens[Int(meta[key]) + 1]) : ""
+        bos = token_text("tokenizer.ggml.bos_token_id")
+        eos = token_text("tokenizer.ggml.eos_token_id")
+        template = ChatTemplate(meta["tokenizer.chat_template"])
+        for req in requests
+            request = JSON.parsefile(joinpath(dir, "requests", req * ".json"))
+            expected = read(joinpath(dir, "expected", name, req * ".txt"), String)
+            prompt = render(template, template_context(request; bos_token = bos, eos_token = eos))
+            # The tokenizer adds BOS itself, so llama.cpp's prompt text does not start with it.
+            !isempty(bos) && startswith(prompt, bos) && (prompt = prompt[(ncodeunits(bos) + 1):end])
+            @test prompt == expected
+        end
+    end
+end
+
+@testitem "whitespace control: trim_blocks, lstrip_blocks and - markers" begin
+    using AnviLLMServer
+    r(src, ctx = Dict{String, Any}()) = render(ChatTemplate(src), ctx)
+
+    @test r("{{ '' }}a {%- if true -%} b {%- endif %} c") == "ab c"
+    @test r("{% if true %}\nx\n{% endif %}\ny") == "x\ny"
+    @test r("  {% if true %}x{% endif %}") == "x"
+    @test r("{{ '' }}p\n    {% if true %}x{% endif %}\nend") == "p\nxend"     # trim_blocks drops the newline after a block tag
+    @test r("{{ '' }}a {% if true %}b{% endif %} c") == "a b c"             # indentation is only stripped after a newline
+    @test r("a {% if true %}b{% endif %} c") == "b c"                      # llama.cpp drops text that opens the template and shares a line with a block tag
+    @test r("{{ 1 }}\n{{ 2 }}") == "1\n2"           # trim_blocks leaves expression tags alone
+    @test r("a  {{- 'b' -}}  c") == "abc"
+    @test r("{{ '' }}a {# note #} b") == "a  b"
+    @test r("a\n{#- note -#}\nb") == "ab"
+    @test r("trailing newline\n") == "trailing newline"
+    @test r("two\n\n") == "two\n"
+    @test r("crlf\r\nline") == "crlf\nline"
+    @test r("") == ""
+end
+
+@testitem "expressions, operators, slices" begin
+    using AnviLLMServer
+    r(src, ctx = Dict{String, Any}()) = render(ChatTemplate(src), ctx)
+
+    @test r("{{ 1 + 2 * 3 }}") == "7"
+    @test r("{{ 7 / 2 }}") == "3.5"
+    @test r("{{ 7 % 4 }}") == "3"
+    @test r("{{ 2 - 5 }}") == "-3"
+    @test r("{{ -1 }}") == "-1"
+    @test r("{{ 1.5 + 1 }}") == "2.5"
+    @test r("{{ 'a' ~ 1 ~ 'b' }}") == "a1b"
+    @test r("{{ 'a' + 'b' }}") == "ab"
+    @test r("{{ 'ab' * 2 }}") == "abab"
+    @test r("{{ [1, 2] + [3] }}") == "123"
+    @test r("{{ 1 < 2 and 2 <= 2 and 3 > 2 and 3 >= 3 and 1 != 2 and 1 == 1 }}") == "True"
+    @test r("{{ not (1 == 2) }}") == "True"
+    @test r("{{ 0 or 'x' }}") == "x"
+    @test r("{{ '' and 'x' }}") == ""
+    @test r("{{ 'b' in 'abc' }},{{ 'z' not in 'abc' }}") == "True,True"
+    @test r("{{ 2 in [1, 2] }},{{ 3 in [1, 2] }},{{ 3 not in [1, 2] }}") == "True,False,True"
+    @test r("{{ 'k' in {'k': 1} }}") == "True"
+    @test r("{{ 'yes' if 1 == 1 else 'no' }}{{ 'yes' if 1 == 2 else 'no' }}") == "yesno"
+    @test r("[{{ 'x' if false }}]") == "[]"
+    @test r("{{ ('a', 'b')[1] }}") == "b"
+    @test r("{{ {'a': 1, 'b': 2}['b'] }}") == "2"
+    @test r("{{ 'abc'[1] }}{{ 'abc'[5] }}") == "b"
+    @test r("{{ xs[0] }}{{ xs[-1] }}{{ xs[9] }}", Dict("xs" => [1, 2, 3])) == "13"
+    @test r("{{ xs[::-1] }}", Dict("xs" => [1, 2, 3])) == "321"
+    @test r("{{ xs[1:] }}|{{ xs[:2] }}|{{ xs[-2:] }}|{{ xs[0:3:2] }}", Dict("xs" => [1, 2, 3])) == "23|12|23|13"
+    @test r("{{ s[::-1] }}|{{ s[1:-1] }}|{{ s[:1] }}|{{ s[-1:] }}", Dict("s" => "hello")) == "olleh|ell|h|o"
+    @test r("{{ x.a.b }}", Dict("x" => Dict("a" => Dict("b" => "deep")))) == "deep"
+    @test r("{{ x['a'] }}", Dict("x" => Dict("a" => "item"))) == "item"
+    @test r("{{ 'a' 'b' }}") == "ab"
+    @test r("{{ 'tab\\there\\n' }}") == "tab\there\n"
+    @test r("{{ range(3) }}|{{ range(1, 4) }}|{{ range(5, 0, -2) }}") == "012|123|531"
+end
+
+@testitem "values printed by {{ }}" begin
+    using AnviLLMServer, JSON
+    r(src, ctx = Dict{String, Any}()) = render(ChatTemplate(src), ctx)
+
+    @test r("{{ none }}|{{ missing }}|{{ true }}|{{ false }}") == "||True|False"
+    @test r("{{ 1.5 }}|{{ 2.0 }}|{{ 10 }}") == "1.5|2.0|10"
+    @test r("{{ ['a', 1, true] }}") == "a1True"          # a list prints its items, concatenated
+    @test r("{{ d }}", Dict("d" => Dict("a" => 1))) == ""    # a mapping prints nothing
+    @test r("{{ x | string }}", Dict("x" => JSON.Object{String, Any}("a" => "q'q", "b" => [1, "z"]))) == "{'a': \"q'q\", 'b': [1, 'z']}"
+    @test r("{{ true | string }}|{{ none | string }}|{{ 3 | string }}|{{ 1.5 | string }}") == "True|None|3|1.5"
+end
+
+@testitem "undefined and none" begin
+    using AnviLLMServer
+    r(src, ctx = Dict{String, Any}()) = render(ChatTemplate(src), ctx)
+
+    @test r("{{ a.b.c }}") == ""
+    @test r("{{ a['b'] }}") == ""
+    @test r("{{ 'x' + a }}|{{ a ~ 'x' }}") == "x|x"
+    @test r("{{ a == 1 }}|{{ a != 1 }}") == "False|True"
+    @test r("{{ 1 in a }}|{{ 1 not in a }}") == "False|True"
+    @test r("{% for x in a %}never{% else %}empty{% endfor %}") == "empty"
+    @test r("{{ a | length }}|{{ a | default('d') }}|{{ a | list }}|{{ a | items }}") == "0|d||"
+    @test r("{{ x | default('d') }}", Dict("x" => nothing)) == "d"
+    @test r("{{ x | default('d') }}", Dict("x" => "")) == ""
+    @test r("{{ x | default('d', true) }}", Dict("x" => "")) == "d"
+    @test_throws ChatTemplateError r("{{ a < 1 }}")
+    @test_throws ChatTemplateError r("{{ 1 + a }}")
+    @test_throws ChatTemplateError r("{{ none + 1 }}")
+    @test_throws ChatTemplateError r("{{ a() }}")
+end
+
+@testitem "tests" begin
+    using AnviLLMServer
+    r(src, ctx = Dict{String, Any}()) = render(ChatTemplate(src), ctx)
+    ctx = Dict{String, Any}(
+        "s" => "text", "n" => nothing, "i" => 3, "f" => 1.5, "b" => true, "l" => [1], "d" => Dict("k" => 1),
+    )
+    t(test, name) = r("{{ $name is $test }}", ctx)
+    @test t("defined", "s") == "True"
+    @test t("defined", "zz") == "False"
+    @test t("undefined", "zz") == "True"
+    @test t("none", "n") == "True"
+    @test t("none", "s") == "False"
+    @test t("string", "s") == "True"
+    @test t("string", "i") == "False"
+    @test t("mapping", "d") == "True"
+    @test t("mapping", "l") == "False"
+    @test t("iterable", "l") == "True"
+    @test t("iterable", "s") == "True"
+    @test t("iterable", "i") == "False"
+    @test t("sequence", "l") == "True"
+    @test t("sequence", "d") == "False"
+    @test t("boolean", "b") == "True"
+    @test t("boolean", "i") == "False"
+    @test t("true", "b") == "True"
+    @test t("false", "b") == "False"
+    @test t("number", "i") == "True"
+    @test t("number", "f") == "True"
+    @test t("number", "b") == "False"
+    @test t("integer", "f") == "False"
+    @test t("float", "f") == "True"
+    @test r("{{ s is not none }}|{{ n is not none }}|{{ s is not string }}", ctx) == "True|False|False"
+    @test r("{% if s is string and s is not none %}ok{% endif %}", ctx) == "ok"
+    @test_throws ChatTemplateError r("{{ s is nosuchtest }}", ctx)
+end
+
+@testitem "filters" begin
+    using AnviLLMServer, JSON
+    r(src, ctx = Dict{String, Any}()) = render(ChatTemplate(src), ctx)
+
+    @test r("[{{ '  a b \n' | trim }}]") == "[a b]"
+    @test r("{{ 'abc' | upper }}{{ 'ABC' | lower }}") == "ABCabc"
+    @test r("{{ 'héllo' | upper }}") == "HéLLO"        # ASCII-only case mapping, as in llama.cpp
+    @test r("{{ 'héllo' | length }}") == "6"          # bytes
+    @test r("{{ xs | length }}|{{ xs | count }}|{{ d | length }}", Dict("xs" => [1, 2], "d" => Dict("a" => 1))) == "2|2|1"
+    @test r("{{ xs | first }}{{ xs | last }}", Dict("xs" => [1, 2, 3])) == "13"
+    @test r("{{ xs | join(', ') }}", Dict("xs" => ["a", "b", 3])) == "a, b, 3"
+    @test r("{{ xs | reverse | list }}", Dict("xs" => [1, 2, 3])) == "321"
+    @test r("{{ xs | map('upper') | list }}", Dict("xs" => ["a", "b"])) == "AB"
+    @test r("{{ xs | map(attribute='n') | join('-') }}", Dict("xs" => [Dict("n" => 1), Dict("n" => 2)])) == "1-2"
+    @test r("{% for k, v in d | dictsort %}{{ k }}{{ v }}{% endfor %}", Dict("d" => Dict("b" => 2, "a" => 1, "C" => 3))) == "C3a1b2"
+    @test r("{% for kv in d | items %}{{ kv[0] }}={{ kv[1] }};{% endfor %}", Dict("d" => Dict("a" => 1))) == "a=1;"
+    @test r("{{ s | replace('a', 'o') }}", Dict("s" => "banana")) == "bonono"
+
+    obj = JSON.Object{String, Any}("z" => 1, "a" => Any[1, 2.5, nothing, true], "s" => "q\"\\\n\té")
+    @test r("{{ o | tojson }}", Dict("o" => obj)) == "{\"z\": 1, \"a\": [1, 2.5, null, true], \"s\": \"q\\\"\\\\\\n\\té\"}"
+    @test r("{{ 0.1 | tojson }}|{{ 1.0 | tojson }}|{{ 3 | tojson }}") == "0.1|1|3"
+    @test r("{{ {} | tojson }}|{{ [] | tojson }}|{{ none | tojson }}|{{ 'x' | tojson }}") == "{}|[]|null|\"x\""
+    @test_throws ChatTemplateError r("{{ 1 | nosuchfilter }}")
+    @test_throws ChatTemplateError r("{{ 'x' | tojson(indent=2) }}")
+end
+
+@testitem "methods" begin
+    using AnviLLMServer, JSON
+    r(src, ctx = Dict{String, Any}()) = render(ChatTemplate(src), ctx)
+
+    @test r("{{ 'abc'.startswith('ab') }}{{ 'abc'.endswith('bc') }}{{ 'abc'.startswith('x') }}") == "TrueTrueFalse"
+    @test r("[{{ '  x '.lstrip() }}][{{ '  x '.rstrip() }}][{{ '--x--'.strip('-') }}]") == "[x ][  x][x]"
+    @test r("{{ 'a,b,c'.split(',') }}|{{ 'a,b,c'.split(',')[1] }}|{{ 'a,b,c'.split(',', 1) | length }}") == "abc|b|2"
+    @test r("{{ 'abc'.split('x') | length }}|{{ ''.split('x') | length }}") == "1|1"
+    @test r("{{ d.get('a') }}|{{ d.get('zz') is none }}|{{ d.get('zz', 'dflt') }}", Dict("d" => Dict("a" => 1))) == "1|True|dflt"
+    @test r("{% for kv in d.items() %}{{ kv[0] }}{{ kv[1] }}{% endfor %}", Dict("d" => JSON.Object{String, Any}("a" => 1, "b" => 2))) == "a1b2"
+    @test r("{{ d.keys() }}|{{ d.values() }}", Dict("d" => JSON.Object{String, Any}("a" => 1, "b" => 2))) == "ab|12"
+    @test r("{{ d.items }}", Dict("d" => Dict("items" => 5))) == ""   # a built-in method wins over a key for d.name
+    @test r("{{ d['items'] }}", Dict("d" => Dict("items" => 5))) == "5"
+    @test_throws ChatTemplateError r("{{ 'abc'.nosuchmethod() }}")
+end
+
+@testitem "statements: for, if, set, macro" begin
+    using AnviLLMServer, JSON
+    r(src, ctx = Dict{String, Any}()) = render(ChatTemplate(src), ctx)
+
+    xs = Dict("xs" => [10, 20, 30])
+    @test r("{% for x in xs %}{{ loop.index }}:{{ x }}{{ ',' if not loop.last }}{% endfor %}", xs) == "1:10,2:20,3:30"
+    @test r("{% for x in xs %}{{ loop.index0 }}{{ loop.revindex }}{{ loop.revindex0 }}{{ loop.length }}{{ loop.first }} {% endfor %}", xs) ==
+        "0323True 1213False 2103False "
+    @test r("{% for x in xs %}{{ loop.previtem }}|{{ loop.nextitem }};{% endfor %}", xs) == "|20;10|30;20|;"
+    @test r("{% for x in xs %}{% if loop.first %}[{% endif %}{{ x }}{% if loop.last %}]{% endif %}{% endfor %}", xs) == "[102030]"
+    @test r("{% for x in [] %}a{% else %}none{% endfor %}") == "none"
+    @test r("{% for k, v in d.items() %}{{ k }}{{ v }}{% endfor %}", Dict("d" => JSON.Object{String, Any}("a" => 1, "b" => 2))) == "a1b2"
+    @test r("{% for k, v in d %}{{ k }}{{ v }}{% endfor %}", Dict("d" => Dict("a" => 1))) == "a1"
+    @test r("{% for k in d %}{{ k }}{% endfor %}", Dict("d" => JSON.Object{String, Any}("a" => 1, "b" => 2))) == "ab"
+    @test r("{% for a, b in pairs %}{{ a }}{{ b }}{% endfor %}", Dict("pairs" => [[1, 2], [3, 4]])) == "1234"
+    @test r("{% for x in xs %}{% set y = x %}{% endfor %}[{{ y }}]", xs) == "[]"    # loop scope
+    @test r("{% if 0 %}a{% elif '' %}b{% elif [1] %}c{% else %}d{% endif %}") == "c"
+    @test r("{% if false %}a{% else %}b{% endif %}") == "b"
+
+    @test r("{% set a = 1 %}{% set b, c = [2, 3] %}{{ a }}{{ b }}{{ c }}") == "123"
+    @test r("{% set ns = namespace(n=0, s='') %}{% for x in xs %}{% set ns.n = ns.n + x %}{% set ns.s = ns.s ~ x %}{% endfor %}{{ ns.n }}/{{ ns.s }}", xs) == "60/102030"
+    @test r("{% set x %}a{{ 1 + 1 }}b{% endset %}[{{ x }}]") == "[a2b]"
+    @test r("{% set x = 1 %}{% if true %}{% set x = 2 %}{% endif %}{{ x }}") == "2"          # if has no scope
+
+    @test r("{% macro m(a, b='B') %}[{{ a }}{{ b }}]{% endmacro %}{{ m(1) }}{{ m(1, 2) }}{{ m(1, b=3) }}{{ m(b=4, a=5) }}") == "[1B][12][13][54]"
+    @test r("{% macro down(n) %}{{ n }}{% if n > 0 %}{{ down(n - 1) }}{% endif %}{% endmacro %}{{ down(3) }}") == "3210"
+    @test r("{% macro m() %}{{ outer }}{% endmacro %}{% set outer = 'seen' %}{{ m() }}") == "seen"   # sees the caller's variables
+    @test r("{% macro m(x) %}{% set x = 'changed' %}{{ x }}{% endmacro %}{% set x = 'orig' %}{{ m(1) }}{{ x }}") == "changedorig"
+    @test r("{% macro m() %}x{% endmacro %}{{ m() | upper }}{{ m() ~ m() }}") == "Xxx"
+    @test_throws ChatTemplateError r("{% macro m(a) %}{% endmacro %}{{ m() }}")
+    @test_throws ChatTemplateError r("{% macro m(a) %}{% endmacro %}{{ m(1, 2) }}")
+    @test_throws ChatTemplateError r("{% macro m(a) %}{% endmacro %}{{ m(b=2) }}")
+    @test_throws ChatTemplateError r("{% for a, b in [1] %}{% endfor %}")
+    @test_throws ChatTemplateError r("{% for x in 5 %}{% endfor %}")
+end
+
+@testitem "raise_exception and malformed templates" begin
+    using AnviLLMServer
+    r(src, ctx = Dict{String, Any}()) = render(ChatTemplate(src), ctx)
+
+    err = try
+        r("{% if true %}{{ raise_exception('bad input') }}{% endif %}")
+        nothing
+    catch e
+        e
+    end
+    @test err isa ChatTemplateError
+    @test occursin("bad input", sprint(showerror, err))
+
+    for bad in (
+            "{% if true %}no end",
+            "{% for x in [1] %}",
+            "{% macro m() %}",
+            "{% unknown %}",
+            "{{ 1 + }}",
+            "{{ 1",
+            "{{ ( 1 }}",
+            "{% if %}x{% endif %}",
+            "{% set 1 = 2 %}",
+            "{{ 'unterminated }}",
+            "{{ x | }}",
+            "{{ x.1 }}",
+            "{# no end",
+            "{% endif %}",
+            "{{ @ }}",
+        )
+        @test_throws ChatTemplateError ChatTemplate(bad)
+    end
+    @test_throws "template syntax error" ChatTemplate("{% if true %}no end")
+    @test_throws "unknown statement" ChatTemplate("{% frobnicate %}")
+end
+
+@testitem "template_context mirrors llama.cpp's server" begin
+    using AnviLLMServer, JSON
+
+    request = JSON.parse(
+        """
+        {"messages": [
+           {"role": "developer", "content": "dev"},
+           {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
+           {"role": "assistant", "content": null, "reasoning_content": "think", "tool_calls": [
+             {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\\"x\\": 1}"}},
+             {"type": "function", "function": {"name": "g", "arguments": {"y": [1]}}}]},
+           {"role": "tool", "tool_call_id": "c1", "name": "f", "content": "r", "reasoning_content": ""}],
+         "tools": [{"type": "function", "function": {"name": "f", "strict": true}}],
+         "chat_template_kwargs": {"enable_thinking": false, "extra": 5}}
+        """
+    )
+    ctx = template_context(request; bos_token = "<s>", eos_token = "</s>")
+    @test collect(keys(ctx)) == ["messages", "bos_token", "eos_token", "enable_thinking", "tools", "extra", "add_generation_prompt"]
+    @test ctx["bos_token"] == "<s>" && ctx["eos_token"] == "</s>"
+    @test ctx["enable_thinking"] === false
+    @test ctx["extra"] == 5
+    @test ctx["add_generation_prompt"] === true
+    m = ctx["messages"]
+    @test m[1]["role"] == "system"
+    @test m[2]["content"] == "a\nb"
+    @test m[3]["content"] == "" && m[3]["reasoning_content"] == "think"
+    @test m[3]["tool_calls"][1]["function"]["arguments"] == JSON.Object{String, Any}("x" => 1)
+    @test m[3]["tool_calls"][1]["id"] == "c1"
+    @test !haskey(m[3]["tool_calls"][2], "id")
+    @test m[3]["tool_calls"][2]["function"]["arguments"]["y"] == [1]
+    @test m[4]["tool_call_id"] == "c1" && m[4]["name"] == "f" && !haskey(m[4], "reasoning_content")
+    @test ctx["tools"][1]["function"] == JSON.Object{String, Any}("name" => "f", "description" => "", "parameters" => JSON.Object{String, Any}())
+
+    typed = template_context(request; typed_content = true, object_arguments = false)
+    @test typed["messages"][2]["content"] == [
+        JSON.Object{String, Any}("type" => "text", "text" => "a"), JSON.Object{String, Any}("type" => "text", "text" => "b"),
+    ]
+    @test typed["messages"][1]["content"] == [JSON.Object{String, Any}("type" => "text", "text" => "dev")]
+    @test typed["messages"][3]["tool_calls"][1]["function"]["arguments"] == "{\"x\": 1}"
+    @test typed["messages"][3]["tool_calls"][2]["function"]["arguments"] == "{\"y\": [1]}"
+
+    plain = template_context(JSON.parse("""{"messages": [{"role": "user", "content": "hi"}], "add_generation_prompt": false, "reasoning_effort": "high"}"""))
+    @test !haskey(plain, "add_generation_prompt") && !haskey(plain, "tools")
+    @test plain["enable_thinking"] === true && plain["reasoning_effort"] == "high"
+    none = template_context(JSON.parse("""{"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"}"""))
+    @test none["enable_thinking"] === false && !haskey(none, "reasoning_effort")
+
+    @test_throws ChatTemplateError template_context(JSON.parse("""{"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}"""))
+    @test_throws ChatTemplateError template_context(JSON.parse("""{"messages": [{"content": "x"}]}"""))
+    @test_throws ChatTemplateError template_context(JSON.parse("""{}"""))
+    @test_throws "not valid JSON" template_context(JSON.parse("""{"messages": [{"role": "assistant", "tool_calls": [{"type": "function", "function": {"name": "f", "arguments": "{"}}]}]}"""))
+end
+
+@testitem "render accepts generic Julia containers" begin
+    using AnviLLMServer
+    ctx = Dict(
+        "messages" => view(["a", "b", "c"], 2:3),
+        "d" => Dict{Symbol, Int}(),
+        "s" => SubString("xhello", 2),
+        "n" => Int32(5),
+        "f" => Float32(0.5),
+    )
+    out = render(ChatTemplate("{% for m in messages %}{{ m }}{% endfor %}|{{ s.upper() }}|{{ n + 1 }}|{{ f | tojson }}"), ctx)
+    @test out == "bc|HELLO|6|0.5"
+end

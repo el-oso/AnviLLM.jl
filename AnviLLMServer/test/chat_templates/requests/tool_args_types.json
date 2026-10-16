@@ -1,0 +1,31 @@
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "write_file",
+        "description": "Write a file.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"},
+            "mode": {"type": "integer"},
+            "overwrite": {"type": "boolean"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "meta": {"type": "object", "properties": {"author": {"type": "string"}}}
+          },
+          "required": ["path", "content"]
+        }
+      }
+    }
+  ],
+  "messages": [
+    {"role": "user", "content": "Write the file."},
+    {"role": "assistant", "content": "Writing.", "tool_calls": [
+      {"id": "w1", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\": \"a/b.txt\", \"content\": \"line 1\\nline 2 with \\\"quotes\\\" and café\", \"mode\": 420, \"overwrite\": true, \"tags\": [\"x\", \"y\"], \"meta\": {\"author\": \"me\", \"n\": null, \"f\": 1.5}}"}}
+    ]},
+    {"role": "tool", "tool_call_id": "w1", "name": "write_file", "content": "ok"},
+    {"role": "user", "content": "Done?"}
+  ]
+}

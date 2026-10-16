@@ -1,0 +1,6 @@
+{
+  "messages": [
+    {"role": "system", "content": "You are a concise assistant."},
+    {"role": "user", "content": "What is the capital of France?"}
+  ]
+}

@@ -1,0 +1,14 @@
+<|turn>system
+<|think|>
+<turn|>
+<|turn>user
+What is 17 * 23?<turn|>
+<|turn>model
+17 * 23 = 391.<turn|>
+<|turn>user
+And 391 + 9?<turn|>
+<|turn>model
+400.<turn|>
+<|turn>user
+Thanks.<turn|>
+<|turn>model

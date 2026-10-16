@@ -1,0 +1,7 @@
+<|turn>system
+<|think|>
+<|tool>declaration:get_weather{description:<|"|>Get the current weather for a city.<|"|>,parameters:{properties:{city:{type:<|"|>STRING<|"|>}},required:[<|"|>city<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><turn|>
+<|turn>user
+Weather in Rome and Oslo?<turn|>
+<|turn>model
+<|tool_call>call:get_weather{city:<|"|>Rome<|"|>}<tool_call|><|tool_call>call:get_weather{city:<|"|>Oslo<|"|>}<tool_call|><|tool_response>response:get_weather{value:<|"|>Warm.<|"|>}<tool_response|><|tool_response>response:get_weather{value:<|"|>Cold.<|"|>}<tool_response|><|channel>thought

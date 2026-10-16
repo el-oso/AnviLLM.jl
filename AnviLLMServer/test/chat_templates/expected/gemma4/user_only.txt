@@ -1,0 +1,6 @@
+<|turn>system
+<|think|>
+<turn|>
+<|turn>user
+Hello there.<turn|>
+<|turn>model

@@ -1,0 +1,13 @@
+[deps]
+AnviLLM = "45591fc9-6922-4e16-a14a-6bc36f7a8639"
+AnviLLMServer = "afaec439-fbf0-4685-980d-5335f5571dbb"
+Downloads = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
+GGUFForge = "89730939-f9c1-4f5e-8c07-c188a4890faa"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+TestItemRunner = "f8b46487-2199-4994-9208-9a1283c18c0a"
+
+[sources]
+AnviLLM = {path = "../.."}
+AnviLLMServer = {path = ".."}
+GGUFForge = {path = "/home/el_oso/Documents/claude/GGUFForge.jl"}

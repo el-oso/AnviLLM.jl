@@ -1,0 +1,6 @@
+{
+  "tools": [],
+  "messages": [
+    {"role": "user", "content": "Hi."}
+  ]
+}

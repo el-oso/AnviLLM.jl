@@ -1,0 +1,21 @@
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city.",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+      }
+    }
+  ],
+  "messages": [
+    {"role": "user", "content": "Weather in Rome and Oslo?"},
+    {"role": "assistant", "content": "", "tool_calls": [
+      {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Rome\"}"}},
+      {"id": "c2", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Oslo\"}"}}
+    ]},
+    {"role": "tool", "tool_call_id": "c1", "content": "Warm."},
+    {"role": "tool", "tool_call_id": "c2", "content": "Cold."}
+  ]
+}

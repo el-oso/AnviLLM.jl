@@ -1,0 +1,10 @@
+<|turn>system
+<|think|>
+You can call tools.<|tool>declaration:get_weather{description:<|"|>Get the current weather for a city.<|"|>,parameters:{properties:{city:{description:<|"|>City name<|"|>,type:<|"|>STRING<|"|>},unit:{enum:[<|"|>celsius<|"|>,<|"|>fahrenheit<|"|>],type:<|"|>STRING<|"|>}},required:[<|"|>city<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><turn|>
+<|turn>user
+What is the weather in Paris?<turn|>
+<|turn>model
+<|tool_call>call:get_weather{city:<|"|>Paris<|"|>,unit:<|"|>celsius<|"|>}<tool_call|><|tool_response>response:get_weather{value:<|"|>{"temperature": 18, "conditions": "cloudy"}<|"|>}<tool_response|>It is 18 degrees Celsius and cloudy in Paris.<turn|>
+<|turn>user
+Thanks!<turn|>
+<|turn>model
