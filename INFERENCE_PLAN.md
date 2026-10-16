@@ -97,10 +97,14 @@ split-K for small row counts).
      dependency. The package declares a Pkg app named `anvillm` (`[apps]`, a `@main` entry
      point), installed with `pkg> app add`/`app develop` into `~/.julia/bin`:
      `anvillm serve model.gguf --port 8080`. Checked by running pi and opencode against
-     it, with their configurations documented.
+     it, with their configurations documented. Done (`AnviLLMServer/src/server.jl`,
+     `docs/src/server.md`) except pi, which is not installed yet: opencode with Qwen 27B
+     runs parallel tool calls and reads their results.
    - **(d) Tool calls**: the model's tool-call output (as its template defines it: qwen35's
      `<tool_call>` JSON, gemma4's format) parsed into the APIs' structured calls, while
-     streaming too; tool results back through the template.
+     streaming too; tool results back through the template. Done
+     (`AnviLLMServer/src/reply.jl`), following llama.cpp's parsers; Gemma 4 checked only on
+     written replies, not a running model.
    - **(e) Prefix reuse**: a request whose tokens extend a previous one's continues from that
      state instead of recomputing it. Attention caches roll back by position; the recurrent
      state (`GatedDeltaNet`) and sliding-window rings cannot roll back, so the server keeps

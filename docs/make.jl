@@ -16,6 +16,7 @@ makedocs(;
         "Architecture" => "architecture.md",
         "Quantization" => "quantization.md",
         "Prompt chunks" => "prompts.md",
+        "Server" => "server.md",
         "API" => "api.md",
     ],
     checkdocs = :none,
