@@ -387,6 +387,7 @@ struct RecurrentState{C}
 end
 
 free_arrays!(r::RecurrentState) = (free_arrays!(r.conv); free_arrays!(r.s))
+clear_recurrent!(r::RecurrentState) = (fill!(r.conv, 0); fill!(r.s, 0); nothing)
 
 state_for(d::GatedDeltaNet, nctx::Int, kv_eltype, to_device, chunk::Int = 1) =
 let S = spec(d)

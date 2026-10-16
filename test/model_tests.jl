@@ -749,6 +749,18 @@ end
     check_chunks(Float32, 2, 16, 1.0e-3, 1.0e-3)
     check_chunks(Float16, 2, 16, 1.0e-2, 1.0e-2)      # measured 6.7e-4 and 6.3e-4
     check_chunks(Float16, 1, 16, 5.0e-2, 5.0e-2)      # measured 4.1e-3 and 1.4e-3
+    # A state reused after `reset!` gives a fresh state's logits.
+    st = ModelState(m, ROCArray; nctx = 64, kv_eltype = Float32)
+    other = Int32[9, 2001, 377, 12, 4096]
+    for (t, id) in enumerate(other)
+        forward!(st, m, id, t - 1)
+    end
+    reset!(st)
+    for (t, id) in enumerate(prompt_ids)
+        forward!(st, m, id, t - 1)
+    end
+    @test Array(st.logits) == lf
+    release!(st)
     # The model's device memory must be free for the next test item in this worker.
     m = nothing
     GC.gc(true)

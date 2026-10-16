@@ -464,6 +464,19 @@ function load_model(
 end
 
 """
+    reset!(st::ModelState) -> st
+
+Clears `st`'s recurrent memory (convolution inputs and delta-rule states), so that a new
+sequence can start at position 0 in it. Attention caches need no clearing: a position
+attends only to positions at or before it, which the new sequence writes first.
+"""
+reset!(st::ModelState) = (clear_recurrent!(st.states); st)
+
+clear_recurrent!(a::AbstractArray) = isbitstype(eltype(a)) ? nothing : foreach(clear_recurrent!, a)
+clear_recurrent!(t::Union{Tuple, NamedTuple}) = foreach(clear_recurrent!, t)
+clear_recurrent!(::Any) = nothing
+
+"""
     release!(st::ModelState) -> nothing
 
 Frees the device memory of `st`'s caches and buffers now, instead of when the garbage
