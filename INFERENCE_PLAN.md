@@ -48,8 +48,8 @@ split-K for small row counts).
    - causal attention over a chunk, with the chunk's keys and values written to the cache:
      `attn_heads!` over a chunk's positions and `chunk_attention!` (§3.16). Done.
    - `prefill!` for models of `Attention` and `GLU` blocks (the 31B): against `forward!`
-     and the Float64 reference (§3.16); 824 tokens/s at 512 tokens with 1 part, 394 with 2,
-     against llama.cpp's 645 (715, 366 and 604 at 2048 tokens). Still to do: the products' speed, the 26B's `MoE` and
+     and the Float64 reference (§3.16); 983 tokens/s at 512 tokens with 1 part, 401 with 2,
+     against llama.cpp's 645 (829, 372 and 604 at 2048 tokens). Still to do: the products' speed, the 26B's `MoE` and
      `Parallel` blocks (first as matvecs over the chunk, then grouped by expert);
    - recurrent mixers (`GatedDeltaNet`) and the convolution token by token within a chunk;
    - every block's chunk path checked against the one-token path (the same logits within

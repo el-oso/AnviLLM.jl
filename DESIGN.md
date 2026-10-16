@@ -1083,8 +1083,9 @@ The 31B's figure is about 40 TFLOP/s over the whole model. `mma_tile` itself rea
 
 **Structure.** The activations are first converted, once per product, into their `Float16`
 parts in pass order (`mm_pack_kernel!`, 0.04–0.13 ms). A workgroup takes 64 weight rows and
-128 tokens, four wavefronts of 32 rows × 64 tokens (8 accumulator tiles). It works
-through K in passes of 64 values. Each pass dequantizes its rows' chunks into local memory
+128 tokens, eight wavefronts of 32 rows × 32 tokens (4 accumulator tiles each; see
+"Wavefront layout" below). It works through K in passes of 128 values with one part and 64
+with two (see "Pass length"). Each pass dequantizes its rows' chunks into local memory
 as `Float16` parts, and the wavefronts read their tokens' fragments straight from the packed
 activations, one 16-byte load each. Within a pass a chunk's values are stored together and
 the activations are packed in the same order. So a pass needs no particular arrangement of
@@ -1135,7 +1136,17 @@ In its machine code the 4-tile layout issues a pass's 16 activation loads, then 
 them before its 32 multiplies, and uses about 245 registers per lane (occupancy 5–6). Why
 the 2-tile layout does better was not examined; more wavefronts to hide those waits is the
 likely reason.
-The kernel uses 240–253 registers per lane (occupancy 5–6) and reports 260 bytes of
+
+**Pass length.** All of a 512-token chunk's products on the 31B with the 8-wavefront layout:
+
+| pass | 1 part | 2 parts |
+|---|---|---|
+| 64 values | 518 ms | **1200 ms** |
+| 128 values | **464 ms**, and 414 ms in a later session | 1250 ms |
+
+The two measurements of 128-value passes with one part were 464 and 414 ms in separate
+sessions, more than the 2% between runs within a session; the cause was not found. The
+largest 2-part error grew from 2.3e-6 to 3.0e-6 (Q5_K, K = 17408) with 128-value passes.The kernel uses 240–253 registers per lane (occupancy 5–6) and reports 260 bytes of
 scratch. Whether that scratch is only the bounds-error path has not been checked.
 
 **Precision.** With 2 parts every input is split into its `Float16` rounding and remainder
@@ -1216,13 +1227,14 @@ a Float32 cache has not been examined.
 
 | | 512-token prompt | 2048-token prompt |
 |---|---|---|
-| 1 part | 824 tokens/s | 715 |
-| 2 parts | 394 | 366 |
+| 1 part | 983 tokens/s | 829 |
+| 2 parts | 401 | 372 |
 | llama.cpp (§3.15) | 645 | 604 |
 | `forward!` per token | about 31 | about 31 |
 
-A chunk at positions 0–511 with 1 part takes 622 ms: 518 ms of products and 67 ms of chunk
-attention (each kind timed alone over all 60 layers), 37 ms for the rest. Chunk attention grows with
+A chunk at positions 0–511 with 1 part takes 521 ms: 414 ms of products and 67 ms of chunk
+attention (each kind timed alone over all 60 layers, in separate sessions), 40 ms for the
+rest. Chunk attention grows with
 the positions a chunk attends:
 
 | chunk from position | chunk attention | global layers (10) | sliding layers (50) |

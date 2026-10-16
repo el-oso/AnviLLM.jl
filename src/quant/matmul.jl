@@ -1,31 +1,33 @@
 # Quantized weight matrix times a matrix of activations, one column per token: the
 # product a prompt chunk needs, through `mma_tile`.
 #
-# `K` is worked through in passes of `MM_KP` values. Within a pass the values of each chunk
+# `K` is worked through in passes of `mm_kp(P)` values. Within a pass the values of each chunk
 # of a block are stored together, and the activations are stored in the same order, so a
 # pass needs no particular arrangement of a format's values along `K`. The activations are
 # first converted once (`mm_pack_kernel!`) into their `Float16` parts in pass order. A
 # workgroup then takes `MM_TM` weight rows and `MM_TN` tokens: per pass it dequantizes its
 # rows' chunks with `chunk_values!` (the decode and rounding of `dequant_rows!`) into local
-# memory as `Float16` parts, and each wavefront multiplies 32 of the rows by 64 tokens,
-# reading the tokens' parts straight from the packed activations.
+# memory as `Float16` parts, and each wavefront multiplies 32 of the rows by `16 * MM_NTW`
+# tokens, reading the tokens' parts straight from the packed activations.
 
 const MM_TM = 64
 const MM_TN = 128
-const MM_KP = 64
 # 16-token tiles per wavefront: a wavefront takes 32 rows by `16 * MM_NTW` tokens.
 const MM_NTW = 2
 mm_workgroup(TM, NTW) = TM ÷ 32 * (MM_TN ÷ (16 * NTW)) * 32
+# Values of K per pass with `P` parts: 128 with one part, 64 with two (measured on the 31B's
+# products at 512 tokens: 464 ms against 518 with one part, 1250 against 1200 with two).
+mm_kp(P) = P == 1 ? 128 : 64
 # Each stored weight row is padded by 8 values (16 bytes), so that the 16 rows a tile reads
 # at once start in different local-memory banks.
-const MM_KPAD = MM_KP + 8
+mm_kpad(P) = mm_kp(P) + 8
 
 # Values of one chunk, and of one of its sub-groups.
 mm_chunk_values(fmt) = nsubgroups(fmt) * words_per_subgroup(fmt) * elems_per_word(fmt)
 mm_group_values(fmt) = words_per_subgroup(fmt) * elems_per_word(fmt)
 # Chunks of a row, and values of a row in pass order (whole passes).
 mm_chunks(fmt, K) = K ÷ block_elems(fmt) * chunks_per_block(fmt)
-mm_packed_length(fmt, K) = cld(mm_chunks(fmt, K), MM_KP ÷ mm_chunk_values(fmt)) * MM_KP
+mm_packed_length(fmt, K, P) = cld(mm_chunks(fmt, K), mm_kp(P) ÷ mm_chunk_values(fmt)) * mm_kp(P)
 
 # Stores each value written into it as its `Float16` parts, one local-memory plane per part:
 # the value itself (`P = 1`), or its rounding and the rounded remainder (`P = 2`, about 22
@@ -50,11 +52,11 @@ end
 
 # Position along `K` of value `u` (0-based) of pass `p`, and whether it exists (the last pass
 # can hold fewer chunks).
-@inline function mm_kpos(fmt, u, p, nch)
+@inline function mm_kpos(fmt, u, p, nch, KP)
     CV = mm_chunk_values(fmt)
     go, rem = divrem(u, CV)
     s, e = divrem(rem, mm_group_values(fmt))
-    g = p * (MM_KP ÷ CV) + go
+    g = p * (KP ÷ CV) + go
     sb, j = divrem(g, chunks_per_block(fmt))
     return sb * block_elems(fmt) + chunk_xoffset(fmt, j) + s * subgroup_xstride(fmt) + e, g < nch
 end
@@ -66,8 +68,8 @@ end
     T = length(x) ÷ K
     tok, i = divrem(g, KT)
     if tok < T
-        p, u = divrem(i, MM_KP)
-        k, valid = mm_kpos(fmt, u, p, mm_chunks(fmt, K))
+        p, u = divrem(i, mm_kp(P))
+        k, valid = mm_kpos(fmt, u, p, mm_chunks(fmt, K), mm_kp(P))
         v = valid ? x[tok * K + k + 1] : 0.0f0
         hi = Float16(v)
         xp[tok * KT + i + 1] = hi
@@ -95,9 +97,9 @@ end
 # One pass: `acc` plus the products of the pass's 4 slices of 16 values. The wavefront's
 # first A row tile starts at `ws` index `wa`, its tokens' values at packed offset `xo`.
 @inline function mm_pass(acc, ws, wa, xp, toks, T, KT, xo, ::Val{P}, backend) where {P}
-    for k0 in 0:16:(MM_KP - 1)
+    for k0 in 0:16:(mm_kp(P) - 1)
         a1 = frag(ws, wa + k0)
-        a2 = frag(ws, wa + 16 * MM_KPAD + k0)
+        a2 = frag(ws, wa + 16 * mm_kpad(P) + k0)
         acc = mm_step(acc, a1, a2, mm_bfrags(xp, toks, T, KT, xo + k0, Val(P)), backend)
     end
     return acc
@@ -110,7 +112,9 @@ end
     NSB = K ÷ block_elems(fmt)
     NCH = mm_chunks(fmt, K)
     CV = mm_chunk_values(fmt)
-    CPP = MM_KP ÷ CV
+    KP = mm_kp(P)
+    KPAD = mm_kpad(P)
+    CPP = KP ÷ CV
     r0 = (gm - 1) * TM
     t0 = (gt - 1) * MM_TN
     wave, lane = divrem(li - 1, 32)
@@ -118,20 +122,20 @@ end
     r = lane % 16
     half = lane ÷ 16
     # One `@localmem` per plane: a single call site allocates a single array.
-    wh = @localmem Float16 (TM * MM_KPAD,)
-    wl = @localmem Float16 (P == 2 ? TM * MM_KPAD : 1,)
+    wh = @localmem Float16 (TM * mm_kpad(P),)
+    wl = @localmem Float16 (P == 2 ? TM * mm_kpad(P) : 1,)
     ws = PartsStore{P}(P == 2 ? (wh, wl) : (wh,))
     # This lane's token in each of the wavefront's 4 token tiles, the last real token for
     # tiles past `T` (their sums are not stored).
     toks = mm_tokens(t0 + wn * 16 * NTW + r, T, Val(NTW))
     acc = ntuple(_ -> zero8(), Val(2 * NTW))
-    for p in 0:(KT ÷ MM_KP - 1)
+    for p in 0:(KT ÷ KP - 1)
         # Weights: chunk `go` of row `rr`, or zeros past the last row or chunk.
         for job in (li - 1):WG:(TM * CPP - 1)
             rr, go = divrem(job, CPP)
             row = r0 + rr
             g = p * CPP + go
-            obase = rr * MM_KPAD + go * CV
+            obase = rr * KPAD + go * CV
             if row < M && g < NCH
                 sb, j = divrem(g, chunks_per_block(fmt))
                 chunk_values!(fmt, ws, w, (row * NSB + sb) * block_stride(fmt), j, obase, mm_group_values(fmt))
@@ -144,7 +148,7 @@ end
         @synchronize
         # A sum restarted every pass: `mma_tile`'s own accumulation loses accuracy over long
         # chains (measured: error growing with K, 9e-5 at K = 17408 against 3e-6 this way).
-        pass = mm_pass(ntuple(_ -> zero8(), Val(2 * NTW)), ws, (wm * 32 + r) * MM_KPAD + 8 * half, xp, toks, T, KT, p * MM_KP + 8 * half, Val(P), backend)
+        pass = mm_pass(ntuple(_ -> zero8(), Val(2 * NTW)), ws, (wm * 32 + r) * KPAD + 8 * half, xp, toks, T, KT, p * KP + 8 * half, Val(P), backend)
         acc = map((s, q) -> map(+, s, q), acc, pass)
         @synchronize
     end
@@ -166,7 +170,7 @@ end
 Length of the `Float16` vector `matmul!` needs as `packed` for `T` columns of `K`
 activations multiplied by a `fmt` matrix.
 """
-matmul_scratch_length(fmt::AbstractQuantFormat, K::Integer, T::Integer; parts::Integer = 2) = parts * T * mm_packed_length(fmt, K)
+matmul_scratch_length(fmt::AbstractQuantFormat, K::Integer, T::Integer; parts::Integer = 2) = parts * T * mm_packed_length(fmt, K, parts)
 
 """
     matmul!(y, w, x, fmt, K, M; parts = 2, packed = nothing, ldy = M, yoff = 0) -> y
@@ -200,7 +204,7 @@ function matmul!(
     iszero(T) && return y
     backend = get_backend(y)
     if has_mma_tile(backend) && default_reduction_width(backend) == 32
-        KT = mm_packed_length(fmt, K)
+        KT = mm_packed_length(fmt, K, parts)
         xp = isnothing(packed) ? similar(x, Float16, need) : packed
         mm_pack_kernel!(backend, 256)(xp, x, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
         WG = mm_workgroup(MM_TM, MM_NTW)
