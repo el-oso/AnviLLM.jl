@@ -1279,6 +1279,12 @@ the positions a chunk attends:
 Counting its multiply-adds, that is about 7 TFLOP/s. The weights × values product reads each
 value fragment as 8 scalar loads (8 keys of one dimension, `hd` values apart in the cache).
 
+`ModelState`'s `prefill_parts` is 1 by default: the faster choice, faster than llama.cpp's
+prompt path on gemma-4-31B and gemma-4-26B-A4B, and still giving the Float64 reference's
+greedy continuation on every test prompt (§3.16–3.18). Two parts remain for comparing a
+prompt's logits or states with `forward!` or a reference (about 1e-4 from `forward!` against
+1e-2), and for a mixture of experts that must route as `forward!` does.
+
 ### 3.17 Prompt chunks through experts
 
 A `MoE` block runs a chunk as: the router's products for every token (`matmul!`, always 2

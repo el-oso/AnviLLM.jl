@@ -171,7 +171,7 @@ with_kind(f, ::Tuple{}, ::Tuple{}, k, j) = throw(ArgumentError(lazy"layer kind o
 
 """
     ModelState(m::Model, to_device; nctx = 4096, kv_eltype = Float16, persistent = false, graphs,
-               chunk = 0, prefill_parts = 2)
+               chunk = 0, prefill_parts = 1)
 
 One sequence's state for `forward!` with model `m`, for positions `0:nctx-1`: each
 block's per-sequence state (key/value caches hold `kv_eltype` values; `Float16` rounds
@@ -194,6 +194,14 @@ With `chunk > 0`, the state can also run prompts `chunk` positions at a time ([`
 it holds buffers for a chunk, and each sliding window's cache holds `window + chunk - 1`
 positions. The chunk's matrix products take `prefill_parts` `Float16` parts of each value
 (1 or 2, see `matmul!`). Models with blocks that have no chunk path throw `ArgumentError`.
+
+One part rounds each weight and activation to 11 significant bits; two keep about 22, and a
+prompt takes 1.7–2.4 times as long (gemma-4-31B, gemma-4-26B-A4B, Qwen3.8-27B; DESIGN.md,
+"Prompt chunks"). On those models' test prompts with a Float32 cache, the last logits
+differ from `forward!`'s over the same tokens by up to 1.4e-2 with one part and 2.4e-4 with
+two, and with one part a mixture of experts routes some tokens to other experts than
+`forward!` does. Two parts suit work that compares a prompt's logits or states with
+the one-token path or a reference, or that needs the experts `forward!` would choose.
 """
 struct ModelState{C <: Tuple, B <: NamedTuple, V, I, S, G, P}
     states::C
@@ -244,7 +252,7 @@ end
 function ModelState(
         m::Model, to_device; nctx::Integer = 4096, kv_eltype::Type{<:AbstractFloat} = Float16,
         persistent::Bool = false, graphs::Bool = has_graphs(get_backend(m.ids0)) && !persistent,
-        chunk::Integer = 0, prefill_parts::Integer = 2,
+        chunk::Integer = 0, prefill_parts::Integer = 1,
     )
     nctx > 0 || throw(ArgumentError(lazy"nctx = $nctx must be positive"))
     chunk >= 0 || throw(ArgumentError(lazy"chunk = $chunk must not be negative"))
