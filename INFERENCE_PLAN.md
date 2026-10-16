@@ -132,12 +132,11 @@ AnviLLM already loads a GGUF file from any path with no import step):
   (llama.cpp's `--n-cpu-moe`), for MoE models larger than the GPU's memory.
 - **Several sequences.** More than one chat slot sharing the model's weights, each with
   its own caches, and choosing how many to give the GPU's memory to.
-- **Serving on port 443 with TLS** (wanted on galen). Either a TLS reverse proxy (Caddy
-  or nginx) on 443 forwarding to `anvillm serve` on a local port, or `--ssl-cert`/
-  `--ssl-key` options using HTTP.jl's TLS support. Port 443 needs privilege: llama-server
-  had `cap_net_bind_service` set on its binary, but for `anvillm` that would mean setting
-  it on the `julia` executable, which grants it to every Julia program; a proxy avoids
-  that.
+- **Serving on port 443 with TLS** (wanted on galen, in place of `llama-qwen.service`).
+  `--ssl-cert`/`--ssl-key`/`--api-key-file` options using HTTP.jl's TLS support, and a
+  systemd unit like `llama-qwen.service`: `AmbientCapabilities=CAP_NET_BIND_SERVICE`
+  grants port 443 to that service alone (setting the capability on the `julia` executable
+  would grant it to every Julia program), with the same files in `ornith15/tls/`.
 
 ## Goal
 
