@@ -655,7 +655,8 @@ end
     x, y = AMDGPU.zeros(Float32, 2K), AMDGPU.zeros(Float32, 2M)
     @test_throws "K = 100 is not a positive multiple of 32" AnviLLM.matmul!(y, w, x, Q8_0Format(), 100, M)
     @test_throws "not a whole number of columns of K = 96" AnviLLM.matmul!(y, w, AMDGPU.zeros(Float32, K + 1), Q8_0Format(), K, M)
-    @test_throws "y has 74 values but 2 columns of M = 36 need 72" AnviLLM.matmul!(y, w, x, Q8_0Format(), K, 36)
+    @test_throws "y has 70 values but 2 columns of M = 36 need 72" AnviLLM.matmul!(AMDGPU.zeros(Float32, 70), w, x, Q8_0Format(), K, 36)
+    @test_throws "ldy = 30 must be at least M = 37" AnviLLM.matmul!(y, w, x, Q8_0Format(), K, M; ldy = 30)
     @test_throws "parts must be 1 or 2, got 3" AnviLLM.matmul!(y, w, x, Q8_0Format(), K, M; parts = 3)
     @test_throws "but 38 rows need" AnviLLM.matmul!(AMDGPU.zeros(Float32, 76), w, x, Q8_0Format(), K, 38)
 
@@ -667,4 +668,11 @@ end
     AnviLLM.matmul!(y2, w, xs, Q8_0Format(), K, M; packed)
     @test Array(y1) == Array(y2)
     @test_throws "packed has 10 values but needs" AnviLLM.matmul!(y2, w, xs, Q8_0Format(), K, M; packed = AMDGPU.zeros(Float16, 10))
+
+    # A strided output: each column at `t * ldy + yoff`, the rest of `y` untouched.
+    ys = ROCArray(fill(-1.0f0, 50 * 37))
+    AnviLLM.matmul!(ys, w, xs, Q8_0Format(), K, M; ldy = 50, yoff = 5)
+    ysh = reshape(Array(ys), 50, 37)
+    @test vec(ysh[6:42, :]) == Array(y1)
+    @test all(==(-1.0f0), ysh[[1:5; 43:50], :])
 end

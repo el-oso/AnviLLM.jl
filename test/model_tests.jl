@@ -215,6 +215,41 @@ end
         return nothing
     end
     check_junction()
+    # The prompt in chunks (`prefill!`): the last position's logits against `forward!` over
+    # the same tokens, then the greedy continuation against the Float64 reference. Chunks of
+    # 4 and 16 split the prompt differently; the measured differences were the same for both.
+    function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
+        st1 = ModelState(m, ROCArray; nctx = 64, kv_eltype)
+        for (t, id) in enumerate(prompt_ids)
+            forward!(st1, m, id, t - 1)
+        end
+        st2 = ModelState(m, ROCArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+        lg = Array(prefill!(st2, m, prompt_ids))
+        @test maximum(abs.(lg .- Array(st1.logits))) < tol_fwd
+        gen = Int32[]
+        top = Float32[]
+        pos = length(prompt_ids)
+        for _ in eachindex(ref_ids)
+            push!(gen, Int32(argmax(lg) - 1))
+            push!(top, maximum(lg))
+            lg = Array(forward!(st2, m, gen[end], pos))
+            pos += 1
+        end
+        @test gen == ref_ids
+        @test maximum(abs.(top .- ref_top)) < tol_ref
+        release!(st1)
+        release!(st2)
+        return nothing
+    end
+    check_chunks(Float32, 2, 4, 1.0e-3, 1.0e-3)       # measured 2.4e-4 and 1.4e-4
+    check_chunks(Float32, 2, 16, 1.0e-3, 1.0e-3)
+    check_chunks(Float16, 2, 16, 5.0e-2, 5.0e-2)      # measured 7.3e-3 and 4.5e-3
+    check_chunks(Float16, 1, 16, 5.0e-2, 5.0e-2)      # measured 2.2e-2 from the reference
+    st_plain, st_chunk = ModelState(m, ROCArray; nctx = 64), ModelState(m, ROCArray; nctx = 64, chunk = 4)
+    @test_throws "no chunk buffers" prefill!(st_plain, m, prompt_ids)
+    @test_throws "outside the state's 0:63" prefill!(st_chunk, m, prompt_ids, 60)
+    release!(st_plain)
+    release!(st_chunk)
     # The model's device memory must be free for the next test item in this worker.
     m = nothing
     GC.gc(true)
@@ -652,4 +687,88 @@ end
     up = [ROCArray(h) for h in hosts]
     AMDGPU.synchronize()
     @test all(k -> Array(up[k]) == hosts[k], 1:20)
+end
+
+@testitem "chunk operations: residual_norm! over columns, attn_heads! over positions, chunk_attention!" begin
+    using AnviLLM, AMDGPU, Random
+    using AnviLLM: chunk_attention!
+
+    rng = MersenneTwister(3)
+    # Columns normalized on their own, bit for bit as one column at a time.
+    n, T = 5376, 37
+    for nc in (1, 3)
+        xh, oh = randn(rng, Float32, n * T), randn(rng, Float32, n * T)
+        w1 = ROCArray(randn(rng, Float32, n))
+        w2 = ntuple(_ -> ROCArray(randn(rng, Float32, n)), nc)
+        w2a = nc == 1 ? only(w2) : w2
+        x, o, h = ROCArray(xh), ROCArray(oh), AMDGPU.zeros(Float32, n * T * nc)
+        residual_norm!(x, h, o, w1, w2a, 0.5, 1.0e-6; n)
+        xr, hr = similar(xh), zeros(Float32, n * T * nc)
+        for t in 0:(T - 1)
+            cols = (t * n + 1):((t + 1) * n)
+            xc, oc, hc = ROCArray(xh[cols]), ROCArray(oh[cols]), AMDGPU.zeros(Float32, n * nc)
+            residual_norm!(xc, hc, oc, w1, w2a, 0.5, 1.0e-6)
+            xr[cols] = Array(xc)
+            hch = Array(hc)
+            for j in 0:(nc - 1)
+                hr[((j * T + t) * n + 1):((j * T + t + 1) * n)] = hch[(j * n + 1):((j + 1) * n)]
+            end
+        end
+        @test Array(x) == xr
+        @test Array(h) == hr
+    end
+
+    # A chunk's heads prepared at once, bit for bit as one position at a time, including a
+    # ring smaller than the chunk (only the last positions are cached).
+    for (hd, nh, nkv, rot, vak, ns, T, p0, KT) in ((256, 8, 4, 256, false, 64, 37, 100, Float16), (256, 8, 2, 64, true, 16, 37, 5, Float32))
+        nq, nk = hd * nh, hd * nkv
+        R = nq + (vak ? nk : 2nk) + 17
+        qo, ko = 0, nq + 17
+        vo = vak ? ko : ko + nk
+        yh = randn(rng, Float32, R * T)
+        qw, kw = ROCArray(randn(rng, Float32, hd)), ROCArray(randn(rng, Float32, hd))
+        pos = Int32.(p0:(p0 + T - 1))
+        y, kc, vc = ROCArray(yh), AMDGPU.zeros(KT, nk * ns), AMDGPU.zeros(KT, nk * ns)
+        attn_heads!(y, R, qo, ko, vo, kc, vc, qw, kw, nothing, ROCArray(pos), 10000.0, 1.0e-6, hd, nh, nkv; rot, qscale = 0.25)
+        kr, vr, qr = AMDGPU.zeros(KT, nk * ns), AMDGPU.zeros(KT, nk * ns), similar(yh, nq * T)
+        for t in 0:(T - 1)
+            col = yh[(t * R + 1):((t + 1) * R)]
+            q, k = ROCArray(col[(qo + 1):(qo + nq)]), ROCArray(col[(ko + 1):(ko + nk)])
+            v = vak ? k : ROCArray(col[(vo + 1):(vo + nk)])
+            attn_heads!(q, k, v, kr, vr, qw, kw, nothing, ROCArray(Int32[pos[t + 1]]), 10000.0, 1.0e-6, hd, nh, nkv; rot, qscale = 0.25)
+            qr[(t * nq + 1):((t + 1) * nq)] = Array(q)
+        end
+        @test vec(reshape(Array(y), R, T)[(qo + 1):(qo + nq), :]) == qr
+        @test Array(kc) == Array(kr)
+        @test Array(vc) == Array(vr)
+    end
+
+    # Chunk attention against the one-position kernel for each position: 2, 4 and 6 query
+    # heads per key/value head, head sizes 128–512, a sliding window, a chunk from position 0.
+    # Measured: 3.0e-6–3.6e-6, and 1.1e-5 for hd = 512 (8.7e-6 for the one-position kernel
+    # against Float64 there, 1.4e-5 for the chunk kernel).
+    for (hd, nh, nkv, window, p0, T, ns, KT) in (
+            (256, 8, 4, 0, 100, 37, 256, Float16), (512, 8, 2, 0, 0, 130, 200, Float32),
+            (256, 6, 1, 64, 300, 37, 100, Float16), (128, 24, 4, 0, 1000, 64, 2048, Float16),
+        )
+        nq = hd * nh
+        R, qo = nq + 40, 7
+        yh = randn(rng, Float32, R * T) .* 0.3f0
+        kc, vc = ROCArray(KT.(randn(rng, Float32, hd * nkv * ns))), ROCArray(KT.(randn(rng, Float32, hd * nkv * ns)))
+        out = AMDGPU.zeros(Float32, nq * T)
+        chunk_attention!(out, ROCArray(yh), R, qo, kc, vc, p0, hd, nh, nkv; window)
+        got = reshape(Array(out), nq, T)
+        scratch = AMDGPU.zeros(Float32, attention_scratch_length(ns, nh, hd))
+        worst = 0.0
+        for t in 0:(T - 1)
+            p = p0 + t
+            o = AMDGPU.zeros(Float32, nq)
+            attention!(o, ROCArray(yh[(t * R + qo + 1):(t * R + qo + nq)]), kc, vc, scratch, iszero(window) ? 0 : max(0, p - window + 1), p, hd, nh, nkv, ns; window)
+            oh = Array(o)
+            worst = max(worst, maximum(abs.(got[:, t + 1] .- oh)) / maximum(abs.(oh)))
+        end
+        @test worst < 3.0e-5
+    end
+    kc = AMDGPU.zeros(Float16, 256 * 4 * 64)
+    @test_throws "a ring of 64 slots cannot hold" chunk_attention!(AMDGPU.zeros(Float32, 256 * 8 * 37), AMDGPU.zeros(Float32, 256 * 8 * 37), 256 * 8, 0, kc, kc, 30, 256, 8, 4; window = 32)
 end

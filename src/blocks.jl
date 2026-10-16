@@ -102,9 +102,11 @@ end
 
 free_arrays!(c::KVCache) = (free_arrays!(c.k); free_arrays!(c.v))
 
-function state_for(a::Attention, nctx::Int, kv_eltype, to_device)
+# A sliding window's ring holds `window + chunk - 1` positions: a chunk of `chunk` positions
+# writes all its keys before its first position's attention reads the window before it.
+function state_for(a::Attention, nctx::Int, kv_eltype, to_device, chunk::Int = 1)
     s = spec(a)
-    ns = iszero(s.window) ? nctx : min(nctx, s.window)
+    ns = iszero(s.window) ? nctx : min(nctx, s.window + chunk - 1)
     z() = to_device(zeros(kv_eltype, s.hd * s.nkv * ns))
     return KVCache(z(), z(), ns)
 end
@@ -166,7 +168,7 @@ head(g::GLU) = paired(g) ? GatedMatvec(g.gate, g.up, g.act) : Matvec(g.gate)
 tail_weight(g::GLU) = g.down
 middle_name(::GLU) = "ffn_act"
 residual_name(::GLU) = "l_out"
-state_for(::GLU, nctx::Int, kv_eltype, to_device) = nothing
+state_for(::GLU, nctx::Int, kv_eltype, to_device, chunk::Int = 1) = nothing
 buffers(g::GLU, ::Nothing) = (y = (paired(g) ? 1 : 2) * g.gate.M,)
 
 function middle!(g::GLU, ::Nothing, st, m, pos)
@@ -222,7 +224,7 @@ head(::MoE) = nothing
 tail_weight(::MoE) = nothing
 middle_name(::MoE) = "ffn_moe_out"
 residual_name(::MoE) = "l_out"
-state_for(::MoE, nctx::Int, kv_eltype, to_device) = nothing
+state_for(::MoE, nctx::Int, kv_eltype, to_device, chunk::Int = 1) = nothing
 
 function buffers(moe::MoE, ::Nothing)
     E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
@@ -271,8 +273,8 @@ head(p::Parallel) = head(p.a)
 tail_weight(::Parallel) = nothing
 middle_name(::Parallel) = "ffn_moe_combined"
 residual_name(::Parallel) = "l_out"
-state_for(p::Parallel, nctx::Int, kv_eltype, to_device) =
-    (state_for(p.a, nctx, kv_eltype, to_device), state_for(p.b, nctx, kv_eltype, to_device))
+state_for(p::Parallel, nctx::Int, kv_eltype, to_device, chunk::Int = 1) =
+    (state_for(p.a, nctx, kv_eltype, to_device, chunk), state_for(p.b, nctx, kv_eltype, to_device, chunk))
 
 function buffers(p::Parallel, (sa, sb))
     n = length(p.post_a)
@@ -383,7 +385,7 @@ end
 
 free_arrays!(r::RecurrentState) = (free_arrays!(r.conv); free_arrays!(r.s))
 
-state_for(d::GatedDeltaNet, nctx::Int, kv_eltype, to_device) =
+state_for(d::GatedDeltaNet, nctx::Int, kv_eltype, to_device, chunk::Int = 1) =
 let S = spec(d)
     RecurrentState(to_device(zeros(Float32, (S.kw - 1) * conv_channels(S))), to_device(zeros(Float32, S.nv * S.dk * S.dv)))
 end

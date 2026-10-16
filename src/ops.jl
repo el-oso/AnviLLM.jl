@@ -131,6 +131,9 @@ end
 # together so their latencies overlap. `nothing` (no weight) stays `nothing`.
 @inline lane_values(a, li, ::Val{WG}, ::Val{N}, ::Val{NE}) where {WG, N, NE} =
     ntuple(k -> (i = li + (k - 1) * WG; i <= N ? a[i] : 0.0f0), Val(NE))
+# The same for the vector starting after `a[c]`.
+@inline lane_values(a, c, li, ::Val{WG}, ::Val{N}, ::Val{NE}) where {WG, N, NE} =
+    ntuple(k -> (i = li + (k - 1) * WG; i <= N ? a[c + i] : 0.0f0), Val(NE))
 @inline lane_values(::Nothing, li, ::Val, ::Val, ::Val) = nothing
 @inline lane_values(::NoNorm, li, ::Val, ::Val, ::Val) = nothing
 # 1 / rms of the vector whose lane sums of squares are `ss`; 1 when the norm is `NoNorm`.
@@ -140,15 +143,19 @@ end
 @inline sumsq(t) = sum(abs2, t)
 @inline residual_values(xv, ov, s1, w1v, scale) = ntuple(k -> (xv[k] + scaled(ov[k] * s1, w1v, k)) * scale, Val(length(xv)))
 
-# One workgroup normalizes the whole vector twice: the residual's input `o`, then the sum.
-# Each lane loads its `NE` values of every input first, so the kernel waits on memory once.
-# `w2s` is a tuple of weights: the `j`-th normalized copy goes to `h[(j - 1) * N .+ (1:N)]`.
+# Workgroup `t + 1` takes column `t` (values `t * N .+ (1:N)` of `x` and `o`) and normalizes it
+# twice: the residual's input `o`, then the sum. Each lane loads its `NE` values of every
+# input first, so the kernel waits on memory once. `w2s` is a tuple of weights: the `j`-th
+# normalized copy of column `t` goes to `h[(j * T + t) * N .+ (1:N)]`, `T` columns in all.
 @kernel function residual_norm_kernel!(x, h, o, w1, w2s, scale, eps, ::Val{N}, ::Val{WG}, ::Val{W}, ::Val{NE}, backend) where {N, WG, W, NE}
     li = @index(Local, Linear)
+    t = @index(Group, Linear) - 1
+    T = length(x) ÷ N
+    c = t * N
     buf = @localmem Float32 (WG,)
     part = @localmem Float32 (32,)
-    ov = lane_values(o, li, Val(WG), Val(N), Val(NE))
-    xv = lane_values(x, li, Val(WG), Val(N), Val(NE))
+    ov = lane_values(o, c, li, Val(WG), Val(N), Val(NE))
+    xv = lane_values(x, c, li, Val(WG), Val(N), Val(NE))
     w1v = lane_values(w1, li, Val(WG), Val(N), Val(NE))
     w2vs = lane_values_each(w2s, li, Val(WG), Val(N), Val(NE))
     s1 = inv_rms(w1, buf, part, li, sumsq(ov), N, eps, Val(WG), Val(W), backend)
@@ -157,31 +164,34 @@ end
     for k in 1:NE
         i = li + (k - 1) * WG
         if i <= N
-            x[i] = xn[k]
-            store_scaled!(h, xn[k] * s2, w2vs, k, i, N, 0)
+            x[c + i] = xn[k]
+            store_scaled!(h, xn[k] * s2, w2vs, k, i, N, t, T, 0)
         end
     end
 end
 
-# h[j * N + i] = scaled(v, ws[j + 1], k) for each weight in the tuple `ws`, unrolled.
-@inline store_scaled!(h, v, ::Tuple{}, k, i, N, j) = nothing
-@inline function store_scaled!(h, v, ws::Tuple, k, i, N, j)
-    h[j * N + i] = scaled(v, first(ws), k)
-    return store_scaled!(h, v, Base.tail(ws), k, i, N, j + 1)
+# h[(j * T + t) * N + i] = scaled(v, ws[j + 1], k) for each weight in the tuple `ws`, unrolled.
+@inline store_scaled!(h, v, ::Tuple{}, k, i, N, t, T, j) = nothing
+@inline function store_scaled!(h, v, ws::Tuple, k, i, N, t, T, j)
+    h[(j * T + t) * N + i] = scaled(v, first(ws), k)
+    return store_scaled!(h, v, Base.tail(ws), k, i, N, t, T, j + 1)
 end
 
 """
-    residual_norm!(x, h, o, w1, w2, scale, eps) -> x
+    residual_norm!(x, h, o, w1, w2, scale, eps; n = length(x)) -> x
 
 The residual step between two sublayers, in one launch: `x .= (x .+ rmsnorm(o) .* w1) .* scale`,
 then `h .= rmsnorm(x) .* w2` (the next sublayer's input). Either weight may be `nothing`.
 With a tuple of weights `w2`, `h` holds one normalized copy per weight, one after another.
+With `n < length(x)`, `x` and `o` hold `T = length(x) ÷ n` columns of `n` values, each
+normalized on its own, and `h` holds the copies one after another, each `T` columns long.
 """
-function residual_norm!(x::DenseVector{Float32}, h::DenseVector{Float32}, o::DenseVector{Float32}, w1, w2, scale::Real, eps::Real)
+function residual_norm!(x::DenseVector{Float32}, h::DenseVector{Float32}, o::DenseVector{Float32}, w1, w2, scale::Real, eps::Real; n::Integer = length(x))
     w2s = w2 isa Tuple ? w2 : (w2,)
-    n = length(x)
-    length(o) == n || throw(DimensionMismatch(lazy"x and o must have equal lengths, got $n and $(length(o))"))
-    length(h) >= n * length(w2s) || throw(DimensionMismatch(lazy"h has $(length(h)) values, $(length(w2s)) normalized copies of $n need $(n * length(w2s))"))
+    T, rem = divrem(length(x), n)
+    n > 0 && iszero(rem) || throw(ArgumentError(lazy"length(x) = $(length(x)) is not a multiple of n = $n"))
+    length(o) == length(x) || throw(DimensionMismatch(lazy"x and o must have equal lengths, got $(length(x)) and $(length(o))"))
+    length(h) >= length(x) * length(w2s) || throw(DimensionMismatch(lazy"h has $(length(h)) values, $(length(w2s)) normalized copies of $(length(x)) need $(length(x) * length(w2s))"))
     for w in (w1, w2s...)
         w isa NoNorm && continue
         isnothing(w) || length(w) == n || throw(DimensionMismatch(lazy"weight has $(length(w)) values, x $n"))
@@ -189,7 +199,7 @@ function residual_norm!(x::DenseVector{Float32}, h::DenseVector{Float32}, o::Den
     backend = get_backend(x)
     W = default_reduction_width(backend)
     wg = clamp(nextpow(2, n), W, RESIDUAL_NORM_WG)
-    residual_norm_kernel!(backend, wg)(x, h, o, w1, w2s, Float32(scale), Float32(eps), Val(n), Val(wg), Val(W), Val(cld(n, wg)), backend; ndrange = wg)
+    residual_norm_kernel!(backend, wg)(x, h, o, w1, w2s, Float32(scale), Float32(eps), Val(Int(n)), Val(wg), Val(W), Val(cld(n, wg)), backend; ndrange = wg * T)
     return x
 end
 
@@ -401,26 +411,30 @@ end
     return nothing
 end
 
-# Workgroup g: query head g (in place), key head g - NH (to `kcache`), or value head
-# g - NH - NKV (to `vcache`), at the position's slot of the `NS`-slot caches.
+# Workgroup `t * (NH + 2NKV) + g + 1` takes token `t` (position `positions[t + 1]`, its q, k
+# and v from `qo`, `ko`, `vo` plus `t * S` in `q`, `k`, `v`) and its query head g (in place),
+# key head g - NH (to `kcache`) or value head g - NH - NKV (to `vcache`), at the position's
+# slot of the `NS`-slot caches. Only the last `NS` positions are written, so that no two of
+# them share a slot.
 @kernel function attn_heads_kernel!(
-        q, k, v, kcache, vcache, qw, kw, factors, positions, base, eps, qscale, ::Val{VNORM},
+        q, k, v, kcache, vcache, qw, kw, factors, positions, base, eps, qscale, qo, ko, vo, S, ::Val{VNORM},
         ::Val{HD}, ::Val{ROT}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{WG}, ::Val{W}, backend
     ) where {VNORM, HD, ROT, NH, NKV, NS, WG, W}
     li = @index(Local, Linear)
-    g = @index(Group, Linear) - 1
+    t, g = divrem(@index(Group, Linear) - 1, NH + 2NKV)
     hv = @localmem Float32 (HD,)
     buf = @localmem Float32 (WG,)
     part = @localmem Float32 (32,)
-    pos = Int(positions[1])
+    pos = Int(positions[t + 1])
+    cached = pos + NS > Int(positions[end])
     if g < NH
-        norm_rope_head!(q, g * HD, q, g * HD, qw, true, true, qscale, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
+        norm_rope_head!(q, qo + t * S + g * HD, q, qo + t * S + g * HD, qw, true, true, qscale, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
     elseif g < NH + NKV
         kh = g - NH
-        norm_rope_head!(kcache, ((pos % NS) * NKV + kh) * HD, k, kh * HD, kw, true, true, 1.0f0, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
+        cached && norm_rope_head!(kcache, ((pos % NS) * NKV + kh) * HD, k, ko + t * S + kh * HD, kw, true, true, 1.0f0, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
     else
         vh = g - NH - NKV
-        norm_rope_head!(vcache, ((pos % NS) * NKV + vh) * HD, v, vh * HD, nothing, VNORM, false, 1.0f0, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
+        cached && norm_rope_head!(vcache, ((pos % NS) * NKV + vh) * HD, v, vo + t * S + vh * HD, nothing, VNORM, false, 1.0f0, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
     end
 end
 
@@ -451,14 +465,47 @@ function attn_heads!(
     length(qw) == length(kw) == hd || throw(DimensionMismatch(lazy"q and k norm weights need hd = $hd values"))
     isnothing(factors) || length(factors) == rot ÷ 2 || throw(DimensionMismatch(lazy"factors has $(length(factors)) values, not rot/2 = $(rot ÷ 2)"))
     length(positions) == 1 || throw(DimensionMismatch(lazy"positions must hold one position, got $(length(positions))"))
+    launch_attn_heads!(q, k, v, 0, 0, 0, 0, kcache, vcache, qw, kw, factors, positions, base, eps, hd, nh, nkv, rot, vnorm, qscale)
+    return q
+end
+
+"""
+    attn_heads!(y, R, qo, ko, vo, kcache, vcache, qw, kw, factors, positions, base, eps, hd, nh, nkv;
+                rot = hd, vnorm = true, qscale = 1) -> y
+
+The same for `T = length(positions)` tokens at once: `y` holds `T` columns of `R` values,
+token `t`'s queries, keys and values starting after `y[t * R + qo]`, `y[t * R + ko]` and
+`y[t * R + vo]` (`vo == ko` when the values are the keys). Every token's keys and values go
+to the caches, except where a later token of the chunk takes the same slot.
+"""
+function attn_heads!(
+        y::DenseVector{Float32}, R::Integer, qo::Integer, ko::Integer, vo::Integer, kcache::DenseVector{<:AbstractFloat}, vcache::DenseVector{<:AbstractFloat},
+        qw, kw, factors, positions::DenseVector{<:Integer}, base::Real, eps::Real, hd::Integer, nh::Integer, nkv::Integer;
+        rot::Integer = hd, vnorm::Bool = true, qscale::Real = 1
+    )
+    T = length(positions)
+    iseven(hd) || throw(ArgumentError(lazy"head size $hd is odd"))
+    iseven(rot) && 0 < rot <= hd || throw(ArgumentError(lazy"rotated size $rot must be even and in 2:$hd"))
+    length(y) == T * R || throw(DimensionMismatch(lazy"y has $(length(y)) values, not $T columns of R = $R"))
+    max(qo + hd * nh, ko + hd * nkv, vo + hd * nkv) <= R || throw(DimensionMismatch(lazy"the heads do not fit in a column of R = $R values"))
+    length(kcache) == length(vcache) && length(kcache) >= hd * nkv && iszero(length(kcache) % (hd * nkv)) ||
+        throw(DimensionMismatch(lazy"caches must be equal positive multiples of hd * nkv = $(hd * nkv)"))
+    length(qw) == length(kw) == hd || throw(DimensionMismatch(lazy"q and k norm weights need hd = $hd values"))
+    isnothing(factors) || length(factors) == rot ÷ 2 || throw(DimensionMismatch(lazy"factors has $(length(factors)) values, not rot/2 = $(rot ÷ 2)"))
+    iszero(T) && return y
+    launch_attn_heads!(y, y, y, qo, ko, vo, R, kcache, vcache, qw, kw, factors, positions, base, eps, hd, nh, nkv, rot, vnorm, qscale)
+    return y
+end
+
+function launch_attn_heads!(q, k, v, qo, ko, vo, S, kcache, vcache, qw, kw, factors, positions, base, eps, hd, nh, nkv, rot, vnorm, qscale)
     backend = get_backend(q)
     W = default_reduction_width(backend)
     wg = 256
     attn_heads_kernel!(backend, wg)(
-        q, k, v, kcache, vcache, qw, kw, factors, positions, Float32(base), Float32(eps), Float32(qscale), Val(vnorm),
-        Val(Int(hd)), Val(Int(rot)), Val(Int(nh)), Val(Int(nkv)), Val(length(kcache) ÷ (Int(hd) * Int(nkv))), Val(wg), Val(W), backend; ndrange = wg * (nh + 2nkv)
+        q, k, v, kcache, vcache, qw, kw, factors, positions, Float32(base), Float32(eps), Float32(qscale), Int(qo), Int(ko), Int(vo), Int(S), Val(vnorm),
+        Val(Int(hd)), Val(Int(rot)), Val(Int(nh)), Val(Int(nkv)), Val(length(kcache) ÷ (Int(hd) * Int(nkv))), Val(wg), Val(W), backend; ndrange = wg * (nh + 2nkv) * length(positions)
     )
-    return q
+    return nothing
 end
 
 # --- Greedy token choice ----------------------------------------------------------------
@@ -1038,6 +1085,169 @@ function attention!(
         DP = combine_values(Int(hd))
         attention_combine_kernel!(backend, wg)(out, scratch, nchunks, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * (Int(hd) ÷ DP))
     end
+    return out
+end
+
+# --- Attention of a chunk of positions ------------------------------------------------------
+
+# The keys a chunk attention workgroup reads per step: 16 per wavefront.
+const CHUNK_KEYS = 64
+
+# Query row `gr` (0-based) of a key/value head: token `gr ÷ G`, query head `kvh * G + gr % G`.
+@inline chunk_row(gr, G, kvh) = (gr ÷ G, kvh * G + gr % G)
+
+# A lane's 8 values of query row `gr` (the token clamped to `T - 1`), dimensions `d .+ (1:8)`.
+@inline function chunk_query8(y, R, qo, gr, G, kvh, T, HD, d)
+    t, h = chunk_row(gr, G, kvh)
+    return load8(y, min(t, T - 1) * R + qo + h * HD + d)
+end
+
+# Scores of 16 keys (rows) against 16 query rows (columns): `mma_tile` over the head's
+# dimensions, every input as its `mma_parts`.
+@inline function chunk_scores(y, R, qo, kcache, kb, kvh, gr, G, T, ::Val{HD}, ::Val{NKV}, ::Val{NS}, half, backend) where {HD, NKV, NS}
+    s = zero8()
+    kbase = ((kb % NS) * NKV + kvh) * HD + 8 * half
+    for d0 in 0:16:(HD - 1)
+        s = mma_parts_sum(tile_parts(vload8(kcache, kbase + d0)), tile_parts(chunk_query8(y, R, qo, gr, G, kvh, T, HD, d0 + 8 * half)), s, backend)
+    end
+    return s
+end
+
+# One block's weights times values, for dimension tile `dt`: 4 slices of 16 keys, from a
+# zero sum. `pw` holds the weights, key-major, 16 query rows per key.
+@inline function chunk_values_tile(pw, vcache, kb, kmax, kvh, dt, r, half, ::Val{HD}, ::Val{NKV}, ::Val{NS}, backend) where {HD, NKV, NS}
+    o = zero8()
+    for ks in 0:3
+        k0 = ks * 16 + 8 * half
+        p = ntuple(k -> pw[(k0 + k - 1) * 16 + r + 1], Val(8))
+        o = mma_parts_sum(tile_parts(values8(vcache, kb + k0, kmax, NS, NKV, kvh, HD, dt * 16 + r)), tile_parts(p), o, backend)
+    end
+    return o
+end
+
+# Workgroup (kvh + 1, g + 1): key/value head `kvh`, query rows `16g .+ (0:15)` (see
+# `chunk_row`); token `t` is at position `p0 + t` and attends `first_position(p0 + t,
+# window):(p0 + t)`, all in the caches. Keys go in blocks of `CHUNK_KEYS`, one 16-key tile per
+# wavefront: scores into `sc`, masked, then an online softmax per query row (lanes 1:16) that
+# rescales the running output by `exp(m_old - m_new)`; the wavefronts then split the head's
+# dimension tiles for the weights times values.
+# The running output tiles of a wavefront (dimension tiles `wave`, `wave + 4`, ...), rescaled
+# by `a` and plus this block's weights times values.
+@inline function chunk_output_update(o::NTuple{NO}, a, sc, vcache, kb, kmax, kvh, wave, r, half, ::Val{HD}, ::Val{NKV}, ::Val{NS}, backend) where {NO, HD, NKV, NS}
+    return ntuple(Val(NO)) do j
+        dt = wave + 4 * (j - 1)
+        dt < HD ÷ 16 ? map((u, v) -> u * a + v, o[j], chunk_values_tile(sc, vcache, kb, kmax, kvh, dt, r, half, Val(HD), Val(NKV), Val(NS), backend)) : o[j]
+    end
+end
+
+@kernel function chunk_attention_kernel!(
+        out, y, R, qo, kcache, vcache, p0, window, ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, backend
+    ) where {HD, NH, NKV, NS}
+    li = @index(Local, Linear)
+    gk, gq = @index(Group, NTuple)
+    kvh = gk - 1
+    G = NH ÷ NKV
+    T = length(out) ÷ (NH * HD)
+    NDT = HD ÷ 16
+    NO = cld(NDT, 4)
+    wave, lane = divrem(li - 1, 32)
+    r = lane % 16
+    half = lane ÷ 16
+    sc = @localmem Float32 (CHUNK_KEYS * 16,)
+    mza = @localmem Float32 (48,)
+    row0 = (gq - 1) * 16
+    t_lo = row0 ÷ G
+    t_hi = min(T - 1, (row0 + 15) ÷ G)
+    kmin = first_position(p0 + t_lo, window)
+    kmax = p0 + t_hi
+    # This lane's query row (column `r` of the score tiles) and the keys it may attend.
+    tr, _ = chunk_row(row0 + r, G, kvh)
+    plast = p0 + min(tr, T - 1)
+    pfirst = first_position(plast, window)
+    if li <= 16
+        mza[li] = -Inf32
+        mza[16 + li] = 0.0f0
+    end
+    o = ntuple(_ -> zero8(), Val(NO))
+    kb = kmin
+    while kb <= kmax
+        k0 = kb + 16 * wave
+        s = chunk_scores(y, R, qo, kcache, min(k0 + r, kmax), kvh, row0 + r, G, T, Val(HD), Val(NKV), Val(NS), half, backend)
+        for k in 1:8
+            kp = k0 + 8 * half + k - 1
+            sc[(16 * wave + 8 * half + k - 1) * 16 + r + 1] = pfirst <= kp <= min(plast, kmax) ? s[k] : -Inf32
+        end
+        @synchronize
+        if li <= 16
+            m_old = mza[li]
+            m = m_old
+            for j in 0:(CHUNK_KEYS - 1)
+                m = max(m, sc[j * 16 + li])
+            end
+            a = m == -Inf32 ? 1.0f0 : exp(m_old - m)
+            z = 0.0f0
+            for j in 0:(CHUNK_KEYS - 1)
+                p = m == -Inf32 ? 0.0f0 : exp(sc[j * 16 + li] - m)
+                sc[j * 16 + li] = p
+                z += p
+            end
+            mza[li] = m
+            mza[16 + li] = mza[16 + li] * a + z
+            mza[32 + li] = a
+        end
+        @synchronize
+        o = chunk_output_update(o, mza[32 + r + 1], sc, vcache, kb, kmax, kvh, wave, r, half, Val(HD), Val(NKV), Val(NS), backend)
+        @synchronize
+        kb += CHUNK_KEYS
+    end
+    if tr < T
+        _, h = chunk_row(row0 + r, G, kvh)
+        zi = 1.0f0 / mza[16 + r + 1]
+        for j in 1:NO
+            dt = wave + 4 * (j - 1)
+            if dt < NDT
+                for k in 1:8
+                    out[tr * NH * HD + h * HD + dt * 16 + 8 * half + k] = o[j][k] * zi
+                end
+            end
+        end
+    end
+end
+
+"""
+    chunk_attention!(out, y, R, qo, kcache, vcache, p0, hd, nh, nkv; window = 0) -> out
+
+Attention for `T` consecutive positions `p0 .+ (0:T-1)` at once, `T = length(out) ÷ (hd *
+nh)`: token `t`'s queries are `nh` heads of `hd` values after `y[t * R + qo]` (normalized,
+rotated and scaled, as `attn_heads!` leaves them), and it attends `first_position(p0 + t,
+window):(p0 + t)` in the caches (`hd × nkv × ns`, position `p` in slot `p % ns`), which
+must already hold every one of those positions: a sliding ring of `ns` slots holds them for
+`T <= ns - window + 1`. `out[t * hd * nh .+ (1:hd*nh)]` gets token `t`'s heads. Needs a
+backend with `mma_tile` and 32-lane wavefronts, and `hd` a multiple of 16.
+"""
+function chunk_attention!(
+        out::DenseVector{Float32}, y::DenseVector{Float32}, R::Integer, qo::Integer, kcache::DenseVector{<:AbstractFloat}, vcache::DenseVector{<:AbstractFloat},
+        p0::Integer, hd::Integer, nh::Integer, nkv::Integer; window::Integer = 0,
+    )
+    T, rem = divrem(length(out), hd * nh)
+    iszero(rem) || throw(DimensionMismatch(lazy"out has $(length(out)) values, not a whole number of tokens of hd * nh = $(hd * nh)"))
+    length(y) >= (T - 1) * R + qo + hd * nh || throw(DimensionMismatch(lazy"y has $(length(y)) values, too few for $T tokens of R = $R"))
+    iszero(hd % 16) || throw(ArgumentError(lazy"head size $hd is not a multiple of 16"))
+    iszero(nh % nkv) || throw(ArgumentError(lazy"$nh query heads do not divide into $nkv key/value heads"))
+    ns, crem = divrem(length(kcache), hd * nkv)
+    length(vcache) == length(kcache) && ns > 0 && iszero(crem) || throw(DimensionMismatch(lazy"caches must be equal positive multiples of hd * nkv = $(hd * nkv)"))
+    p0 >= 0 || throw(ArgumentError(lazy"p0 = $p0 is negative"))
+    reach = iszero(window) ? p0 + T : min(p0 + T, window + T - 1)
+    reach <= ns || throw(ArgumentError(lazy"a ring of $ns slots cannot hold the $reach positions $T tokens from $p0 attend (window $window)"))
+    backend = get_backend(out)
+    has_mma_tile(backend) && default_reduction_width(backend) == 32 ||
+        throw(ArgumentError(lazy"chunk_attention! needs mma_tile and 32-lane wavefronts, which $backend does not provide"))
+    iszero(T) && return out
+    G = nh ÷ nkv
+    chunk_attention_kernel!(backend, (128, 1))(
+        out, y, Int(R), Int(qo), kcache, vcache, Int(p0), Int(window), Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(ns), backend;
+        ndrange = (128 * nkv, cld(T * G, 16)),
+    )
     return out
 end
 

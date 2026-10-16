@@ -170,7 +170,8 @@ end
 with_kind(f, ::Tuple{}, ::Tuple{}, k, j) = throw(ArgumentError(lazy"layer kind out of range"))
 
 """
-    ModelState(m::Model, to_device; nctx = 4096, kv_eltype = Float16, persistent = false, graphs)
+    ModelState(m::Model, to_device; nctx = 4096, kv_eltype = Float16, persistent = false, graphs,
+               chunk = 0, prefill_parts = 2)
 
 One sequence's state for `forward!` with model `m`, for positions `0:nctx-1`: each
 block's per-sequence state (key/value caches hold `kv_eltype` values; `Float16` rounds
@@ -188,8 +189,13 @@ With `graphs` (the default on a backend with `has_graphs`, such as AMDGPU, unles
 `persistent`), `forward!` records each step's launches once and replays them while the
 blocks' `grid_key`s stay the same (for attention, every 64 positions), with the same
 results as launching them.
+
+With `chunk > 0`, the state can also run prompts `chunk` positions at a time ([`prefill!`](@ref)):
+it holds buffers for a chunk, and each sliding window's cache holds `window + chunk - 1`
+positions. The chunk's matrix products take `prefill_parts` `Float16` parts of each value
+(1 or 2, see `matmul!`). Models with blocks that have no chunk path throw `ArgumentError`.
 """
-struct ModelState{C <: Tuple, B <: NamedTuple, V, I, S, G}
+struct ModelState{C <: Tuple, B <: NamedTuple, V, I, S, G, P}
     states::C
     buf::B
     x::V
@@ -203,6 +209,7 @@ struct ModelState{C <: Tuple, B <: NamedTuple, V, I, S, G}
     nctx::Int
     sync::S
     graphs::G
+    pre::P
 end
 
 """
@@ -237,8 +244,11 @@ end
 function ModelState(
         m::Model, to_device; nctx::Integer = 4096, kv_eltype::Type{<:AbstractFloat} = Float16,
         persistent::Bool = false, graphs::Bool = has_graphs(get_backend(m.ids0)) && !persistent,
+        chunk::Integer = 0, prefill_parts::Integer = 2,
     )
     nctx > 0 || throw(ArgumentError(lazy"nctx = $nctx must be positive"))
+    chunk >= 0 || throw(ArgumentError(lazy"chunk = $chunk must not be negative"))
+    prefill_parts in (1, 2) || throw(ArgumentError(lazy"prefill_parts must be 1 or 2, got $prefill_parts"))
     persistent && !has_grid_sync(get_backend(m.ids0)) &&
         throw(ArgumentError(lazy"persistent = true needs device-scope atomics, which $(get_backend(m.ids0)) does not provide"))
     graphs && persistent &&
@@ -246,7 +256,7 @@ function ModelState(
     graphs && !has_graphs(get_backend(m.ids0)) &&
         throw(ArgumentError(lazy"graphs = true needs recorded launches, which $(get_backend(m.ids0)) does not provide"))
     states = map(m.kinds) do layers
-        [map(s -> state_for(s.block, Int(nctx), kv_eltype, to_device), layer) for layer in layers]
+        [map(s -> state_for(s.block, Int(nctx), kv_eltype, to_device, max(Int(chunk), 1)), layer) for layer in layers]
     end
     # Each block names the buffers it needs, as a length (Float32) or `(eltype, length)`.
     lens = Dict{Symbol, Tuple{DataType, Int}}()
@@ -267,6 +277,7 @@ function ModelState(
         states, buf, z(m.nembd), z(ncopies * m.nembd), z(m.nembd), z(m.output.w.M), to_device(Int32[0]), to_device(Int32[0]),
         z(GREEDY_GROUPS), to_device(zeros(Int32, GREEDY_GROUPS)), Int(nctx), persistent ? GridSync(to_device) : nothing,
         graphs ? StepGraphs(m, get_backend(m.ids0)) : nothing,
+        iszero(chunk) ? nothing : prefill_buffers(m, to_device, Int(chunk), Int(prefill_parts)),
     )
 end
 
@@ -455,6 +466,7 @@ function release!(st::ModelState)
     free_arrays!(st.buf)
     foreach(free_arrays!, (st.x, st.h, st.o, st.logits, st.pos, st.row, st.bestv, st.besti))
     isnothing(st.sync) || foreach(free_arrays!, (st.sync.ctr, st.sync.err, st.sync.part))
+    isnothing(st.pre) || free_arrays!(st.pre)
     settle_frees!(get_backend(st.x))
     return nothing
 end

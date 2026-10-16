@@ -102,10 +102,9 @@ end
     return acc
 end
 
-@kernel function mm_kernel!(y, w, xp, fmt, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{P}, ::Val{TM}, backend) where {K, M, KT, P, TM}
+@kernel function mm_kernel!(y, w, xp, fmt, T, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{P}, ::Val{TM}, backend) where {K, M, KT, P, TM}
     li = @index(Local, Linear)
     gm, gt = @index(Group, NTuple)
-    T = length(y) ÷ M
     WG = mm_workgroup(TM)
     NSB = K ÷ block_elems(fmt)
     NCH = mm_chunks(fmt, K)
@@ -154,7 +153,7 @@ end
         for k in 1:8
             row = r0 + wm * 32 + 16 * i + 8 * half + k - 1
             if row < M && tok < T
-                y[tok * M + row + 1] = c[k]
+                y[tok * ldy + yoff + row + 1] = c[k]
             end
         end
     end
@@ -169,11 +168,12 @@ activations multiplied by a `fmt` matrix.
 matmul_scratch_length(fmt::AbstractQuantFormat, K::Integer, T::Integer; parts::Integer = 2) = parts * T * mm_packed_length(fmt, K)
 
 """
-    matmul!(y, w, x, fmt, K, M; parts = 2, packed = nothing) -> y
+    matmul!(y, w, x, fmt, K, M; parts = 2, packed = nothing, ldy = M, yoff = 0) -> y
 
 `y[:, t] = W * x[:, t]` for every token `t`, where `W` is the `M × K` weight matrix stored in
 `fmt` in `w` (row `r`'s blocks at `r * K ÷ block_elems(fmt)`, as for `matvec_gather!`), `x`
-holds `T = length(x) ÷ K` columns of `K` activations, and `y` holds `T` columns of `M`.
+holds `T = length(x) ÷ K` columns of `K` activations, and `y[t * ldy + yoff .+ (1:M)]` gets
+column `t` of the product.
 Weights and activations enter the tile multiplies as `parts` `Float16` values each (1 or 2;
 2 keeps about 22 significant bits); sums are `Float32`. On a backend without `mma_tile` it
 runs the matvec once per column instead. Throws `ArgumentError` for mismatched sizes.
@@ -184,13 +184,14 @@ frees one, and calls [`settle_frees!`](@ref) after freeing it.
 """
 function matmul!(
         y::DenseVector{Float32}, w::DenseVector, x::DenseVector{Float32}, fmt::AbstractQuantFormat, K::Integer, M::Integer;
-        parts::Integer = 2, packed::Union{Nothing, DenseVector{Float16}} = nothing,
+        parts::Integer = 2, packed::Union{Nothing, DenseVector{Float16}} = nothing, ldy::Integer = M, yoff::Integer = 0,
     )
     nsb, rem = divrem(K, block_elems(fmt))
     K > 0 && iszero(rem) || throw(ArgumentError(lazy"K = $K is not a positive multiple of $(block_elems(fmt))"))
     T, xrem = divrem(length(x), K)
     iszero(xrem) || throw(ArgumentError(lazy"x has $(length(x)) values, not a whole number of columns of K = $K"))
-    length(y) == M * T || throw(ArgumentError(lazy"y has $(length(y)) values but $T columns of M = $M need $(M * T)"))
+    ldy >= M && yoff >= 0 || throw(ArgumentError(lazy"ldy = $ldy must be at least M = $M and yoff = $yoff not negative"))
+    length(y) >= (T - 1) * ldy + yoff + M || throw(ArgumentError(lazy"y has $(length(y)) values but $T columns of M = $M need $((T - 1) * ldy + yoff + M)"))
     sizeof(w) >= M * nsb * block_bytes(fmt) || throw(ArgumentError(lazy"w has $(sizeof(w)) bytes but $M rows need $(M * nsb * block_bytes(fmt))"))
     parts in (1, 2) || throw(ArgumentError(lazy"parts must be 1 or 2, got $parts"))
     need = matmul_scratch_length(fmt, K, T; parts)
@@ -203,7 +204,7 @@ function matmul!(
         mm_pack_kernel!(backend, 256)(xp, x, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
         WG = mm_workgroup(MM_TM)
         mm_kernel!(backend, (WG, 1))(
-            y, w, xp, fmt, Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), backend;
+            y, w, xp, fmt, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), backend;
             ndrange = (cld(M, MM_TM) * WG, cld(T, MM_TN)),
         )
         if isnothing(packed)
@@ -211,6 +212,7 @@ function matmul!(
             settle_frees!(backend)
         end
     else
+        ldy == M && iszero(yoff) || throw(ArgumentError(lazy"a strided y (ldy, yoff) needs mma_tile, which $backend does not provide"))
         ids = KernelAbstractions.zeros(backend, Int32, T)
         launch_mv_id!(fmt, y, w, x, ids, K, M, K)
     end

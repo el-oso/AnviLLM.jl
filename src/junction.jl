@@ -234,7 +234,7 @@ end
                 if i <= N
                     xn = (x[i] + scaled(y1[i] * s1, n1, i)) * scale
                     x[i] = xn
-                    store_scaled!(h, xn * s2, n2s, i, i, N, 0)
+                    store_scaled!(h, xn * s2, n2s, i, i, N, 0, 1, 0)
                 end
             end
             complete_item!(ctr, c0 + DONE_RES, lane, backend)

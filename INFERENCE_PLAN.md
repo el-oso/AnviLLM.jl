@@ -43,9 +43,14 @@ split-K for small row counts).
 5. **Batched prefill.** The prompt in chunks of tokens instead of one token at a time:
    - quantized matrix–matrix products (dequantized tiles through the WMMA units the
      attention kernel uses), checked against ggml like the matvecs: `matmul!` (DESIGN.md
-     §3.15), every format, 1 or 2 `Float16` parts, checked against a Float64 product of the
-     dequantized rows; 33–42 TFLOP/s with 1 part, 21–24 with 2 (512 tokens);
-   - causal attention over a chunk, with the chunk's keys and values written to the cache;
+     §3.15), every format, 1 or 2 `Float16` parts, checked against ggml's row dot products
+     and a Float64 product; 33–42 TFLOP/s with 1 part, 21–24 with 2 (512 tokens). Done.
+   - causal attention over a chunk, with the chunk's keys and values written to the cache:
+     `attn_heads!` over a chunk's positions and `chunk_attention!` (§3.16). Done.
+   - `prefill!` for models of `Attention` and `GLU` blocks (the 31B): against `forward!`
+     and the Float64 reference (§3.16); 522 tokens/s at 512 tokens with 1 part, 292 with 2,
+     against llama.cpp's 645. Still to do: the products' speed, the 26B's `MoE` and
+     `Parallel` blocks (first as matvecs over the chunk, then grouped by expert);
    - recurrent mixers (`GatedDeltaNet`) and the convolution token by token within a chunk;
    - every block's chunk path checked against the one-token path (the same logits within
      a tolerance) and against the Float64 references; prefill speed measured against

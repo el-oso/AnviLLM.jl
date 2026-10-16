@@ -433,8 +433,9 @@ block, so a decode token runs 20 of each.
   numbers (`bench/remeasure/`).
 
 Not present: kernels for Q2_K/Q3_K or the IQ family; SSM kernels; an expert (MoE) gemma-4
-layer stack; batched prompt processing (prompts run one position at a time); sampling other
-than greedy; a second GPU vendor.
+layer stack; prompt chunks (`prefill!`) for models with `MoE`, `Parallel` or `GatedDeltaNet`
+blocks, whose prompts run one position at a time; sampling other than greedy; a second GPU
+vendor.
 
 ## 3. Measurements
 
@@ -1140,6 +1141,67 @@ weights lost bits as `Float16` subnormals, changed nothing.
 (`packed`, sized by `matmul_scratch_length`). Allocating and freeing it on every call
 triggers the bug of §3.14 for whatever is uploaded next. The test item for `matmul!`
 failed 4 of 4 runs from its own freed reference buffers until it called `settle_frees!`.
+
+### 3.16 Prompt chunks
+
+`prefill!(st, m, tokens, pos)` runs a prompt `chunk` positions at a time, for states made
+with `ModelState(m, to_device; chunk, prefill_parts)`. It covers models built from
+`Attention` and `GLU` blocks (gemma-4 31B). The steps of a chunk mirror `forward!`:
+- the embedding rows of the chunk's tokens;
+- per sublayer, the first products (`matmul!`), the middle, the tail product, and
+  `residual_norm!` over the chunk's columns;
+- the output head for the last token only.
+
+The attention middle writes each projection into its rows of an R × T matrix (`matmul!`'s
+`ldy`, `yoff`). `attn_heads!` then normalizes, rotates and caches every token's heads, and
+`chunk_attention!` attends from the caches. The state is left as `forward!` over the same
+tokens would leave it, so decoding continues from it.
+
+**Sliding windows.** A chunk writes all its keys before its first position attends, so a
+sliding window's ring holds `window + chunk - 1` positions instead of `window`. At
+`chunk = 512` that is 511 positions more in each of the 31B's 50 sliding layers, about
+410 MB with a Float16 cache (computed from the shapes, not measured). A state made without
+`chunk` keeps rings of `window` slots and no chunk buffers.
+
+**Chunk attention** (`chunk_attention!`, `src/ops.jl`). A workgroup takes one key/value
+head and 16 query rows, a row being a (token, query head) pair, so any number of query heads
+per key/value head works. It goes through the keys the rows can see in blocks of 64, one
+16-key tile per wavefront. Scores are computed as keys × queries, the layout the weights ×
+values product needs as its second input, and an online softmax per row rescales the
+running output by `exp(m_old - m_new)`. Each block's weights × values starts from zero and
+is added in `Float32`. Against `attention!` for each position it differs by 3.0e-6–3.6e-6
+(head sizes 128–512, 2–6 query heads per key/value head, a sliding window, and contexts up
+to 1000). For a head size of 512 the difference is 1.1e-5; there the chunk kernel is 1.4e-5
+from a Float64 attention and `attention!` 8.7e-6.
+
+**Accuracy on the 31B** (the test prompt in chunks of 4 or 16, the same results for both).
+Columns: the largest last-token logit difference from `forward!` over the same tokens
+(largest logit 26.8); the largest top-logit difference from the Float64 reference over the
+32-token greedy continuation (all 32 tokens equal in every case):
+
+| cache, parts | against `forward!` | against Float64 |
+|---|---|---|
+| Float32, 2 | 2.4e-4 | 1.4e-4 |
+| Float32, 1 | 1.4e-2 | 1.1e-2 |
+| Float16, 2 | 7.3e-3 | 4.5e-3 |
+| Float16, 1 | — | 2.2e-2 |
+
+`forward!` with a Float32 cache is 7.6e-6 from Float64, and with a Float16 cache 7.1e-3. Why
+the chunk path with a Float16 cache and 2 parts is 30 times further from `forward!` than with
+a Float32 cache has not been examined.
+
+**Speed** on the 31B, `chunk = 512`, Float16 cache, random token ids, warm:
+
+| | 512-token prompt | 2048-token prompt |
+|---|---|---|
+| 1 part | 522 tokens/s | 448 |
+| 2 parts | 292 | 267 |
+| llama.cpp (§3.15) | 645 | 604 |
+| `forward!` per token | about 31 | about 31 |
+
+The products are most of the time, by estimate: a 512-token chunk needs about 31 TFLOP of
+them, which at the 33–42 TFLOP/s measured for single products (§3.15) is 0.75–0.95 s of the
+0.98 s. The split was not measured.
 
 ## 4. Two wavefront facts that are both true
 
