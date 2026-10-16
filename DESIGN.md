@@ -1174,6 +1174,24 @@ weights lost bits as `Float16` subnormals, changed nothing.
 triggers the bug of §3.14 for whatever is uploaded next. The test item for `matmul!`
 failed 4 of 4 runs from its own freed reference buffers until it called `settle_frees!`.
 
+**Where a product's time goes** (Qwen3.8-27B's Q4_K 17408 × 5120 at 512 tokens, 1 part,
+random inputs, one session): the kernel 1.46–1.51 ms; with the dequantizing replaced by a
+constant fill 1.26 ms; without the tile multiplies (dequantizing only) 0.46 ms. Variants
+that did not help, all with the same results:
+
+| variant | time |
+|---|---|
+| wavefronts of 64 rows × 32 tokens (4 row tiles), workgroups 64 × 128 | 1.54 ms |
+| the same, workgroups 128 × 128 | 1.66 ms |
+| workgroups 64 × 64 (4 wavefronts) | 1.57 ms |
+| 16-byte local-memory reads of the weight fragments | 1.48 ms |
+| a pass's activation fragments loaded before its dequantizing | 1.52 ms |
+| two local-memory buffers, dequantizing the next pass during the multiplies (all of Qwen's products: 502 against 426–439 ms) | |
+
+The compiled kernel uses 197 registers (occupancy 7 per SIMD); the multiplies of a pass
+issue all 16 of its activation loads, then the 32 tile multiplies. Why the multiply phase
+runs at about 87 TFLOP/s against `mma_tile`'s 172 from registers is not known.
+
 ### 3.16 Prompt chunks
 
 `prefill!(st, m, tokens, pos)` runs a prompt `chunk` positions at a time, for states made
@@ -1323,6 +1341,7 @@ A `GatedDeltaNet` runs a chunk with its projections as `matmul!`, then:
   | the same, the next position's inputs loaded ahead | 2.15 ms |
   | 8 lanes per column, 16 positions staged in local memory | 1.49 ms |
   | the same, sums of halves in the dot products | 1.32 ms (10 runs; the rows above 5 runs, in another session) |
+  | the same, the staged rows read without bounds checks | 1.22 ms (against 1.36 in the same session) |
   | 4 lanes per column (32 rows) / 16 lanes (8 rows) | 1.74 ms / 2.8 ms |
   | 4 columns per lane | 1.67 ms (the tuples are put in memory, through a host call) |
 

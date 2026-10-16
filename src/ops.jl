@@ -1605,7 +1605,10 @@ end
     h = N ÷ 2
     return pairwise_sum(ntuple(i -> t[i], Val(h))) + pairwise_sum(ntuple(i -> t[h + i], Val(N - h)))
 end
-@inline rows_at(x, off, ::Val{N}) where {N} = ntuple(i -> x[off + i], Val(N))
+# Unchecked: `delta_chunk_kernel!` reads only inside its staged block (`tt < TB`,
+# `i0 + DK ÷ IC <= DK`); the checks took 10% of the kernel (1.36 against 1.22 ms per layer
+# on Qwen3.8-27B), each read a branch of its own.
+@inline rows_at(x, off, ::Val{N}) where {N} = ntuple(i -> @inbounds(x[off + i]), Val(N))
 @inline function xor_sum(v, ::Val{IC}, backend) where {IC}
     o = 1
     while o < IC
