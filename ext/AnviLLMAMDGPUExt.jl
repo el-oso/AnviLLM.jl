@@ -36,6 +36,8 @@ AnviLLM.default_reduction_width(::ROCBackend) = Int(AMDGPU.HIP.wavefrontsize(AMD
     return acc
 end
 
+@inline AnviLLM.lane_xor(v::Float32, mask, ::ROCBackend) = AMDGPU.Device.shfl_xor(v, Int32(mask))
+
 const WMMA = AMDGPU.Device.WMMA_RDNA4
 
 # RDNA4 (gfx12) has the 16×16×16 Float16 → Float32 tile multiply with `mma_tile`'s lane layout.

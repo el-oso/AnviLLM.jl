@@ -1181,13 +1181,17 @@ sliding window's ring holds `window + chunk - 1` positions instead of `window`. 
 410 MB with a Float16 cache (computed from the shapes, not measured). A state made without
 `chunk` keeps rings of `window` slots and no chunk buffers.
 
-**Chunk attention** (`chunk_attention!`, `src/ops.jl`). A workgroup takes one key/value
-head and 16 query rows, a row being a (token, query head) pair, so any number of query heads
-per key/value head works. It goes through the keys the rows can see in blocks of 64, one
-16-key tile per wavefront. Scores are computed as keys × queries, the layout the weights ×
-values product needs as its second input, and an online softmax per row rescales the
-running output by `exp(m_old - m_new)`. Each block's weights × values starts from zero and
-is added in `Float32`. Against `attention!` for each position it differs by 3.0e-6–3.6e-6
+**Chunk attention** (`chunk_attention!`, `src/ops.jl`). Each wavefront takes 16 query rows of
+one key/value head, a row being a (token, query head) pair, so any number of query heads per
+key/value head works. It goes through the keys its rows can see 16 at a time, with no
+workgroup synchronization. Scores are computed as keys × queries: a lane holds 8 keys of one
+row and the lane `xor 16` the other 8, so one lane exchange (`lane_xor`) gives the row's
+maximum and sum for an online softmax, which rescales the running output by
+`exp(m_old - m_new)`. The weights are then already in the layout of the weights × values
+product's second input. Each tile's product starts from zero and is added in `Float32`. A
+head of 512 dimensions is split between two wavefronts, each keeping 16 output tiles.
+A first version, with 16 query rows per workgroup, 64-key blocks shared by its four
+wavefronts and the softmax on 16 lanes, took 1.25–1.6 times as long. Against `attention!` for each position it differs by 3.0e-6–3.6e-6
 (head sizes 128–512, 2–6 query heads per key/value head, a sliding window, and contexts up
 to 1000). For a head size of 512 the difference is 1.1e-5; there the chunk kernel is 1.4e-5
 from a Float64 attention and `attention!` 8.7e-6.
@@ -1212,24 +1216,24 @@ a Float32 cache has not been examined.
 
 | | 512-token prompt | 2048-token prompt |
 |---|---|---|
-| 1 part | 790 tokens/s | 637 |
-| 2 parts | 383 | 342 |
+| 1 part | 824 tokens/s | 715 |
+| 2 parts | 394 | 366 |
 | llama.cpp (§3.15) | 645 | 604 |
 | `forward!` per token | about 31 | about 31 |
 
-A chunk at positions 0–511 with 1 part takes 648 ms: 518 ms of products and 83 ms of chunk
-attention (each kind timed alone over all 60 layers), 47 ms for the rest. Chunk attention grows with
+A chunk at positions 0–511 with 1 part takes 622 ms: 518 ms of products and 67 ms of chunk
+attention (each kind timed alone over all 60 layers), 37 ms for the rest. Chunk attention grows with
 the positions a chunk attends:
 
 | chunk from position | chunk attention | global layers (10) | sliding layers (50) |
 |---|---|---|---|
-| 0 | 83 ms | 23 | 60 |
-| 512 | 213 ms | 61 | 151 |
-| 1024 | 294 ms | 100 | 193 |
-| 1536 | 332 ms | 139 | 194 |
+| 0 | 67 ms | 15 | 52 |
+| 512 | 150 ms | 36 | 113 |
+| 1024 | 186 ms | 57 | 129 |
+| 1536 | 207 ms | 79 | 128 |
 
-Counting its multiply-adds, that is 4–5 TFLOP/s. In the kernel the softmax runs on 16 of a
-workgroup's 128 lanes, and each workgroup takes only 16 query rows per key/value load.
+Counting its multiply-adds, that is about 7 TFLOP/s. The weights × values product reads each
+value fragment as 8 scalar loads (8 keys of one dimension, `hd` values apart in the cache).
 
 ## 4. Two wavefront facts that are both true
 
