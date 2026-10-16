@@ -5,9 +5,10 @@
 # position's logits in `st.logits`.
 #
 # Each block with a chunk path has `chunk_rows` (the rows its first operations write per
-# token into `y`), `chunk_weights` (every weight the chunk path multiplies), `chunk_head!` (its
-# first operations on the first normalized copy) and `chunk_middle!` (like `middle!`,
-# returning the last product's input).
+# token into `y`), `chunk_packed` (the `packed` length its products need), `chunk_head!` (its
+# first operations on the first normalized copy) and `chunk_middle!` (like `middle!`: the last
+# product's input, or `nothing` when it has written the block's output to `o` itself); it may
+# name scratch vectors (`chunk_buffers`, as `buffers` does) and expert routing (`chunk_experts`).
 
 """
     PrefillBuffers
@@ -15,9 +16,10 @@
 A state's buffers for chunks of up to `chunk` positions: the residual stream `x`, its
 normalized copies `h` and a block's output `o` (`chunk` columns of `n` values each), the
 blocks' first outputs `y` and attention outputs `att`, the packed activations of
-`matmul!` (`packed`), and the chunk's token ids and positions on the device.
+`matmul!` (`packed`), the chunk's token ids and positions on the device, the blocks' scratch
+vectors by name (`buf`) and the slots of expert routing (`slots`, or `nothing`).
 """
-struct PrefillBuffers{V, P, I}
+struct PrefillBuffers{V, P, I, B <: NamedTuple, S}
     x::V
     h::V
     o::V
@@ -26,14 +28,23 @@ struct PrefillBuffers{V, P, I}
     packed::P
     rows::I
     pos::I
+    buf::B
+    slots::S
     chunk::Int
     parts::Int
 end
 
-free_arrays!(p::PrefillBuffers) = foreach(free_arrays!, (p.x, p.h, p.o, p.y, p.att, p.packed, p.rows, p.pos))
+function free_arrays!(p::PrefillBuffers)
+    foreach(free_arrays!, (p.x, p.h, p.o, p.y, p.att, p.packed, p.rows, p.pos, values(p.buf)...))
+    isnothing(p.slots) || free_arrays!(p.slots)
+    return nothing
+end
 
 chunk_rows(b) = throw(ArgumentError(lazy"prompt chunks are not implemented for $(nameof(typeof(b))) blocks"))
 chunk_att(b) = 0
+chunk_buffers(b, chunk) = (;)
+chunk_experts(b) = (0, 0)
+chunk_packed(b, chunk, parts) = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk; parts), chunk_weights(b))
 
 chunk_rows(a::Attention) = projection_rows(spec(a))
 chunk_att(a::Attention) = spec(a).hd * spec(a).nh
@@ -42,17 +53,42 @@ chunk_weights(a::Attention) = (a.proj..., a.wo)
 chunk_rows(g::GLU) = 2 * g.gate.M
 chunk_weights(g::GLU) = (g.gate, g.up, g.down)
 
+# The router's products take two parts whatever the state's `parts`: they choose the experts.
+chunk_rows(::MoE) = 0
+chunk_experts(moe::MoE) = (moe.router.M, moe.k)
+chunk_packed(moe::MoE, chunk, parts) = max(
+    matmul_scratch_length(moe.router.fmt, moe.router.K, chunk; parts = 2),
+    matmul_scratch_length(moe.gate_up.fmt, moe.gate_up.K, moe.k * chunk; parts),
+    matmul_scratch_length(moe.down.fmt, moe.down.K, moe.k * chunk; parts),
+)
+function chunk_buffers(moe::MoE, chunk)
+    E, n, F, S = moe.router.M, moe.router.K, moe.down.K, moe.k * chunk
+    return (logits = E * chunk, ids = (Int32, S), rw = S, gu = 2F * S, act = F * S, stage = n * S)
+end
+
+chunk_rows(p::Parallel) = max(chunk_rows(p.a), chunk_rows(p.b))
+chunk_att(p::Parallel) = max(chunk_att(p.a), chunk_att(p.b))
+chunk_experts(p::Parallel) = max.(chunk_experts(p.a), chunk_experts(p.b))
+chunk_packed(p::Parallel, chunk, parts) = max(chunk_packed(p.a, chunk, parts), chunk_packed(p.b, chunk, parts))
+chunk_buffers(p::Parallel, chunk) =
+    merge_buffers(merge_buffers(chunk_buffers(p.a, chunk), chunk_buffers(p.b, chunk)), (branch_a = length(p.post_a) * chunk, branch_b = length(p.post_a) * chunk))
+
 function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int)
     blocks = [s.block for kind in m.kinds for layer in kind for s in layer]
     ncopies = maximum(s -> length(s.pre), (s for kind in m.kinds for layer in kind for s in layer))
     rows = maximum(chunk_rows, blocks)
     att = maximum(chunk_att, blocks)
-    packed = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk; parts), (w for b in blocks for w in chunk_weights(b)))
+    packed = maximum(b -> chunk_packed(b, chunk, parts), blocks)
+    spec(s) = s isa Integer ? (Float32, Int(s)) : (s[1], Int(s[2]))
+    named = foldl(merge_buffers, (chunk_buffers(b, chunk) for b in blocks); init = (;))
+    buf = map(s -> to_device(zeros(spec(s)...)), named)
+    E, k = foldl((a, b) -> max.(a, b), (chunk_experts(b) for b in blocks); init = (0, 0))
+    slots = iszero(E) ? nothing : ExpertSlots(to_device, E, k, chunk)
     n = m.nembd
     z(len) = to_device(zeros(Float32, len))
     return PrefillBuffers(
-        z(n * chunk), z(ncopies * n * chunk), z(n * chunk), z(rows * chunk), z(max(att, 1) * chunk),
-        to_device(zeros(Float16, packed)), to_device(zeros(Int32, chunk)), to_device(zeros(Int32, chunk)), chunk, parts,
+        z(n * chunk), z(ncopies * n * chunk), z(n * chunk), z(max(rows, 1) * chunk), z(max(att, 1) * chunk),
+        to_device(zeros(Float16, packed)), to_device(zeros(Int32, chunk)), to_device(zeros(Int32, chunk)), buf, slots, chunk, parts,
     )
 end
 
@@ -62,6 +98,8 @@ chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, x, T; ldy = w.M, yoff = 0) =
 
 # The first projection, into each token's column of `projection_rows` values.
 chunk_head!(pre::PrefillBuffers, a::Attention, T) = chunk_matmul!(pre, pre.y, first(a.proj), pre.h, T; ldy = projection_rows(spec(a)))
+
+chunk_head!(pre::PrefillBuffers, p::Parallel, T) = chunk_head!(pre, p.a, T)
 
 # `act.(gate h, up h)` into the first `gate.M * T` values of `y`.
 function chunk_head!(pre::PrefillBuffers, g::GLU, T)
@@ -75,6 +113,58 @@ function chunk_head!(pre::PrefillBuffers, g::GLU, T)
 end
 
 chunk_middle!(g::GLU, ::Nothing, st, m, p, T) = view(st.pre.y, 1:(g.gate.M * T))
+
+chunk_middle!(moe::MoE, ::Nothing, st, m, p, T) = (chunk_moe!(view(st.pre.o, 1:(moe.router.K * T)), moe, st, m, T); nothing)
+
+function chunk_middle!(par::Parallel, (sa, sb), st, m, p, T)
+    pre = st.pre
+    n = length(par.post_a)
+    ya = view(pre.buf.branch_a, 1:(n * T))
+    yb = view(pre.buf.branch_b, 1:(n * T))
+    chunk_branch!(ya, par.a, sa, st, m, p, T)
+    chunk_branch!(yb, par.b, sb, st, m, p, T)
+    norm_add!(view(pre.o, 1:(n * T)), ya, par.post_a, yb, par.post_b, m.eps; n)
+    return nothing
+end
+
+# A branch's output over the chunk into `y`: its middle, then its last product.
+chunk_branch!(y, blk, s, st, m, p, T) = chunk_matmul!(st.pre, y, tail_weight(blk), chunk_middle!(blk, s, st, m, p, T), T)
+chunk_branch!(y, moe::MoE, ::Nothing, st, m, p, T) = chunk_moe!(y, moe, st, m, T)
+
+# Whether `backend` runs `matmul!` and `matmul_experts!` on the tile multiplies.
+mma_products(backend) = has_mma_tile(backend) && default_reduction_width(backend) == 32
+
+# The experts' output over the chunk into `out`: the chunk's tokens routed together, their
+# assignments grouped by expert (`expert_slots!`) and multiplied per expert
+# (`matmul_experts!`); without the tile multiplies, one position at a time as `forward!` does.
+function chunk_moe!(out, moe::MoE, st, m, T)
+    pre = st.pre
+    b = pre.buf
+    E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
+    hcopy(j) = view(pre.h, ((j - 1) * n * T + 1):(j * n * T))
+    if !mma_products(get_backend(out))
+        for t in 0:(T - 1)
+            col = (t * n + 1):((t + 1) * n)
+            moe_column!(view(out, col), moe, j -> view(hcopy(j), col), b, m.ids0)
+        end
+        return out
+    end
+    S = k * T
+    logits = view(b.logits, 1:(E * T))
+    matmul!(logits, moe.router.data, hcopy(moe.r_copy), moe.router.fmt, n, E; parts = 2, packed = pre.packed)
+    ids = view(b.ids, 1:S)
+    rw = view(b.rw, 1:S)
+    route_topk!(ids, rw, logits, moe.escale; n = E)
+    slots = expert_slots!(pre.slots, ids, E, k, T)
+    gu = view(b.gu, 1:(2F * S))
+    matmul_experts!(gu, moe.gate_up.data, hcopy(moe.x_copy), moe.gate_up.fmt, n, 2F, slots; gather = true, pre.parts, pre.packed)
+    a = view(b.act, 1:(F * S))
+    glu_split!(a, gu, F, moe.act)
+    ys = view(b.stage, 1:(n * S))
+    matmul_experts!(ys, moe.down.data, a, moe.down.fmt, F, n, slots; pre.parts, pre.packed)
+    moe_combine!(out, ys, rw, slots, n)
+    return out
+end
 
 function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
     pre = st.pre
@@ -103,16 +193,14 @@ function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
     return att
 end
 
-# The tail product of `s` on its input `a`, the residual step over the chunk, and the
+# The tail product of `s` on its input `a` (none when `a` is `nothing`: the block wrote `o`), the residual step over the chunk, and the
 # first operations of the next sublayer `nxt` (for the output head: the last token only).
 function chunk_junction!(st, m, s::Sublayer, a, nxt, T)
     pre = st.pre
     n = m.nembd
     x = view(pre.x, 1:(n * T))
     o = view(pre.o, 1:(n * T))
-    w = tail_weight(s.block)
-    isnothing(w) && throw(ArgumentError(lazy"prompt chunks need a last product in $(nameof(typeof(s.block))) blocks"))
-    chunk_matmul!(pre, o, w, a, T)
+    isnothing(a) || chunk_matmul!(pre, o, tail_weight(s.block), a, T)
     residual_norm!(x, pre.h, o, s.post, nxt.pre, s.scale, m.eps; n)
     chunk_next!(st, m, nxt, T)
     return nothing

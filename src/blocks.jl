@@ -232,19 +232,22 @@ function buffers(moe::MoE, ::Nothing)
 end
 
 # The block's output into `out`.
-function moe!(out, moe::MoE, st, m)
+moe!(out, moe::MoE, st, m) = moe_column!(out, moe, j -> view(st.h, ((j - 1) * moe.router.K + 1):(j * moe.router.K)), st.buf, m.ids0)
+
+# The block's output for one position into `out`, its `j`-th normalized copy `copy_view(j)`,
+# with the scratch vectors of `buf` (as `buffers` names them).
+function moe_column!(out, moe::MoE, copy_view, buf, ids0)
     E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
-    copy_view(j) = view(st.h, ((j - 1) * n + 1):(j * n))
-    logits = view(st.buf.logits, 1:E)
-    ids = view(st.buf.ids, 1:k)
-    rw = view(st.buf.rw, 1:k)
-    matvec!(logits, moe.router, copy_view(moe.r_copy), m.ids0)
+    logits = view(buf.logits, 1:E)
+    ids = view(buf.ids, 1:k)
+    rw = view(buf.rw, 1:k)
+    matvec!(logits, moe.router, copy_view(moe.r_copy), ids0)
     route_topk!(ids, rw, logits, moe.escale)
-    gu = view(st.buf.gu, 1:(2F * k))
+    gu = view(buf.gu, 1:(2F * k))
     matvec_gather!(moe.gate_up.fmt, gu, moe.gate_up.data, copy_view(moe.x_copy), ids, n, 2F, 0)
-    a = view(st.buf.act, 1:(F * k))
+    a = view(buf.act, 1:(F * k))
     glu_split!(a, gu, F, moe.act)
-    matvec_gather_routed!(moe.down.fmt, view(st.buf.stage, 1:(n * k)), out, moe.down.data, a, ids, rw, F, n, F)
+    matvec_gather_routed!(moe.down.fmt, view(buf.stage, 1:(n * k)), out, moe.down.data, a, ids, rw, F, n, F)
     return out
 end
 

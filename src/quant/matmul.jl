@@ -9,12 +9,16 @@
 # rows' chunks with `chunk_values!` (the decode and rounding of `dequant_rows!`) into local
 # memory as `Float16` parts, and each wavefront multiplies 32 of the rows by `16 * MM_NTW`
 # tokens, reading the tokens' parts straight from the packed activations.
+#
+# `matmul_experts!` runs the same kernel over a list of tiles, each one expert's matrix by a
+# run of that expert's slots (`expert_slots!`), with `MM_TN_E` slots per tile.
 
 const MM_TM = 64
 const MM_TN = 128
+const MM_TN_E = 64
 # 16-token tiles per wavefront: a wavefront takes 32 rows by `16 * MM_NTW` tokens.
 const MM_NTW = 2
-mm_workgroup(TM, NTW) = TM ÷ 32 * (MM_TN ÷ (16 * NTW)) * 32
+mm_workgroup(TM, TN, NTW) = TM ÷ 32 * (TN ÷ (16 * NTW)) * 32
 # Values of K per pass with `P` parts: 128 with one part, 64 with two (measured on the 31B's
 # products at 512 tokens: 464 ms against 518 with one part, 1250 against 1200 with two).
 mm_kp(P) = P == 1 ? 128 : 64
@@ -61,16 +65,19 @@ end
     return sb * block_elems(fmt) + chunk_xoffset(fmt, j) + s * subgroup_xstride(fmt) + e, g < nch
 end
 
-# `xp[(q * T + t) * KT + i]`: part `q` of token `t`'s value `i` (1-based) in pass order, `KT`
-# values per token, zero past the row's last chunk.
-@kernel function mm_pack_kernel!(xp, x, fmt, ::Val{K}, ::Val{KT}, ::Val{P}) where {K, KT, P}
+# The column of `x` packed as column `t`: `t` itself, or `cols[t + 1]`.
+@inline mm_col(::Nothing, t) = t
+@inline mm_col(cols, t) = Int(cols[t + 1])
+
+# `xp[(q * T + t) * KT + i]`: part `q` of column `t`'s value `i` (1-based) in pass order, `KT`
+# values per column, zero past the row's last chunk; column `t` is `x`'s column `mm_col(cols, t)`.
+@kernel function mm_pack_kernel!(xp, x, cols, T, fmt, ::Val{K}, ::Val{KT}, ::Val{P}) where {K, KT, P}
     g = @index(Global, Linear) - 1
-    T = length(x) ÷ K
     tok, i = divrem(g, KT)
     if tok < T
         p, u = divrem(i, mm_kp(P))
         k, valid = mm_kpos(fmt, u, p, mm_chunks(fmt, K), mm_kp(P))
-        v = valid ? x[tok * K + k + 1] : 0.0f0
+        v = valid ? x[mm_col(cols, tok) * K + k + 1] : 0.0f0
         hi = Float16(v)
         xp[tok * KT + i + 1] = hi
         if P == 2
@@ -79,8 +86,18 @@ end
     end
 end
 
-# The token at `t` and the next `NTW - 1` tiles' (16 apart), clamped to the last token `T - 1`.
-@inline mm_tokens(t, T, ::Val{NTW}) where {NTW} = ntuple(j -> min(t + 16 * (j - 1), T - 1), Val(NTW))
+# The token at `t` and the next `NTW - 1` tiles' (16 apart), clamped to the tile's last token `tend - 1`.
+@inline mm_tokens(t, tend, ::Val{NTW}) where {NTW} = ntuple(j -> min(t + 16 * (j - 1), tend - 1), Val(NTW))
+
+# Workgroup column `gt`'s tile: the first weight row (`e * M` for expert `e`), its columns
+# `t0:(tend - 1)`, and whether the tile exists. `tiles` is `nothing` (one matrix, every
+# column) or `[n; e₁; s₁; s₁′; …]`, `n` tiles of expert `eᵢ` over columns `sᵢ:(sᵢ′ - 1)`.
+@inline mm_tile(::Nothing, gt, T, M, TN) = (0, (gt - 1) * TN, T, true)
+@inline function mm_tile(tiles, gt, T, M, TN)
+    gt > tiles[1] && return (0, 0, 1, false)
+    b = 3 * (gt - 1) + 1
+    return (Int(tiles[b + 1]) * M, Int(tiles[b + 2]), Int(tiles[b + 3]), true)
+end
 
 # B fragments of the token tiles: each token's 8 packed values after `off`, per part.
 @inline mm_bfrags(xp, toks::NTuple{NTW}, T, KT, off, ::Val{P}) where {NTW, P} =
@@ -105,10 +122,11 @@ end
     return acc
 end
 
-@kernel function mm_kernel!(y, w, xp, fmt, T, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{P}, ::Val{TM}, ::Val{NTW}, backend) where {K, M, KT, P, TM, NTW}
+@kernel function mm_kernel!(y, w, xp, tiles, fmt, T, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{P}, ::Val{TM}, ::Val{TN}, ::Val{NTW}, backend) where {K, M, KT, P, TM, TN, NTW}
     li = @index(Local, Linear)
     gm, gt = @index(Group, NTuple)
-    WG = mm_workgroup(TM, NTW)
+    e0, t0, tend, live = mm_tile(tiles, gt, T, M, TN)
+    WG = mm_workgroup(TM, TN, NTW)
     NSB = K ÷ block_elems(fmt)
     NCH = mm_chunks(fmt, K)
     CV = mm_chunk_values(fmt)
@@ -116,7 +134,6 @@ end
     KPAD = mm_kpad(P)
     CPP = KP ÷ CV
     r0 = (gm - 1) * TM
-    t0 = (gt - 1) * MM_TN
     wave, lane = divrem(li - 1, 32)
     wn, wm = divrem(wave, TM ÷ 32)
     r = lane % 16
@@ -125,11 +142,12 @@ end
     wh = @localmem Float16 (TM * mm_kpad(P),)
     wl = @localmem Float16 (P == 2 ? TM * mm_kpad(P) : 1,)
     ws = PartsStore{P}(P == 2 ? (wh, wl) : (wh,))
-    # This lane's token in each of the wavefront's 4 token tiles, the last real token for
-    # tiles past `T` (their sums are not stored).
-    toks = mm_tokens(t0 + wn * 16 * NTW + r, T, Val(NTW))
+    # This lane's token in each of the wavefront's token tiles, the tile's last real token
+    # for tiles past `tend` (their sums are not stored).
+    toks = mm_tokens(t0 + wn * 16 * NTW + r, tend, Val(NTW))
     acc = ntuple(_ -> zero8(), Val(2 * NTW))
-    for p in 0:(KT ÷ KP - 1)
+    # Workgroups past the last tile run no passes and store nothing (the whole workgroup together).
+    for p in 0:(live ? KT ÷ KP - 1 : -1)
         # Weights: chunk `go` of row `rr`, or zeros past the last row or chunk.
         for job in (li - 1):WG:(TM * CPP - 1)
             rr, go = divrem(job, CPP)
@@ -138,7 +156,7 @@ end
             obase = rr * KPAD + go * CV
             if row < M && g < NCH
                 sb, j = divrem(g, chunks_per_block(fmt))
-                chunk_values!(fmt, ws, w, (row * NSB + sb) * block_stride(fmt), j, obase, mm_group_values(fmt))
+                chunk_values!(fmt, ws, w, ((e0 + row) * NSB + sb) * block_stride(fmt), j, obase, mm_group_values(fmt))
             else
                 for i in 1:CV
                     ws[obase + i] = 0.0f0
@@ -157,7 +175,7 @@ end
         c = acc[i * NTW + j + 1]
         for k in 1:8
             row = r0 + wm * 32 + 16 * i + 8 * half + k - 1
-            if row < M && tok < T
+            if live && row < M && tok < tend
                 y[tok * ldy + yoff + row + 1] = c[k]
             end
         end
@@ -206,10 +224,10 @@ function matmul!(
     if has_mma_tile(backend) && default_reduction_width(backend) == 32
         KT = mm_packed_length(fmt, K, parts)
         xp = isnothing(packed) ? similar(x, Float16, need) : packed
-        mm_pack_kernel!(backend, 256)(xp, x, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
-        WG = mm_workgroup(MM_TM, MM_NTW)
+        mm_pack_kernel!(backend, 256)(xp, x, nothing, Int(T), fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
+        WG = mm_workgroup(MM_TM, MM_TN, MM_NTW)
         mm_kernel!(backend, (WG, 1))(
-            y, w, xp, fmt, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_NTW), backend;
+            y, w, xp, nothing, fmt, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN), Val(MM_NTW), backend;
             ndrange = (cld(M, MM_TM) * WG, cld(T, MM_TN)),
         )
         if isnothing(packed)
@@ -221,5 +239,41 @@ function matmul!(
         ids = KernelAbstractions.zeros(backend, Int32, T)
         launch_mv_id!(fmt, y, w, x, ids, K, M, K)
     end
+    return y
+end
+
+"""
+    matmul_experts!(y, w, x, fmt, K, M, slots; gather = false, parts = 2, packed) -> y
+
+The products of a chunk's slots with their experts' matrices: for each of the `S` slots of
+`slots` (an [`ExpertSlots`](@ref) from `expert_slots!`), `y[s * M .+ (1:M)] = W_e * x[:, c + 1]`,
+where `W_e` is the `M × K` matrix of the slot's expert `e` (rows `e * M .+ (0:M-1)` of `w`,
+stored as for `matmul!`), and `c` is the slot's token `slots.tok[s + 1]` with `gather`, else `s`.
+`packed` holds at least `matmul_scratch_length(fmt, K, S; parts)` values. Needs `mma_tile`.
+"""
+function matmul_experts!(
+        y::DenseVector{Float32}, w::DenseVector, x::DenseVector{Float32}, fmt::AbstractQuantFormat, K::Integer, M::Integer,
+        slots::ExpertSlots; gather::Bool = false, parts::Integer = 2, packed::DenseVector{Float16},
+    )
+    S = slots.n
+    K > 0 && iszero(K % block_elems(fmt)) || throw(ArgumentError(lazy"K = $K is not a positive multiple of $(block_elems(fmt))"))
+    ncols = gather ? S ÷ slots.k : S
+    length(x) >= ncols * K || throw(ArgumentError(lazy"x has $(length(x)) values, $ncols columns of K = $K need $(ncols * K)"))
+    length(y) >= S * M || throw(ArgumentError(lazy"y has $(length(y)) values but $S slots of M = $M need $(S * M)"))
+    sizeof(w) >= slots.E * M * (K ÷ block_elems(fmt)) * block_bytes(fmt) ||
+        throw(ArgumentError(lazy"w has $(sizeof(w)) bytes, too few for $(slots.E) experts of $M rows"))
+    parts in (1, 2) || throw(ArgumentError(lazy"parts must be 1 or 2, got $parts"))
+    need = matmul_scratch_length(fmt, K, S; parts)
+    length(packed) >= need || throw(ArgumentError(lazy"packed has $(length(packed)) values but needs $need"))
+    backend = get_backend(y)
+    has_mma_tile(backend) && default_reduction_width(backend) == 32 ||
+        throw(ArgumentError(lazy"matmul_experts! needs mma_tile, which $backend does not provide"))
+    KT = mm_packed_length(fmt, K, parts)
+    mm_pack_kernel!(backend, 256)(packed, x, gather ? slots.tok : nothing, S, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = S * KT)
+    WG = mm_workgroup(MM_TM, MM_TN_E, MM_NTW)
+    mm_kernel!(backend, (WG, 1))(
+        y, w, packed, slots.tiles, fmt, S, Int(M), 0, Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN_E), Val(MM_NTW), backend;
+        ndrange = (cld(M, MM_TM) * WG, max_tiles(slots)),
+    )
     return y
 end

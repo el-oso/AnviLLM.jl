@@ -203,12 +203,14 @@ function residual_norm!(x::DenseVector{Float32}, h::DenseVector{Float32}, o::Den
     return x
 end
 
+# Workgroup `t + 1` takes column `t`, values `t * N .+ (1:N)` of `o`, `a` and `b`.
 @kernel function norm_add_kernel!(o, a, wa, b, wb, eps, ::Val{N}, ::Val{WG}, ::Val{W}, ::Val{NE}, backend) where {N, WG, W, NE}
     li = @index(Local, Linear)
+    c = (@index(Group, Linear) - 1) * N
     buf = @localmem Float32 (WG,)
     part = @localmem Float32 (32,)
-    av = lane_values(a, li, Val(WG), Val(N), Val(NE))
-    bv = lane_values(b, li, Val(WG), Val(N), Val(NE))
+    av = lane_values(a, c, li, Val(WG), Val(N), Val(NE))
+    bv = lane_values(b, c, li, Val(WG), Val(N), Val(NE))
     wav = lane_values(wa, li, Val(WG), Val(N), Val(NE))
     wbv = lane_values(wb, li, Val(WG), Val(N), Val(NE))
     sa = 1.0f0 / sqrt(group_sum!(buf, part, li, sumsq(av), Val(WG), Val(W), backend) / N + eps)
@@ -216,42 +218,46 @@ end
     for k in 1:NE
         i = li + (k - 1) * WG
         if i <= N
-            o[i] = scaled(av[k] * sa, wav, k) + scaled(bv[k] * sb, wbv, k)
+            o[c + i] = scaled(av[k] * sa, wav, k) + scaled(bv[k] * sb, wbv, k)
         end
     end
 end
 
 """
-    norm_add!(o, a, wa, b, wb, eps) -> o
+    norm_add!(o, a, wa, b, wb, eps; n = length(o)) -> o
 
 `o .= rmsnorm(a) .* wa .+ rmsnorm(b) .* wb`, in one launch: two branches of a sublayer,
-each normalized, summed. Either weight may be `nothing`.
+each normalized, summed. Either weight may be `nothing`. With `n < length(o)`, the vectors
+hold columns of `n` values, each normalized on its own.
 """
-function norm_add!(o::DenseVector{Float32}, a::DenseVector{Float32}, wa, b::DenseVector{Float32}, wb, eps::Real)
-    n = length(o)
-    length(a) == length(b) == n || throw(DimensionMismatch(lazy"o, a and b must have equal lengths, got $n, $(length(a)), $(length(b))"))
+function norm_add!(o::DenseVector{Float32}, a::DenseVector{Float32}, wa, b::DenseVector{Float32}, wb, eps::Real; n::Integer = length(o))
+    T, rem = divrem(length(o), n)
+    n > 0 && iszero(rem) || throw(ArgumentError(lazy"length(o) = $(length(o)) is not a multiple of n = $n"))
+    length(a) == length(b) == length(o) || throw(DimensionMismatch(lazy"o, a and b must have equal lengths, got $(length(o)), $(length(a)), $(length(b))"))
     for w in (wa, wb)
         isnothing(w) || length(w) == n || throw(DimensionMismatch(lazy"weight has $(length(w)) values, o $n"))
     end
     backend = get_backend(o)
     W = default_reduction_width(backend)
     wg = clamp(nextpow(2, n), W, RESIDUAL_NORM_WG)
-    norm_add_kernel!(backend, wg)(o, a, wa, b, wb, Float32(eps), Val(n), Val(wg), Val(W), Val(cld(n, wg)), backend; ndrange = wg)
+    norm_add_kernel!(backend, wg)(o, a, wa, b, wb, Float32(eps), Val(Int(n)), Val(wg), Val(W), Val(cld(n, wg)), backend; ndrange = wg * T)
     return o
 end
 
 # --- Expert routing -----------------------------------------------------------------------
 
-# One workgroup, one logit per lane. `K` rounds of a workgroup argmax (ties to the lower
+# One workgroup per column `t` (logits `t * E .+ (1:E)`, selections `t * K .+ (1:K)`), one
+# logit per lane. `K` rounds of a workgroup argmax (ties to the lower
 # index), each removing its winner; then lane 1 turns the winners into weights.
 @kernel function route_topk_kernel!(ids, rw, logits, escale, ::Val{E}, ::Val{K}, ::Val{WG}) where {E, K, WG}
     li = @index(Local, Linear)
+    t = @index(Group, Linear) - 1
     vals = @localmem Float32 (WG,)
     idxs = @localmem Int32 (WG,)
     selv = @localmem Float32 (K,)
     seli = @localmem Int32 (K,)
-    v = li <= E ? logits[li] : -Inf32
-    for t in 1:K
+    v = li <= E ? logits[t * E + li] : -Inf32
+    for r in 1:K
         vals[li] = v
         idxs[li] = li % Int32
         @synchronize
@@ -270,8 +276,8 @@ end
         end
         win = idxs[1]
         if li == 1
-            selv[t] = vals[1]
-            seli[t] = win
+            selv[r] = vals[1]
+            seli[r] = win
         end
         @synchronize
         li == win && (v = -Inf32)
@@ -279,13 +285,13 @@ end
     if li == 1
         m = selv[1]
         total = 0.0f0
-        for t in 1:K
-            total += exp(selv[t] - m)
+        for j in 1:K
+            total += exp(selv[j] - m)
         end
-        for t in 1:K
-            e = seli[t]
-            ids[t] = e - one(Int32)
-            rw[t] = exp(selv[t] - m) / total * expert_scale(escale, e)
+        for j in 1:K
+            e = seli[j]
+            ids[t * K + j] = e - one(Int32)
+            rw[t * K + j] = exp(selv[j] - m) / total * expert_scale(escale, e)
         end
     end
 end
@@ -294,23 +300,28 @@ end
 @inline expert_scale(s, e) = s[e]
 
 """
-    route_topk!(ids, rw, logits, escale) -> ids
+    route_topk!(ids, rw, logits, escale; n = length(logits)) -> ids
 
 Expert routing on the device: the `k = length(ids)` largest of `logits` (0-based expert
 ids into `ids`, largest first), and their softmax weights renormalized over those `k`
 (`exp(lᵢ - max) / Σ exp(lⱼ - max)`), each times `escale[id + 1]` (unless `escale` is
-`nothing`) into `rw`. At most 1024 experts.
+`nothing`) into `rw`. At most 1024 experts. With `n < length(logits)`, `logits` holds
+columns of `n` experts' logits, routed each on its own, and `ids` and `rw` hold `k` values
+per column.
 """
-function route_topk!(ids::DenseVector{Int32}, rw::DenseVector{Float32}, logits::DenseVector{Float32}, escale)
-    E = length(logits)
-    k = length(ids)
+function route_topk!(ids::DenseVector{Int32}, rw::DenseVector{Float32}, logits::DenseVector{Float32}, escale; n::Integer = length(logits))
+    E = Int(n)
+    T, rem = divrem(length(logits), E)
+    E > 0 && iszero(rem) || throw(ArgumentError(lazy"length(logits) = $(length(logits)) is not a multiple of n = $E"))
+    k = length(ids) ÷ T
     1 <= k <= E || throw(ArgumentError(lazy"cannot select $k of $E experts"))
     E <= 1024 || throw(ArgumentError(lazy"$E experts; route_topk! takes at most 1024"))
-    length(rw) == k || throw(DimensionMismatch(lazy"rw has $(length(rw)) values for $k experts"))
+    length(ids) == k * T || throw(DimensionMismatch(lazy"ids has $(length(ids)) values for $T columns"))
+    length(rw) == k * T || throw(DimensionMismatch(lazy"rw has $(length(rw)) values for $k experts of $T columns"))
     isnothing(escale) || length(escale) == E || throw(DimensionMismatch(lazy"escale has $(length(escale)) values for $E experts"))
     backend = get_backend(logits)
     wg = max(nextpow(2, E), default_reduction_width(backend))
-    route_topk_kernel!(backend, wg)(ids, rw, logits, escale, Val(E), Val(k), Val(wg); ndrange = wg)
+    route_topk_kernel!(backend, wg)(ids, rw, logits, escale, Val(E), Val(k), Val(wg); ndrange = wg * T)
     return ids
 end
 
@@ -332,6 +343,138 @@ function glu_split!(out::DenseVector{Float32}, gu::DenseVector{Float32}, F::Inte
     F > 0 && iszero(length(out) % F) || throw(ArgumentError(lazy"length(out) = $(length(out)) is not a multiple of F = $F"))
     length(gu) >= 2 * length(out) || throw(DimensionMismatch(lazy"gu has $(length(gu)) values, $(length(out) ÷ F) slots need $(2 * length(out))"))
     glu_split_kernel!(get_backend(out), 256)(out, gu, act, Val(Int(F)); ndrange = length(out))
+    return out
+end
+
+"""
+    ExpertSlots(to_device, E, k, chunk)
+
+A chunk's expert assignments grouped by expert, for [`matmul_experts!`](@ref), with room
+for `chunk` tokens routed to `k` of `E` experts each (or to fewer, of fewer).
+[`expert_slots!`](@ref) fills it for `T` tokens: the `n = k * T` slots hold the assignments ordered by expert, then token
+(assignment `a` is token `a ÷ k`'s `a % k`-th expert); `tok[s + 1]` is the token of slot
+`s`, `slot[a + 1]` the slot of assignment `a`, and `tiles` lists runs of at most `MM_TN_E`
+slots of one expert as `[count; expert; first slot; last slot + 1; …]`.
+"""
+struct ExpertSlots{I}
+    tok::I
+    slot::I
+    tiles::I
+    E::Int
+    k::Int
+    n::Int
+end
+
+ExpertSlots(to_device, E::Integer, k::Integer, chunk::Integer) =
+    ExpertSlots(
+    to_device(zeros(Int32, k * chunk)), to_device(zeros(Int32, k * chunk)),
+    to_device(zeros(Int32, 1 + 3 * slot_tiles(E, k * chunk))), Int(E), Int(k), 0,
+)
+
+# The most tiles `n` slots over `E` experts can need.
+slot_tiles(E, n) = min(E, n) + cld(n, MM_TN_E)
+max_tiles(s::ExpertSlots) = slot_tiles(s.E, s.n)
+
+free_arrays!(s::ExpertSlots) = (free_arrays!(s.tok); free_arrays!(s.slot); free_arrays!(s.tiles))
+
+# One workgroup; lane `e + 1` owns expert `e`. The assignments pass through local memory
+# `WG` at a time, twice: each lane counts its expert's, lane 1 turns the counts into first
+# slots and tiles, then each lane places its expert's assignments in token order.
+@kernel function expert_slots_kernel!(tok, slot, tiles, ids, n, ::Val{E}, ::Val{K}, ::Val{TN}, ::Val{WG}) where {E, K, TN, WG}
+    li = @index(Local, Linear)
+    stage = @localmem Int32 (WG,)
+    start = @localmem Int32 (E,)
+    e = (li - 1) % Int32
+    c = 0
+    for b in 0:WG:(n - 1)
+        stage[li] = b + li <= n ? ids[b + li] : -one(Int32)
+        @synchronize
+        for i in 1:WG
+            c += stage[i] == e
+        end
+        @synchronize
+    end
+    li <= E && (start[li] = c)
+    @synchronize
+    if li == 1
+        off = 0
+        nt = 0
+        for x in 1:E
+            cnt = Int(start[x])
+            start[x] = off
+            for s0 in off:TN:(off + cnt - 1)
+                tiles[3nt + 2] = x - 1
+                tiles[3nt + 3] = s0
+                tiles[3nt + 4] = min(s0 + TN, off + cnt)
+                nt += 1
+            end
+            off += cnt
+        end
+        tiles[1] = nt
+    end
+    @synchronize
+    pos = li <= E ? Int(start[li]) : 0
+    for b in 0:WG:(n - 1)
+        stage[li] = b + li <= n ? ids[b + li] : -one(Int32)
+        @synchronize
+        if li <= E
+            for i in 1:WG
+                if stage[i] == e
+                    a = b + i - 1
+                    tok[pos + 1] = a ÷ K
+                    slot[a + 1] = pos
+                    pos += 1
+                end
+            end
+        end
+        @synchronize
+    end
+end
+
+"""
+    expert_slots!(s::ExpertSlots, ids, E, k, T) -> ExpertSlots
+
+Groups the assignments of `T` tokens to `k` of `E` experts each, `ids[t * k + j + 1]` the
+`j`-th expert (0-based) of token `t` (as `route_topk!` writes them), into the vectors of
+`s`; returns them as the `ExpertSlots` of those `n = k * T` slots.
+"""
+function expert_slots!(s::ExpertSlots, ids::DenseVector{Int32}, E::Integer, k::Integer, T::Integer)
+    n = k * T
+    n <= length(s.slot) && 1 + 3 * slot_tiles(E, n) <= length(s.tiles) ||
+        throw(ArgumentError(lazy"$T tokens of $k of $E experts do not fit slots made for $(s.k) of $(s.E) experts and $(length(s.slot) ÷ s.k) tokens"))
+    length(ids) >= n || throw(DimensionMismatch(lazy"ids has $(length(ids)) values, $T tokens need $n"))
+    E <= 1024 || throw(ArgumentError(lazy"$E experts; expert_slots! takes at most 1024"))
+    backend = get_backend(ids)
+    wg = clamp(nextpow(2, E), 256, 1024)
+    expert_slots_kernel!(backend, wg)(s.tok, s.slot, s.tiles, ids, Int(n), Val(Int(E)), Val(Int(k)), Val(MM_TN_E), Val(wg); ndrange = wg)
+    return ExpertSlots(s.tok, s.slot, s.tiles, Int(E), Int(k), Int(n))
+end
+
+@kernel function moe_combine_kernel!(out, ys, rw, slot, ::Val{N}, ::Val{K}) where {N, K}
+    g = @index(Global, Linear) - 1
+    if g < length(out)
+        t, i = divrem(g, N)
+        acc = 0.0f0
+        for j in 1:K
+            a = t * K + j
+            acc += rw[a] * ys[Int(slot[a]) * N + i + 1]
+        end
+        out[g + 1] = acc
+    end
+end
+
+"""
+    moe_combine!(out, ys, rw, s::ExpertSlots, N) -> out
+
+Each token's weighted sum of its experts' outputs: `out[t * N .+ (1:N)] = Σⱼ rw[a] .* ys[slot(a) * N .+ (1:N)]`
+over the token's assignments `a = t * k + j` (`j = 1:k`), where `ys` holds one output of `N`
+values per slot of `s`.
+"""
+function moe_combine!(out::DenseVector{Float32}, ys::DenseVector{Float32}, rw::DenseVector{Float32}, s::ExpertSlots, N::Integer)
+    T = s.n ÷ s.k
+    length(out) == N * T || throw(DimensionMismatch(lazy"out has $(length(out)) values, $T tokens of $N need $(N * T)"))
+    length(ys) >= N * s.n && length(rw) >= s.n || throw(DimensionMismatch(lazy"ys and rw are too short for $(s.n) slots"))
+    moe_combine_kernel!(get_backend(out), 256)(out, ys, rw, s.slot, Val(Int(N)), Val(s.k); ndrange = length(out))
     return out
 end
 

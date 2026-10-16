@@ -1261,6 +1261,44 @@ the positions a chunk attends:
 Counting its multiply-adds, that is about 7 TFLOP/s. The weights × values product reads each
 value fragment as 8 scalar loads (8 keys of one dimension, `hd` values apart in the cache).
 
+### 3.17 Prompt chunks through experts
+
+A `MoE` block runs a chunk as: the router's products for every token (`matmul!`, always 2
+parts, since they choose the experts), `route_topk!` per column, then `expert_slots!` (one
+workgroup) groups the `k × T` assignments by expert, in token order within an expert, and
+lists runs of at most `MM_TN_E = 64` slots of one expert. `matmul_experts!` is `mm_kernel!`
+over that list: each workgroup column takes one run, reads its expert's rows (`e × M` rows
+into the stacked weights) and its tokens' packed activations (gathered by token for the
+first product, in slot order for the second). `moe_combine!` sums each token's `k` outputs
+with their routing weights. `Parallel` runs both branches over the chunk and `norm_add!`
+over columns. Without `mma_tile` a `MoE` runs the chunk one position at a time
+(`moe_column!`, the same operations as `forward!`).
+
+`matmul_experts!` equals `matmul!` on each expert's slice exactly (both parts, gathered and
+not). On gemma-4-26B-A4B, the 13-token test prompt, then the 32-token greedy continuation:
+
+| cache, parts | last logits from `forward!` | top logits from the Float64 reference | continuation |
+|---|---|---|---|
+| Float32, 2 | 9.7e-5 | 1.9e-5 | equal |
+| Float16, 2 | 5.2e-3 | 3.4e-2 | equal |
+| Float32, 1 | 1.2e-2 | 0.37 | equal |
+| Float16, 1 | 4.9e-2 | 0.37 | equal |
+
+With 1 part the dense products' rounding changes some tokens' choice of experts: on a
+300-token random prompt, 16 of 64 tokens chose a different set of 8 experts in the last
+layer than with 2 parts, and the last logits moved by up to 7.2 (largest 25). The values
+entering the products are not near `Float16`'s range limits (largest 77; 1.4% of the
+experts' inputs below the normal range). llama.cpp's prompt path rounds activations to 8
+bits, coarser than one `Float16` part.
+
+**Speed** on the 26B, `chunk = 512`, Float16 cache, random token ids, warm, median of 3:
+
+| | 512-token prompt | 2048-token prompt |
+|---|---|---|
+| 1 part | 3544 tokens/s | 2991 |
+| 2 parts | 2000 | 1831 |
+| llama.cpp HIP (`-p`) | 2477 | 2387 |
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,

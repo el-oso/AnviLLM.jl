@@ -676,3 +676,40 @@ end
     @test vec(ysh[6:42, :]) == Array(y1)
     @test all(==(-1.0f0), ysh[[1:5; 43:50], :])
 end
+
+@testitem "matmul_experts!: equals matmul! per expert, gathered and in slot order (real GGUF)" begin
+    using AnviLLM, GGUFForge, AMDGPU, Random
+    using AnviLLM: ExpertSlots, expert_slots!, route_topk!, matmul!, matmul_experts!, matmul_scratch_length, load_expert_weights, quant_format, block_elems, block_bytes
+
+    rng = MersenneTwister(23)
+    f = read_gguf("/home/el_oso/Documents/claude/ornith15/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf")
+    wh, dt, K, M = load_expert_weights(f, "blk.0.ffn_gate_up_exps.weight")
+    fmt = quant_format(dt)
+    E, k, T = 16, 4, 90
+    eb = M * K ÷ block_elems(fmt) * block_bytes(fmt)
+    w = ROCArray(reinterpret(UInt8, wh)[1:(E * eb)])
+    # Expert 3 takes every token: its 90 slots span two tiles.
+    logits = randn(rng, Float32, E * T)
+    logits[(0:(T - 1)) .* E .+ 4] .+= 10
+    ids, rw = AMDGPU.zeros(Int32, k * T), AMDGPU.zeros(Float32, k * T)
+    route_topk!(ids, rw, ROCArray(logits), nothing; n = E)
+    s = expert_slots!(ExpertSlots(ROCArray, E, k, T), ids, E, k, T)
+    idh, slot = Array(ids), Array(s.slot)
+    packed = AMDGPU.zeros(Float16, matmul_scratch_length(fmt, K, k * T; parts = 2))
+    for parts in (1, 2), gather in (true, false)
+        x = randn(rng, Float32, K * (gather ? T : k * T))
+        y = AMDGPU.zeros(Float32, M * k * T)
+        matmul_experts!(y, w, ROCArray(x), fmt, K, M, s; gather, parts, packed)
+        yh = Array(y)
+        same = map(0:(k * T - 1)) do a
+            e, sl = idh[a + 1], slot[a + 1]
+            c = gather ? a ÷ k : sl
+            ye = AMDGPU.zeros(Float32, M)
+            matmul!(ye, w[(e * eb + 1):((e + 1) * eb)], ROCArray(x[(c * K + 1):((c + 1) * K)]), fmt, K, M; parts)
+            yh[(sl * M + 1):((sl + 1) * M)] == Array(ye)
+        end
+        @test all(same)
+    end
+    @test_throws "packed has 10 values" matmul_experts!(AMDGPU.zeros(Float32, M * k * T), w, AMDGPU.zeros(Float32, K * T), fmt, K, M, s; gather = true, packed = AMDGPU.zeros(Float16, 10))
+    @test_throws "x has" matmul_experts!(AMDGPU.zeros(Float32, M * k * T), w, AMDGPU.zeros(Float32, K * T), fmt, K, M, s; packed)
+end

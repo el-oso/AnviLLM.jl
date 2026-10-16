@@ -326,9 +326,9 @@ end
     @test_throws "no logits" greedy!(out, AMDGPU.zeros(Float32, 0), bestv, besti)
 end
 
-@testitem "residual_norm! with several weights, norm_add!, route_topk! and glu_split! equal plain CPU versions" begin
+@testitem "residual_norm! with several weights, norm_add!, route_topk!, glu_split!, expert_slots! and moe_combine! equal plain CPU versions" begin
     using AnviLLM, AMDGPU, Random
-    using AnviLLM: norm_add!, route_topk!, glu_split!, gelu_glu
+    using AnviLLM: norm_add!, route_topk!, glu_split!, gelu_glu, ExpertSlots, expert_slots!, moe_combine!, MM_TN_E
 
     rng = MersenneTwister(11)
     rms(v, eps) = v ./ sqrt(sum(abs2, v) / length(v) + eps)
@@ -347,6 +347,11 @@ end
     od = AMDGPU.zeros(Float32, n)
     norm_add!(od, ROCArray(a), ROCArray(wa), ROCArray(b), nothing, 1.0f-6)
     @test Array(od) ≈ rms(Float64.(a), 1.0e-6) .* wa .+ rms(Float64.(b), 1.0e-6) rtol = 1.0e-5
+    # Over 5 columns, each normalized on its own.
+    A, B = randn(rng, Float32, n, 5), randn(rng, Float32, n, 5)
+    od = AMDGPU.zeros(Float32, 5n)
+    norm_add!(od, ROCArray(vec(A)), ROCArray(wa), ROCArray(vec(B)), ROCArray(wb), 1.0f-6; n)
+    @test reshape(Array(od), n, 5) ≈ reduce(hcat, [rms(Float64.(A[:, t]), 1.0e-6) .* wa .+ rms(Float64.(B[:, t]), 1.0e-6) .* wb for t in 1:5]) rtol = 1.0e-5
 
     for (E, k) in ((128, 8), (100, 3), (16, 16))
         logits = randn(rng, Float32, E)
@@ -359,6 +364,32 @@ end
         @test Array(rw) ≈ p[sel] ./ sum(p[sel]) .* escale[sel] rtol = 1.0e-5
     end
     @test_throws "cannot select" route_topk!(AMDGPU.zeros(Int32, 9), AMDGPU.zeros(Float32, 9), AMDGPU.zeros(Float32, 8), nothing)
+    # A chunk's tokens: routed column by column, then grouped by expert. Every token picks
+    # expert 5, whose 300 slots need several tiles.
+    E, k, T = 128, 8, 300
+    logits = randn(rng, Float32, E * T)
+    logits[(0:(T - 1)) .* E .+ 6] .+= 10
+    ids, rw = AMDGPU.zeros(Int32, k * T), AMDGPU.zeros(Float32, k * T)
+    route_topk!(ids, rw, ROCArray(logits), nothing; n = E)
+    idh = reshape(Array(ids), k, T)
+    @test all(t -> idh[:, t + 1] == partialsortperm(logits[t * E .+ (1:E)], 1:k; rev = true) .- 1, 0:(T - 1))
+    s = expert_slots!(ExpertSlots(ROCArray, E, k, 512), ids, E, k, T)
+    @test s.n == k * T
+    tok, slot, tiles = Array(s.tok)[1:(k * T)], Array(s.slot)[1:(k * T)], Array(s.tiles)
+    src = invperm(slot .+ 1) .- 1      # the assignment in each slot
+    @test tok == src .÷ k
+    @test issorted(collect(zip(Array(ids)[src .+ 1], src)))   # by expert, then token
+    runs = [(Int(tiles[3j + 2]), Int(tiles[3j + 3]), Int(tiles[3j + 4])) for j in 0:(tiles[1] - 1)]
+    @test all(((e, a, b),) -> 0 < b - a <= MM_TN_E && all(==(e), Array(ids)[src[(a + 1):b] .+ 1]), runs)
+    @test sum(((e, a, b),) -> b - a, runs) == k * T
+    @test tiles[1] > count(>(0), [count(==(e), idh) for e in 0:(E - 1)])
+    @test_throws "do not fit" expert_slots!(s, ids, E, k, 513)
+    N = 40
+    ys = randn(rng, Float32, N * k * T)
+    out = AMDGPU.zeros(Float32, N * T)
+    moe_combine!(out, ROCArray(ys), rw, s, N)
+    rwh = Array(rw)
+    @test Array(out) ≈ reduce(vcat, [sum(rwh[a + 1] .* ys[slot[a + 1] * N .+ (1:N)] for a in (t * k):(t * k + k - 1)) for t in 0:(T - 1)]) rtol = 1.0e-5
 
     F, slots = 704, 8
     gu = randn(rng, Float32, 2F * slots)
@@ -420,6 +451,37 @@ end
     check(Float32, 1.0f-3, true)     # measured 9.5e-6
     check(Float16, 0.1f0, false)     # measured 0.053
     check(Float16, 0.1f0, true)      # measured 0.026
+    # The prompt in chunks (`prefill!`, the experts grouped by expert): the last position's
+    # logits against `forward!`, then the greedy continuation against the Float64 reference.
+    # With one part the dense products' rounding changes some tokens' choice of experts.
+    st1 = ModelState(m, ROCArray; nctx = 64, kv_eltype = Float32)
+    for (t, id) in enumerate(prompt_ids)
+        forward!(st1, m, id, t - 1)
+    end
+    lf = Array(st1.logits)
+    release!(st1)
+    function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
+        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+        lg = Array(prefill!(st, m, prompt_ids))
+        @test maximum(abs.(lg .- lf)) < tol_fwd
+        gen = Int32[]
+        top = Float32[]
+        pos = length(prompt_ids)
+        for _ in eachindex(ref_ids)
+            push!(gen, Int32(argmax(lg) - 1))
+            push!(top, maximum(lg))
+            lg = Array(forward!(st, m, gen[end], pos))
+            pos += 1
+        end
+        @test gen == ref_ids
+        @test maximum(abs.(top .- ref_top)) < tol_ref
+        release!(st)
+        return nothing
+    end
+    check_chunks(Float32, 2, 4, 1.0e-3, 1.0e-3)       # measured 9.7e-5 and 1.9e-5
+    check_chunks(Float32, 2, 16, 1.0e-3, 1.0e-3)
+    check_chunks(Float16, 2, 16, 5.0e-2, 0.1)         # measured 5.2e-3 and 0.034
+    check_chunks(Float16, 1, 16, 0.2, 0.75)           # measured 0.049 and 0.37
     # Recorded steps against direct launches, the same logits at every position through
     # attention's first three 64-position chunks: one chunk, then two (other kernels, so
     # a new graph), then three (the same graph updated).

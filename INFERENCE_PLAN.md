@@ -51,12 +51,34 @@ split-K for small row counts).
    - `prefill!` for models of `Attention` and `GLU` blocks (the 31B): against `forward!`
      and the Float64 reference (§3.16); 983 tokens/s at 512 tokens with 1 part, 401 with 2,
      against llama.cpp's 645 (829, 372 and 604 at 2048 tokens). Still to do: the 2-part
-     products' speed, chunk attention (about 7 TFLOP/s), the 26B's `MoE` and `Parallel`
-     blocks (first as matvecs over the chunk, then grouped by expert);
+     products' speed, chunk attention (about 7 TFLOP/s).
+   - the 26B's `MoE` and `Parallel` blocks: one position at a time without `mma_tile`,
+     otherwise grouped by expert (`expert_slots!`, `matmul_experts!`, §3.17); greedy
+     continuation equal to the Float64 reference with 1 or 2 parts; 3544 tokens/s at 512
+     tokens with 1 part, 2000 with 2, against llama.cpp's 2477 (2991, 1831 and 2387 at
+     2048). Done.
    - recurrent mixers (`GatedDeltaNet`) and the convolution token by token within a chunk;
    - every block's chunk path checked against the one-token path (the same logits within
      a tolerance) and against the Float64 references; prefill speed measured against
      llama.cpp's `-p` numbers.
+
+## Backlog (after the remaining work)
+
+Features llama.cpp has that AnviLLM lacks (from a comparison of llama.cpp with Ollama;
+AnviLLM already loads a GGUF file from any path with no import step):
+
+- **Sampling settings.** Temperature, top-k, top-p (and min-p, repetition penalties) on
+  the device, next to `greedy!`, selectable per request.
+- **A server.** An HTTP endpoint (llama.cpp's `llama-server` speaks the OpenAI chat
+  API), with a chat template from the GGUF metadata; a web page for chatting and for the
+  sampling settings.
+- **A benchmark tool.** One command measuring prompt processing and generation
+  separately at given lengths, repeated, after warm-up, reporting mean and spread (as
+  `llama-bench` does), in place of the separate scripts in `bench/remeasure`.
+- **Expert weights in host memory.** Keeping some layers' expert weights in system RAM
+  (llama.cpp's `--n-cpu-moe`), for MoE models larger than the GPU's memory.
+- **Several sequences.** More than one chat slot sharing the model's weights, each with
+  its own caches, and choosing how many to give the GPU's memory to.
 
 ## Goal
 
@@ -252,5 +274,5 @@ Each of these is kept only if a measurement shows it helps:
 
 - Multimodal input.
 - MTP / speculative decoding.
-- Sampling other than greedy.
+- Sampling other than greedy (now in the backlog).
 - Formats other than those in the two files.
