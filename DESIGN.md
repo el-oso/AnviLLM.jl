@@ -1348,12 +1348,23 @@ A `GatedDeltaNet` runs a chunk with its projections as `matmul!`, then:
   | 8 lanes per column, 16 positions staged in local memory | 1.49 ms |
   | the same, sums of halves in the dot products | 1.32 ms (10 runs; the rows above 5 runs, in another session) |
   | the same, the staged rows read without bounds checks | 1.22 ms (against 1.36 in the same session) |
+  | block by block (the WY form, blocks of 16 positions; Float32 arithmetic, random inputs of the same shapes; 1.17 ms for the kernel above on the same inputs) | 2.82 ms |
   | 4 lanes per column (32 rows) / 16 lanes (8 rows) | 1.74 ms / 2.8 ms |
   | 4 columns per lane | 1.67 ms (the tuples are put in memory, through a host call) |
 
   Without the lane exchanges the staged kernel took 1.35 ms; without the exponentials 1.46
   ms against 2.13 (before they were computed once per position): the remaining time is
   neither. Its multiply-adds come to about 2 TFLOP/s.
+
+  The block form: per block of 16 positions, a workgroup builds `β_t e^{c_t - c_i} k_t·k_i` and
+  `e^{c_t - c_i} q_t·k_i` (16 × 16), the state's products `S₀ᵀk_t` and `S₀ᵀq_t`, solves the
+  triangular system for the block's updates one lane per column, then forms the outputs and
+  the new state (all decays `e^{c_t - c_i} ≤ 1`). Its results were within 3e-7 of
+  `delta_step!`. Per layer: 2.82 ms; without the 16 × 16 matrices 2.91, without the state's
+  products 1.98, without the new state 2.55, without all three 0.86 (staging, the solve and
+  the outputs alone). In Float32 the block form does as much arithmetic as the position-by-
+  position kernel plus serial work per block; it can only gain with the state's products on
+  the tile multiplies, the state split into `Float16` parts.
 - the gated norm over the chunk.
 
 A `GLU`'s last product forms `act.(gate, up)` as it converts its input (`matmul!`'s `pair`),
