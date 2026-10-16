@@ -587,3 +587,84 @@ end
         end
     end
 end
+
+@testitem "matmul!: every format, partial tiles, against ggml and a Float64 product (real GGUF)" setup = [GGMLRef] begin
+    using GGUFForge, AMDGPU, Random
+
+    const MODELS = "/home/el_oso/Documents/claude/ornith15/models"
+    rng = MersenneTwister(17)
+    # Relative error of `matmul!` against the Float64 product of the same dequantized rows.
+    # Each check frees the previous one's reference rows (up to 356 MB, through the garbage
+    # collector); without `settle_frees!` the small uploads that follow can read back as
+    # zeros (DESIGN.md, "Freed memory and zeroed uploads"): 4 of 4 runs failed.
+    function relerr(fmt, w, K, M, T, parts)
+        AnviLLM.settle_frees!(AMDGPU.ROCBackend())
+        Wd = AMDGPU.zeros(Float32, M * K)
+        dequant_rows!(fmt, Wd, w, ROCArray(Int32.(0:(M - 1))), K)
+        W = permutedims(reshape(Float64.(Array(Wd)), K, M))
+        x = randn(rng, Float32, K * T)
+        ref = W * reshape(Float64.(x), K, T)
+        y = AMDGPU.zeros(Float32, M * T)
+        AnviLLM.matmul!(y, w, ROCArray(x), fmt, K, M; parts)
+        return maximum(abs.(reshape(Array(y), M, T) .- ref)) / maximum(abs.(ref))
+    end
+    # Measured with T = 37: 2.2e-7–2.3e-6 with two parts, 2.1e-4–4.4e-4 with one.
+    for (file, name) in (
+            ("Ornith-1.5-35B-Q4_K_M.gguf", "blk.5.ffn_down_exps.weight"),   # Q4_K
+            ("Ornith-1.5-35B-Q4_K_M.gguf", "blk.0.ffn_down_exps.weight"),   # Q6_K
+            ("gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "blk.0.ffn_down_exps.weight"),   # Q4_0
+            ("ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf", "blk.3.attn_k.weight"),   # Q8_0
+            ("ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf", "blk.51.ffn_down.weight"),   # Q5_K, K = 17408
+        )
+        f = read_gguf(joinpath(MODELS, file))
+        wh, dt, K, M = load_expert_weights(f, name)
+        fmt = quant_format(dt)
+        w = ROCArray(wh[1:(M * K ÷ block_elems(fmt) * block_bytes(fmt) ÷ sizeof(eltype(wh)))])   # the first expert
+        for T in (1, 37, 130)
+            @test relerr(fmt, w, K, M, T, 2) < 1.0e-5
+            @test relerr(fmt, w, K, M, T, 1) < 1.0e-3
+        end
+        # Rows and tokens against ggml's own row dot products, as the matvec tests do.
+        AnviLLM.settle_frees!(AMDGPU.ROCBackend())
+        raw = GGUFForge.raw_tensor_bytes(f, name)
+        rowbytes = K ÷ block_elems(fmt) * block_bytes(fmt)
+        T = 37
+        x = randn(rng, Float32, K * T)
+        y = AMDGPU.zeros(Float32, M * T)
+        AnviLLM.matmul!(y, w, ROCArray(x), fmt, K, M)
+        yh = Array(y)
+        picks = [(r, t) for r in (0, 1, M ÷ 2, M - 1) for t in (0, 18, 36)]
+        ref = [ggml_row_dot(raw, dt, r, K, rowbytes, x[(t * K + 1):((t + 1) * K)]) for (r, t) in picks]
+        got = [Float64(yh[t * M + r + 1]) for (r, t) in picks]
+        @test maximum(abs.(got .- ref)) <= 1.0e-5 * maximum(abs.(ref))
+    end
+
+    # Q8_0 with K = 96 (three blocks: the last pass is half empty) and M = 37 rows (the last
+    # row tile is partial): scales 2^-6, quants random bytes.
+    K, M = 96, 37
+    blocks = Vector{UInt8}[]
+    for _ in 1:(M * K ÷ 32)
+        push!(blocks, [reinterpret(UInt8, [Float16(1 / 64)]); rand(rng, UInt8, 32)])
+    end
+    w = ROCArray(reduce(vcat, blocks))
+    for T in (1, 37)
+        @test relerr(Q8_0Format(), w, K, M, T, 2) < 1.0e-5
+        @test relerr(Q8_0Format(), w, K, M, T, 1) < 1.0e-3
+    end
+
+    x, y = AMDGPU.zeros(Float32, 2K), AMDGPU.zeros(Float32, 2M)
+    @test_throws "K = 100 is not a positive multiple of 32" AnviLLM.matmul!(y, w, x, Q8_0Format(), 100, M)
+    @test_throws "not a whole number of columns of K = 96" AnviLLM.matmul!(y, w, AMDGPU.zeros(Float32, K + 1), Q8_0Format(), K, M)
+    @test_throws "y has 74 values but 2 columns of M = 36 need 72" AnviLLM.matmul!(y, w, x, Q8_0Format(), K, 36)
+    @test_throws "parts must be 1 or 2, got 3" AnviLLM.matmul!(y, w, x, Q8_0Format(), K, M; parts = 3)
+    @test_throws "but 38 rows need" AnviLLM.matmul!(AMDGPU.zeros(Float32, 76), w, x, Q8_0Format(), K, 38)
+
+    # A caller's packed buffer gives the same product; a short one is refused.
+    xs = ROCArray(randn(rng, Float32, K * 37))
+    y1, y2 = AMDGPU.zeros(Float32, M * 37), AMDGPU.zeros(Float32, M * 37)
+    AnviLLM.matmul!(y1, w, xs, Q8_0Format(), K, M)
+    packed = AMDGPU.zeros(Float16, AnviLLM.matmul_scratch_length(Q8_0Format(), K, 37))
+    AnviLLM.matmul!(y2, w, xs, Q8_0Format(), K, M; packed)
+    @test Array(y1) == Array(y2)
+    @test_throws "packed has 10 values but needs" AnviLLM.matmul!(y2, w, xs, Q8_0Format(), K, M; packed = AMDGPU.zeros(Float16, 10))
+end

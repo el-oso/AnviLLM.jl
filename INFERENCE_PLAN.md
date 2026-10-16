@@ -42,7 +42,9 @@ split-K for small row counts).
    by the garbage collector, are open. A report to ROCm is not filed yet.
 5. **Batched prefill.** The prompt in chunks of tokens instead of one token at a time:
    - quantized matrix–matrix products (dequantized tiles through the WMMA units the
-     attention kernel uses), checked against ggml like the matvecs;
+     attention kernel uses), checked against ggml like the matvecs: `matmul!` (DESIGN.md
+     §3.15), every format, 1 or 2 `Float16` parts, checked against a Float64 product of the
+     dequantized rows; 33–42 TFLOP/s with 1 part, 21–24 with 2 (512 tokens);
    - causal attention over a chunk, with the chunk's keys and values written to the cache;
    - recurrent mixers (`GatedDeltaNet`) and the convolution token by token within a chunk;
    - every block's chunk path checked against the one-token path (the same logits within

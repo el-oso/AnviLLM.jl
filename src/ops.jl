@@ -10,9 +10,11 @@
 @inline dequant_value(::AffineMin, d, dmin, sc, mn, q) = (d * sc) * Float32(q) - dmin * mn
 @inline dequant_value(rule::Union{Offset, Signed8, Plain}, d, dmin, sc, mn, q) = (d * sc) * elem_value(rule, q)
 
-# Writes the values of chunk `j` of the block at `base` to `out[obase + 1 + ...]`, at the
-# positions `chunk_parts` reads activations from.
-@inline function chunk_values!(fmt::AbstractQuantFormat, out, w, base, j, obase)
+# Writes the values of chunk `j` of the block at `base` to `out[obase + 1 + ...]`: sub-group
+# `s`'s values from `obase + s * sstride` on. The default `sstride` puts them at the
+# positions `chunk_parts` reads activations from; `sstride = words_per_subgroup(fmt) *
+# elems_per_word(fmt)` packs the chunk's values together.
+@inline function chunk_values!(fmt::AbstractQuantFormat, out, w, base, j, obase, sstride = subgroup_xstride(fmt))
     rule = value_rule(fmt)
     nsg = nsubgroups(fmt)
     nwp = words_per_subgroup(fmt)
@@ -22,7 +24,7 @@
     words = load_words(fmt, w, base, j)
     for s in 0:(nsg - 1)
         sc, mn = scmn[s + 1]
-        o = obase + s * subgroup_xstride(fmt)
+        o = obase + s * sstride
         for wi in 0:(nwp - 1)
             word = group_word(fmt, words, s, wi)
             for b in 0:(epw - 1)

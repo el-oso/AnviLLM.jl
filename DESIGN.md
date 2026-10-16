@@ -1064,6 +1064,83 @@ cover every free, but costs 90–100 µs per free (15 µs without), and the vari
 synchronize (a device allocation after each free) does not prevent the bug, so it was not
 proposed there.
 
+### 3.15 Quantized matrix products for prompt chunks
+
+`matmul!` (`src/quant/matmul.jl`) multiplies a quantized weight matrix by T tokens'
+activations on the WMMA units. It handles every format through the same decode description
+the matvec uses (`chunk_values!`), with no per-format code. llama.cpp's prompt processing,
+the target, on this card (`llama-bench -p`, HIP build):
+
+| model | 512-token prompt | 2048-token prompt |
+|---|---|---|
+| gemma-4-26B-A4B | 2477 tokens/s | 2387 |
+| gemma-4-31B | 645 | 604 |
+| Qwen3.8-27B | 1020 | 1012 |
+
+The 31B's figure is about 40 TFLOP/s over the whole model. `mma_tile` itself reaches
+172 TFLOP/s on registers (8 independent accumulators per wavefront).
+
+**Structure.** The activations are first converted, once per product, into their `Float16`
+parts in pass order (`mm_pack_kernel!`, 0.04–0.13 ms). A workgroup takes 64 weight rows and
+128 tokens, four wavefronts of 32 rows × 64 tokens (8 accumulator tiles). It works
+through K in passes of 64 values. Each pass dequantizes its rows' chunks into local memory
+as `Float16` parts, and the wavefronts read their tokens' fragments straight from the packed
+activations, one 16-byte load each. Within a pass a chunk's values are stored together and
+the activations are packed in the same order. So a pass needs no particular arrangement of
+a format's values along K: Q6_K's chunks, which interleave across 128 values, need no
+special case.
+
+**What each step bought** (31B `attn_q`, Q4_0, 8192 × 5376, 512 tokens, 1 part):
+
+| version | time | TFLOP/s |
+|---|---|---|
+| matvec once per token | 13.6 ms | 3.3 |
+| 64 × 32 tiles, Float32 tiles in local memory, activations staged per workgroup | 16.1 ms | 2.8 |
+| 64 × 128 tiles, Float16 parts in local memory | 6.9 ms | 6.5 |
+| activations converted once, fragments read from the packed copy | 1.06 ms | 42 |
+
+Switching parts of the second-to-last version off showed where its time went: staging the
+activations 4.4 ms, the multiplies 0.6 ms, dequantization 0.2 ms. Every one of the 128 row
+tiles had re-read and re-converted the same activations. In the current version
+dequantization is mostly hidden behind the multiplies, which take most of the time
+(1.05 ms with dequantization off). Two changes did not help: 128 rows per workgroup (−8% to
++3%), and dropping the per-pass sum with one part (fewer registers, 198 instead of 245, but
+1.27 ms instead of 1.06).
+
+Current speed, 512 tokens:
+
+| weight | 1 part | 2 parts |
+|---|---|---|
+| 31B `attn_q` (Q4_0, 8192 × 5376) | 1.06 ms, 42 TFLOP/s | 1.91 ms, 23 |
+| 31B `ffn_down` (Q4_0, 5376 × 21504) | 3.56 ms, 33 | 5.58 ms, 21 |
+| Qwen `ffn_down` (Q5_K, 5120 × 17408) | 2.70 ms, 34 | 4.13 ms, 22 |
+| Qwen `ffn_gate` (Q4_K, 17408 × 5120) | 2.42 ms, 38 | 3.86 ms, 24 |
+
+The kernel uses 240–253 registers per lane (occupancy 5–6) and reports 260 bytes of
+scratch. Whether that scratch is only the bounds-error path has not been checked.
+
+**Precision.** With 2 parts every input is split into its `Float16` rounding and remainder
+(about 22 significant bits) and the tiles multiply three part pairs. With 1 part they
+multiply once. Errors against a Float64 product of the same dequantized rows, largest over
+the output relative to its largest value, T = 37:
+
+| format (K) | 1 part | 2 parts, one sum over K (first version) | 2 parts, sum restarted per pass | matvec |
+|---|---|---|---|---|
+| Q4_K (512) | 3.0e-4 | 2.3e-6 | 4.1e-7 | 3.9e-7 |
+| Q8_0 (5120) | 3.6e-4 | 2.1e-5 | 9.2e-7 | 1.3e-7 |
+| Q5_K (17408) | 4.4e-4 | 9.3e-5 | 2.3e-6 | 5.6e-7 |
+
+With one sum carried through `mma_tile` over all of K, the error grew in proportion to K.
+Restarting the sum every pass and adding the passes in ordinary `Float32` removed that
+growth, so `mma_tile`'s own accumulation loses accuracy over long chains (whether it
+truncates was not checked). Multiplying the weights by 2^10 before the split, in case small
+weights lost bits as `Float16` subnormals, changed nothing.
+
+**Scratch, not allocations.** `matmul!` takes its packed-activation buffer from the caller
+(`packed`, sized by `matmul_scratch_length`). Allocating and freeing it on every call
+triggers the bug of §3.14 for whatever is uploaded next. The test item for `matmul!`
+failed 4 of 4 runs from its own freed reference buffers until it called `settle_frees!`.
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,
