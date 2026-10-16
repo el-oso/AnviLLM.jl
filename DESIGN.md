@@ -1296,6 +1296,22 @@ the positions a chunk attends:
 Counting its multiply-adds, that is about 7 TFLOP/s. The weights × values product reads each
 value fragment as 8 scalar loads (8 keys of one dimension, `hd` values apart in the cache).
 
+The queries' fragments are now read with one 16-byte load each where the layout allows (`R`
+and `qo` multiples of 8, as every recipe's are), instead of 8 checked loads, and each
+wavefront turns its 16 × 16 value tiles through its own local memory (one 16-byte load per
+lane, no barrier). Per Qwen3.8-27B attention layer (24 query heads of 256, 4 key/value
+heads), 512 positions, by the chunk's first position, results bit-identical:
+
+| from position | before | values staged | and queries in one load |
+|---|---|---|---|
+| 0 | 0.77 ms | 0.55 | 0.38 |
+| 512 | 1.64 ms | 1.41 | 0.78 |
+| 1024 | 2.35 ms | 2.17 | 1.21 |
+| 1536 | 3.21 ms | 3.04 | 1.59 |
+
+Qwen3.8-27B prompts went from 986 to 1003 tokens/s at 512 tokens and from 941 to 977 at
+2048 (1 part; llama.cpp 1020 and 1012).
+
 `ModelState`'s `prefill_parts` is 1 by default: the faster choice, faster than llama.cpp's
 prompt path on gemma-4-31B and gemma-4-26B-A4B, and still giving the Float64 reference's
 greedy continuation on every test prompt (§3.16–3.18). Two parts remain for comparing a

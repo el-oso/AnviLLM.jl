@@ -1240,19 +1240,21 @@ function lane_xor end
 # Query row `gr` (0-based) of a key/value head: token `gr ÷ G`, query head `kvh * G + gr % G`.
 @inline chunk_row(gr, G, kvh) = (gr ÷ G, kvh * G + gr % G)
 
-# A lane's 8 values of query row `gr` (the token clamped to `T - 1`), dimensions `d .+ (1:8)`.
-@inline function chunk_query8(y, R, qo, gr, G, kvh, T, HD, d)
+# A lane's 8 values of query row `gr` (the token clamped to `T - 1`), dimensions `d .+ (1:8)`:
+# one 16-byte load when `aligned` (`R`, `qo` and `d` multiples of 8, `y` 16-byte aligned).
+@inline function chunk_query8(y, R, qo, gr, G, kvh, T, HD, d, ::Val{aligned}) where {aligned}
     t, h = chunk_row(gr, G, kvh)
-    return load8(y, min(t, T - 1) * R + qo + h * HD + d)
+    i0 = min(t, T - 1) * R + qo + h * HD + d
+    return aligned ? vload8(y, i0) : load8(y, i0)
 end
 
 # Scores of 16 keys (rows; this lane's key `kb`) against 16 query rows (columns; this lane's
 # row `gr`): `mma_tile` over the head's dimensions, every input as its `mma_parts`.
-@inline function chunk_scores(y, R, qo, kcache, kb, kvh, gr, G, T, ::Val{HD}, ::Val{NKV}, ::Val{NS}, half, backend) where {HD, NKV, NS}
+@inline function chunk_scores(y, R, qo, kcache, kb, kvh, gr, G, T, ::Val{HD}, ::Val{NKV}, ::Val{NS}, ::Val{AL}, half, backend) where {HD, NKV, NS, AL}
     s = zero8()
     kbase = ((kb % NS) * NKV + kvh) * HD + 8 * half
     for d0 in 0:16:(HD - 1)
-        s = mma_parts_sum(tile_parts(vload8(kcache, kbase + d0)), tile_parts(chunk_query8(y, R, qo, gr, G, kvh, T, HD, d0 + 8 * half)), s, backend)
+        s = mma_parts_sum(tile_parts(vload8(kcache, kbase + d0)), tile_parts(chunk_query8(y, R, qo, gr, G, kvh, T, HD, d0 + 8 * half, Val(AL))), s, backend)
     end
     return s
 end
@@ -1260,11 +1262,24 @@ end
 # The output tiles `o` (dimension tiles `NO * ds .+ (0:NO-1)` of the lane's query row),
 # rescaled by `a` and plus the weights `p` of 16 keys from `kb` times their values: each
 # tile's product from a zero sum, added in `Float32`.
-@inline function chunk_pv(o::NTuple{NO}, a, p, vcache, kb, kmax, kvh, ds, r, half, ::Val{HD}, ::Val{NKV}, ::Val{NS}, backend) where {NO, HD, NKV, NS}
+# The values of positions `kb .+ (0:15)` (clamped to `kmax`) in dimensions `d0 .+ (0:15)`, as
+# `values8` gives them to this lane (dimension `d0 + r`, positions `kb + 8 * half .+ (0:7)`):
+# each lane reads 8 dimensions of one position with one load, and the wavefront turns the
+# tile through its own `16 × 17` part of local memory, from `tb`. A wavefront's local-memory
+# operations complete in order, so no barrier is needed.
+@inline function values8_staged(tile, tb, vcache, kb, kmax, NS, NKV, kvh, HD, d0, r, half)
+    v = vload8(vcache, ((min(kb + r, kmax) % NS) * NKV + kvh) * HD + d0 + 8 * half)
+    for k in 1:8
+        tile[tb + (8 * half + k - 1) * 17 + r + 1] = Float32(v[k])
+    end
+    return ntuple(k -> tile[tb + r * 17 + 8 * half + k], Val(8))
+end
+
+@inline function chunk_pv(o::NTuple{NO}, a, p, tile, tb, vcache, kb, kmax, kvh, ds, r, half, ::Val{HD}, ::Val{NKV}, ::Val{NS}, backend) where {NO, HD, NKV, NS}
     pp = tile_parts(p)
     return ntuple(Val(NO)) do j
         dt = ds * NO + j - 1
-        v = values8(vcache, kb + 8 * half, kmax, NS, NKV, kvh, HD, dt * 16 + r)
+        v = values8_staged(tile, tb, vcache, kb, kmax, NS, NKV, kvh, HD, dt * 16, r, half)
         map((u, w) -> u * a + w, o[j], mma_parts_sum(tile_parts(v), pp, zero8(), backend))
     end
 end
@@ -1277,8 +1292,8 @@ end
 # row that rescales the running output by `exp(m_old - m_new)`, then the weights (already in
 # the layout of `mma_tile`'s second input) times the values.
 @kernel function chunk_attention_kernel!(
-        out, y, R, qo, kcache, vcache, p0, window, ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{DS}, backend
-    ) where {HD, NH, NKV, NS, DS}
+        out, y, R, qo, kcache, vcache, p0, window, ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{DS}, ::Val{AL}, backend
+    ) where {HD, NH, NKV, NS, DS, AL}
     li = @index(Local, Linear)
     gk, gq = @index(Group, NTuple)
     kvh = gk - 1
@@ -1290,6 +1305,7 @@ end
     r = lane % 16
     half = lane ÷ 16
     row0 = ((gq - 1) * (4 ÷ DS) + rg) * 16
+    tile = @localmem Float32 (4 * 16 * 17,)
     t_lo = row0 ÷ G
     if t_lo < T
         t_hi = min(T - 1, (row0 + 15) ÷ G)
@@ -1302,14 +1318,14 @@ end
         o = ntuple(_ -> zero8(), Val(NO))
         kb = first_position(p0 + t_lo, window)
         while kb <= kmax
-            s = chunk_scores(y, R, qo, kcache, min(kb + r, kmax), kvh, row0 + r, G, T, Val(HD), Val(NKV), Val(NS), half, backend)
+            s = chunk_scores(y, R, qo, kcache, min(kb + r, kmax), kvh, row0 + r, G, T, Val(HD), Val(NKV), Val(NS), Val(AL), half, backend)
             s = chunk_mask(s, kb + 8 * half, pfirst, min(plast, kmax))
             mn = max(m, chunk_max(s, backend))
             a = mn == -Inf32 ? 1.0f0 : exp(m - mn)
             p = map(v -> mn == -Inf32 ? 0.0f0 : exp(v - mn), s)
             z = z * a + chunk_sum(p, backend)
             m = mn
-            o = chunk_pv(o, a, p, vcache, kb, kmax, kvh, ds, r, half, Val(HD), Val(NKV), Val(NS), backend)
+            o = chunk_pv(o, a, p, tile, wave * 16 * 17, vcache, kb, kmax, kvh, ds, r, half, Val(HD), Val(NKV), Val(NS), backend)
             kb += 16
         end
         if tr < T
@@ -1364,8 +1380,10 @@ function chunk_attention!(
         throw(ArgumentError(lazy"chunk_attention! needs mma_tile and 32-lane wavefronts, which $backend does not provide"))
     iszero(T) && return out
     G = nh ÷ nkv
+    # Queries are read 8 values at a time with one 16-byte load where their layout allows.
+    aligned = iszero(R % 8) && iszero(qo % 8) && iszero(UInt(pointer(y)) % 16)
     chunk_attention_kernel!(backend, (128, 1))(
-        out, y, Int(R), Int(qo), kcache, vcache, Int(p0), Int(window), Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(ns), Val(DS), backend;
+        out, y, Int(R), Int(qo), kcache, vcache, Int(p0), Int(window), Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(ns), Val(DS), Val(aligned), backend;
         ndrange = (128 * nkv, cld(cld(T * G, 16), 4 ÷ DS)),
     )
     return out

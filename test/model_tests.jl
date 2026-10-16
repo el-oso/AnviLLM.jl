@@ -903,15 +903,16 @@ end
     end
 
     # Chunk attention against the one-position kernel for each position: 2, 4 and 6 query
-    # heads per key/value head, head sizes 128–512, a sliding window, a chunk from position 0.
+    # heads per key/value head, head sizes 128–512, a sliding window, a chunk from position 0,
+    # queries at offsets that allow 16-byte loads (`al`) and that do not.
     # Measured: 3.0e-6–3.6e-6, and 1.1e-5 for hd = 512 (8.7e-6 for the one-position kernel
     # against Float64 there, 1.4e-5 for the chunk kernel).
-    for (hd, nh, nkv, window, p0, T, ns, KT) in (
-            (256, 8, 4, 0, 100, 37, 256, Float16), (512, 8, 2, 0, 0, 130, 200, Float32),
-            (256, 6, 1, 64, 300, 37, 100, Float16), (128, 24, 4, 0, 1000, 64, 2048, Float16),
+    for (hd, nh, nkv, window, p0, T, ns, KT, al) in (
+            (256, 8, 4, 0, 100, 37, 256, Float16, false), (512, 8, 2, 0, 0, 130, 200, Float32, true),
+            (256, 6, 1, 64, 300, 37, 100, Float16, true), (128, 24, 4, 0, 1000, 64, 2048, Float16, false),
         )
         nq = hd * nh
-        R, qo = nq + 40, 7
+        R, qo = al ? (nq + 48, 8) : (nq + 40, 7)
         yh = randn(rng, Float32, R * T) .* 0.3f0
         kc, vc = ROCArray(KT.(randn(rng, Float32, hd * nkv * ns))), ROCArray(KT.(randn(rng, Float32, hd * nkv * ns)))
         out = AMDGPU.zeros(Float32, nq * T)

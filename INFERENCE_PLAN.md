@@ -62,8 +62,8 @@ split-K for small row counts).
      greedy continuation equal to the Float64 reference with 1 or 2 parts; 971 tokens/s at
      512 tokens with 1 part, 442 with 2, against llama.cpp's 1020 (928, 431 and 1012 at
      2048). Still to do: `delta_chunk!` (72 ms of a 531 ms chunk).
-   - Qwen3.8-27B is 3–7% behind llama.cpp with 1 part (986 and 941 tokens/s at 512 and 2048
-     tokens). Tried: (a) 8-bit integer products through RDNA4's iu8 tile multiplies (twice
+   - Qwen3.8-27B is 2–4% behind llama.cpp with 1 part (1003 and 977 tokens/s at 512 and 2048
+     tokens, after chunk attention's query and value loads, §3.16). Tried: (a) 8-bit integer products through RDNA4's iu8 tile multiplies (twice
      `Float16`'s rate from registers), prototype 3.22 ms against 1.5 for `matmul!` on the
      largest product (§3.15); (b) the delta rule block by block (WY form) in Float32, 2.82 ms
      per layer against 1.17 (§3.18). Neither adopted; both kept in bench/remeasure.
