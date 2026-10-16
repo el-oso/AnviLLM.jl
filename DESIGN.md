@@ -1146,7 +1146,10 @@ likely reason.
 
 The two measurements of 128-value passes with one part were 464 and 414 ms in separate
 sessions, more than the 2% between runs within a session; the cause was not found. The
-largest 2-part error grew from 2.3e-6 to 3.0e-6 (Q5_K, K = 17408) with 128-value passes.The kernel uses 240–253 registers per lane (occupancy 5–6) and reports 260 bytes of
+largest 2-part error grew from 2.3e-6 to 3.0e-6 (Q5_K, K = 17408) with 128-value passes. 256 tokens
+per workgroup instead of 128 (16 wavefronts) measured 404 ms with one part and 1158 ms with
+two, against 414 and 1171 with 128 in another session: inside the variation between
+sessions, so not adopted.The kernel uses 240–253 registers per lane (occupancy 5–6) and reports 260 bytes of
 scratch. Whether that scratch is only the bounds-error path has not been checked.
 
 **Precision.** With 2 parts every input is split into its `Float16` rounding and remainder
