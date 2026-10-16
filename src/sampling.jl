@@ -1,0 +1,481 @@
+# --- Sampling the next token on the device ------------------------------------------------
+#
+# The filters run in llama.cpp's default order: penalties, top-k, top-p, min-p, then the
+# temperature. Top-k and top-p each keep a prefix of the tokens ordered by descending logit
+# (ties by ascending id), and min-p keeps the tokens above a logit threshold, so the kept set
+# is everything at or above a cut `(logit, id)` and above the min-p threshold.
+#
+# The cut is found without sorting the vocabulary. Each logit gets a 32-bit key, its
+# distance below the largest logit in fixed point, and a radix search over the keys' digits
+# (`SAMPLE_LEVELS`) narrows down the digit range holding the cut: per level, every
+# workgroup counts the keys and adds the probabilities of each digit value, and one
+# workgroup finds the digit where the cumulative count reaches top-k's `k` or the cumulative
+# probability reaches top-p's share. The search stops at the first level whose range holds
+# at most `SAMPLE_CAP` logits; those are gathered, sorted, and the cut read off. With
+# top-k, the gathered logits also include all those above the range (fewer than `k`), since
+# top-p within top-k needs their probabilities; without it, the count and probability above
+# the range are carried from the search.
+#
+# The token is drawn by the Gumbel-max rule over the kept set: the argmax of
+# `logit / T + g` with `g` Gumbel noise from a hash of (seed, step, token id), which is a
+# draw from the softmax of `logit / T` over that set, reproducible for a given seed.
+
+"""
+    SamplingParams(; temperature = 0.8, top_k = 40, top_p = 0.95, min_p = 0.05,
+                   repeat_penalty = 1, frequency_penalty = 0, presence_penalty = 0,
+                   penalty_last_n = 64)
+
+Settings of [`sample!`](@ref), with llama.cpp's meanings and defaults:
+
+- `temperature`: logits are divided by it before the draw; `<= 0` picks the largest logit.
+- `top_k`: keep the `top_k` largest logits; `<= 0` keeps all.
+- `top_p`: keep the fewest largest-probability tokens whose probabilities (at temperature
+  1, over the tokens top-k kept) sum to at least `top_p`; `>= 1` keeps all.
+- `min_p`: keep the tokens whose probability is at least `min_p` times the largest's.
+- `repeat_penalty`, `frequency_penalty`, `presence_penalty`, `penalty_last_n`: each token
+  among the last `penalty_last_n` of the history has its logit divided by
+  `repeat_penalty` (multiplied, when negative), then lowered by `frequency_penalty` times
+  its count there plus `presence_penalty`.
+"""
+Base.@kwdef struct SamplingParams
+    temperature::Float32 = 0.8f0
+    top_k::Int = 40
+    top_p::Float32 = 0.95f0
+    min_p::Float32 = 0.05f0
+    repeat_penalty::Float32 = 1.0f0
+    frequency_penalty::Float32 = 0.0f0
+    presence_penalty::Float32 = 0.0f0
+    penalty_last_n::Int = 64
+end
+
+has_penalties(p::SamplingParams) = p.penalty_last_n > 0 &&
+    (p.repeat_penalty != 1 || !iszero(p.frequency_penalty) || !iszero(p.presence_penalty))
+
+# Keys are `m - l` in units of 2^-26, so distances below 64 have keys below 2^32; farther
+# logits (probabilities below 1e-27 of the largest's) and NaN get `typemax(UInt32)`.
+const SAMPLE_KEY_SCALE = 2.0f0^26
+# The radix search's digits, most significant first: (shift, bits).
+const SAMPLE_LEVELS = ((23, 9), (14, 9), (5, 9), (0, 5))
+const SAMPLE_DIGITS = 512
+# Most logits `sample!` gathers to sort.
+const SAMPLE_CAP = 2048
+# Probabilities relative to the largest, in units of 2^-40, so that sums of them are exact
+# in any order.
+const SAMPLE_MASS_SCALE = 2.0f0^40
+
+@inline function sample_key(m, l)
+    f = (m - l) * SAMPLE_KEY_SCALE
+    return f < 4.2949673f9 ? unsafe_trunc(UInt32, f) : typemax(UInt32)
+end
+
+@inline sample_mass(m, l) = unsafe_trunc(UInt64, exp(l - m) * SAMPLE_MASS_SCALE)
+
+# `first`, `first + step`, ... up to `last`, in kernels: a step range `first:step:last`
+# with a runtime `last` compiles to an out-of-line overflow check there.
+struct Strided
+    first::Int
+    step::Int
+    last::Int
+end
+@inline Base.iterate(r::Strided, i = r.first) = i > r.last ? nothing : (i, i + r.step)
+Base.IteratorSize(::Type{Strided}) = Base.SizeUnknown()
+Base.eltype(::Type{Strided}) = Int
+
+# Whether `(l, i)` comes before `(cl, ci)` in descending logit order, ties by ascending id.
+@inline before(l, i, cl, ci) = l > cl || (l == cl && i < ci)
+
+@inline function mix64(z::UInt64)
+    z = (z ⊻ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ⊻ (z >> 27)) * 0x94d049bb133111eb
+    return z ⊻ (z >> 31)
+end
+
+# Standard Gumbel noise for token `id` at step `step`: `-log(-log(u))` with `u` uniform in
+# (0, 1) from 24 bits of a hash.
+@inline function gumbel(seed::UInt64, step::UInt64, id)
+    h = mix64(mix64(seed ⊻ mix64(step)) + UInt64(id))
+    u = (Float32(h >> 40) + 0.5f0) * 2.0f0^-24
+    return -log(-log(u))
+end
+
+@kernel function penalty_kernel!(logits, ids, counts, n, rep, freq, pres)
+    j = @index(Global, Linear)
+    if j <= n
+        i = ids[j] + 1
+        c = Float32(counts[j])
+        l = logits[i]
+        l = l <= 0 ? l * rep : l / rep
+        logits[i] = l - (c * freq + pres)
+    end
+end
+
+# The search's state between launches:
+# `plan` (Int32): [1] the last level searched when its range fits, else 0; [2] the gather
+# counter; [3] 1 when more than `SAMPLE_CAP` logits were gathered.
+# `prefix` (UInt32): [1] the digits of the range so far.
+# `above` (UInt64): [1] count and [2] mass of the logits above the range; [3] the total
+# mass (top-p's target with top-k off).
+
+# Per workgroup, at level `level` (skipped once a level fits): the count and mass of the
+# keys with each digit value, among the keys in the range so far. At level 1 the farthest
+# keys (`typemax`) count in a register, since most of the vocabulary has them.
+@kernel function sample_digits_kernel!(ghc, ghm, logits, maxi, plan, prefix, ::Val{WG}, level) where {WG}
+    li = @index(Local, Linear)
+    g = @index(Group, Linear)
+    gl = @index(Global, Linear)
+    c = @localmem UInt32 (SAMPLE_DIGITS,)
+    w = @localmem UInt64 (SAMPLE_DIGITS,)
+    for b in Strided(li, WG, SAMPLE_DIGITS)
+        c[b] = UInt32(0)
+        w[b] = UInt64(0)
+    end
+    @synchronize
+    if isone(level) || iszero(plan[1])
+        s, nbits = SAMPLE_LEVELS[level]
+        mask = (UInt32(1) << nbits) - UInt32(1)
+        pre = isone(level) ? UInt32(0) : prefix[1]
+        m = logits[maxi[1] + 1]
+        far = UInt32(0)
+        for i in Strided(gl, @ndrange()[1], length(logits))
+            l = logits[i]
+            key = sample_key(m, l)
+            if isone(level) && key == typemax(UInt32)
+                far += UInt32(1)
+            elseif isone(level) || (key >> (s + nbits)) == pre
+                d = ((key >> s) & mask) % Int + 1
+                KernelAbstractions.@atomic c[d] += UInt32(1)
+                KernelAbstractions.@atomic w[d] += sample_mass(m, l)
+            end
+        end
+        if !iszero(far)
+            KernelAbstractions.@atomic c[SAMPLE_DIGITS] += far
+        end
+    end
+    @synchronize
+    for b in Strided(li, WG, SAMPLE_DIGITS)
+        ghc[b + (g - 1) * SAMPLE_DIGITS] = c[b]
+        ghm[b + (g - 1) * SAMPLE_DIGITS] = w[b]
+    end
+end
+
+# One workgroup of `SAMPLE_DIGITS`, at level `level` (skipped once a level fits): adds the
+# workgroups' digit counts and masses and extends the range by the digit holding the cut,
+# where the cumulative count reaches `k` (with `topk`) or the cumulative mass reaches `p`
+# of the total. The level fits when the range then holds at most `cap` logits, counting
+# those above it with `topk`. Level 1 also starts the state.
+@kernel function sample_plan_kernel!(plan, prefix, above, ghc, ghm, ::Val{G}, level, topk, k, p, cap) where {G}
+    li = @index(Local, Linear)
+    sc = @localmem UInt32 (SAMPLE_DIGITS,)
+    sw = @localmem UInt64 (SAMPLE_DIGITS,)
+    run = isone(level) || iszero(plan[1])
+    cs = UInt32(0)
+    ws = UInt64(0)
+    for g in 1:G
+        cs += ghc[li + (g - 1) * SAMPLE_DIGITS]
+        ws += ghm[li + (g - 1) * SAMPLE_DIGITS]
+    end
+    sc[li] = cs
+    sw[li] = ws
+    ca = isone(level) ? UInt64(0) : above[1]
+    wa = isone(level) ? UInt64(0) : above[2]
+    pre = isone(level) ? UInt32(0) : prefix[1]
+    @synchronize
+    o = 1
+    while o < SAMPLE_DIGITS
+        a = li > o ? sc[li - o] : UInt32(0)
+        b = li > o ? sw[li - o] : UInt64(0)
+        @synchronize
+        sc[li] += a
+        sw[li] += b
+        @synchronize
+        o *= 2
+    end
+    total = isone(level) ? sw[SAMPLE_DIGITS] : above[3]
+    @synchronize
+    if run
+        prevc = li > 1 ? sc[li - 1] : UInt32(0)
+        prevw = li > 1 ? sw[li - 1] : UInt64(0)
+        if topk
+            need = UInt64(k) - ca
+            hit = sc[li] >= need && prevc < need
+        else
+            target = max(UInt64(1), unsafe_trunc(UInt64, ceil(Float64(p) * Float64(total))))
+            need = target - wa
+            hit = sw[li] >= need && prevw < need
+        end
+        if hit
+            n = sc[li] - prevc
+            fits = topk ? ca + prevc + n <= cap : n <= cap
+            s, nbits = SAMPLE_LEVELS[level]
+            prefix[1] = (pre << nbits) | ((li - 1) % UInt32)
+            above[1] = ca + prevc
+            above[2] = wa + prevw
+            plan[1] = fits ? level % Int32 : Int32(0)
+        end
+        if isone(li)
+            plan[2] = Int32(0)
+            if isone(level)
+                above[3] = total
+            end
+        end
+    end
+end
+
+# Gathers, with their 0-based ids, the logits in the range the search ended with (and with
+# `topk`, those above it), counting them in `plan[2]`; at most `CAP` are stored.
+@kernel function sample_gather_kernel!(candl, candi, plan, prefix, logits, maxi, ::Val{CAP}, topk) where {CAP}
+    gl = @index(Global, Linear)
+    m = logits[maxi[1] + 1]
+    level = max(plan[1], Int32(1))
+    s = SAMPLE_LEVELS[level][1]
+    pre = prefix[1]
+    for i in Strided(gl, @ndrange()[1], length(logits))
+        l = logits[i]
+        t = sample_key(m, l) >> s
+        if topk ? t <= pre : t == pre
+            j = KernelAbstractions.@atomic plan[2] += Int32(1)
+            if j <= CAP
+                candl[j] = l
+                candi[j] = (i - 1) % Int32
+            end
+        end
+    end
+end
+
+# One workgroup of `WG`: sorts the gathered logits and writes the last kept one to
+# `cutl[1]`, `cuti[1]`: with `topk`, the gathered logits are all those above the cut's
+# range too, top-k keeps the first `k`, and top-p (`p`) the fewest of those with at least
+# `p` of their mass; without, top-p keeps the fewest that bring the mass above the range
+# (`above[2]`) to `p` of the total (`above[3]`). Sets `plan[3]` to 1 when more than `CAP`
+# were gathered, and to 0 otherwise.
+@kernel function sample_cut_kernel!(
+        cutl, cuti, plan, above, candl, candi, logits, maxi, ::Val{WG}, ::Val{CAP}, topk, k, p,
+    ) where {WG, CAP}
+    li = @index(Local, Linear)
+    vl = @localmem Float32 (CAP,)
+    vi = @localmem Int32 (CAP,)
+    cum = @localmem Float32 (CAP,)
+    tmp = @localmem Float32 (CAP,)
+    sel = @localmem Int32 (1,)
+    n = Int(plan[2])
+    if n <= CAP && !iszero(plan[1])
+        P = 1
+        while P < n
+            P *= 2
+        end
+        for j in Strided(li, WG, P)
+            if j <= n
+                vl[j] = candl[j]
+                vi[j] = candi[j]
+            else
+                vl[j] = -Inf32
+                vi[j] = typemax(Int32)
+            end
+        end
+        @synchronize
+        # Bitonic sort into descending logit order, ties by ascending id.
+        sz = 2
+        while sz <= P
+            st = sz ÷ 2
+            while st >= 1
+                for t in Strided((li - 1), WG, (P ÷ 2 - 1))
+                    j = 2 * st * (t ÷ st) + t % st
+                    q = j + st
+                    a, ai, b, bi = vl[j + 1], vi[j + 1], vl[q + 1], vi[q + 1]
+                    swap = iszero(j & sz) ? before(b, bi, a, ai) : before(a, ai, b, bi)
+                    if swap
+                        vl[j + 1], vi[j + 1], vl[q + 1], vi[q + 1] = b, bi, a, ai
+                    end
+                end
+                @synchronize
+                st ÷= 2
+            end
+            sz *= 2
+        end
+        L = topk ? min(k, n) : n
+        if isone(li)
+            sel[1] = L % Int32
+        end
+        if p < 1
+            # Masses relative to the largest logit, as the search's are.
+            m = logits[maxi[1] + 1]
+            for j in Strided(li, WG, P)
+                cum[j] = j <= L ? exp(vl[j] - m) : 0.0f0
+            end
+            @synchronize
+            o = 1
+            while o < P
+                for j in Strided(li, WG, P)
+                    tmp[j] = j > o ? cum[j] + cum[j - o] : cum[j]
+                end
+                @synchronize
+                for j in Strided(li, WG, P)
+                    cum[j] = tmp[j]
+                end
+                @synchronize
+                o *= 2
+            end
+            target = topk ? p * cum[L] : (p * Float32(above[3]) - Float32(above[2])) / SAMPLE_MASS_SCALE
+            for j in Strided(li, WG, L)
+                if cum[j] >= target && (isone(j) || cum[j - 1] < target)
+                    sel[1] = j % Int32
+                end
+            end
+        end
+        @synchronize
+        if isone(li)
+            s = Int(sel[1])
+            cutl[1] = vl[s]
+            cuti[1] = vi[s]
+            plan[3] = Int32(0)
+        end
+    elseif isone(li)
+        plan[3] = Int32(1)
+    end
+end
+
+# Per workgroup: the argmax of `logit * inv_temp + gumbel` over the kept logits: at or above
+# the cut (with `use_cut`) and at least `minp_log` above the largest logit.
+@kernel function sample_gumbel_kernel!(
+        bestv, besti, logits, maxi, cutl, cuti, ::Val{WG}, use_cut, minp_log, inv_temp, seed, step,
+    ) where {WG}
+    li = @index(Local, Linear)
+    g = @index(Group, Linear)
+    gl = @index(Global, Linear)
+    bv = @localmem Float32 (WG,)
+    bi = @localmem Int32 (WG,)
+    thr = isinf(minp_log) ? -Inf32 : logits[maxi[1] + 1] + minp_log
+    cl = use_cut ? cutl[1] : -Inf32
+    ci = use_cut ? cuti[1] : typemax(Int32)
+    v = -Inf32
+    idx = typemax(Int32)
+    for i in Strided(gl, @ndrange()[1], length(logits))
+        l = logits[i]
+        id = (i - 1) % Int32
+        if l >= thr && (!use_cut || before(l, id, cl, ci) || (l == cl && id == ci))
+            a = l * inv_temp + gumbel(seed, step, id)
+            if better(v, idx, a, id)
+                v = a
+                idx = id
+            end
+        end
+    end
+    bv[li] = v
+    bi[li] = idx
+    @synchronize
+    o = WG ÷ 2
+    while o >= 1
+        if li <= o && better(bv[li], bi[li], bv[li + o], bi[li + o])
+            bv[li] = bv[li + o]
+            bi[li] = bi[li + o]
+        end
+        @synchronize
+        o ÷= 2
+    end
+    if isone(li)
+        bestv[g] = bv[1]
+        besti[g] = bi[1]
+    end
+end
+
+"""
+    Sampler(params::SamplingParams, logits; seed)
+
+The device scratch and random stream of [`sample!`](@ref) for logits like `logits` (a
+device vector, used only for its backend and length). Each `sample!` call advances the
+stream by one step, so a sequence of draws is reproducible from `seed`. Throws
+`ArgumentError` for `top_k` above $SAMPLE_CAP.
+"""
+mutable struct Sampler{V, I, U, W}
+    params::SamplingParams
+    seed::UInt64
+    step::UInt64
+    maxi::I
+    bestv::V
+    besti::I
+    ghc::U
+    ghm::W
+    plan::I
+    prefix::U
+    above::W
+    candl::V
+    candi::I
+    cutl::V
+    cuti::I
+    pids::I
+    pcounts::I
+end
+
+function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer)
+    params.top_k > SAMPLE_CAP && throw(ArgumentError(lazy"top_k = $(params.top_k) exceeds $SAMPLE_CAP"))
+    f(T, n) = similar(logits, T, n)
+    nd = SAMPLE_DIGITS * GREEDY_GROUPS
+    np = max(params.penalty_last_n, 1)
+    return Sampler(
+        params, UInt64(seed), UInt64(0), f(Int32, 1), f(Float32, GREEDY_GROUPS), f(Int32, GREEDY_GROUPS),
+        f(UInt32, nd), f(UInt64, nd), f(Int32, 3), f(UInt32, 1), f(UInt64, 3),
+        f(Float32, SAMPLE_CAP), f(Int32, SAMPLE_CAP), f(Float32, 1), f(Int32, 1), f(Int32, np), f(Int32, np),
+    )
+end
+
+"""
+    sample!(out, logits, s::Sampler, history = ()) -> out
+    sample!(st::ModelState, s::Sampler, history = ()) -> st.row
+
+Draws the next token from `logits` with `s.params` and writes its 0-based id to `out[1]`,
+on the device. `history` holds the 0-based ids of the tokens so far (prompt included), for
+the penalties, which change `logits` in place. With top-k or top-p, it waits for the device
+and throws `ErrorException` when the cut falls among more than $SAMPLE_CAP logits with
+equal keys (distances from the largest logit equal to within 2^-26).
+"""
+function sample!(out::DenseVector{<:Integer}, logits::DenseVector{Float32}, s::Sampler, history = ())
+    isempty(logits) && throw(ArgumentError("no logits"))
+    p = s.params
+    backend = get_backend(logits)
+    V = length(logits)
+    step = s.step
+    s.step += 1
+    p.temperature <= 0 && return greedy!(out, logits, s.bestv, s.besti)
+    if has_penalties(p) && !isempty(history)
+        counts = Dict{Int32, Int32}()
+        for t in Iterators.drop(history, max(length(history) - p.penalty_last_n, 0))
+            0 <= t < V || throw(ArgumentError(lazy"history token $t outside the vocabulary 0:$(V - 1)"))
+            counts[t] = get(counts, t, Int32(0)) + Int32(1)
+        end
+        n = length(counts)
+        copyto!(s.pids, 1, collect(keys(counts)), 1, n)
+        copyto!(s.pcounts, 1, collect(values(counts)), 1, n)
+        penalty_kernel!(backend, 64)(logits, s.pids, s.pcounts, n, p.repeat_penalty, p.frequency_penalty, p.presence_penalty; ndrange = n)
+    end
+    k = p.top_k > 0 ? min(p.top_k, V) : V
+    topk = k < V
+    use_cut = topk || p.top_p < 1
+    minp_log = p.min_p > 0 ? log(p.min_p) : -Inf32
+    (use_cut || !isinf(minp_log)) && greedy!(s.maxi, logits, s.bestv, s.besti)
+    wg = 256
+    if use_cut
+        for level in eachindex(SAMPLE_LEVELS)
+            sample_digits_kernel!(backend, wg)(s.ghc, s.ghm, logits, s.maxi, s.plan, s.prefix, Val(wg), level; ndrange = wg * GREEDY_GROUPS)
+            sample_plan_kernel!(backend, SAMPLE_DIGITS)(
+                s.plan, s.prefix, s.above, s.ghc, s.ghm, Val(GREEDY_GROUPS), level, topk, k, p.top_p, SAMPLE_CAP;
+                ndrange = SAMPLE_DIGITS,
+            )
+        end
+        sample_gather_kernel!(backend, wg)(s.candl, s.candi, s.plan, s.prefix, logits, s.maxi, Val(SAMPLE_CAP), topk; ndrange = wg * GREEDY_GROUPS)
+        sample_cut_kernel!(backend, 1024)(
+            s.cutl, s.cuti, s.plan, s.above, s.candl, s.candi, logits, s.maxi, Val(1024), Val(SAMPLE_CAP), topk, k, p.top_p;
+            ndrange = 1024,
+        )
+    end
+    sample_gumbel_kernel!(backend, wg)(
+        s.bestv, s.besti, logits, s.maxi, s.cutl, s.cuti, Val(wg), use_cut, Float32(minp_log), 1 / p.temperature, s.seed, step;
+        ndrange = wg * GREEDY_GROUPS,
+    )
+    argmax_final_kernel!(backend, GREEDY_GROUPS)(out, s.bestv, s.besti, Val(GREEDY_GROUPS); ndrange = GREEDY_GROUPS)
+    if use_cut && !iszero(Array(view(s.plan, 3:3))[1])
+        error("sample!: the cut of top-k or top-p falls among more than $SAMPLE_CAP logits with equal keys")
+    end
+    return out
+end
+
+sample!(st::ModelState, s::Sampler, history = ()) = sample!(st.row, st.logits, s, history)

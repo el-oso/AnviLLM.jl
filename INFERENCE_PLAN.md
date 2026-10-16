@@ -81,7 +81,13 @@ split-K for small row counts).
      conversations (with tools, tool results, system prompts) for every model.
    - **(b) Sampling** on the device next to `greedy!`: temperature, top-k, top-p, min-p,
      repetition and presence penalties, a seed. Checked against exact distributions on
-     fixed logits.
+     fixed logits. Done (`src/sampling.jl`, `sample!`): llama.cpp's order and meanings;
+     the cut is found by a radix search over keys of distance from the largest logit
+     (no sort of the vocabulary), the draw is Gumbel-max with a hashed (seed, step, id)
+     stream. Draws match llama.cpp's distribution by Pearson's test in eight settings
+     (ties, penalties, top-p alone over 262144 flat logits). About 170–190 µs per token at
+     262144 logits with top-k or top-p, nearly all host launch cost (13 launches); recording
+     them as a HIP graph is open.
    - **(c) Server** on HTTP.jl directly (no web framework), JSON.jl for requests and tool
      arguments: `/v1/chat/completions` (streaming by server-sent events and not),
      `/v1/models`, Anthropic `/v1/messages` (its streaming events); stop strings, token
