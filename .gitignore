@@ -3,3 +3,7 @@ test/Manifest.toml
 bench/Manifest.toml
 .julia_history
 bench/results/
+docs/build/
+docs/node_modules/
+docs/package-lock.json
+docs/src/.vitepress/
