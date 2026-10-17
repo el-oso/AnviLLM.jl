@@ -122,13 +122,13 @@ split-K for small row counts).
      faster at every length (128K: 26B 1149 vs 810, 31B 279 vs 204, Qwen 455 vs 331
      tokens/s), memory is within 0.5 GiB of llama.cpp, everything fits at 128K. Decode at
      depth: decode attention streams runs of 64-position chunks per workgroup with an online
-     softmax, the split count from the kernel's occupancy (`attention_splits`). At 128K in a
-     fresh process: 31B 19.4 vs 19.4, 26B 85.8 vs 76.7, Qwen 20.8 vs 21.9 tokens/s.
-     Open: Qwen's 128K step varies by about 1 token/s between processes running the same
-     code (19.8–20.9) while the attention kernel's time does not, cause not found;
-     llama.cpp's attention reads its cache at 625 GB/s against our 546 (HIP reports 128
-     resident workgroups where 192 fit, about 3%; the 32-byte-per-row access pattern, about
-     5%). Gemma at 8K–64K is not remeasured.
+     softmax, loads value tiles with gfx12's transposed load, and takes its grid from
+     `tune_attention!` (timed per shape at model load, kept in `tuning_file()`). At 128K in
+     a fresh process: Qwen 22.0 vs 21.9, 31B 19.7 vs 19.4, 26B 88.1 vs 76.7 tokens/s. The
+     kernel reads its cache at 606–613 GB/s at 128K; a plain read of the same bytes reaches
+     628–631 (of 637), llama.cpp's attention 625. Open: Gemma at 8K–64K is not remeasured;
+     Qwen's 128K step varied by about 1 token/s between processes before these changes,
+     cause not found.
    - **(g) Speculative decoding** with the models' own next-token-prediction layer (qwen35:
      `nextn_predict_layers = 1`, now skipped by the recipe): draft tokens with it, check them
      in one chunk pass, keep the agreed prefix. Greedy output must equal decoding without
