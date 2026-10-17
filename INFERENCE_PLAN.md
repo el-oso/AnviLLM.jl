@@ -121,11 +121,14 @@ split-K for small row counts).
      prompts and Vulkan for decode, F16 caches, CPU clocks locked at 3.7 GHz): prompts are
      faster at every length (128K: 26B 1149 vs 810, 31B 279 vs 204, Qwen 455 vs 331
      tokens/s), memory is within 0.5 GiB of llama.cpp, everything fits at 128K. Decode at
-     depth trails: at 128K, 31B 18.0 vs 19.4 and Qwen 19.9 vs 21.9 tokens/s (26B 77.2 vs
-     76.7), after staging the decode attention's values through local memory (Qwen at 128K
-     was 18.4). Open: decode attention reads its cache at about 480 GB/s of 637 and the cause
-     is not found (softmax is about 2% of it; partial-sum traffic and occupancy are
-     untested).
+     depth: decode attention streams runs of 64-position chunks per workgroup with an online
+     softmax, the split count from the kernel's occupancy (`attention_splits`). At 128K in a
+     fresh process: 31B 19.4 vs 19.4, 26B 85.8 vs 76.7, Qwen 20.8 vs 21.9 tokens/s.
+     Open: Qwen's 128K step varies by about 1 token/s between processes running the same
+     code (19.8–20.9) while the attention kernel's time does not, cause not found;
+     llama.cpp's attention reads its cache at 625 GB/s against our 546 (HIP reports 128
+     resident workgroups where 192 fit, about 3%; the 32-byte-per-row access pattern, about
+     5%). Gemma at 8K–64K is not remeasured.
    - **(g) Speculative decoding** with the models' own next-token-prediction layer (qwen35:
      `nextn_predict_layers = 1`, now skipped by the recipe): draft tokens with it, check them
      in one chunk pass, keep the agreed prefix. Greedy output must equal decoding without
