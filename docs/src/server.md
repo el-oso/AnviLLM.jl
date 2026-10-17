@@ -50,3 +50,29 @@ definitions with each request, so `--ctx` must leave room for them and the conve
 
 `opencode run` reads standard input when it is not a terminal; from a script, redirect it
 (`opencode run "..." </dev/null`) or it waits for input.
+
+## pi
+
+pi (`@earendil-works/pi-coding-agent`) reads custom providers from
+`~/.pi/agent/models.json`:
+
+```json
+{
+  "providers": {
+    "anvillm": {
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "none",
+      "models": [
+        { "id": "Qwen3.8-27B-pi-Q4_K_M", "name": "Qwen 27B (AnviLLM)", "reasoning": true,
+          "contextWindow": 32768, "maxTokens": 8192 }
+      ]
+    }
+  }
+}
+```
+
+Select it with `pi --model anvillm/Qwen3.8-27B-pi-Q4_K_M`, or `/model` inside pi. `id` must
+match the name `/v1/models` reports, `contextWindow` the server's `--ctx`, and `apiKey` the
+server's `--api-key` when it has one. pi's built-in llama.cpp provider (`/login llama.cpp`)
+needs llama-server's router endpoints, which `anvillm serve` does not have.
