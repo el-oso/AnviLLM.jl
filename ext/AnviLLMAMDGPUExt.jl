@@ -118,9 +118,12 @@ AnviLLM.has_grid_sync(::ROCBackend) = true
 const KA = AnviLLM.KernelAbstractions
 
 # The occupancy HIP reports for the kernel exactly as `ROCBackend` compiles it for these
-# argument types (the same `@roc` call as its launch, so the compilation is shared).
+# argument types (the same `@roc` call as its launch, so the compilation is shared). The
+# range queried is one workgroup, in the dimensions of the kernel's static workgroup size.
 function AnviLLM.resident_groups(kern::KA.Kernel{ROCBackend}, args::Tuple, groupsize::Integer)
-    ndrange, _, iterspace, _ = KA.launch_config(kern, groupsize, nothing)
+    ws = KA.workgroupsize(kern)
+    dims = ws <: KA.NDIteration.StaticSize ? length(KA.NDIteration.get(ws)) : 1
+    ndrange, _, iterspace, _ = KA.launch_config(kern, ntuple(i -> isone(i) ? Int(groupsize) : 1, dims), nothing)
     ctx = KA.mkcontext(kern, ndrange, iterspace)
     hk = AMDGPU.@roc launch = false maxthreads = groupsize kern.f(ctx, args...)
     n = Ref{Cint}()

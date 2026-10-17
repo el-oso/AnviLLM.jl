@@ -1010,28 +1010,58 @@ end
 # Value `d` (0-based) of key/value head `kvh` at positions `p0 .+ (0:7)`, clamped to `p1`.
 @inline values8(v, p0, p1, NS, NKV, kvh, HD, d) = ntuple(k -> v[((min(p0 + k - 1, p1) % NS) * NKV + kvh) * HD + d + 1], Val(8))
 
+@inline zeros8(::Val{N}) where {N} = ntuple(_ -> zero8(), Val(N))
+# `o[k]` (query row `8 * half + k - 1` of the lane) scaled by that row's entry of `al`.
+@inline rescale8(o::NTuple{8}, al, half) = ntuple(k -> o[k] * al[8 * half + k], Val(8))
+
+# The running value sums `os` of this wavefront's dimension tiles `wave + (j - 1) * NW`,
+# rescaled by `al`, plus the weights `sc` of the chunk's `nv` positions from `c0` times
+# their values (clamped to `c1`, staged through `vt`).
+@inline function values_step(os::NTuple{NJ}, al, sc, vt, vcache, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, NPT, wave, r, half, backend) where {NJ}
+    return ntuple(Val(NJ)) do j
+        dt = wave + (j - 1) * NW
+        o = rescale8(os[j], al, half)
+        if dt < HD ÷ 16
+            for p in 0:(NPT - 1)
+                u0 = p * 16 + 8 * half
+                w = masked8(sc, min(r, G - 1) * C + u0, r < G, nv - u0)
+                o = mma_parts_sum(tile_parts(w), tile_parts(values8_staged(vt, wave * 272, vcache, c0 + p * 16, c1, NS, NKV, kvh, HD, dt * 16, r, half)), o, backend)
+            end
+        end
+        o
+    end
+end
+
 # Attention over more than `C` positions with `mma_tile`, for 32-lane wavefronts and at most
-# 16 query heads per key/value head. Workgroups and the `part` output are those of
-# `attention_chunk_kernel!`. Scores: the `G` queries (rows of A, padded to 16) times the keys
-# of 16 positions (columns of B), summed over tiles of 16 dimensions; each of the `C ÷ 16`
+# 16 query heads per key/value head. Workgroup (kvh + 1, s + 1) takes split `s` of the
+# `nsplits` the span's `C`-position chunks are divided into (`cld(nchunks, nsplits)`
+# consecutive chunks each; the last splits may be empty), chunk by chunk, and writes one
+# partial sum per query head to `part`, laid out for `attention_combine_kernel!` as its
+# chunk `s`: the `HD` sums of head `h` at `(s * NH + h) * HD`, then the running maximum
+# and total weight at `nsplits * NH * HD + 2 * (s * NH + h)` (`-Inf` and 0 for an empty
+# split). Scores of a chunk: the `G` queries (rows of A, padded to 16) times the keys of
+# 16 positions (columns of B), summed over tiles of 16 dimensions; each of the `C ÷ 16`
 # position tiles takes `NDS` wavefronts, which split the dimensions and add their sums
-# through `sp`. Values: each wavefront takes tiles of 16 dimensions and multiplies the
-# weights (`G` rows) by the values of each position tile. Every input enters the tile
-# multiplies as its `mma_parts`.
+# through `sp`. The weights are an online softmax over the chunks: `exp(score - m)` with
+# `m` the running maximum, the sums of earlier chunks rescaled by `exp(m_old - m)` (`al`,
+# per head). Values: each wavefront keeps the sums of dimension tiles `wave + j * NW` in
+# registers across chunks and multiplies the weights (`G` rows) by the values of each
+# position tile. Every input enters the tile multiplies as its `mma_parts`.
 @kernel function attention_mma_kernel!(
-        part, q, kcache, vcache, lastp, window, nchunks,
+        part, q, kcache, vcache, lastp, window, nsplits,
         ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{C}, ::Val{WG}, ::Val{SP}, ::Val{SC}, backend
     ) where {HD, NH, NKV, NS, C, WG, SP, SC}
     li = @index(Local, Linear)
-    gk, gc = @index(Group, NTuple)
+    gk, gs = @index(Group, NTuple)
     kvh = gk - 1
-    c = gc - 1
+    s = gs - 1
     if kvh < NKV
         G = NH ÷ NKV
         NW = WG ÷ 32
         NPT = C ÷ 16
         NDS = NW ÷ NPT
         TPS = HD ÷ 16 ÷ NDS
+        NJ = cld(HD ÷ 16, NW)
         wave, lane = divrem(li - 1, 32)
         r = lane % 16
         half = lane ÷ 16
@@ -1039,72 +1069,90 @@ end
         sc = @localmem Float32 (SC,)
         vt = @localmem Float32 (WG ÷ 32 * 272,)
         mz = @localmem Float32 (2 * NH,)
+        al = @localmem Float32 (16,)
         last = last_position(lastp)
-        c0 = first_position(last, window) + c * C
-        c1 = min(c0 + C - 1, last)
+        first = first_position(last, window)
+        nchunks = cld(last - first + 1, C)
+        per = cld(nchunks, nsplits)
+        cs0 = s * per
+        cs1 = min(cs0 + per, nchunks) - 1
         pt = wave % NPT
         ds = wave ÷ NPT
-        kb = ((min(c0 + pt * 16 + r, c1) % NS) * NKV + kvh) * HD + 8 * half
         qb = (kvh * G + min(r, G - 1)) * HD + 8 * half
-        s = zero8()
-        for i in 0:(TPS - 1)
-            d0 = (ds * TPS + i) * 16
-            s = mma_parts_sum(tile_parts(keep8(vload8(q, qb + d0), r < G)), tile_parts(vload8(kcache, kb + d0)), s, backend)
+        if li <= 16
+            al[li] = 1.0f0
         end
-        for k in 1:8
-            g = 8 * half + k - 1
-            if g < G
-                sp[(ds * G + g) * C + pt * 16 + r + 1] = s[k]
-            end
-        end
-        @synchronize
-        for i in li:WG:(G * C)
-            t = 0.0f0
-            for d in 0:(NDS - 1)
-                t += sp[d * G * C + i]
-            end
-            sc[i] = t
-        end
-        @synchronize
         if li <= G
-            g = li - 1
-            m = -Inf32
-            for u in 0:(c1 - c0)
-                m = max(m, sc[g * C + u + 1])
-            end
-            z = 0.0f0
-            for u in 0:(c1 - c0)
-                p = exp(sc[g * C + u + 1] - m)
-                sc[g * C + u + 1] = p
-                z += p
-            end
-            mz[2g + 1] = m
-            mz[2g + 2] = z
+            mz[2li - 1] = -Inf32
+            mz[2li] = 0.0f0
         end
+        os = zeros8(Val(NJ))
+        ci = cs0
         @synchronize
-        nv = c1 - c0 + 1
-        for j in 0:(cld(HD ÷ 16, NW) - 1)
-            dt = wave + j * NW
-            if dt < HD ÷ 16
-                o = zero8()
-                for p in 0:(NPT - 1)
-                    u0 = p * 16 + 8 * half
-                    w = masked8(sc, min(r, G - 1) * C + u0, r < G, nv - u0)
-                    o = mma_parts_sum(tile_parts(w), tile_parts(values8_staged(vt, wave * 272, vcache, c0 + p * 16, c1, NS, NKV, kvh, HD, dt * 16, r, half)), o, backend)
+        while ci <= cs1
+            c0 = first + ci * C
+            c1 = min(c0 + C - 1, last)
+            kb = ((min(c0 + pt * 16 + r, c1) % NS) * NKV + kvh) * HD + 8 * half
+            sacc = zero8()
+            for i in 0:(TPS - 1)
+                d0 = (ds * TPS + i) * 16
+                sacc = mma_parts_sum(tile_parts(keep8(vload8(q, qb + d0), r < G)), tile_parts(vload8(kcache, kb + d0)), sacc, backend)
+            end
+            for k in 1:8
+                g = 8 * half + k - 1
+                if g < G
+                    sp[(ds * G + g) * C + pt * 16 + r + 1] = sacc[k]
                 end
+            end
+            @synchronize
+            for i in li:WG:(G * C)
+                t = 0.0f0
+                for d in 0:(NDS - 1)
+                    t += sp[d * G * C + i]
+                end
+                sc[i] = t
+            end
+            @synchronize
+            if li <= G
+                g = li - 1
+                mold = mz[2g + 1]
+                m = mold
+                for u in 0:(c1 - c0)
+                    m = max(m, sc[g * C + u + 1])
+                end
+                z = 0.0f0
+                for u in 0:(c1 - c0)
+                    p = exp(sc[g * C + u + 1] - m)
+                    sc[g * C + u + 1] = p
+                    z += p
+                end
+                a = exp(mold - m)
+                al[li] = a
+                mz[2g + 1] = m
+                mz[2g + 2] = muladd(a, mz[2g + 2], z)
+            end
+            @synchronize
+            os = values_step(os, al, sc, vt, vcache, c0, c1, c1 - c0 + 1, NS, NKV, kvh, HD, G, C, NW, NPT, wave, r, half, backend)
+            ci += 1
+            @synchronize
+        end
+        for j in 1:NJ
+            dt = wave + (j - 1) * NW
+            if dt < HD ÷ 16
+                o = os[j]
                 for k in 1:8
                     g = 8 * half + k - 1
                     if g < G
-                        part[(c * NH + kvh * G + g) * HD + dt * 16 + r + 1] = o[k]
+                        part[(s * NH + kvh * G + g) * HD + dt * 16 + r + 1] = o[k]
                     end
                 end
             end
         end
         if li <= G
             h = kvh * G + li - 1
-            moff = nchunks * NH * HD
-            part[moff + 2 * (c * NH + h) + 1] = mz[2li - 1]
-            part[moff + 2 * (c * NH + h) + 2] = mz[2li]
+            moff = nsplits * NH * HD
+            part[moff + 2 * (s * NH + h) + 1] = mz[2li - 1]
+            part[moff + 2 * (s * NH + h) + 2] = mz[2li]
         end
     end
 end
@@ -1158,8 +1206,25 @@ end
 # Head values per workgroup of `attention_combine_kernel!`.
 combine_values(hd) = iszero(hd % 64) ? 64 : 32
 
-# Positions per workgroup of `attention!`.
+# Positions per chunk of `attention!`: a workgroup of the chunk kernels, a step of the mma
+# kernel's splits.
 const ATTN_CHUNK = 64
+
+"""
+    attention_splits(nchunks, nkv, resident) -> Int
+
+The number of splits per key/value head the mma path of `attention!` divides a span of
+`nchunks` chunks into, given that `resident` workgroups of the kernel can be resident on
+the device at once (`resident_groups`): with `nkv` workgroups per split, as many splits as
+fill the device once, every split but the last taking the same whole number of chunks.
+A workgroup streams its whole split, so a grid just over one round of residency leaves
+its tail running on an otherwise idle device: on the R9700 at Qwen3.8-27B's shapes,
+208–224 workgroups took 20% longer than 192.
+"""
+function attention_splits(nchunks::Integer, nkv::Integer, resident::Integer)
+    target = max(1, resident ÷ nkv)
+    return cld(nchunks, cld(nchunks, target))
+end
 
 # The positions the attention kernels attend, `first_position(last, window):last`: `last`
 # is given, or read from a device array (its first entry) so that one recorded launch
@@ -1236,13 +1301,15 @@ function attention!(
         )
     elseif has_mma_tile(backend) && W == 32 && G <= 16 && all(a -> iszero(UInt(pointer(a)) % 16), (q, kcache, vcache))
         NDS = wg ÷ 32 ÷ (ATTN_CHUNK ÷ 16)
-        attention_mma_kernel!(backend, (wg, 1))(
-            scratch, q, kcache, vcache, lastp, win, nchunks,
-            Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * G * ATTN_CHUNK), Val(G * ATTN_CHUNK), backend;
-            ndrange = (wg * gx, nchunks)
-        )
+        kern = attention_mma_kernel!(backend, (wg, 1))
+        args = (scratch, q, kcache, vcache, lastp, win, 1, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * G * ATTN_CHUNK), Val(G * ATTN_CHUNK), backend)
+        # The backend with `mma_tile` also answers `resident_groups`; the split count only
+        # scales the grid, so the query's placeholder of 1 leaves the compiled kernel the same.
+        nsplits = attention_splits(nchunks, nkv, prod(resident_groups(kern, args, wg)))
+        gxs = padded_groups(nkv * nsplits, wg) == nkv * nsplits ? Int(nkv) : nkv + 1
+        kern(Base.setindex(args, nsplits, 7)...; ndrange = (wg * gxs, nsplits))
         DP = combine_values(Int(hd))
-        attention_combine_kernel!(backend, wg)(out, scratch, nchunks, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * (Int(hd) ÷ DP))
+        attention_combine_kernel!(backend, wg)(out, scratch, nsplits, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * (Int(hd) ÷ DP))
     else
         attention_chunk_kernel!(backend, (wg, 1))(
             scratch, q, kcache, vcache, lastp, win, nchunks,

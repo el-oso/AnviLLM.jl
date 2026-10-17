@@ -76,11 +76,15 @@ end
     # windows that wrap around the cache's slots (position u is in slot u % ns), a grid of
     # exactly 65536 threads (16 chunks of 16 key/value heads), six query heads per
     # key/value head over 1000 positions, spans of thousands of positions (hundreds of
-    # chunks), and Float16 caches.
+    # chunks), spans of many chunks per split of the mma path at the shapes of
+    # Qwen3.8-27B's and gemma-4's global and sliding layers (with a partial last chunk, a
+    # first position past 0, and a window at a far position), and Float16 caches.
     for (hd, nh, nkv, first, last, ns) in (
                 (256, 32, 16, 0, 9, 16), (512, 32, 4, 3, 7, 16), (256, 32, 16, 0, 199, 200), (512, 32, 4, 70, 330, 400),
                 (256, 32, 16, 20, 35, 16), (256, 32, 16, 150, 349, 200), (256, 32, 16, 0, 1023, 1024), (256, 24, 4, 0, 999, 1024),
                 (256, 24, 4, 0, 4095, 4096), (256, 24, 4, 3000, 5999, 4096), (512, 32, 4, 0, 3999, 4000),
+                (256, 24, 4, 0, 16383, 16384), (512, 32, 4, 100, 12399, 12544), (512, 16, 2, 0, 20479, 20480),
+                (256, 32, 16, 20000, 21023, 21056), (256, 16, 8, 5000, 6023, 6144),
             ),
             T in (Float32, Float16)
         q = randn(rng, Float32, hd * nh)
