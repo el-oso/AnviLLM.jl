@@ -109,7 +109,12 @@ split-K for small row counts).
      state instead of recomputing it. Attention caches roll back by position; the recurrent
      state (`GatedDeltaNet`) and sliding-window rings cannot roll back, so the server keeps
      snapshots at the end of each prompt and each answer. Checked: the same logits as
-     recomputing.
+     recomputing. Done (`snapshot`/`restore!` in `src/blocks.jl`, the policy in
+     `AnviLLMServer/src/engine.jl`, at most 4 snapshots by default; 150 MiB each for Qwen
+     27B, 1.2 GiB for gemma-31B): logits after a restore equal a fresh prefill bit for bit
+     on Qwen and Gemma at any split, once `chunk_attention!` tiles keys from multiples of
+     16 positions. On an 18.5K-token opencode-sized prompt a follow-up prefills 25–50
+     tokens: 0.38 s to the first token instead of 21 s.
    - **(f) Long context**: prompt and decode speed and memory at 8K, 32K, 64K and 128K tokens
      on the three models, against llama.cpp; then whatever is slow there.
    - **(g) Speculative decoding** with the models' own next-token-prediction layer (qwen35:
