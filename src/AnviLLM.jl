@@ -3,6 +3,7 @@ module AnviLLM
 using KernelAbstractions
 using KernelAbstractions: @kernel, @index, @localmem, @synchronize
 using GGUFForge
+using TOML
 using PrecompileTools: @setup_workload, @compile_workload
 
 include("quant/common.jl")

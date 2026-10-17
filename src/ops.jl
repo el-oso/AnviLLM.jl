@@ -1137,20 +1137,15 @@ end
 function read_tuning()
     path = tuning_file()
     isfile(path) || return Dict{String, Any}()
-    return get(Base.parsed_toml(path), "attention", Dict{String, Any}())
+    return get(TOML.parsefile(path), "attention", Dict{String, Any}())
 end
 
 function write_tuning(entries::AbstractDict)
     path = tuning_file()
     mkpath(dirname(path))
-    esc(s) = replace(s, '\\' => "\\\\", '"' => "\\\"")
+    # Written beside the file and moved over it, so a reader never sees half a file.
     tmp = path * ".tmp$(getpid())"
-    open(tmp, "w") do io
-        println(io, "[attention]")
-        for k in sort!(collect(keys(entries)))
-            println(io, '"', esc(k), "\" = ", entries[k])
-        end
-    end
+    open(io -> TOML.print(io, Dict("attention" => entries); sorted = true), tmp, "w")
     mv(tmp, path; force = true)
     return nothing
 end
