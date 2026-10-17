@@ -1037,6 +1037,7 @@ end
         half = lane ÷ 16
         sp = @localmem Float32 (SP,)
         sc = @localmem Float32 (SC,)
+        vt = @localmem Float32 (WG ÷ 32 * 272,)
         mz = @localmem Float32 (2 * NH,)
         last = last_position(lastp)
         c0 = first_position(last, window) + c * C
@@ -1089,7 +1090,7 @@ end
                 for p in 0:(NPT - 1)
                     u0 = p * 16 + 8 * half
                     w = masked8(sc, min(r, G - 1) * C + u0, r < G, nv - u0)
-                    o = mma_parts_sum(tile_parts(w), tile_parts(values8(vcache, c0 + u0, c1, NS, NKV, kvh, HD, dt * 16 + r)), o, backend)
+                    o = mma_parts_sum(tile_parts(w), tile_parts(values8_staged(vt, wave * 272, vcache, c0 + p * 16, c1, NS, NKV, kvh, HD, dt * 16, r, half)), o, backend)
                 end
                 for k in 1:8
                     g = 8 * half + k - 1
@@ -1233,7 +1234,7 @@ function attention!(
             out, q, kcache, vcache, scratch, lastp, win, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK),
             Val(wg), Val(W), Val(Int(hd) ÷ W), Val(wg ÷ W * Int(hd)), backend; ndrange = wg * nh
         )
-    elseif has_mma_tile(backend) && W == 32 && G <= 16 && all(a -> iszero(UInt(pointer(a)) % 16), (q, kcache))
+    elseif has_mma_tile(backend) && W == 32 && G <= 16 && all(a -> iszero(UInt(pointer(a)) % 16), (q, kcache, vcache))
         NDS = wg ÷ 32 ÷ (ATTN_CHUNK ÷ 16)
         attention_mma_kernel!(backend, (wg, 1))(
             scratch, q, kcache, vcache, lastp, win, nchunks,

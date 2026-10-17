@@ -75,10 +75,12 @@ end
     # One chunk, several chunks with a partial last one, a window not starting at 0, and
     # windows that wrap around the cache's slots (position u is in slot u % ns), a grid of
     # exactly 65536 threads (16 chunks of 16 key/value heads), six query heads per
-    # key/value head over 1000 positions, and Float16 caches.
+    # key/value head over 1000 positions, spans of thousands of positions (hundreds of
+    # chunks), and Float16 caches.
     for (hd, nh, nkv, first, last, ns) in (
                 (256, 32, 16, 0, 9, 16), (512, 32, 4, 3, 7, 16), (256, 32, 16, 0, 199, 200), (512, 32, 4, 70, 330, 400),
                 (256, 32, 16, 20, 35, 16), (256, 32, 16, 150, 349, 200), (256, 32, 16, 0, 1023, 1024), (256, 24, 4, 0, 999, 1024),
+                (256, 24, 4, 0, 4095, 4096), (256, 24, 4, 3000, 5999, 4096), (512, 32, 4, 0, 3999, 4000),
             ),
             T in (Float32, Float16)
         q = randn(rng, Float32, hd * nh)
