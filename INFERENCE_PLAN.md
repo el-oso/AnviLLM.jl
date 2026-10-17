@@ -130,6 +130,14 @@ split-K for small row counts).
      `nextn_predict_layers = 1`, now skipped by the recipe): draft tokens with it, check them
      in one chunk pass, keep the agreed prefix. Greedy output must equal decoding without
      drafts token for token; with sampling, acceptance by the standard rejection rule.
+     Done (`src/draft.jl`, `src/speculate.jl`; the block is in the separate
+     `mtp-Qwen3.8-27B-pi-Q8_0.gguf`, not the main file): greedy output equals plain
+     decoding token for token, sampling uses the rejection rule (Pearson-tested). Two
+     drafts: 46.1 tokens/s against 31.7 plain at short context, 36.2 against 27.4 at 32K,
+     with 88–94% of drafts kept; llama.cpp's draft-mtp on the same files reaches 65.0 and
+     60.3. Open: the verification chunk of 3 tokens takes about 1.4 decode steps
+     (`matvec_cols!`, Q4_K at the VGPR cap with spills), a rejected suffix re-runs the kept
+     tokens (about 15% of a cycle), and the server does not use drafts yet.
    Order: (a), (b), (c), (d) make the server usable from pi and opencode; then (e), (f), (g).
 
 ## Backlog (after the remaining work)
