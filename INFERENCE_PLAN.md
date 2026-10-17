@@ -116,7 +116,16 @@ split-K for small row counts).
      16 positions. On an 18.5K-token opencode-sized prompt a follow-up prefills 25–50
      tokens: 0.38 s to the first token instead of 21 s.
    - **(f) Long context**: prompt and decode speed and memory at 8K, 32K, 64K and 128K tokens
-     on the three models, against llama.cpp; then whatever is slow there.
+     on the three models, against llama.cpp; then whatever is slow there. Measured
+     (`bench/remeasure/longctx.jl`, `longctx_llamacpp.sh`; llama.cpp f280b26, HIP for
+     prompts and Vulkan for decode, F16 caches, CPU clocks locked at 3.7 GHz): prompts are
+     faster at every length (128K: 26B 1149 vs 810, 31B 279 vs 204, Qwen 455 vs 331
+     tokens/s), memory is within 0.5 GiB of llama.cpp, everything fits at 128K. Decode at
+     depth trails: at 128K, 31B 18.0 vs 19.4 and Qwen 19.9 vs 21.9 tokens/s (26B 77.2 vs
+     76.7), after staging the decode attention's values through local memory (Qwen at 128K
+     was 18.4). Open: decode attention reads its cache at about 480 GB/s of 637 and the cause
+     is not found (softmax is about 2% of it; partial-sum traffic and occupancy are
+     untested).
    - **(g) Speculative decoding** with the models' own next-token-prediction layer (qwen35:
      `nextn_predict_layers = 1`, now skipped by the recipe): draft tokens with it, check them
      in one chunk pass, keep the agreed prefix. Greedy output must equal decoding without
