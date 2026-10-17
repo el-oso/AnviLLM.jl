@@ -16,6 +16,7 @@ makedocs(;
         "Architecture" => "architecture.md",
         "Quantization" => "quantization.md",
         "Prompt chunks" => "prompts.md",
+        "Speculative decoding" => "speculative.md",
         "Server" => "server.md",
         "API" => "api.md",
     ],
