@@ -48,7 +48,7 @@ Each cycle runs the last token and the proposals through the model as one `prefi
 with every position's logits. Attention caches need no rollback, but the recurrent state of
 a gated delta net layer does: the cycle takes a [`snapshot`](@ref) first, and when fewer
 proposals are kept than were made it restores the snapshot and runs the kept tokens again.
-A chunk of up to three tokens takes its matrix products from `matvec_cols!` (each column the
+A chunk of up to four tokens takes its matrix products from `matvec_cols!` (each column the
 product `matvec!` gives it alone, up to float rounding) and its attention one position at a time,
 so the logits of a position are within 6e-5 of `forward!`'s (relative to the largest).
 
@@ -72,11 +72,17 @@ median of three; the proposals come from the head's own output. See
 | short | none | 31.7 | | 31.4 |
 | short | 1 | 35.1 | 92% | 50.3 |
 | short | 2 | 46.1 | 88% | 65.0 |
-| short | 3 | 27.9 | 89% | |
+| short | 3 | 46.2 | 89% | |
 | 32K | none | 27.4 | | 28.2 |
 | 32K | 1 | 31.2 | 98% | 46.4 |
 | 32K | 2 | 36.2 | 94% | 60.3 |
-| 32K | 3 | 13.2 | 93% | |
+| 32K | 3 | not measured with the four-token path (13.2 before it) | | |
 
 The outputs of all AnviLLM runs equal plain greedy decoding's. llama.cpp's 32K prompt is the
 same source text cut at 105000 characters, so its token count differs slightly.
+
+Three drafts per cycle (a chunk of four tokens) take the `matvec_cols!` path since `COLS_MAX`
+is 4, and gain nothing over two (46.2 against 46.5 tokens/s at short context): the fourth
+position adds 15 ms to the chunk (57 against 42 ms) and a third proposal adds less than
+that in kept tokens. The default is therefore two. A chunk of five or more leaves the path
+and takes 103 ms. Three drafts were measured at short context only.

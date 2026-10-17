@@ -7,7 +7,7 @@
 # super-scales folded in) before the multiply-add, not as `matvec_gather!` forms its dot
 # products, so the sums differ from its by float rounding.
 
-const COLS_MAX = 3
+const COLS_MAX = 4
 const COLS_ROWS = 4
 
 @inline raw_value(::Union{AffineMin, Offset}, q) = Float32(q)

@@ -51,13 +51,13 @@ Use 1 part for ordinary generation. Use 2 parts to compare a prompt's logits or 
 tokens' expert selection (on a 300-token random prompt, 16 of 64 tokens chose a different
 set of 8 experts in the last layer). The router's own products always use two parts.
 
-## Chunks of up to three tokens
+## Chunks of up to four tokens
 
-A chunk of up to `COLS_MAX` (3) tokens does not use `matmul!`, whose tiles take about as
+A chunk of up to `COLS_MAX` (4) tokens does not use `matmul!`, whose tiles take about as
 long for one token as for a hundred. Its weight products come from `matvec_cols!`, which
 reads and unpacks each weight once for all the tokens' activations and takes them at full
 precision (`prefill_parts` has no effect on them), and its attention runs position by
-position as `forward!`'s does. On Qwen3.8-27B such a chunk takes 1.3 to 1.6 times as long as one
+position as `forward!`'s does. On Qwen3.8-27B such a chunk takes 1.2 to 1.8 times as long as one
 `forward!` step, with each position's logits within 6e-5 (relative to the largest) of
 `forward!`'s. `prefill!` can also return every position's logits (`logits`), as
 [speculative decoding](speculative.md) needs.
