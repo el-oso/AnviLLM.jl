@@ -65,14 +65,15 @@ const WMMA = AMDGPU.Device.WMMA_RDNA4
 # `tile_load8`.
 AnviLLM.has_tile_load(::ROCBackend) = startswith(AMDGPU.HIP.gcn_arch(AMDGPU.device()), "gfx12")
 
-# Workgroups that each stream their own span of memory which the memory system serves
-# best: three per multiprocessor. Measured on the R9700 with `attention_mma_kernel!` at
-# 131072 positions for every shape of Qwen3.8-27B and gemma-4 (hd 256 and 512, 2 and 4
-# key/value heads): 80–112 workgroups take the least time (within 1% of each other), 64
-# take 10% longer, 128 up to 17% longer (hd 256), 160 and more 5–25% longer. The
-# residency the occupancy query reports (up to 8 per multiprocessor here) is not the
-# quantity that matters: the grids that fill it are the slowest.
-AnviLLM.streaming_groups(::ROCBackend) = 3 * Int(AMDGPU.HIP.attribute(AMDGPU.device(), AMDGPU.HIP.hipDeviceAttributeMultiprocessorCount))
+# The device and driver that key the tuned attention grids in the tuning file.
+function AnviLLM.tuning_identity(::ROCBackend)
+    dev = AMDGPU.device()
+    driver = Ref{Cint}()
+    AMDGPU.HIP.hipDriverGetVersion(driver)
+    return "$(AMDGPU.HIP.gcn_arch(dev)) | $(AMDGPU.HIP.name(dev)) | $(AnviLLM.multiprocessor_count(ROCBackend())) multiprocessors | hip runtime $(AMDGPU.HIP.runtime_version()) | hip driver $(driver[])"
+end
+AnviLLM.tuning_device(::ROCBackend) = AMDGPU.device_id()
+AnviLLM.multiprocessor_count(::ROCBackend) = Int(AMDGPU.HIP.attribute(AMDGPU.device(), AMDGPU.HIP.hipDeviceAttributeMultiprocessorCount))
 
 @inline function AnviLLM.tile_load8(a::AbstractVector{Float16}, i0, ::ROCBackend)
     ir = """

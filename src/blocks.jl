@@ -108,7 +108,9 @@ function state_for(a::Attention, nctx::Int, kv_eltype, to_device, chunk::Int = 1
     s = spec(a)
     ns = iszero(s.window) ? nctx : min(nctx, s.window + chunk - 1)
     z() = to_device(zeros(kv_eltype, s.hd * s.nkv * ns))
-    return KVCache(z(), z(), ns)
+    c = KVCache(z(), z(), ns)
+    tune_attention!(c.k, c.v, s.hd, s.nh, s.nkv, ns, s.window)
+    return c
 end
 
 buffers(a::Attention, c::KVCache) =

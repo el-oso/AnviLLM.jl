@@ -1093,11 +1093,192 @@ end
 has_tile_load(::KernelAbstractions.Backend) = false
 function tile_load8 end
 
-# The number of workgroups that each stream their own span of memory which the backend's
-# device serves best (`attention!` splits positions among that many): a backend that has
-# measured it defines this (see `ext/AnviLLMAMDGPUExt.jl`); `nothing` otherwise, and
-# `attention!` takes the workgroups of its kernel resident at once.
-streaming_groups(::KernelAbstractions.Backend) = nothing
+# --- Tuned grid of the split attention ----------------------------------------------------
+
+# A backend that can time `attention!` for its device says so by naming it (`tuning_identity`:
+# a string covering the device and driver, part of the persisted key), numbering it in the
+# process (`tuning_device`) and giving its multiprocessor count (`multiprocessor_count`).
+tuning_identity(::KernelAbstractions.Backend) = nothing
+tuning_device(::KernelAbstractions.Backend) = 0
+function multiprocessor_count end
+
+# Total workgroups of the mma path chosen by `tune_attention!`, by device number and the
+# kernel's static parameters; `attention!` reads it. Guarded by `TUNING_LOCK`.
+const TUNED_GROUPS = Dict{Tuple{Int, Int, Int, Int, Int, Int, DataType, DataType}, Int}()
+const TUNING_LOCK = ReentrantLock()
+
+# Positions of the span `tune_attention!` times at most (a global layer's cache is capped
+# here; a sliding layer times its window).
+const TUNING_SPAN = 131072
+
+"""
+    tuning_file() -> String
+
+The file that records the tuned attention grids across processes: the environment variable
+`ANVILLM_TUNING_FILE` if set, otherwise `anvillm/tuning.toml` under the first Julia depot.
+"""
+tuning_file() = get(() -> joinpath(first(DEPOT_PATH), "anvillm", "tuning.toml"), ENV, "ANVILLM_TUNING_FILE")
+
+"""
+    clear_tuning!() -> nothing
+
+Forgets the attention grids tuned in this process and deletes `tuning_file()`, so the next
+`ModelState` measures them again.
+"""
+function clear_tuning!()
+    @lock TUNING_LOCK begin
+        empty!(TUNED_GROUPS)
+        rm(tuning_file(); force = true)
+    end
+    return nothing
+end
+
+# The entries of the tuning file's `attention` table (empty if there is no file).
+function read_tuning()
+    path = tuning_file()
+    isfile(path) || return Dict{String, Any}()
+    return get(Base.parsed_toml(path), "attention", Dict{String, Any}())
+end
+
+function write_tuning(entries::AbstractDict)
+    path = tuning_file()
+    mkpath(dirname(path))
+    esc(s) = replace(s, '\\' => "\\\\", '"' => "\\\"")
+    tmp = path * ".tmp$(getpid())"
+    open(tmp, "w") do io
+        println(io, "[attention]")
+        for k in sort!(collect(keys(entries)))
+            println(io, '"', esc(k), "\" = ", entries[k])
+        end
+    end
+    mv(tmp, path; force = true)
+    return nothing
+end
+
+# The tuned total workgroups for these static parameters, or `nothing`.
+tuned_groups(backend, hd, nh, nkv, ns, window, kcache, vcache) =
+    @lock TUNING_LOCK get(TUNED_GROUPS, (tuning_device(backend), hd, nh, nkv, ns, window, eltype(kcache), eltype(vcache)), nothing)
+
+# Whether `attention!` takes the mma path for query heads `G` per key/value head over
+# several chunks, with these arrays.
+mma_attention(backend, W, G, arrays) = has_mma_tile(backend) && W == 32 && G <= 16 && all(a -> iszero(UInt(pointer(a)) % 16), arrays)
+
+# The kernel of the mma path and its arguments, with the split count in `args[7]` a
+# placeholder (it only scales the grid, so the compiled kernel is the same for every value).
+function attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg)
+    W = default_reduction_width(backend)
+    G = nh ÷ nkv
+    NDS = wg ÷ W ÷ (ATTN_CHUNK ÷ 16)
+    kern = attention_mma_kernel!(backend, (wg, 1))
+    tr = has_tile_load(backend) && eltype(vcache) === Float16
+    args = (scratch, q, kcache, vcache, lastp, win, 1, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * G * ATTN_CHUNK), Val(G * ATTN_CHUNK), Val(tr), backend)
+    return kern, args
+end
+
+"""
+    tune_attention!(kcache, vcache, hd, nh, nkv, ns, window) -> Union{Int, Nothing}
+
+Chooses the total number of workgroups of `attention!`'s mma path for caches of this shape
+(the arguments `attention!` takes) and records it for `attention!` to use: the one in
+`tuning_file()` if it has an entry for this device, driver, AnviLLM version and shape, else
+the fastest of a few candidates (one to four per multiprocessor, and as many as the kernel
+can have resident), timed over `min(ns, $TUNING_SPAN)` positions, or the `window`. Returns
+the chosen count, or `nothing` if the backend cannot time attention or the shape does not
+take the mma path.
+
+Each candidate is run twice untimed, then sampled in turn (interleaved with the others),
+and its median taken. Throws if a time is not positive or if the slowest candidate takes
+more than 10 times the fastest, which means the device was not running the kernels alone.
+"""
+function tune_attention!(kcache::DenseVector, vcache::DenseVector, hd::Integer, nh::Integer, nkv::Integer, ns::Integer, window::Integer)
+    backend = get_backend(kcache)
+    id = tuning_identity(backend)
+    # Precompilation must not measure or write the tuning file.
+    (isnothing(id) || Base.generating_output()) && return nothing
+    W = default_reduction_width(backend)
+    G = nh ÷ nkv
+    last = iszero(window) ? min(ns, TUNING_SPAN) - 1 : ns - 1
+    first = first_position(last, window)
+    nchunks = attention_chunks(last, window)
+    (isone(nchunks) || !iszero(hd % W) || !mma_attention(backend, W, G, (kcache, vcache))) && return nothing
+    key = (tuning_device(backend), Int(hd), Int(nh), Int(nkv), Int(ns), Int(window), eltype(kcache), eltype(vcache))
+    return @lock TUNING_LOCK get!(TUNED_GROUPS, key) do
+        # shortcut: the version in the key does not change when the kernels are edited in a
+        # development checkout, upgrade to a hash of the kernels' source if stale entries
+        # bite; until then call `clear_tuning!()` after changing them.
+        name = "$id | anvillm $(pkgversion(@__MODULE__)) | hd=$hd nh=$nh nkv=$nkv ns=$ns window=$window k=$(eltype(kcache)) v=$(eltype(vcache)) chunk=$ATTN_CHUNK"
+        stored = get(read_tuning(), name, nothing)
+        if !isnothing(stored)
+            stored isa Integer && stored > 0 || throw(ErrorException(lazy"$(tuning_file()): the entry for \"$name\" is $(repr(stored)), not a positive integer; call clear_tuning!() to remove it"))
+            return Int(stored)
+        end
+        t0 = time_ns()
+        groups, report = measure_attention_groups(backend, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks)
+        entries = read_tuning()
+        entries[name] = groups
+        write_tuning(entries)
+        @info "Tuned attention for $name: $groups workgroups (medians by total workgroups: $report) in $(round((time_ns() - t0) / 1.0e9; digits = 2)) s"
+        return groups
+    end
+end
+
+function measure_attention_groups(backend, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks)
+    q = fill!(similar(kcache, Float32, hd * nh), 1)
+    out = similar(q)
+    scratch = similar(q, Float32, attention_scratch_length(ns, nh, hd))
+    last_from = fill!(similar(q, Int32, 1), last)
+    try
+        return time_attention_groups(backend, q, out, scratch, last_from, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks)
+    finally
+        # The scratch is large: free it now, and settle, so that later uploads are safe.
+        free_arrays!((q, out, scratch, last_from))
+        settle_frees!(backend)
+    end
+end
+
+function time_attention_groups(backend, q, out, scratch, last_from, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks)
+    wg = 256
+    lastp, win = position_args(last_from, first, last, window)
+    kern, args = attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg)
+    mps = multiprocessor_count(backend)
+    resident = prod(resident_groups(kern, args, wg))
+    wanted = sort!(unique!(vcat([round(Int, c * mps) for c in 1:0.5:4], resident)))
+    # Totals that give the same number of splits for this span run the same grid.
+    candidates = Int[]
+    splits = Int[]
+    for g in wanted
+        s = attention_splits(nchunks, nkv, g)
+        s in splits || (push!(candidates, g); push!(splits, s))
+    end
+    run(g) = attention!(out, q, kcache, vcache, scratch, first, last, hd, nh, nkv, ns; last_from, window, groups = g)
+    for g in candidates, _ in 1:2
+        run(g)
+    end
+    synchronize(backend)
+    # Launches per sample: enough for about 5 ms, so that launch cost does not set the time.
+    t0 = time_ns()
+    for _ in 1:4
+        run(candidates[1])
+    end
+    synchronize(backend)
+    reps = clamp(cld(5_000_000, max(1, (time_ns() - t0) ÷ 4)), 1, 256)
+    samples = [Float64[] for _ in candidates]
+    for _ in 1:7, i in eachindex(candidates)
+        t0 = time_ns()
+        for _ in 1:reps
+            run(candidates[i])
+        end
+        synchronize(backend)
+        push!(samples[i], (time_ns() - t0) / reps)
+    end
+    times = map(s -> sort(s)[cld(length(s), 2)], samples)
+    report = join(("$g: $(round(t / 1.0e3; digits = 1)) µs" for (g, t) in zip(candidates, times)), ", ")
+    all(t -> isfinite(t) && t > 0, times) ||
+        throw(ErrorException(lazy"attention tuning for hd=$hd nh=$nh nkv=$nkv ns=$ns timed a non-positive duration; medians by total workgroups: $report"))
+    maximum(times) <= 10 * minimum(times) ||
+        throw(ErrorException(lazy"attention tuning for hd=$hd nh=$nh nkv=$nkv ns=$ns found candidates more than 10x apart, so the device was probably not running only these kernels; medians by total workgroups: $report"))
+    return candidates[argmin(times)], report
+end
 
 # Attention over more than `C` positions with `mma_tile`, for 32-lane wavefronts and at most
 # 16 query heads per key/value head. Workgroup (kvh + 1, s + 1) takes split `s` of the
@@ -1324,11 +1505,16 @@ With `last_from`, a device array, the kernels read the last position from its fi
 when they run and attend the `window` positions ending there (every earlier position for
 `window` 0); `first:last` must be that span for the current position, as it sets the grid,
 which stays valid for every position with the same `attention_chunks(last, window)`.
+
+On the mma path (several chunks, a backend with `mma_tile`) the span is divided among
+`groups` workgroups in all, if given; otherwise among the number `tune_attention!` chose for
+this shape, else the number the kernel can have resident at once. Results differ by
+rounding between counts.
 """
 function attention!(
         out::DenseVector{Float32}, q::DenseVector{Float32}, kcache::DenseVector{<:AbstractFloat}, vcache::DenseVector{<:AbstractFloat},
         scratch::DenseVector{Float32}, first::Integer, last::Integer, hd::Integer, nh::Integer, nkv::Integer, ns::Integer;
-        last_from = nothing, window::Integer = 0,
+        last_from = nothing, window::Integer = 0, groups = nothing,
     )
     iszero(nh % nkv) || throw(ArgumentError(lazy"$nh query heads are not a multiple of $nkv key/value heads"))
     0 <= first <= last && last - first < ns || throw(ArgumentError(lazy"positions $first:$last do not fit a cache of $ns slots"))
@@ -1351,15 +1537,13 @@ function attention!(
             out, q, kcache, vcache, scratch, lastp, win, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK),
             Val(wg), Val(W), Val(Int(hd) ÷ W), Val(wg ÷ W * Int(hd)), backend; ndrange = wg * nh
         )
-    elseif has_mma_tile(backend) && W == 32 && G <= 16 && all(a -> iszero(UInt(pointer(a)) % 16), (q, kcache, vcache))
-        NDS = wg ÷ 32 ÷ (ATTN_CHUNK ÷ 16)
-        kern = attention_mma_kernel!(backend, (wg, 1))
-        tr = has_tile_load(backend) && eltype(vcache) === Float16
-        args = (scratch, q, kcache, vcache, lastp, win, 1, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * G * ATTN_CHUNK), Val(G * ATTN_CHUNK), Val(tr), backend)
-        # The split count only scales the grid, so the placeholder of 1 in `args` leaves the
-        # compiled kernel that `resident_groups` queries the same.
-        groups = something(streaming_groups(backend), prod(resident_groups(kern, args, wg)))
-        nsplits = attention_splits(nchunks, nkv, groups)
+    elseif mma_attention(backend, W, G, (q, kcache, vcache))
+        kern, args = attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg)
+        # `groups`, else `tune_attention!`'s choice for this shape, else the kernel's
+        # occupancy (`resident_groups`).
+        total = isnothing(groups) ? tuned_groups(backend, Int(hd), Int(nh), Int(nkv), Int(ns), Int(window), kcache, vcache) : Int(groups)
+        isnothing(total) && (total = prod(resident_groups(kern, args, wg)))
+        nsplits = attention_splits(nchunks, nkv, total)
         gxs = padded_groups(nkv * nsplits, wg) == nkv * nsplits ? Int(nkv) : nkv + 1
         kern(Base.setindex(args, nsplits, 7)...; ndrange = (wg * gxs, nsplits))
         DP = combine_values(Int(hd))

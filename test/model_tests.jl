@@ -123,6 +123,61 @@ end
     @test_throws "scratch needs" attention!(AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 8), 0, 1, 32, 1, 1, 2)
 end
 
+@testitem "tune_attention! measures once, persists the choice and clear_tuning! removes it" begin
+    using AnviLLM, AMDGPU, Random
+    using AnviLLM: tune_attention!, tuning_file, TUNED_GROUPS, multiprocessor_count
+
+    old = get(ENV, "ANVILLM_TUNING_FILE", nothing)
+    dir = mktempdir()
+    ENV["ANVILLM_TUNING_FILE"] = joinpath(dir, "sub", "tuning.toml")
+    try
+        clear_tuning!()
+        hd, nh, nkv, ns = 256, 8, 2, 4096
+        rng = MersenneTwister(3)
+        kc, vc = (ROCArray(Float16.(randn(rng, Float32, hd * nkv * ns))) for _ in 1:2)
+        mps = multiprocessor_count(AMDGPU.ROCBackend())
+        @test !isfile(tuning_file())
+        groups = tune_attention!(kc, vc, hd, nh, nkv, ns, 0)
+        @test groups in 1:(16 * mps)
+        @test TUNED_GROUPS[(AMDGPU.device_id(), hd, nh, nkv, ns, 0, Float16, Float16)] == groups
+        table = Base.parsed_toml(tuning_file())["attention"]
+        @test collect(values(table)) == [groups]
+        @test startswith(only(keys(table)), AMDGPU.HIP.gcn_arch(AMDGPU.device()))
+        @test occursin("hd=256 nh=8 nkv=2 ns=4096 window=0", only(keys(table)))
+
+        # attention! uses the recorded count.
+        q = ROCArray(randn(rng, Float32, hd * nh))
+        scratch = AMDGPU.zeros(Float32, attention_scratch_length(ns, nh, hd))
+        out, ref = AMDGPU.zeros(Float32, hd * nh), AMDGPU.zeros(Float32, hd * nh)
+        attention!(out, q, kc, vc, scratch, 0, ns - 1, hd, nh, nkv, ns)
+        attention!(ref, q, kc, vc, scratch, 0, ns - 1, hd, nh, nkv, ns; groups)
+        @test Array(out) == Array(ref)
+
+        # A fresh process finds the entry in the file: an entry rewritten to a value no
+        # measurement would choose is returned as it stands.
+        key = only(keys(table))
+        write(tuning_file(), "[attention]\n\"$key\" = 1234\n")
+        empty!(TUNED_GROUPS)
+        @test tune_attention!(kc, vc, hd, nh, nkv, ns, 0) == 1234
+
+        # A sliding layer's shape is a separate entry; one chunk or fewer takes no tuning.
+        @test tune_attention!(kc, vc, hd, nh, nkv, ns, 1024) in 1:(16 * mps)
+        @test length(Base.parsed_toml(tuning_file())["attention"]) == 2
+        @test isnothing(tune_attention!(kc, vc, hd, nh, nkv, ns, 64))
+
+        write(tuning_file(), "[attention]\n\"$key\" = \"x\"\n")
+        empty!(TUNED_GROUPS)
+        @test_throws "not a positive integer" tune_attention!(kc, vc, hd, nh, nkv, ns, 0)
+
+        clear_tuning!()
+        @test isempty(TUNED_GROUPS)
+        @test !isfile(tuning_file())
+    finally
+        isnothing(old) ? delete!(ENV, "ANVILLM_TUNING_FILE") : (ENV["ANVILLM_TUNING_FILE"] = old)
+        rm(dir; recursive = true, force = true)
+    end
+end
+
 @testitem "gemma-4-31B forward pass matches llama.cpp (real GGUF)" begin
     using AnviLLM, GGUFForge, AMDGPU, Random
 

@@ -66,3 +66,17 @@ runs one token step while the weights are copied to the device, so the first
 With `graphs` (the default on AMDGPU unless `persistent`), `forward!` records a step's
 launches and replays them while the blocks' grid keys stay the same (for attention,
 every 64 positions).
+
+## Tuned attention grids
+
+Decode attention over more than one 64-position chunk divides the span among a number of
+workgroups that is best chosen by measurement. When [`ModelState`](@ref) allocates an
+attention layer's cache, it times the kernels at a few totals (one to four workgroups per
+multiprocessor, and as many as can be resident) for that layer's shape, over up to 131072
+positions or the layer's sliding window, and keeps the fastest. The choice is kept per
+process, and in `anvillm/tuning.toml` under the first Julia depot (override with the
+environment variable `ANVILLM_TUNING_FILE`; see `AnviLLM.tuning_file`), keyed by the GPU,
+its driver, AnviLLM's version and the shape, so later processes read it instead of measuring.
+Because the count changes the order of summation, a machine keeps its recorded choice.
+[`clear_tuning!`](@ref) forgets the choices and deletes the file; call it after editing the
+attention kernels in a development checkout, whose version does not change.
