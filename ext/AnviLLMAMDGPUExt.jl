@@ -57,6 +57,38 @@ end
 
 const WMMA = AMDGPU.Device.WMMA_RDNA4
 
+# gfx12's transposed 16-byte load: within each group of 8 lanes, lane `j` supplies the
+# address of one 8-value row of 16-bit values and receives column `j` of the 8 × 8 block
+# the group addressed. So lane `l` of a 32-lane wavefront receives the column it holds of
+# `mma_tile`'s second input (column `l % 16`, rows `8 * (l ÷ 16) .+ (0:7)`) when it
+# addresses row `8 * (l ÷ 16) + l % 8` of the tile at column `8 * ((l ÷ 8) % 2)`: see
+# `tile_load8`.
+AnviLLM.has_tile_load(::ROCBackend) = startswith(AMDGPU.HIP.gcn_arch(AMDGPU.device()), "gfx12")
+
+# Workgroups that each stream their own span of memory which the memory system serves
+# best: three per multiprocessor. Measured on the R9700 with `attention_mma_kernel!` at
+# 131072 positions for every shape of Qwen3.8-27B and gemma-4 (hd 256 and 512, 2 and 4
+# key/value heads): 80–112 workgroups take the least time (within 1% of each other), 64
+# take 10% longer, 128 up to 17% longer (hd 256), 160 and more 5–25% longer. The
+# residency the occupancy query reports (up to 8 per multiprocessor here) is not the
+# quantity that matters: the grids that fill it are the slowest.
+AnviLLM.streaming_groups(::ROCBackend) = 3 * Int(AMDGPU.HIP.attribute(AMDGPU.device(), AMDGPU.HIP.hipDeviceAttributeMultiprocessorCount))
+
+@inline function AnviLLM.tile_load8(a::AbstractVector{Float16}, i0, ::ROCBackend)
+    ir = """
+    declare <8 x i16> @llvm.amdgcn.global.load.tr.b128.v8i16(ptr addrspace(1))
+    define <8 x i16> @entry(i64 %p) #0 {
+      %q = inttoptr i64 %p to ptr addrspace(1)
+      %r = call <8 x i16> @llvm.amdgcn.global.load.tr.b128.v8i16(ptr addrspace(1) %q)
+      ret <8 x i16> %r
+    }
+    attributes #0 = { alwaysinline }
+    """
+    p = reinterpret(Int64, reinterpret(Core.LLVMPtr{Float16, 1}, pointer(a)) + 2 * i0)
+    v = Base.llvmcall((ir, "entry"), NTuple{8, VecElement{Int16}}, Tuple{Int64}, p)
+    return map(x -> reinterpret(Float16, x.value), v)
+end
+
 # RDNA4 (gfx12) has the 16×16×16 Float16 → Float32 tile multiply with `mma_tile`'s lane layout.
 AnviLLM.has_mma_tile(::ROCBackend) = startswith(AMDGPU.HIP.gcn_arch(AMDGPU.device()), "gfx12")
 

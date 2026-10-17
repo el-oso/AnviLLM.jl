@@ -1017,7 +1017,9 @@ end
 # The running value sums `os` of this wavefront's dimension tiles `wave + (j - 1) * NW`,
 # rescaled by `al`, plus the weights `sc` of the chunk's `nv` positions from `c0` times
 # their values (clamped to `c1`, staged through `vt`).
-@inline function values_step(os::NTuple{NJ}, al, sc, vt, vcache, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, NPT, wave, r, half, backend) where {NJ}
+@inline function values_step(os::NTuple{NJ}, al, sc, vt, vcache, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, NPT, wave, lane, ::Val{TR}, backend) where {NJ, TR}
+    r = lane % 16
+    half = lane ÷ 16
     return ntuple(Val(NJ)) do j
         dt = wave + (j - 1) * NW
         o = rescale8(os[j], al, half)
@@ -1025,12 +1027,77 @@ end
             for p in 0:(NPT - 1)
                 u0 = p * 16 + 8 * half
                 w = masked8(sc, min(r, G - 1) * C + u0, r < G, nv - u0)
-                o = mma_parts_sum(tile_parts(w), tile_parts(values8_staged(vt, wave * 272, vcache, c0 + p * 16, c1, NS, NKV, kvh, HD, dt * 16, r, half)), o, backend)
+                v = if TR
+                    # The lane's column of the tile straight from memory: it addresses row
+                    # `8 * half + lane % 8` (clamped to `c1`) at column `8 * ((lane ÷ 8) % 2)`.
+                    tile_load8(vcache, ((min(c0 + p * 16 + 8 * half + lane % 8, c1) % NS) * NKV + kvh) * HD + dt * 16 + 8 * ((lane ÷ 8) % 2), backend)
+                else
+                    values8_staged(vt, wave * 272, vcache, c0 + p * 16, c1, NS, NKV, kvh, HD, dt * 16, r, half)
+                end
+                o = mma_parts_sum(tile_parts(w), tile_parts(v), o, backend)
             end
         end
         o
     end
 end
+
+# `v` combined with every other lane's across the 32-lane wavefront by `op`.
+@inline function wave_reduce(op, v, backend)
+    v = op(v, lane_xor(v, Val(16), backend))
+    v = op(v, lane_xor(v, Val(8), backend))
+    v = op(v, lane_xor(v, Val(4), backend))
+    v = op(v, lane_xor(v, Val(2), backend))
+    return op(v, lane_xor(v, Val(1), backend))
+end
+
+# The online softmax step of a chunk: wavefront `wave` takes query heads `wave, wave + NW,
+# ...` of the `G`; for each, its lanes share the `C` scores in `sc` (`nv` of them valid),
+# raise the running maximum `m` of `mz`, turn the scores into weights `exp(score - m)`
+# (zero past `nv`), add their sum to the running total weight rescaled by `exp(m_old - m)`,
+# and leave that scale in `al` for the value sums. `C` is a multiple of 32.
+@inline function chunk_softmax!(sc, mz, al, wave, lane, nv, ::Val{G}, ::Val{C}, ::Val{NW}, backend) where {G, C, NW}
+    g = wave
+    while g < G
+        mold = mz[2g + 1]
+        m = mold
+        for k in 0:(C ÷ 32 - 1)
+            u = lane + 32k
+            if u < nv
+                m = max(m, sc[g * C + u + 1])
+            end
+        end
+        m = wave_reduce(max, m, backend)
+        z = 0.0f0
+        for k in 0:(C ÷ 32 - 1)
+            u = lane + 32k
+            p = u < nv ? exp(sc[g * C + u + 1] - m) : 0.0f0
+            sc[g * C + u + 1] = p
+            z += p
+        end
+        z = wave_reduce(+, z, backend)
+        if iszero(lane)
+            a = exp(mold - m)
+            al[g + 1] = a
+            mz[2g + 1] = m
+            mz[2g + 2] = muladd(a, mz[2g + 2], z)
+        end
+        g += NW
+    end
+    return nothing
+end
+
+# A backend whose memory loads can deliver a lane's 8 values of `mma_tile`'s second input
+# down a column of a row-major 16-bit tile (`tile_load8(a, i0, backend)`: the 8 values of
+# the column this lane holds, from the tile row at `a[i0 .+ (1:8)]`, which must be 16-byte
+# aligned) says so through `has_tile_load`.
+has_tile_load(::KernelAbstractions.Backend) = false
+function tile_load8 end
+
+# The number of workgroups that each stream their own span of memory which the backend's
+# device serves best (`attention!` splits positions among that many): a backend that has
+# measured it defines this (see `ext/AnviLLMAMDGPUExt.jl`); `nothing` otherwise, and
+# `attention!` takes the workgroups of its kernel resident at once.
+streaming_groups(::KernelAbstractions.Backend) = nothing
 
 # Attention over more than `C` positions with `mma_tile`, for 32-lane wavefronts and at most
 # 16 query heads per key/value head. Workgroup (kvh + 1, s + 1) takes split `s` of the
@@ -1049,8 +1116,8 @@ end
 # position tile. Every input enters the tile multiplies as its `mma_parts`.
 @kernel function attention_mma_kernel!(
         part, q, kcache, vcache, lastp, window, nsplits,
-        ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{C}, ::Val{WG}, ::Val{SP}, ::Val{SC}, backend
-    ) where {HD, NH, NKV, NS, C, WG, SP, SC}
+        ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{C}, ::Val{WG}, ::Val{SP}, ::Val{SC}, ::Val{TR}, backend
+    ) where {HD, NH, NKV, NS, C, WG, SP, SC, TR}
     li = @index(Local, Linear)
     gk, gs = @index(Group, NTuple)
     kvh = gk - 1
@@ -1067,7 +1134,7 @@ end
         half = lane ÷ 16
         sp = @localmem Float32 (SP,)
         sc = @localmem Float32 (SC,)
-        vt = @localmem Float32 (WG ÷ 32 * 272,)
+        vt = @localmem Float32 (TR ? 1 : WG ÷ 32 * 272,)
         mz = @localmem Float32 (2 * NH,)
         al = @localmem Float32 (16,)
         last = last_position(lastp)
@@ -1105,34 +1172,19 @@ end
                 end
             end
             @synchronize
-            for i in li:WG:(G * C)
+            i = li
+            while i <= G * C
                 t = 0.0f0
                 for d in 0:(NDS - 1)
                     t += sp[d * G * C + i]
                 end
                 sc[i] = t
+                i += WG
             end
             @synchronize
-            if li <= G
-                g = li - 1
-                mold = mz[2g + 1]
-                m = mold
-                for u in 0:(c1 - c0)
-                    m = max(m, sc[g * C + u + 1])
-                end
-                z = 0.0f0
-                for u in 0:(c1 - c0)
-                    p = exp(sc[g * C + u + 1] - m)
-                    sc[g * C + u + 1] = p
-                    z += p
-                end
-                a = exp(mold - m)
-                al[li] = a
-                mz[2g + 1] = m
-                mz[2g + 2] = muladd(a, mz[2g + 2], z)
-            end
+            chunk_softmax!(sc, mz, al, wave, lane, c1 - c0 + 1, Val(G), Val(C), Val(NW), backend)
             @synchronize
-            os = values_step(os, al, sc, vt, vcache, c0, c1, c1 - c0 + 1, NS, NKV, kvh, HD, G, C, NW, NPT, wave, r, half, backend)
+            os = values_step(os, al, sc, vt, vcache, c0, c1, c1 - c0 + 1, NS, NKV, kvh, HD, G, C, NW, NPT, wave, lane, Val(TR), backend)
             ci += 1
             @synchronize
         end
@@ -1302,10 +1354,12 @@ function attention!(
     elseif has_mma_tile(backend) && W == 32 && G <= 16 && all(a -> iszero(UInt(pointer(a)) % 16), (q, kcache, vcache))
         NDS = wg ÷ 32 ÷ (ATTN_CHUNK ÷ 16)
         kern = attention_mma_kernel!(backend, (wg, 1))
-        args = (scratch, q, kcache, vcache, lastp, win, 1, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * G * ATTN_CHUNK), Val(G * ATTN_CHUNK), backend)
-        # The backend with `mma_tile` also answers `resident_groups`; the split count only
-        # scales the grid, so the query's placeholder of 1 leaves the compiled kernel the same.
-        nsplits = attention_splits(nchunks, nkv, prod(resident_groups(kern, args, wg)))
+        tr = has_tile_load(backend) && eltype(vcache) === Float16
+        args = (scratch, q, kcache, vcache, lastp, win, 1, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * G * ATTN_CHUNK), Val(G * ATTN_CHUNK), Val(tr), backend)
+        # The split count only scales the grid, so the placeholder of 1 in `args` leaves the
+        # compiled kernel that `resident_groups` queries the same.
+        groups = something(streaming_groups(backend), prod(resident_groups(kern, args, wg)))
+        nsplits = attention_splits(nchunks, nkv, groups)
         gxs = padded_groups(nkv * nsplits, wg) == nkv * nsplits ? Int(nkv) : nkv + 1
         kern(Base.setindex(args, nsplits, 7)...; ndrange = (wg * gxs, nsplits))
         DP = combine_values(Int(hd))
