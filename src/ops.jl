@@ -1344,7 +1344,9 @@ end
         m = -Inf32
         z = 0.0f0
         o = ntuple(_ -> zero8(), Val(NO))
-        kb = first_position(p0 + t_lo, window)
+        # Key tiles start at multiples of 16 positions, so a row sums the same tiles in the same order
+        # wherever the chunk starts; tiles before its window are masked entirely and change nothing.
+        kb = first_position(p0 + t_lo, window) ÷ 16 * 16
         qf = chunk_queries(y, R, qo, row0 + r, G, kvh, T, half, Val(HD), Val(AL), Val(P))
         while kb <= kmax
             s = chunk_scores(qf, kcache, min(kb + r, kmax), kvh, half, Val(HD), Val(NKV), Val(NS), Val(P), backend)
