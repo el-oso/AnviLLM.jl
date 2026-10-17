@@ -52,6 +52,8 @@ chunk_weights(a::Attention) = (a.proj..., a.wo)
 
 chunk_rows(g::GLU) = 2 * g.gate.M
 chunk_weights(g::GLU) = (g.gate, g.up, g.down)
+# The activations `act.(gate, up)` of a few tokens, formed apart for `matvec_cols!`.
+chunk_buffers(g::GLU, chunk) = (glu_act = g.down.K * min(chunk, COLS_MAX),)
 
 # The router's products take two parts whatever the state's `parts`: they choose the experts.
 chunk_rows(::MoE) = 0
@@ -102,7 +104,11 @@ end
 
 # `y[t * ldy + yoff .+ (1:w.M)] = w * x[t * w.K .+ (1:w.K)]` for the chunk's `T` tokens.
 chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, x, T; ldy = w.M, yoff = 0) =
+if T <= COLS_MAX
+    matvec_cols!(y, w, view(x, 1:(w.K * T)), T; ldy, yoff)
+else
     matmul!(y, w.data, view(x, 1:(w.K * T)), w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff)
+end
 
 # A gated block's activations `act.(x, u)`, formed by the product that takes them.
 struct Gated{V, A}
@@ -110,8 +116,16 @@ struct Gated{V, A}
     u::V
     act::A
 end
-chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, a::Gated, T; ldy = w.M, yoff = 0) =
-    matmul!(y, w.data, view(a.x, 1:(w.K * T)), w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff, pair = (view(a.u, 1:(w.K * T)), a.act))
+function chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, a::Gated, T; ldy = w.M, yoff = 0)
+    x = view(a.x, 1:(w.K * T))
+    u = view(a.u, 1:(w.K * T))
+    if T <= COLS_MAX
+        act = view(pre.buf.glu_act, 1:(w.K * T))
+        act .= a.act.(x, u)
+        return matvec_cols!(y, w, act, T; ldy, yoff)
+    end
+    return matmul!(y, w.data, x, w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff, pair = (u, a.act))
+end
 
 # The first projection, into each token's column of `projection_rows` values.
 # The first projection, into each token's column of `chunk_rows` values.
@@ -229,7 +243,19 @@ function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
         rot = s.rot, vnorm = s.vnorm, qscale = s.scale,
     )
     att = view(pre.att, 1:(nq * T))
-    chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window, pre.parts)
+    if T <= COLS_MAX
+        # A few positions, one after another as `middle!` attends: the chunk kernel's grid
+        # follows the number of positions, which leaves most of the device idle.
+        for t in 0:(T - 1)
+            first = iszero(s.window) ? 0 : max(0, p + t - s.window + 1)
+            attention!(
+                view(att, (t * nq + 1):((t + 1) * nq)), view(y, (t * R + 1):(t * R + nq)), c.k, c.v, st.buf.scores, first, p + t,
+                s.hd, s.nh, s.nkv, c.nslots; last_from = view(pre.pos, (t + 1):(t + 1)), s.window,
+            )
+        end
+    else
+        chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window, pre.parts)
+    end
     if s.gated
         ar = reshape(att, nq, T)
         ar .*= sigmoid.(view(reshape(y, R, T), (nq + 1):(2nq), :))
@@ -316,8 +342,12 @@ function all_logits!(logits, st::ModelState, m::Model, T::Integer)
     n = m.nembd
     V = m.output.w.M
     length(logits) >= V * T || throw(DimensionMismatch(lazy"logits has $(length(logits)) values, $T positions need $(V * T)"))
-    for t in 1:(T - 1)
-        matvec!(view(logits, ((t - 1) * V + 1):(t * V)), m.output.w, view(st.pre.h, ((t - 1) * n + 1):(t * n)), m.ids0)
+    if T <= COLS_MAX
+        matvec_cols!(view(logits, 1:(T * V)), m.output.w, view(st.pre.h, 1:(T * n)), T)
+    else
+        for t in 1:(T - 1)
+            matvec!(view(logits, ((t - 1) * V + 1):(t * V)), m.output.w, view(st.pre.h, ((t - 1) * n + 1):(t * n)), m.ids0)
+        end
     end
     c = m.output.softcap
     head = view(logits, 1:((T - 1) * V))

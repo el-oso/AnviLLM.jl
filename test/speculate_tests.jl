@@ -73,9 +73,53 @@ end
             sp = Speculator(m, head, st, ds; nmax)
             out = generate!(sp, prompt, 120)
             @test out == expected
-            nmax > 0 && @test sp.accepted > sp.drafted ÷ 2
+            nmax > 0 && @test sp.accepted > 0.75 * sp.drafted
             release!(sp)
         end
     end
     @test_throws "do not fit the state's chunk" Speculator(m, head, st, ds; nmax = 64)
+end
+
+@testitem "matvec_cols! gives each column the product matvec! gives it (float rounding), every format" begin
+    using AnviLLM, AMDGPU, Random
+
+    # Offsets of each format's f16 scale fields within a block, overwritten with finite values.
+    f16_fields = Dict(:Q4_K => (0, 2), :Q5_K => (0, 2), :Q6_K => (208,), :Q4_0 => (0,), :Q8_0 => (0,))
+    rng = MersenneTwister(77)
+    for dtype in (:Q4_K, :Q5_K, :Q6_K, :Q4_0, :Q8_0, :Float32), trial in 1:6
+        fmt = quant_format(dtype)
+        be = block_elems(fmt)
+        bb = block_bytes(fmt)
+        K = be * rand(rng, 1:(be == 256 ? 40 : 200))
+        # Few rows split each row's chunks among segments; many fill the device.
+        M = rand(rng, (7, 64, 300, 5000))
+        nb = M * (K ÷ be)
+        raw = rand(rng, UInt8, nb * bb)
+        if dtype === :Float32
+            raw = collect(reinterpret(UInt8, randn(rng, Float32, nb * be)))
+        else
+            for b in 0:(nb - 1), off in f16_fields[dtype]
+                h = reinterpret(UInt16, Float16(0.5 + 0.5 * rand(rng)))
+                raw[b * bb + off + 1] = h % UInt8
+                raw[b * bb + off + 2] = (h >> 8) % UInt8
+            end
+        end
+        w = QWeight(ROCArray(collect(reinterpret(AnviLLM.weight_eltype(fmt), raw))), fmt, K, M)
+        ids = ROCArray(Int32[0])
+        for T in 1:AnviLLM.COLS_MAX
+            x = ROCArray(randn(rng, Float32, T * K))
+            ldy, yoff = M + 5, 3
+            y = AMDGPU.zeros(Float32, (T - 1) * ldy + yoff + M)
+            matvec_cols!(y, w, x, T; ldy, yoff)
+            for t in 1:T
+                one = AMDGPU.zeros(Float32, M)
+                AnviLLM.matvec!(one, w, view(x, ((t - 1) * K + 1):(t * K)), ids)
+                got, ref = Array(view(y, ((t - 1) * ldy + yoff + 1):((t - 1) * ldy + yoff + M))), Array(one)
+                @test maximum(abs, got .- ref) <= 2.0e-6 * maximum(abs, ref)
+            end
+        end
+    end
+    w = QWeight(AMDGPU.zeros(UInt8, 144), Q4KFormat(), 256, 1)
+    @test_throws "columns are not in" matvec_cols!(AMDGPU.zeros(Float32, 40), w, AMDGPU.zeros(Float32, 256 * 9), 9)
+    @test_throws "y has" matvec_cols!(AMDGPU.zeros(Float32, 1), w, AMDGPU.zeros(Float32, 512), 2)
 end

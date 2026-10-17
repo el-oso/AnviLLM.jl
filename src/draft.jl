@@ -107,7 +107,7 @@ function draft_rows!(ds::DraftState, head::DraftHead, tokens::AbstractVector{<:I
     all(t -> 0 <= t < m.embed.M, tokens) || throw(ArgumentError(lazy"tokens outside the vocabulary 0:$(m.embed.M - 1)"))
     copyto!(pre.rows, 1, Int32.(tokens), 1, T)
     draft_input!(view(pre.x, 1:(m.nembd * T)), ds, head, view(pre.rows, 1:T), h, T) do y, w, x
-        matmul!(y, w.data, x, w.fmt, w.K, w.M; pre.parts, ds.packed)
+        T <= COLS_MAX ? matvec_cols!(y, w, x, T) : matmul!(y, w.data, x, w.fmt, w.K, w.M; pre.parts, ds.packed)
     end
     prefill_layers!(st, m, pos, T)
     return st.logits

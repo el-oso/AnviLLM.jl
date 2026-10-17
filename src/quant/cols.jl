@@ -1,0 +1,136 @@
+# The matrix product of a weight with a few activation vectors (up to `COLS_MAX`), for
+# chunks of a few tokens. A lane takes `COLS_ROWS` rows of the weight: it unpacks the
+# quantized values of its chunk of each row once and multiplies them into every column's sum,
+# loading each activation once for all the rows, so the weights are read and unpacked once
+# whatever the number of columns and the activations are read once per `COLS_ROWS` rows. A
+# value is formed as `alpha * q + beta` (the sub-group's scale and minimum with the
+# super-scales folded in) before the multiply-add, not as `matvec_gather!` forms its dot
+# products, so the sums differ from its by float rounding.
+
+const COLS_MAX = 3
+const COLS_ROWS = 4
+
+@inline raw_value(::Union{AffineMin, Offset}, q) = Float32(q)
+@inline raw_value(::Signed8, q) = Float32(reinterpret(Int8, q % UInt8))
+@inline raw_value(::Plain, q) = reinterpret(Float32, q)
+
+# A sub-group's value is `alpha * raw + beta`.
+@inline value_affine(::AffineMin, d, dmin, sc, mn) = (d * sc, -(dmin * mn))
+@inline value_affine(::Offset{C}, d, dmin, sc, mn) where {C} = (d * sc, -(Float32(C) * (d * sc)))
+@inline value_affine(::Union{Signed8, Plain}, d, dmin, sc, mn) = (d * sc, 0.0f0)
+
+# Sub-group `s`'s `(alpha, beta)` of a fetched chunk.
+@inline function sub_affine(rule, fetched, s)
+    (d, dmin), scmn, _ = fetched
+    sc, mn = scmn[s + 1]
+    return value_affine(rule, d, dmin, sc, mn)
+end
+
+# Byte `b` of word `wi` of sub-group `s` of a fetched chunk, as a value.
+@inline element_value(fmt, rule, fetched, ab, s, wi, b) =
+    muladd(ab[1], raw_value(rule, gather_byte(fmt, group_word(fmt, fetched[3], s, wi), s, b)), ab[2])
+
+# The sums `acc` (a tuple per row of one per column) after one more element: its value in
+# each row, `vs`, times each column's activation, `xv`.
+@inline fma_rows(acc::NTuple{R}, vs::NTuple{R}, xv) where {R} = ntuple(i -> fma_row(acc[i], vs[i], xv), Val(R))
+@inline fma_row(acc::NTuple{T}, v, xv::NTuple{T}) where {T} = ntuple(t -> muladd(v, xv[t], acc[t]), Val(T))
+
+# The sums after the products of one fetched chunk per row with the activations at `xbase`
+# (`K` values between columns).
+@inline function chunk_dots(fmt::AbstractQuantFormat, fetched::NTuple{R}, xp, xbase, K, acc::NTuple{R, NTuple{T, Float32}}) where {R, T}
+    rule = value_rule(fmt)
+    nwp = words_per_subgroup(fmt)
+    epw = elems_per_word(fmt)
+    for s in 0:(nsubgroups(fmt) - 1)
+        abs = map(f -> sub_affine(rule, f, s), fetched)
+        xoff = xbase + s * subgroup_xstride(fmt)
+        for wi in 0:(nwp - 1), b in 0:(epw - 1)
+            vs = map((f, ab) -> element_value(fmt, rule, f, ab, s, wi, b), fetched, abs)
+            xv = ntuple(t -> unsafe_load(xp, xoff + wi * epw + b + 1 + (t - 1) * K), Val(T))
+            acc = fma_rows(acc, vs, xv)
+        end
+    end
+    return acc
+end
+
+# Rows `r0 .+ (0:R-1)`'s dot products with `T` activation vectors, the rows' next chunks
+# fetched while the current ones are multiplied, as `row_dots` does.
+@inline function col_dots(fmt::AbstractQuantFormat, w, x, r0, M, NSB, K, ::Val{R}, ::Val{T}, plane, Lphys, L, nreps) where {R, T}
+    xp = reinterpret(Core.LLVMPtr{Float32, 1}, pointer(x))
+    rows = ntuple(i -> min(r0 + i - 1, M - 1), Val(R))
+    lane0 = min(plane, L - 1)
+    j, xbase = chunk_at(fmt, 0, r0, M, NSB, 0, 0, lane0)[2:3]
+    cur = map(r -> chunk_fetch(fmt, w, chunk_at(fmt, 0, r, M, NSB, 0, 0, lane0)[1], j), rows)
+    acc = ntuple(_ -> ntuple(_ -> 0.0f0, Val(T)), Val(R))
+    for rep in 0:(nreps - 1)
+        lane = plane + rep * Lphys
+        nlane = min(lane + Lphys, L - 1)
+        nj, nxbase = chunk_at(fmt, 0, r0, M, NSB, 0, 0, nlane)[2:3]
+        nxt = map(r -> chunk_fetch(fmt, w, chunk_at(fmt, 0, r, M, NSB, 0, 0, nlane)[1], nj), rows)
+        if lane < L
+            acc = chunk_dots(fmt, cur, xp, xbase, K, acc)
+        end
+        cur = nxt
+        xbase = nxbase
+    end
+    return acc
+end
+
+@inline flatten_rows(acc::NTuple{R}) where {R} = foldl((a, b) -> (a..., b...), acc)
+
+@kernel function mv_cols!(y, w, x, fmt, ldy, yoff, ::Val{Kv}, ::Val{Mv}, ::Val{T}, ::Val{Lpv}, ::Val{NRv}, ::Val{WGv}, ::Val{R}, ::Val{SK}, backend) where {Kv, Mv, T, Lpv, NRv, WGv, R, SK}
+    K = Kv; M = Mv; Lphys = Lpv; WG = WGv
+    NSB = K ÷ block_elems(fmt)
+    L = chunks_per_block(fmt) * NSB
+    rowgroups = WG ÷ Lphys ÷ SK
+    li = @index(Local, Linear)
+    gi = @index(Group, Linear)
+    wv, plane = divrem(li - 1, Lphys)
+    rslot, seg = divrem(wv, SK)
+    r0 = ((gi - 1) * rowgroups + rslot) * R
+    buf = @localmem Float32 (WGv,)
+    part = @localmem Float32 (WGv,)
+    accs = r0 < M ? flatten_rows(col_dots(fmt, w, x, r0, M, NSB, K, Val(R), Val(T), seg * Lphys + plane, Lphys * SK, L, NRv)) : zero_tuple(Val(R * T))
+    accs = reduce_each(buf, li, plane, Lphys, accs, backend)
+    accs = combine_segments!(part, wv, rslot, plane, accs, Val(SK))
+    if iszero(plane) && iszero(seg)
+        store_cols!(y, ldy, yoff, r0, M, accs, Val(T))
+    end
+end
+
+# `accs` holds row after row of `T` columns' sums.
+@inline function store_cols!(y, ldy, yoff, r0, M, accs::NTuple{N}, ::Val{T}) where {N, T}
+    ntuple(Val(N)) do k
+        i, t = divrem(k - 1, T)
+        r = r0 + i
+        r < M && (y[t * ldy + yoff + r + 1] = accs[k])
+        nothing
+    end
+    return nothing
+end
+
+"""
+    matvec_cols!(y, w::QWeight, x, T; ldy = w.M, yoff = 0) -> y
+
+`y[(t - 1) * ldy + yoff + r] = (W x_t)[r]` for the `T <= COLS_MAX` activation vectors
+`x_t = x[(t - 1) * w.K .+ (1:w.K)]`: the products `matvec!` gives, up to float rounding.
+"""
+function matvec_cols!(y::DenseVector{Float32}, w::QWeight, x::DenseVector{Float32}, T::Integer; ldy::Integer = w.M, yoff::Integer = 0)
+    (; fmt, K, M) = w
+    0 < T <= COLS_MAX || throw(ArgumentError(lazy"$T columns are not in 1:$COLS_MAX"))
+    ldy >= M && yoff >= 0 && length(y) >= (T - 1) * ldy + yoff + M ||
+        throw(ArgumentError(lazy"y has $(length(y)) values; $T columns of M = $M at ldy = $ldy, yoff = $yoff need $((T - 1) * ldy + yoff + M)"))
+    check_matvec_args(K, M, K, T, length(w.data) * sizeof(eltype(w.data)), block_bytes(fmt), block_elems(fmt), length(x), T * M) == 1 ||
+        throw(ArgumentError("matvec_cols! takes a weight of one matrix"))
+    L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
+    backend = KernelAbstractions.get_backend(w.data)
+    Lphys, _ = tiling(L, backend)
+    WG = workgroup(fmt)
+
+    R = COLS_ROWS
+    SK = split_segments(M, R, 1, Lphys, L, WG)
+    nreps = cld(L, Lphys * SK)
+    groups = padded_groups(cld(M, WG ÷ Lphys ÷ SK * R), WG)
+    mv_cols!(backend, WG)(y, w.data, x, fmt, Int(ldy), Int(yoff), Val(K), Val(M), Val(Int(T)), Val(Lphys), Val(nreps), Val(WG), Val(R), Val(SK), backend; ndrange = groups * WG)
+    return y
+end

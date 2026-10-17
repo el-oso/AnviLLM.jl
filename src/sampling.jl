@@ -404,6 +404,7 @@ mutable struct Sampler{V, I, U, W}
     cuti::I
     pids::I
     pcounts::I
+    zpart::V
 end
 
 function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer)
@@ -414,7 +415,7 @@ function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer)
     return Sampler(
         params, UInt64(seed), UInt64(0), f(Int32, 1), f(Float32, GREEDY_GROUPS), f(Int32, GREEDY_GROUPS),
         f(UInt32, nd), f(UInt64, nd), f(Int32, 3), f(UInt32, 1), f(UInt64, 3),
-        f(Float32, SAMPLE_CAP), f(Int32, SAMPLE_CAP), f(Float32, 1), f(Int32, 1), f(Int32, np), f(Int32, np),
+        f(Float32, SAMPLE_CAP), f(Int32, SAMPLE_CAP), f(Float32, 1), f(Int32, 1), f(Int32, np), f(Int32, np), f(Float32, GREEDY_GROUPS),
     )
 end
 
@@ -430,12 +431,22 @@ equal keys (distances from the largest logit equal to within 2^-26).
 """
 function sample!(out::DenseVector{<:Integer}, logits::DenseVector{Float32}, s::Sampler, history = ())
     isempty(logits) && throw(ArgumentError("no logits"))
+    step = s.step
+    s.step += 1
+    s.params.temperature <= 0 && return greedy!(out, logits, s.bestv, s.besti)
+    use_cut, minp_log = sample_filter!(s, logits, history)
+    return draw!(out, logits, s, use_cut, minp_log, step)
+end
+
+sample!(st::ModelState, s::Sampler, history = ()) = sample!(st.row, st.logits, s, history)
+
+# The penalties, then the search for the cut of top-k and top-p, for a temperature above
+# zero: returns whether a cut applies and min-p's threshold (a logit difference). The
+# largest logit's index is left in `s.maxi`.
+function sample_filter!(s::Sampler, logits::DenseVector{Float32}, history)
     p = s.params
     backend = get_backend(logits)
     V = length(logits)
-    step = s.step
-    s.step += 1
-    p.temperature <= 0 && return greedy!(out, logits, s.bestv, s.besti)
     if has_penalties(p) && !isempty(history)
         counts = Dict{Int32, Int32}()
         for t in Iterators.drop(history, max(length(history) - p.penalty_last_n, 0))
@@ -467,8 +478,15 @@ function sample!(out::DenseVector{<:Integer}, logits::DenseVector{Float32}, s::S
             ndrange = 1024,
         )
     end
+    return use_cut, Float32(minp_log)
+end
+
+# The Gumbel-max draw over the kept logits.
+function draw!(out, logits::DenseVector{Float32}, s::Sampler, use_cut, minp_log, step; inv_temp = 1 / s.params.temperature)
+    backend = get_backend(logits)
+    wg = 256
     sample_gumbel_kernel!(backend, wg)(
-        s.bestv, s.besti, logits, s.maxi, s.cutl, s.cuti, Val(wg), use_cut, Float32(minp_log), 1 / p.temperature, s.seed, step;
+        s.bestv, s.besti, logits, s.maxi, s.cutl, s.cuti, Val(wg), use_cut, minp_log, inv_temp, s.seed, step;
         ndrange = wg * GREEDY_GROUPS,
     )
     argmax_final_kernel!(backend, GREEDY_GROUPS)(out, s.bestv, s.besti, Val(GREEDY_GROUPS); ndrange = GREEDY_GROUPS)
@@ -478,4 +496,76 @@ function sample!(out::DenseVector{<:Integer}, logits::DenseVector{Float32}, s::S
     return out
 end
 
-sample!(st::ModelState, s::Sampler, history = ()) = sample!(st.row, st.logits, s, history)
+# Per workgroup: the weights `exp((logit - largest) / T)` of the kept logits (zero for the
+# others) into `probs`, and their sum over the workgroup's share into `zpart`.
+@kernel function sample_weights_kernel!(
+        probs, zpart, logits, maxi, cutl, cuti, ::Val{WG}, ::Val{W}, use_cut, minp_log, inv_temp, backend,
+    ) where {WG, W}
+    li = @index(Local, Linear)
+    g = @index(Group, Linear)
+    gl = @index(Global, Linear)
+    buf = @localmem Float32 (WG,)
+    part = @localmem Float32 (32,)
+    m = logits[maxi[1] + 1]
+    thr = isinf(minp_log) ? -Inf32 : m + minp_log
+    cl = use_cut ? cutl[1] : -Inf32
+    ci = use_cut ? cuti[1] : typemax(Int32)
+    acc = 0.0f0
+    for i in Strided(gl, @ndrange()[1], length(logits))
+        l = logits[i]
+        id = (i - 1) % Int32
+        keep = l >= thr && (!use_cut || before(l, id, cl, ci) || (l == cl && id == ci))
+        w = keep ? exp((l - m) * inv_temp) : 0.0f0
+        probs[i] = w
+        acc += w
+    end
+    total = group_sum!(buf, part, li, acc, Val(WG), Val(W), backend)
+    if isone(li)
+        zpart[g] = total
+    end
+end
+
+@kernel function sample_normalize_kernel!(probs, zpart, ::Val{G}) where {G}
+    gl = @index(Global, Linear)
+    z = 0.0f0
+    for j in 1:G
+        z += zpart[j]
+    end
+    for i in Strided(gl, @ndrange()[1], length(probs))
+        probs[i] /= z
+    end
+end
+
+@kernel function onehot_kernel!(probs, index)
+    probs[index[1] + 1] = 1.0f0
+end
+
+"""
+    sample_probs!(probs, logits, s::Sampler, history = ()) -> probs
+
+The distribution `sample!` draws from, over the vocabulary, into the device vector `probs`
+(the penalties change `logits` in place, as in `sample!`). With a temperature of zero, all
+the probability is on the largest logit (the first among equals). Does not advance the
+sampler's random stream.
+"""
+function sample_probs!(probs::DenseVector{Float32}, logits::DenseVector{Float32}, s::Sampler, history = ())
+    isempty(logits) && throw(ArgumentError("no logits"))
+    length(probs) == length(logits) || throw(DimensionMismatch(lazy"probs has $(length(probs)) values, logits $(length(logits))"))
+    backend = get_backend(logits)
+    if s.params.temperature <= 0
+        greedy!(s.maxi, logits, s.bestv, s.besti)
+        fill!(probs, 0.0f0)
+        onehot_kernel!(backend, 1)(probs, s.maxi; ndrange = 1)
+        return probs
+    end
+    use_cut, minp_log = sample_filter!(s, logits, history)
+    use_cut || !isinf(minp_log) || greedy!(s.maxi, logits, s.bestv, s.besti)
+    wg = 256
+    W = default_reduction_width(backend)
+    sample_weights_kernel!(backend, wg)(
+        probs, s.zpart, logits, s.maxi, s.cutl, s.cuti, Val(wg), Val(W), use_cut, minp_log, 1 / s.params.temperature, backend;
+        ndrange = wg * GREEDY_GROUPS,
+    )
+    sample_normalize_kernel!(backend, 256)(probs, s.zpart, Val(GREEDY_GROUPS); ndrange = 256 * GREEDY_GROUPS)
+    return probs
+end
