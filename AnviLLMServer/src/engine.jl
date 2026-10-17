@@ -1,12 +1,28 @@
 # The generation engine: one model, one sequence state, one request at a time.
 
+# A snapshot of the state after the first `pos` tokens of `Engine.held`; `stamp` is when it
+# was last made or used.
+mutable struct SavedState
+    snap::Snapshot
+    pos::Int
+    stamp::Int
+end
+
 """
-    Engine(path; ctx = 32768, chunk = 512, alias = nothing)
+    Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4)
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. The chat template, tokenizer and reply format come from the
 file. [`complete`](@ref) runs requests one at a time. `close(engine)` frees the state; the
 weights go with the engine once nothing refers to it.
+
+The engine remembers the tokens its state holds, and a request whose tokens start with
+some of them continues from there instead of running them again. The caches that hold every
+position roll back by position; the recurrent states and sliding-window rings do not, so
+the engine keeps at most `snapshots` copies of them (`AnviLLM.Snapshot`), taken one token
+before the end of each prompt and at the end of each answer. They take `snapshots` times the
+device memory of one copy (150 MiB for Qwen3.8-27B, 300 MiB for gemma-4-26B-A4B, 1.2 GiB
+for gemma-4-31B). When all are in use the least recently used is overwritten.
 """
 mutable struct Engine
     model::Model
@@ -19,9 +35,18 @@ mutable struct Engine
     bos::String
     eos::String
     lock::ReentrantLock
+    # The tokens whose keys and values the position-indexed caches hold, at positions
+    # 0:length(held)-1, and whose recurrent state and rings the state holds when it is
+    # not being run. Every saved snapshot is of a prefix of them.
+    held::Vector{Int32}
+    saved::Vector{SavedState}
+    spare::Vector{Snapshot}
+    max_snapshots::Int
+    tick::Int
 end
 
-function Engine(path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing)
+function Engine(path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4)
+    snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
     f = read_gguf(path)
     md = f.metadata
     haskey(md, "tokenizer.chat_template") || throw(ArgumentError("$path has no tokenizer.chat_template"))
@@ -34,11 +59,25 @@ function Engine(path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512
         model, state, GGUFTokenizer(f), ChatTemplate(template_source), reply_format(template_source), ctx,
         something(alias, first(splitext(basename(path)))),
         token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
+        Int32[], SavedState[], Snapshot[], snapshots, 0,
     )
+end
+
+# Forgets what the state holds; the snapshots' memory is kept for later ones.
+function invalidate!(e::Engine)
+    empty!(e.held)
+    for s in e.saved
+        push!(e.spare, s.snap)
+    end
+    empty!(e.saved)
+    return nothing
 end
 
 function Base.close(e::Engine)
     lock(e.lock) do
+        invalidate!(e)
+        foreach(release!, e.spare)
+        empty!(e.spare)
         release!(e.state)
         release!(e.tokenizer)
     end
@@ -67,7 +106,8 @@ end
 
 The result of [`complete`](@ref): the parsed `reply`, `finish` (`:stop` for an end-of-generation
 token or a stop string, `:length` for the token limit or a full context), the `stop_string`
-that ended it if any, and the token counts.
+that ended it if any, and the token counts, with `prefilled_tokens` the prompt tokens that were
+run (the others were already in the state).
 """
 struct Completion
     reply::ParsedReply
@@ -75,6 +115,7 @@ struct Completion
     stop_string::Union{Nothing, String}
     prompt_tokens::Int
     completion_tokens::Int
+    prefilled_tokens::Int
 end
 
 """
@@ -94,39 +135,115 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
     return lock(e.lock) do
         on_start(n)
         st, m = e.state, e.model
-        reset!(st)
-        prefill!(st, m, tokens, 0)
-        sampler = Sampler(spec.sampling, st.logits; seed = spec.seed)
-        window = spec.sampling.penalty_last_n
-        history = collect(Int32, tokens)
-        decoder, stopper, bytes = TextDecoder(), StopFilter(spec.stops), UInt8[]
-        text, generated, pos, finish = "", 0, n, :length
-        while true
-            sample!(st, sampler, view(history, max(firstindex(history), lastindex(history) - window + 1):lastindex(history)))
-            token = only(Array(st.row))
-            if is_eog(e.tokenizer, token)
-                finish = :stop
-                break
+        start = resume!(e, tokens)
+        try
+            run_prompt!(e, tokens, start)
+            sampler = Sampler(spec.sampling, st.logits; seed = spec.seed)
+            window = spec.sampling.penalty_last_n
+            history = collect(Int32, tokens)
+            decoder, stopper, bytes = TextDecoder(), StopFilter(spec.stops), UInt8[]
+            text, generated, pos, finish = "", 0, n, :length
+            while true
+                sample!(st, sampler, view(history, max(firstindex(history), lastindex(history) - window + 1):lastindex(history)))
+                token = only(Array(st.row))
+                if is_eog(e.tokenizer, token)
+                    finish = :stop
+                    break
+                end
+                generated += 1
+                push!(history, token)
+                empty!(bytes)
+                detokenize!(bytes, e.tokenizer, (token,); special = true)
+                released = feed!(stopper, decode!(decoder, bytes))
+                if !isempty(released)
+                    text *= released
+                    on_reply(parse_reply(e.format, genprompt, text, spec.tools, true))
+                end
+                if !isnothing(stopper.hit)
+                    finish = :stop
+                    break
+                end
+                (generated == spec.max_tokens || pos >= e.nctx) && break
+                forward!(st, m, pos)
+                push!(e.held, token)
+                pos += 1
             end
-            generated += 1
-            push!(history, token)
-            empty!(bytes)
-            detokenize!(bytes, e.tokenizer, (token,); special = true)
-            released = feed!(stopper, decode!(decoder, bytes))
-            if !isempty(released)
-                text *= released
-                on_reply(parse_reply(e.format, genprompt, text, spec.tools, true))
-            end
-            if !isnothing(stopper.hit)
-                finish = :stop
-                break
-            end
-            (generated == spec.max_tokens || pos >= e.nctx) && break
-            forward!(st, m, pos)
-            pos += 1
+            keep!(e, length(e.held))
+            text *= feed!(stopper, flush!(decoder))
+            isnothing(stopper.hit) && (text *= finish!(stopper))
+            Completion(parse_reply(e.format, genprompt, text, spec.tools, false), finish, stopper.hit, n, generated, n - start)
+        catch
+            invalidate!(e)
+            rethrow()
         end
-        text *= feed!(stopper, flush!(decoder))
-        isnothing(stopper.hit) && (text *= finish!(stopper))
-        Completion(parse_reply(e.format, genprompt, text, spec.tools, false), finish, stopper.hit, n, generated)
     end
+end
+
+# Makes the state hold the longest usable prefix of `tokens` and returns its length `start`:
+# the state continues from the tokens it holds, or from the latest snapshot of a prefix, and
+# the later positions are overwritten by what runs next. At least one token is left to run,
+# for the logits after the prompt.
+function resume!(e::Engine, tokens)
+    st = e.state
+    n = length(tokens)
+    shared = 0
+    while shared < min(n, length(e.held)) && e.held[shared + 1] == tokens[shared + 1]
+        shared += 1
+    end
+    limit = min(shared, n - 1)
+    # The state itself, when what it holds is all a prefix of the request.
+    start = shared == length(e.held) && length(e.held) <= n - 1 ? length(e.held) : 0
+    best = nothing
+    for s in e.saved
+        if start < s.pos <= limit
+            start = s.pos
+            best = s
+        end
+    end
+    if !isnothing(best)
+        restore!(st, best.snap)
+        best.stamp = (e.tick += 1)
+    elseif iszero(start)
+        reset!(st)
+    end
+    # Snapshots after `start` describe positions that are about to be overwritten.
+    filter!(e.saved) do s
+        s.pos <= start || (push!(e.spare, s.snap); false)
+    end
+    resize!(e.held, start)
+    return start
+end
+
+# Keeps the state after the first `pos` tokens of `e.held` as a snapshot.
+function keep!(e::Engine, pos::Integer)
+    e.max_snapshots > 0 || return nothing
+    i = findfirst(s -> s.pos == pos, e.saved)
+    if isnothing(i)
+        if !isempty(e.spare)
+            snap = snapshot!(pop!(e.spare), e.state)
+        elseif length(e.saved) < e.max_snapshots
+            snap = snapshot(e.state)
+        else
+            _, j = findmin(s -> s.stamp, e.saved)
+            snap = snapshot!(e.saved[j].snap, e.state)
+            deleteat!(e.saved, j)
+        end
+        push!(e.saved, SavedState(snap, pos, 0))
+        i = lastindex(e.saved)
+    end
+    e.saved[i].stamp = (e.tick += 1)
+    return nothing
+end
+
+# Runs `tokens` after the first `start`, with a snapshot of the state one token before the
+# end: a later prompt that extends this one, or repeats it, continues from there.
+function run_prompt!(e::Engine, tokens, start)
+    st, m = e.state, e.model
+    n = length(tokens)
+    start < n - 1 && prefill!(st, m, view(tokens, (start + 1):(n - 1)), start)
+    append!(e.held, view(tokens, (length(e.held) + 1):(n - 1)))
+    n > 1 && keep!(e, n - 1)
+    prefill!(st, m, view(tokens, n:n), n - 1)
+    push!(e.held, tokens[n])
+    return nothing
 end

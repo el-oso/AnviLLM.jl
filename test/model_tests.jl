@@ -953,3 +953,64 @@ end
     kc = AMDGPU.zeros(Float16, 256 * 4 * 64)
     @test_throws "a ring of 64 slots cannot hold" chunk_attention!(AMDGPU.zeros(Float32, 256 * 8 * 37), AMDGPU.zeros(Float32, 256 * 8 * 37), 256 * 8, 0, kc, kc, 30, 256, 8, 4; window = 32)
 end
+
+@testitem "snapshot and restore!: continuing from a snapshot gives a fresh prefill's logits (qwen35, gemma4, real GGUF)" begin
+    using AnviLLM, GGUFForge, AMDGPU
+
+    models = [
+        # Recurrent states, and a full attention every fourth layer.
+        "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf",
+        # Sliding-window rings of 1024 positions beside global attention.
+        "/home/el_oso/Documents/claude/ornith15/models/gemma4-v2-Q6_K.gguf",
+    ]
+    text = join(("Line $i: the quick brown fox jumps over the lazy dog $(i * i). " for i in 1:300))
+    n = 2600
+    # Bytes of device arrays in a state or snapshot.
+    bytes(x::AbstractArray) = isbitstype(eltype(x)) ? sizeof(x) : sum(bytes, x; init = 0)
+    bytes(x::Union{Tuple, NamedTuple}) = sum(bytes, x; init = 0)
+    bytes(::Nothing) = 0
+    bytes(x) = sum(i -> bytes(getfield(x, i)), fieldnames(typeof(x)); init = 0)
+    bytes(::Number) = 0
+    for path in models
+        f = read_gguf(path)
+        tokens = Int32.(tokenize(GGUFTokenizer(f), text))
+        @test length(tokens) > n + 300
+        m = load_model(f, ROCArray; nctx = 4096)
+        st = ModelState(m, ROCArray; nctx = 4096, chunk = 512)
+        reset!(st)
+        fresh = Array(prefill!(st, m, tokens[1:n], 0))
+        forward!(st, m, tokens[n + 1], n)
+        fresh_next = Array(st.logits)
+
+        # Restoring at a position and running the rest equals running everything, for
+        # positions at and between the chunk boundaries (past 1024 the rings have wrapped).
+        snap = snapshot(st)
+        for s in (1024, 1300, 2000)
+            reset!(st)
+            prefill!(st, m, tokens[1:s], 0)
+            snapshot!(snap, st)
+            # Run other tokens past the snapshot's position, which overwrites the caches
+            # there and moves the recurrent states and rings on.
+            prefill!(st, m, tokens[(end - 299):end], s)
+            restore!(st, snap)
+            @test Array(prefill!(st, m, tokens[(s + 1):n], s)) == fresh
+            forward!(st, m, tokens[n + 1], n)
+            @test Array(st.logits) == fresh_next
+        end
+
+        # A prompt split into other chunks gives the same logits: prefill! does not depend on
+        # where the chunks start.
+        st2 = ModelState(m, ROCArray; nctx = 4096, chunk = 500)
+        @test Array(prefill!(st2, m, tokens[1:n], 0)) == fresh
+        release!(st2)
+
+        # A snapshot holds only what cannot roll back by position, so it is smaller than the
+        # state: the caches that hold every position are not copied.
+        @test 0 < bytes(snap.saved) < bytes(st.states)
+        println(basename(path), ": snapshot ", bytes(snap.saved) / 2^20, " MiB of the state's ", bytes(st.states) / 2^20)
+        release!(snap)
+        release!(st)
+        m = nothing
+        GC.gc(true)
+    end
+end

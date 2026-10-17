@@ -8,7 +8,7 @@ command (`anvillm serve MODEL.gguf`) does so from the shell.
 module AnviLLMServer
 
 using AMDGPU: ROCArray
-using AnviLLM: Model, ModelState, GGUFTokenizer, SamplingParams, Sampler, forward!, prefill!, reset!, sample!,
+using AnviLLM: Model, ModelState, GGUFTokenizer, SamplingParams, Sampler, Snapshot, forward!, prefill!, reset!, sample!, snapshot, snapshot!, restore!,
     detokenize!, is_eog, release!, load_model
 import AnviLLM
 using GGUFForge: read_gguf

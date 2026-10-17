@@ -420,3 +420,64 @@ function middle!(d::GatedDeltaNet, r::RecurrentState, st, m, pos)
     rmsnorm!(att, att, d.norm, m.eps, S.dv; gate = z, act = silu)
     return att
 end
+
+"""
+    Snapshot
+
+The part of a [`ModelState`](@ref)'s sequence state that cannot be rolled back by position,
+copied on the device: every recurrent mixer's state (`RecurrentState`) and every sliding
+window's ring of keys and values (a `KVCache` with fewer slots than the state's `nctx`,
+whose old slots are overwritten as the sequence advances). It does not copy the caches that
+hold every position (`nslots == nctx`): a position attends only to positions at or before
+it, so they are rolled back by running the sequence again from the earlier position, as
+long as nothing else has written the positions up to the snapshot's own. Make one with
+[`snapshot`](@ref), refill it with [`snapshot!`](@ref), apply it with [`restore!`](@ref).
+"""
+struct Snapshot{S}
+    saved::S
+end
+
+"""
+    snapshot(st::ModelState) -> Snapshot
+
+Copies the state's non-rollbackable parts (see [`Snapshot`](@ref)) as they are now, which
+is the state after the tokens run so far. Allocates device memory for the copy, as much as
+the recurrent states and sliding-window rings together; `release!` frees it.
+"""
+snapshot(st::ModelState) = Snapshot(saved_state(st.states, st.nctx))
+
+"""
+    snapshot!(snap::Snapshot, st::ModelState) -> snap
+
+Overwrites `snap` with the state's current non-rollbackable parts; `snap` must come from a
+state with the same model and `nctx`.
+"""
+snapshot!(snap::Snapshot, st::ModelState) = (transfer_state!(snap.saved, st.states); snap)
+
+"""
+    restore!(st::ModelState, snap::Snapshot) -> st
+
+Puts the non-rollbackable parts of `st` back as `snap` holds them. The state is then as
+after the tokens that were run when `snap` was taken, provided the caches that hold every
+position still hold those tokens' keys and values at their positions: run the next token
+at the snapshot's position, which overwrites the later positions before anything reads them.
+"""
+restore!(st::ModelState, snap::Snapshot) = (transfer_state!(st.states, snap.saved); st)
+
+release!(snap::Snapshot) = (free_arrays!(snap.saved); nothing)
+
+saved_state(a::AbstractArray, nctx) = isbitstype(eltype(a)) ? throw(ArgumentError("unexpected device array in a block state")) : map(s -> saved_state(s, nctx), a)
+saved_state(t::Union{Tuple, NamedTuple}, nctx) = map(s -> saved_state(s, nctx), t)
+saved_state(r::RecurrentState, nctx) = RecurrentState(copy(r.conv), copy(r.s))
+saved_state(c::KVCache, nctx) = c.nslots < nctx ? KVCache(copy(c.k), copy(c.v), c.nslots) : nothing
+saved_state(::Nothing, nctx) = nothing
+saved_state(s, nctx) = throw(ArgumentError(lazy"no snapshot rule for a block state of type $(typeof(s))"))
+
+transfer_state!(dst::AbstractArray, src::AbstractArray) = (foreach(transfer_state!, dst, src); nothing)
+transfer_state!(dst::Union{Tuple, NamedTuple}, src::Union{Tuple, NamedTuple}) = (foreach(transfer_state!, dst, src); nothing)
+transfer_state!(dst::RecurrentState, src::RecurrentState) = (copyto!(dst.conv, src.conv); copyto!(dst.s, src.s); nothing)
+transfer_state!(dst::KVCache, src::KVCache) = (copyto!(dst.k, src.k); copyto!(dst.v, src.v); nothing)
+# A cache that holds every position is not part of a snapshot.
+transfer_state!(::KVCache, ::Nothing) = nothing
+transfer_state!(::Nothing, ::KVCache) = nothing
+transfer_state!(::Nothing, ::Nothing) = nothing

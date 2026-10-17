@@ -132,3 +132,57 @@
         @test vram_used() < vram_before + 2^30
     end
 end
+
+@testitem "a request that extends an earlier one skips the tokens already in the state (real GGUF)" begin
+    using AnviLLMServer, JSON, AMDGPU
+
+    path = "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"
+    if !isfile(path)
+        @info "skipping the prefix reuse test: $path not found"
+    else
+        const S = AnviLLMServer
+        engine = Engine(path; ctx = 4096, chunk = 512, alias = "test-model")
+        try
+            system = join(("Rule $i: answer in plain words and keep every reply under twenty words." for i in 1:60), " ")
+            function body(messages)
+                return JSON.parse(JSON.json(Dict("messages" => messages, "temperature" => 0, "max_tokens" => 24, "chat_template_kwargs" => Dict("enable_thinking" => false))))
+            end
+            ask(b) = complete(engine, b, S.gen_spec(b))
+            same(a, b) = a.reply.reasoning == b.reply.reasoning && a.reply.content == b.reply.content && length(a.reply.calls) == length(b.reply.calls)
+            # A request from scratch; the same one again re-runs only the last token.
+            first_turn = [Dict("role" => "system", "content" => system), Dict("role" => "user", "content" => "Name a colour.")]
+            c1 = ask(body(first_turn))
+            @test c1.prefilled_tokens == c1.prompt_tokens > 500
+            c1b = ask(body(first_turn))
+            @test c1b.prefilled_tokens == 1 && same(c1b, c1)
+            # Follow-ups that continue the conversation. `fresh` answers a request from an
+            # empty state, as a new engine would.
+            function fresh(b)
+                lock(engine.lock) do
+                    S.invalidate!(engine)
+                end
+                return ask(b)
+            end
+            answer = c1.reply.content
+            followups = [
+                vcat(first_turn, [Dict("role" => "assistant", "content" => answer), Dict("role" => "user", "content" => "And another one?")]),
+                # The client's assistant message differs from what was generated: the state must go back.
+                vcat(first_turn, [Dict("role" => "assistant", "content" => "Blue."), Dict("role" => "user", "content" => "And another one?")]),
+            ]
+            for messages in followups
+                ask(body(first_turn))
+                b = body(messages)
+                reused = ask(b)
+                @test reused.prefilled_tokens < reused.prompt_tokens - c1.prompt_tokens + 3
+                baseline = fresh(b)
+                @test baseline.prefilled_tokens == baseline.prompt_tokens
+                @test same(reused, baseline)
+            end
+            # The number of snapshots is bounded.
+            @test length(engine.saved) + length(engine.spare) <= engine.max_snapshots
+        finally
+            close(engine)
+        end
+        GC.gc(true)
+    end
+end
