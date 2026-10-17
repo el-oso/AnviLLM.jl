@@ -15,6 +15,8 @@ include("model.jl")
 include("synthetic.jl")
 include("blocks.jl")
 include("prefill.jl")
+include("draft.jl")
+include("speculate.jl")
 include("sampling.jl")
 include("junction.jl")
 include("recipes/gemma4.jl")
@@ -24,6 +26,7 @@ include("precompile.jl")
 
 export load_expert_weights, load_fused_weights
 export dequant_rows!, rmsnorm!, rope_neox!, attention!, attention_scratch_length, residual_norm!, attn_heads!, greedy!
+export Speculator, generate!, DraftHead, DraftState, load_draft_head, draft_rows!, draft_step!
 export QWeight, forward!, prefill!, reset!, Snapshot, snapshot, snapshot!, restore!, SamplingParams, Sampler, sample!
 export load_model, Model, ModelState, Sublayer, OutputHead, NoNorm, AttentionSpec, Attention, GLU, MoE, Parallel, DeltaNetSpec, GatedDeltaNet
 export AbstractQuantFormat, Q4KFormat, Q5KFormat, Q6KFormat, Q4_0Format, Q8_0Format, F32Format, quant_format

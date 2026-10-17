@@ -391,6 +391,12 @@ function launch_step!(st::ModelState, m::Model, pos::Integer, observe)
     launch_dequant_rows!(m.embed.fmt, st.x, m.embed.data, st.row, n)
     st.x .*= m.embed_scale
     observe("inp_scaled", -1, st.x)
+    return launch_layers!(st, m, pos, observe)
+end
+
+# The step after the embedding: `st.x` holds the residual stream entering the first layer.
+function launch_layers!(st::ModelState, m::Model, pos::Integer, observe)
+    n = m.nembd
     with_layer(m, st.states, 1) do layer, _
         s = first(layer)
         norm_copies!(st.h, st.x, s.pre, m.eps, n, 0)

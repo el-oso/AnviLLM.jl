@@ -275,15 +275,25 @@ function chunk_sublayers!(st, m, subs::Tuple{Any}, ss::Tuple{Any}, i, p, T)
     return nothing
 end
 
-function prefill_chunk!(st::ModelState, m::Model, tokens, p::Integer)
+function prefill_chunk!(st::ModelState, m::Model, tokens, p::Integer; logits = nothing)
     pre = st.pre
     T = length(tokens)
     n = m.nembd
     copyto!(pre.rows, 1, Int32.(tokens), 1, T)
-    view(pre.pos, 1:T) .= Int32(p):Int32(p + T - 1)
     x = view(pre.x, 1:(n * T))
     launch_dequant_rows!(m.embed.fmt, x, m.embed.data, view(pre.rows, 1:T), n)
     x .*= m.embed_scale
+    return prefill_layers!(st, m, p, T; logits)
+end
+
+# A chunk of `T` positions from `p` after the embedding: `pre.x` holds their residual
+# streams entering the first layer. The last position's logits are left in `st.logits`
+# and every position's normalized output in `pre.h`, `n` values each.
+function prefill_layers!(st::ModelState, m::Model, p::Integer, T::Integer; logits = nothing)
+    pre = st.pre
+    n = m.nembd
+    x = view(pre.x, 1:(n * T))
+    view(pre.pos, 1:T) .= Int32(p):Int32(p + T - 1)
     with_layer(m, st.states, 1) do layer, _
         s = first(layer)
         for (j, w) in enumerate(s.pre)
@@ -296,11 +306,28 @@ function prefill_chunk!(st::ModelState, m::Model, tokens, p::Integer)
     end
     c = m.output.softcap
     iszero(c) || (st.logits .= c .* tanh.(st.logits ./ c))
+    isnothing(logits) || all_logits!(logits, st, m, T)
+    return nothing
+end
+
+# Every one of the chunk's `T` positions' logits into `logits` (`vocabulary` values each,
+# one after another): the last is `st.logits`, the others are products of `pre.h`'s columns.
+function all_logits!(logits, st::ModelState, m::Model, T::Integer)
+    n = m.nembd
+    V = m.output.w.M
+    length(logits) >= V * T || throw(DimensionMismatch(lazy"logits has $(length(logits)) values, $T positions need $(V * T)"))
+    for t in 1:(T - 1)
+        matvec!(view(logits, ((t - 1) * V + 1):(t * V)), m.output.w, view(st.pre.h, ((t - 1) * n + 1):(t * n)), m.ids0)
+    end
+    c = m.output.softcap
+    head = view(logits, 1:((T - 1) * V))
+    iszero(c) || (head .= c .* tanh.(head ./ c))
+    copyto!(view(logits, ((T - 1) * V + 1):(T * V)), st.logits)
     return nothing
 end
 
 """
-    prefill!(st, m, tokens, pos = 0) -> logits
+    prefill!(st, m, tokens, pos = 0; logits = nothing, on_chunk = nothing) -> logits
 
 Runs `tokens` at positions `pos .+ (0:length(tokens)-1)` through model `m` in chunks of the
 state's `chunk` positions (see [`ModelState`](@ref)), and returns the last position's
@@ -308,8 +335,14 @@ logits (`st.logits`). The state then holds what `forward!` over the same tokens 
 left: the next `forward!` continues at position `pos + length(tokens)`. Throws
 `ArgumentError` for a state made without `chunk`, positions past its `nctx`, or tokens
 outside the vocabulary.
+
+With a device vector `logits`, every position's logits go into it, `vocabulary` values
+each one after another (at most `chunk` tokens); the last are still `st.logits`.
+`on_chunk(st, range)` is called after each chunk with the indices of `tokens` it covered;
+`st.pre.h` then holds the chunk's positions' normalized outputs, `m.nembd` values each (the
+input of the output head).
 """
-function prefill!(st::ModelState, m::Model, tokens::AbstractVector{<:Integer}, pos::Integer = 0)
+function prefill!(st::ModelState, m::Model, tokens::AbstractVector{<:Integer}, pos::Integer = 0; logits = nothing, on_chunk = nothing)
     pre = st.pre
     isnothing(pre) && throw(ArgumentError("the state has no chunk buffers: make it with ModelState(m, to_device; chunk)"))
     N = length(tokens)
@@ -317,8 +350,10 @@ function prefill!(st::ModelState, m::Model, tokens::AbstractVector{<:Integer}, p
     0 <= pos && pos + N <= st.nctx || throw(ArgumentError(lazy"positions $pos:$(pos + N - 1) outside the state's 0:$(st.nctx - 1)"))
     all(t -> 0 <= t < m.embed.M, tokens) || throw(ArgumentError(lazy"tokens outside the vocabulary 0:$(m.embed.M - 1)"))
     check_sync!(st.sync)
+    isnothing(logits) || N <= pre.chunk || throw(ArgumentError(lazy"logits for every position need at most $(pre.chunk) tokens, got $N"))
     for c in Iterators.partition(eachindex(tokens), pre.chunk)
-        prefill_chunk!(st, m, view(tokens, c), pos + (first(c) - firstindex(tokens)))
+        prefill_chunk!(st, m, view(tokens, c), pos + (first(c) - firstindex(tokens)); logits)
+        isnothing(on_chunk) || on_chunk(st, c)
     end
     return st.logits
 end

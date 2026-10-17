@@ -6,22 +6,21 @@
 # head's first `rope.dimension_count` values (multi-section rope reduces to this when every
 # section's position is the token's, as for text), and an output gate the query
 # projection gives interleaved with the queries, head by head. The last
-# `nextn_predict_layers` blocks (next-token prediction) are not part of the forward pass.
-function recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device)
+# `nextn_predict_layers` blocks (next-token prediction) are not part of the forward pass;
+# `draft_recipe` builds them as a draft head.
+
+# The tensor readers, specs and layer builder shared by the model and its draft head.
+function qwen35_parts(f::GGUFForge.GGUFFile, to_device)
     md = f.metadata
     key(k) = md["qwen35." * k]
     v32(name) = to_device(Float32.(vec(collect(GGUFForge.tensor_data(f, name)))))
     q(name) = QWeight(f, name, to_device)
     # In the file's own order (ggml's: the first dimension fastest).
     raw32(name) = to_device(Vector{Float32}(reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, name))))
-    nembd = Int(key("embedding_length"))
     nh = Int(key("attention.head_count"))
     nkv = Int(key("attention.head_count_kv"))
     hd = Int(key("attention.key_length"))
     Int(key("attention.value_length")) == hd || throw(ArgumentError("qwen35 with key and value heads of different sizes has no recipe"))
-    eps = Float32(key("attention.layer_norm_rms_epsilon"))
-    recurrent = key("attention.recurrent_layers")
-    nlayers = Int(key("block_count")) - Int(get(md, "qwen35.nextn_predict_layers", 0))
     A = AttentionSpec(
         hd, nh, nkv, 0, false, Float32(key("rope.freq_base"));
         rot = Int(key("rope.dimension_count")), vnorm = false, scale = 1 / sqrt(Float32(hd)), gated = true,
@@ -31,7 +30,8 @@ function recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device)
     # attn_q gives, per head, the queries then the gate; the rows are regrouped so all
     # queries come first, then all gates.
     qrows = [h * 2hd + g * hd + r for g in 0:1 for h in 0:(nh - 1) for r in 0:(hd - 1)]
-    layers = map(0:(nlayers - 1)) do L
+    recurrent = key("attention.recurrent_layers")
+    function layer(L)
         p = "blk.$L."
         mixer = if recurrent[L + 1]
             GatedDeltaNet{D}(
@@ -45,11 +45,34 @@ function recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device)
             )
         end
         ffn = GLU(q(p * "ffn_gate.weight"), q(p * "ffn_up.weight"), q(p * "ffn_down.weight"), silu_glu)
-        (Sublayer(mixer, v32(p * "attn_norm.weight"), NoNorm(), 1.0f0), Sublayer(ffn, v32(p * "post_attention_norm.weight"), NoNorm(), 1.0f0))
+        return (Sublayer(mixer, v32(p * "attn_norm.weight"), NoNorm(), 1.0f0), Sublayer(ffn, v32(p * "post_attention_norm.weight"), NoNorm(), 1.0f0))
     end
+    return (; key, v32, q, layer, eps = Float32(key("attention.layer_norm_rms_epsilon")))
+end
+
+function recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device)
+    (; key, v32, q, layer, eps) = qwen35_parts(f, to_device)
+    nlayers = Int(key("block_count")) - Int(get(f.metadata, "qwen35.nextn_predict_layers", 0))
+    layers = map(layer, 0:(nlayers - 1))
     embd = q("token_embd.weight")
     out = haskey(f.index, "output.weight") ? q("output.weight") : embd
     return Model(layers; embed = embd, embed_scale = 1, output = OutputHead(out, v32("output_norm.weight"), 0.0f0), eps, ids0 = to_device(Int32[0]))
+end
+
+# The next-token-prediction block of file `f` (its tensors `blk.<block_count - 1>.*`;
+# `token_embd.weight` and `output.weight` when the file has them, else `target`'s): llama.cpp's
+# `graph_mtp` in `src/models/qwen35.cpp`.
+function draft_recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device, target)
+    (; key, v32, q, layer, eps) = qwen35_parts(f, to_device)
+    nextn = Int(get(f.metadata, "qwen35.nextn_predict_layers", 0))
+    nextn == 1 || throw(ArgumentError(lazy"the file has nextn_predict_layers = $nextn; the draft head needs exactly 1"))
+    L = Int(key("block_count")) - 1
+    p = "blk.$L.nextn."
+    embd = haskey(f.index, "token_embd.weight") ? q("token_embd.weight") : from_target(target, :embed)
+    out = haskey(f.index, "output.weight") ? q("output.weight") : from_target(target, :output).w
+    norm = haskey(f.index, p * "shared_head_norm.weight") ? v32(p * "shared_head_norm.weight") : from_target(target, :output).pre
+    head = Model([layer(L)]; embed = embd, embed_scale = 1, output = OutputHead(out, norm, 0.0f0), eps, ids0 = to_device(Int32[0]))
+    return DraftHead(head, v32(p * "enorm.weight"), v32(p * "hnorm.weight"), q(p * "eh_proj.weight"))
 end
 
 # Three delta-net layers then one attention layer, twice, each layer's weights in the next
