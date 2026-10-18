@@ -482,6 +482,16 @@ end
     @test_throws MethodError AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, view(zeros(Float32, 2K), 1:2:2K), ids, K, M, 0)
 end
 
+@testitem "every contract implementation passed @verify" begin
+    const TC = AnviLLM.TypeContracts
+    impls = unique((e.contract, e.T) for e in TC.contract_signatures(AnviLLM))
+    @test (AnviLLM.AbstractQuantFormat, Q4KFormat) in impls
+    @test (AnviLLM.AbstractTokenizer, GGUFTokenizer) in impls
+    for (I, T) in impls
+        @test TC.verified_trait(I, T) isa TC.Implemented
+    end
+end
+
 @testitem "AbstractQuantFormat contract: interface + StrictMode (Ornith, real GGUF)" begin
     using GGUFForge, AMDGPU, Random, StrictMode
 
@@ -519,8 +529,7 @@ end
     # heuristics that report (warn) instead, and both fire on every `matvec_gather*!` call:
     # the KernelAbstractions/AMDGPU dispatch path allocates on the host (a few KB per launch,
     # see bench/results). The AllocCheck proof tier (StrictModeTest) cannot be installed in
-    # this environment: AllocCheck 0.2 requires GPUCompiler <= 1.23, AMDGPU 2.8 requires
-    # GPUCompiler >= 2.2.
+    # this environment: AllocCheck 0.2 requires LLVM.jl 9, AMDGPU 2.8 requires LLVM.jl 10.
     @verify_strict Q4KFormat begin
         AnviLLM.matvec_gather!(Q4KFormat(), y4, wq4, x4, ids, K4, M4, 0)
         AnviLLM.matvec_gather_routed!(Q4KFormat(), ystage4, yout4, wq4, x4, ids, rw, K4, M4, 0)

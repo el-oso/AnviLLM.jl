@@ -64,23 +64,23 @@ end
     detokenize!(empty!(buf), tok, ids)
 
     @test StrictMode.assert_enabled()
-    # Type stability gates (throws). The allocation verdict here is StrictMode's static IR
-    # scan, which reports rather than gates, and it does flag both calls: the code can
+    # Type stability gates (throws). `:noalloc` is exempted for both calls in src: they
     # allocate when `out` or `buf` must grow, a cache doubles, a new workspace is made, the
     # text is long enough to run in parallel, or an id is invalid. None of those happens on
-    # the warm calls, which the measurements below gate exactly.
+    # warm calls, which the steady-state measurements below gate, on a fresh task as well
+    # because each server request runs on its own task.
     @verify_strict GGUFTokenizer begin
         tokenize!(empty!(out), tok, text; parse_special = true)
         detokenize!(empty!(buf), tok, ids)
         is_eog(tok, Int32(106))
     end
 
-    alloc_tokenize(out, tok, text) = @allocated tokenize!(empty!(out), tok, text; parse_special = true)
-    alloc_detokenize(buf, tok, ids) = @allocated detokenize!(empty!(buf), tok, ids)
-    alloc_tokenize(out, tok, text)
-    alloc_detokenize(buf, tok, ids)
-    @test iszero(alloc_tokenize(out, tok, text))
-    @test iszero(alloc_detokenize(buf, tok, ids))
+    tk(out, tok, text) = tokenize!(empty!(out), tok, text; parse_special = true)
+    dt(buf, tok, ids) = detokenize!(empty!(buf), tok, ids)
+    for fresh_task in (false, true)
+        @test iszero(steady_state_report(tk, out, tok, text; fresh_task, repeats = 3).bytes)
+        @test iszero(steady_state_report(dt, buf, tok, ids; fresh_task, repeats = 3).bytes)
+    end
     @test out == ids
     @test String(copy(buf)) == detokenize(tok, ids)
 end
@@ -209,12 +209,12 @@ end
         is_eog(tok, Int32(248046))
     end
 
-    alloc_tokenize(out, tok, text) = @allocated tokenize!(empty!(out), tok, text; parse_special = true)
-    alloc_detokenize(buf, tok, ids) = @allocated detokenize!(empty!(buf), tok, ids)
-    alloc_tokenize(out, tok, text)
-    alloc_detokenize(buf, tok, ids)
-    @test iszero(alloc_tokenize(out, tok, text))
-    @test iszero(alloc_detokenize(buf, tok, ids))
+    tk(out, tok, text) = tokenize!(empty!(out), tok, text; parse_special = true)
+    dt(buf, tok, ids) = detokenize!(empty!(buf), tok, ids)
+    for fresh_task in (false, true)
+        @test iszero(steady_state_report(tk, out, tok, text; fresh_task, repeats = 3).bytes)
+        @test iszero(steady_state_report(dt, buf, tok, ids; fresh_task, repeats = 3).bytes)
+    end
     @test out == ids
     @test String(copy(buf)) == detokenize(tok, ids)
 end

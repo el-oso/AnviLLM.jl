@@ -17,3 +17,4 @@ GGUFForge = {path = "/home/el_oso/Documents/claude/GGUFForge.jl"}
 [compat]
 Libdl = "1"
 LinearAlgebra = "1"
+StrictMode = "0.5"

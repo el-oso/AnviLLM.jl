@@ -2441,4 +2441,8 @@ function detokenize!(buf::Vector{UInt8}, tok::GGUFTokenizer, ids; special::Bool 
     return buf
 end
 
+# Both grow the caller's buffer, and `tokenize!` its caches and workspaces, when they lack room, so
+# allocation is a property of the call sequence: the tokenizer tests require zero once warm.
+@strict_exempt :noalloc tokenize! reason = "grows buffers and caches on demand; no allocation once warm"
+@strict_exempt :noalloc detokenize! reason = "grows the caller's buffer on demand; no allocation once it has room"
 @verify GGUFTokenizer
