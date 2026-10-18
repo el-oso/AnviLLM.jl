@@ -118,10 +118,12 @@ split-K for small row counts).
    - **(f) Long context**: prompt and decode speed and memory at 8K, 32K, 64K and 128K tokens
      on the three models, against llama.cpp; then whatever is slow there. Measured
      (`bench/remeasure/longctx.jl`, `longctx_llamacpp.sh`; llama.cpp f280b26, F16 caches,
-     flash attention, CPU clocks locked at 3.7 GHz): prompts are faster than llama.cpp's
-     HIP build at every length (128K: 26B 1148 vs 810, 31B 282 vs 204, Qwen 454 vs 331
-     tokens/s) and slower than its Vulkan build, by under 10% at 8K and 20–35% from 32K on
-     Gemma (128K: 26B 1148 vs 1666, 31B 282 vs 446, Qwen 454 vs 582); not yet decomposed.
+     flash attention, CPU clocks locked at 3.7 GHz): prompts are faster than both llama.cpp
+     builds (31B: 8K 1009, 32K 828, 128K 474 tokens/s against Vulkan's 987, 790, 446; 128K:
+     26B 1688 vs 1666, Qwen 607 vs 582; llama.cpp HIP 810, 204, 331). Chunk attention loads
+     value tiles with the transposed load and, at head size 512, splits the scores' dimensions
+     between the two wavefronts of a row group instead of computing them twice: 134 ms per
+     global layer per 512 tokens at 130K positions on the 31B, as llama.cpp Vulkan's 132.
      Memory is within 0.5 GiB of llama.cpp, everything fits at 128K. Accuracy
      (`bench/remeasure/ppl.jl`, llama-perplexity's chunking and scoring, the Julia 1.13.2
      `base/*.jl` sources as text): perplexity within 0.2% of llama.cpp Vulkan on Qwen and
