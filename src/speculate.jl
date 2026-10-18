@@ -19,7 +19,7 @@ unless `sampling` is a [`SamplingParams`](@ref) with a temperature above zero, i
 the tokens are draws from `sample!`'s distribution for the target, by the rule of
 [`verify!`](@ref), reproducible from `seed`.
 """
-mutable struct Speculator{M <: Model, H <: DraftHead, S <: ModelState, D <: DraftState, N, V, I, R}
+mutable struct Speculator{M <: Model, H <: DraftHead, S <: ModelState, D <: DraftState, N, V, I}
     m::M
     head::H
     st::S
@@ -36,7 +36,7 @@ mutable struct Speculator{M <: Model, H <: DraftHead, S <: ModelState, D <: Draf
     cycles::Int
     drafted::Int
     accepted::Int
-    rejection::R     # `nothing` for greedy decoding
+    rejection::Union{Nothing, Rejection}   # `nothing` for greedy decoding
     history::Vector{Int}   # the prompt and the tokens chosen so far, for the penalties
 end
 
@@ -47,11 +47,22 @@ function Speculator(m::Model, head::DraftHead, st::ModelState, ds::DraftState; n
     m.nembd == head.model.nembd || throw(DimensionMismatch("the draft head and the target have different hidden sizes"))
     z(T, len) = fill!(similar(st.x, T, len), zero(T))
     n = m.nembd
-    return Speculator(
+    sp = Speculator(
         m, head, st, ds, snapshot(st), Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, n * (nmax + 1)), z(Float32, n),
-        z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0,
-        isnothing(sampling) || sampling.temperature <= 0 ? nothing : Rejection(sampling, st.logits, nmax; seed), Int[],
+        z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[],
     )
+    return configure!(sp, sampling, seed)
+end
+
+"""
+    configure!(sp::Speculator, sampling, seed = 0) -> sp
+
+Sets how `sp` chooses tokens from now on: greedily for `sampling = nothing` or a temperature
+of zero, else by the rejection rule for `sampling`, reproducible from `seed`.
+"""
+function configure!(sp::Speculator, sampling::Union{Nothing, SamplingParams}, seed::Integer = 0)
+    sp.rejection = isnothing(sampling) || sampling.temperature <= 0 ? nothing : Rejection(sampling, sp.st.logits, sp.nmax; seed)
+    return sp
 end
 
 function release!(sp::Speculator)
@@ -60,46 +71,96 @@ function release!(sp::Speculator)
     return nothing
 end
 
-# Runs the prompt through the target and the draft head (which sees every position with the
-# target's output before it), and returns the first token the target chooses.
-function start!(sp::Speculator, prompt::AbstractVector{<:Integer})
+# Runs `tokens` at positions `pos` on through the target and the draft head, which sees each
+# position with the target's output before it (`sp.pending` for the first); `sp.pending` is
+# left as the output at the last position.
+function prefill_prompt!(sp::Speculator, tokens::AbstractVector{<:Integer}, pos::Integer)
     (; m, head, st, ds) = sp
     n = m.nembd
-    reset!(st)
-    fill!(sp.pending, 0)
     prefill!(
-        st, m, prompt, 0; on_chunk = function (st, c)
+        st, m, tokens, pos; on_chunk = function (st, c)
             T = length(c)
             hs = view(ds.hs, 1:(n * T))
             H = view(st.pre.h, 1:(n * T))
             copyto!(view(hs, 1:n), sp.pending)
             T > 1 && copyto!(view(hs, (n + 1):(n * T)), view(H, 1:(n * (T - 1))))
             copyto!(sp.pending, view(H, (n * (T - 1) + 1):(n * T)))
-            return draft_rows!(ds, head, view(prompt, c), hs, first(c) - firstindex(prompt))
+            return draft_rows!(ds, head, view(tokens, c), hs, pos + first(c) - firstindex(tokens))
         end
     )
+    return nothing
+end
+
+# Runs the prompt through the target and the draft head, and returns the first token the
+# target chooses.
+function start!(sp::Speculator, prompt::AbstractVector{<:Integer})
+    reset!(sp.st)
+    fill!(sp.pending, 0)
+    prefill_prompt!(sp, prompt, 0)
+    return first_token!(sp, prompt)
+end
+
+"""
+    first_token!(sp, prompt) -> first_token
+
+Starts decoding after `prompt`, which the target and the draft head have run (the target's
+state and the head's cache hold all of it, `sp.pending` is the target's output at its last
+position); returns the first token the target chooses. [`cycle!`](@ref) continues.
+"""
+function first_token!(sp::Speculator, prompt::AbstractVector{<:Integer})
+    (; m, st, ds) = sp
     isnothing(sp.rejection) ? greedy!(st) : sample!(st.row, st.logits, sp.rejection.target, prompt)
     first_token = Int(only(Array(st.row)))
     sp.history = [Int.(prompt); first_token]
     sp.n = length(prompt)
     sp.rows = [first_token]
-    copyto!(view(ds.hs, 1:n), sp.pending)
+    copyto!(view(ds.hs, 1:m.nembd), sp.pending)
     sp.cycles = sp.drafted = sp.accepted = 0
     return first_token
 end
 
-# One cycle after `start!`: the tokens the target chooses next (one more than the drafts
-# kept), the last of which has not yet been run through the target.
-function cycle!(sp::Speculator)
-    (; m, head, st, ds, nmax) = sp
+"""
+    settle!(sp, len)
+
+Ends decoding with the target's state holding exactly the first `len` tokens of
+`sp.history` (the prompt and the tokens chosen so far) and the draft head's cache holding
+them too, `sp.pending` being the target's output at the last of them. `len` must be at least
+the position the last [`cycle!`](@ref) started at. The state is then as plain decoding
+leaves it after the same tokens: a cycle that ran past `len` is run again up to it.
+"""
+function settle!(sp::Speculator, len::Integer)
+    (; m, head, st, ds) = sp
+    n = m.nembd
+    first_row = sp.n + 1 - length(sp.rows)   # the position the last cycle started at
+    first_row <= len <= sp.n || throw(ArgumentError(lazy"cannot settle at $len tokens: the last cycle ran $first_row to $(sp.n)"))
+    k = len - first_row
+    if len < sp.n
+        restore!(st, sp.snap)
+        k > 0 && prefill!(st, m, view(sp.rows, 1:k), first_row)
+    end
+    if k > 0
+        hs = view(ds.hs, 1:(n * k))
+        copyto!(view(hs, 1:n), sp.pending)
+        k > 1 && copyto!(view(hs, (n + 1):(n * k)), view(sp.hidden, 1:(n * (k - 1))))
+        draft_rows!(ds, head, view(sp.rows, 1:k), hs, first_row)
+        copyto!(sp.pending, view(sp.hidden, (n * (k - 1) + 1):(n * k)))
+    end
+    return nothing
+end
+
+# One cycle after `first_token!`: the tokens the target chooses next (one more than the drafts
+# kept), the last of which has not yet been run through the target. At most `nmax` drafts.
+function cycle!(sp::Speculator; nmax::Integer = sp.nmax)
+    (; m, head, st, ds) = sp
+    nmax <= sp.nmax || throw(ArgumentError(lazy"nmax = $nmax exceeds the speculator's $(sp.nmax)"))
     n = m.nembd
     V = m.output.w.M
     last_token = sp.rows[end]
     # Draft: the head runs the tokens it has not seen, then its own proposals.
     drafts = Int[]
     proposed = Int[]
+    draft_rows!(ds, head, sp.rows, ds.hs, sp.n + 1 - length(sp.rows))
     if nmax > 0
-        draft_rows!(ds, head, sp.rows, ds.hs, sp.n + 1 - length(sp.rows))
         h = last_hidden(ds, head, length(sp.rows))
         for i in 1:nmax
             i > 1 && draft_step!(ds, head, h, sp.n + i - 1)
@@ -143,11 +204,9 @@ function cycle!(sp::Speculator)
     # The head will see the tokens kept and the new one, each with the target's output before it.
     nrows = a + 2
     hs = view(ds.hs, 1:(n * nrows))
-    if nmax > 0
-        copyto!(view(hs, 1:n), sp.pending)
-        copyto!(view(hs, (n + 1):(n * nrows)), view(sp.hidden, 1:(n * (a + 1))))
-        copyto!(sp.pending, view(sp.hidden, (n * a + 1):(n * (a + 1))))
-    end
+    copyto!(view(hs, 1:n), sp.pending)
+    copyto!(view(hs, (n + 1):(n * nrows)), view(sp.hidden, 1:(n * (a + 1))))
+    copyto!(sp.pending, view(sp.hidden, (n * a + 1):(n * (a + 1))))
     new_tokens = [drafts[1:a]; extra]
     append!(sp.history, new_tokens)
     sp.rows = [chunk[1:(a + 1)]; extra]

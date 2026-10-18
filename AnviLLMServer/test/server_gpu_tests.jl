@@ -186,3 +186,192 @@ end
         GC.gc(true)
     end
 end
+
+@testmodule DraftServer begin
+    export MODEL, DRAFT, available, body, key, with_draft, draft_probe
+    using AnviLLMServer, JSON, AMDGPU
+    const S = AnviLLMServer
+
+    const MODEL = "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"
+    const DRAFT = "/home/el_oso/Documents/claude/ornith15/models/mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf"
+    available() = isfile(MODEL) && isfile(DRAFT)
+
+    # A greedy request body; thinking is off unless `think`.
+    function body(messages; max_tokens = 100, think = false, extra...)
+        d = Dict{String, Any}(
+            "messages" => messages, "temperature" => 0, "max_tokens" => max_tokens,
+            "chat_template_kwargs" => Dict("enable_thinking" => think),
+        )
+        for (k, v) in extra
+            d[String(k)] = v
+        end
+        return JSON.parse(JSON.json(d))
+    end
+
+    key(c) = (c.reply.content, c.reply.reasoning, length(c.reply.calls), c.finish, c.stop_string, c.completion_tokens)
+
+    # The draft head's logits for one more token after the tokens the engine holds: they depend on
+    # its whole cache and on the output pending before that token.
+    function draft_probe(engine)
+        sp = engine.draft.speculator
+        S.AnviLLM.draft_rows!(engine.draft.state, sp.head, Int32[1000], sp.pending, length(engine.held))
+        return Array(engine.draft.state.st.logits)
+    end
+
+    # Runs `f` with the engine using its draft head (`on`) or not, from an empty state. The state
+    # of a run without the head is dropped afterwards and the head is back on.
+    function with_draft(f, engine, drafting, on)
+        lock(engine.lock) do
+            engine.draft = on ? drafting : nothing
+            S.invalidate!(engine)
+        end
+        try
+            return f()
+        finally
+            on || lock(engine.lock) do
+                engine.draft = drafting
+                S.invalidate!(engine)
+            end
+        end
+    end
+end
+
+@testitem "draft head: greedy replies, limits and stop strings equal decoding without it (real GGUF)" setup = [DraftServer] begin
+    using AnviLLMServer, AMDGPU
+    const S = AnviLLMServer
+
+    if !DraftServer.available()
+        @info "skipping the draft head server test: model files not found"
+    else
+        engine = Engine(DraftServer.MODEL; ctx = 4096, chunk = 512, alias = "test-model", draft = DraftServer.DRAFT, draft_max = 2)
+        try
+            drafting = engine.draft
+            sp = drafting.speculator
+            user(text) = [Dict("role" => "user", "content" => text)]
+            fib = user("Write a Julia function that computes the n-th Fibonacci number iteratively, and explain how it works.")
+            # The reply and the tokens the state holds afterwards, with and without the draft head.
+            function both(b)
+                outs = map((false, true)) do on
+                    with_draft(engine, drafting, on) do
+                        c = complete(engine, b, S.gen_spec(b))
+                        held = copy(engine.held)
+                        # The state itself, seen through the logits of one more token after it.
+                        S.AnviLLM.prefill!(engine.state, engine.model, Int32[1000], length(held))
+                        (c, held, Array(engine.state.logits))
+                    end
+                end
+                return outs[1][1:2], outs[2][1:2], maximum(abs, outs[1][3] .- outs[2][3]) / maximum(abs, outs[1][3])
+            end
+            function agree(b)
+                (ref, held_ref), (got, held_got), logit_gap = both(b)
+                @test key(got) == key(ref)
+                @test held_got == held_ref
+                @test logit_gap < 2.0e-2
+                @test got.prefilled_tokens == ref.prefilled_tokens
+                return ref, got
+            end
+
+            # Whole replies: plain text, with thinking, and a tool call.
+            plain, _ = agree(body(fib; max_tokens = 160))
+            @test plain.completion_tokens == 160 && plain.finish == :length
+            @test sp.cycles > 0 && sp.accepted > 0.7 * sp.drafted
+            agree(body(user("List the planets of the solar system in order from the sun."); max_tokens = 200, think = true))
+            tools = [Dict("type" => "function", "function" => Dict("name" => "get_weather", "description" => "Get the current weather for a city.", "parameters" => Dict("type" => "object", "properties" => Dict("city" => Dict("type" => "string")), "required" => ["city"])))]
+            tool_plain, _ = agree(body(user("What is the weather in Paris? Use the tool."); max_tokens = 400, tools))
+            @test length(tool_plain.reply.calls) == 1
+            short, _ = agree(body(user("Say hello in one short sentence."); max_tokens = 300))
+            @test short.finish == :stop
+
+            # max_tokens at every offset inside a cycle.
+            for max_tokens in 1:9
+                agree(body(fib; max_tokens))
+            end
+
+            # Stop strings that fall at many offsets: nothing past one is emitted or kept.
+            text = length(plain.reply.content) > length(plain.reply.reasoning) ? plain.reply.content : plain.reply.reasoning
+            @test ncodeunits(text) > 150
+            for at in (3, 11, 24, 38, 57, 80, 111, 140)
+                i = nextind(text, 0, at)
+                stop = text[i:nextind(text, i, 2)]
+                seen = []
+                b = body(fib; max_tokens = 160, stop = [stop])
+                _, s = agree(b)
+                @test s.stop_string == stop && !occursin(stop, s.reply.content) && !occursin(stop, s.reply.reasoning)
+                # Streamed text never contains the stop string either.
+                with_draft(engine, drafting, true) do
+                    complete(engine, b, S.gen_spec(b); on_reply = r -> push!(seen, r))
+                end
+                @test !any(occursin(stop, t.content) || occursin(stop, t.reasoning) for t in seen)
+            end
+
+            # Sampling: reproducible from the seed, ends at limits and stop strings.
+            sampled = body(fib; max_tokens = 60, temperature = 0.8, top_p = 0.95, seed = 7)
+            a = with_draft(() -> complete(engine, sampled, S.gen_spec(sampled)), engine, drafting, true)
+            b = with_draft(() -> complete(engine, sampled, S.gen_spec(sampled)), engine, drafting, true)
+            @test key(a) == key(b) && a.completion_tokens == 60
+            sampled_stop = body(fib; max_tokens = 200, temperature = 0.8, seed = 7, stop = ["."])
+            c = with_draft(() -> complete(engine, sampled_stop, S.gen_spec(sampled_stop)), engine, drafting, true)
+            @test c.stop_string == "." && !occursin(".", c.reply.content)
+        finally
+            close(engine)
+        end
+        GC.gc(true)
+    end
+end
+
+@testitem "draft head: a request that extends an earlier one continues from the saved state (real GGUF)" setup = [DraftServer] begin
+    using AnviLLMServer, AMDGPU
+    const S = AnviLLMServer
+
+    if !DraftServer.available()
+        @info "skipping the draft head prefix reuse test: model files not found"
+    else
+        engine = Engine(DraftServer.MODEL; ctx = 4096, chunk = 512, alias = "test-model", draft = DraftServer.DRAFT, draft_max = 2)
+        try
+            drafting = engine.draft
+            system = join(("Rule $i: answer in plain words and keep every reply under forty words." for i in 1:40), " ")
+            ask(b) = complete(engine, b, S.gen_spec(b))
+            # A fresh server answers from an empty state, with the draft head or without it.
+            fresh(b, on) = with_draft(() -> ask(b), engine, drafting, on)
+            first_turn = [Dict("role" => "system", "content" => system), Dict("role" => "user", "content" => "Name three colours and say something about each.")]
+            for (label, stops) in (("to the end", String[]), ("at a stop string", [" and"]))
+                b1 = body(first_turn; max_tokens = 70, stop = stops)
+                c1 = fresh(b1, true)
+                @test c1.prefilled_tokens == c1.prompt_tokens > 400
+                @test key(c1) == key(fresh(b1, false))
+                answer = c1.reply.content
+                followups = [
+                    # What the client sends back is what was generated.
+                    vcat(first_turn, [Dict("role" => "assistant", "content" => answer), Dict("role" => "user", "content" => "And another one?")]),
+                    # The client's assistant message differs: the state goes back to the shared prefix.
+                    vcat(first_turn, [Dict("role" => "assistant", "content" => "Red, green and blue."), Dict("role" => "user", "content" => "And another one?")]),
+                ]
+                for (i, messages) in enumerate(followups)
+                    b2 = body(messages; max_tokens = 60)
+                    ask(b1)
+                    reused = ask(b2)
+                    probe_reused = draft_probe(engine)
+                    @test reused.prefilled_tokens < reused.prompt_tokens - c1.prompt_tokens + 5
+                    baseline = fresh(b2, true)
+                    probe_fresh = draft_probe(engine)
+                    # After the answer's own tokens the head's cache holds rows computed beside the
+                    # verification chunks, which round differently from a prompt's; after the shared
+                    # prefix it is the same computation as a fresh run's.
+                    gap = maximum(abs, probe_reused .- probe_fresh) / maximum(abs, probe_fresh)
+                    @test gap < (i == 1 ? 2.0e-2 : 1.0e-6)
+                    @test baseline.prefilled_tokens == baseline.prompt_tokens
+                    @test key(reused) == key(baseline)
+                    @test key(reused) == key(fresh(b2, false))
+                    # A third turn on top of the reused one.
+                    b3 = body(vcat(messages, [Dict("role" => "assistant", "content" => reused.reply.content), Dict("role" => "user", "content" => "Thanks. One more.")]); max_tokens = 40)
+                    ask(b2)
+                    @test key(ask(b3)) == key(fresh(b3, true))
+                end
+            end
+            @test length(engine.saved) + length(engine.spare) <= engine.max_snapshots
+        finally
+            close(engine)
+        end
+        GC.gc(true)
+    end
+end

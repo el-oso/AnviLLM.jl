@@ -165,18 +165,19 @@ Base.wait(s::ModelServer) = wait(s.http)
 
 """
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
-          alias = nothing, api_key = nothing) -> ModelServer
+          alias = nothing, api_key = nothing, draft = nothing, draft_max = 2) -> ModelServer
 
 Load the GGUF model at `model_path` and serve it on `host:port`: `GET /health`,
 `GET /v1/models`, `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic),
 streaming and not. One request runs at a time. With `api_key`, requests need it as a bearer
-token or `x-api-key`.
+token or `x-api-key`. With `draft`, the path of the model's next-token-prediction block, replies are
+decoded speculatively with up to `draft_max` proposals per step (see [`Engine`](@ref)).
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
-        chunk::Integer = 512, alias = nothing, api_key = nothing,
+        chunk::Integer = 512, alias = nothing, api_key = nothing, draft = nothing, draft_max::Integer = 2,
     )
-    return serve(Engine(model_path; ctx, chunk, alias); host, port, api_key)
+    return serve(Engine(model_path; ctx, chunk, alias, draft, draft_max); host, port, api_key)
 end
 
 """
@@ -204,6 +205,8 @@ options:
   --chunk N        prompt tokens processed per pass (default 512)
   --alias NAME     model name in the API (default: the file name without extension)
   --api-key KEY    require this key as a bearer token or x-api-key header
+  --draft FILE     GGUF file with the model's next-token-prediction block: decode with it
+  --draft-max N    tokens proposed per step with --draft (default 2)
   --help           show this text
 """
 
@@ -216,8 +219,8 @@ values and values that are not numbers.
 function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key)
-    numeric = (:port, :ctx, :chunk)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--draft" => :draft, "--draft-max" => :draft_max)
+    numeric = (:port, :ctx, :chunk, :draft_max)
     i = firstindex(args)
     while i <= lastindex(args)
         arg = args[i]
@@ -271,6 +274,9 @@ function run_cli(args::Vector{String})
         return 2
     end
     isfile(path) || (println(stderr, "anvillm: no such file: $path"); return 1)
+    draft = get(options, :draft, nothing)
+    isnothing(draft) || isfile(draft) || (println(stderr, "anvillm: no such file: $draft"); return 1)
+    haskey(options, :draft_max) && isnothing(draft) && (println(stderr, "anvillm: --draft-max needs --draft"); return 2)
     println(stderr, "loading $path")
     server = serve(path; options...)
     println(stderr, "serving \"", server.engine.alias, "\" on http://", server.host, ":", server.port, "/v1")

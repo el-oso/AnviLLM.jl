@@ -364,6 +364,9 @@ end
     @test path == "m.gguf" && isempty(o)
     path, o = S.parse_serve_args(["--port", "9000", "m.gguf", "--host=0.0.0.0", "--ctx", "4096", "--chunk=256", "--alias", "x", "--api-key", "k"])
     @test path == "m.gguf" && o == Dict(:port => 9000, :host => "0.0.0.0", :ctx => 4096, :chunk => 256, :alias => "x", :api_key => "k")
+    path, o = S.parse_serve_args(["m.gguf", "--draft", "d.gguf", "--draft-max=3"])
+    @test path == "m.gguf" && o == Dict(:draft => "d.gguf", :draft_max => 3)
+    @test_throws "--draft-max needs a positive integer" S.parse_serve_args(["m.gguf", "--draft-max", "0"])
     @test_throws "unknown option --bogus" S.parse_serve_args(["m.gguf", "--bogus", "1"])
     @test_throws "--port needs a positive integer" S.parse_serve_args(["m.gguf", "--port", "abc"])
     @test_throws "--port needs a value" S.parse_serve_args(["m.gguf", "--port"])
@@ -377,6 +380,8 @@ end
             @test S.run_cli(["frobnicate"]) == 2
             @test S.run_cli(["serve", "--port", "x", "m.gguf"]) == 2
             @test S.run_cli(["serve", "/nonexistent/model.gguf"]) == 1
+            @test S.run_cli(["serve", "--draft", "/nonexistent/draft.gguf", @__FILE__]) == 1
+            @test S.run_cli(["serve", "--draft-max", "2", @__FILE__]) == 2
         end
     end
 end

@@ -1,18 +1,34 @@
 # The generation engine: one model, one sequence state, one request at a time.
 
 # A snapshot of the state after the first `pos` tokens of `Engine.held`; `stamp` is when it
-# was last made or used.
+# was last made or used. With a draft head, `pending` is the target's normalized output at
+# position `pos - 1`, which the head needs to continue from there (its cache is rolled back
+# by position and needs no copy).
 mutable struct SavedState
     snap::Snapshot
     pos::Int
     stamp::Int
+    pending::Vector{Float32}
+end
+
+# The draft head's state and the speculator that runs the engine's state with it. Between
+# requests the head has seen exactly the tokens the state holds, and `speculator.pending` is
+# the target's normalized output at the last of them.
+struct Drafting
+    state::AnviLLM.DraftState
+    speculator::AnviLLM.Speculator
+    nmax::Int
 end
 
 """
-    Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4)
+    Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2)
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
-`chunk` tokens at a time. The chat template, tokenizer and reply format come from the
+`chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
+next-token-prediction block, replies are decoded speculatively: the block proposes up to
+`draft_max` tokens after each one and the model checks them in one pass
+(`AnviLLM.Speculator`). Greedy replies are the same tokens as without it; sampled replies
+follow the same distribution but not the same random stream. The chat template, tokenizer and reply format come from the
 file. [`complete`](@ref) runs requests one at a time. `close(engine)` frees the state; the
 weights go with the engine once nothing refers to it.
 
@@ -43,10 +59,15 @@ mutable struct Engine
     spare::Vector{Snapshot}
     max_snapshots::Int
     tick::Int
+    draft::Union{Nothing, Drafting}
 end
 
-function Engine(path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4)
+function Engine(
+        path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4,
+        draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2,
+    )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
+    draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))
     f = read_gguf(path)
     md = f.metadata
     haskey(md, "tokenizer.chat_template") || throw(ArgumentError("$path has no tokenizer.chat_template"))
@@ -55,11 +76,17 @@ function Engine(path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512
     template_source = String(md["tokenizer.chat_template"])
     model = load_model(f, ROCArray; nctx = ctx)
     state = ModelState(model, ROCArray; nctx = ctx, chunk)
+    drafting = nothing
+    if !isnothing(draft)
+        head = AnviLLM.load_draft_head(read_gguf(draft), ROCArray, model)
+        ds = AnviLLM.DraftState(head, ROCArray; nctx = ctx, chunk)
+        drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = draft_max), draft_max)
+    end
     return Engine(
         model, state, GGUFTokenizer(f), ChatTemplate(template_source), reply_format(template_source), ctx,
         something(alias, first(splitext(basename(path)))),
         token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
-        Int32[], SavedState[], Snapshot[], snapshots, 0,
+        Int32[], SavedState[], Snapshot[], snapshots, 0, drafting,
     )
 end
 
@@ -78,6 +105,10 @@ function Base.close(e::Engine)
         invalidate!(e)
         foreach(release!, e.spare)
         empty!(e.spare)
+        if !isnothing(e.draft)
+            release!(e.draft.speculator)
+            release!(e.draft.state)
+        end
         release!(e.state)
         release!(e.tokenizer)
     end
@@ -138,20 +169,15 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
         start = resume!(e, tokens)
         try
             run_prompt!(e, tokens, start)
-            sampler = Sampler(spec.sampling, st.logits; seed = spec.seed)
-            window = spec.sampling.penalty_last_n
-            history = collect(Int32, tokens)
             decoder, stopper, bytes = TextDecoder(), StopFilter(spec.stops), UInt8[]
-            text, generated, pos, finish = "", 0, n, :length
-            while true
-                sample!(st, sampler, view(history, max(firstindex(history), lastindex(history) - window + 1):lastindex(history)))
-                token = only(Array(st.row))
+            text, generated, finish = "", 0, :length
+            # Takes the next token of the reply; true when the reply ends with it.
+            function consume(token)
                 if is_eog(e.tokenizer, token)
                     finish = :stop
-                    break
+                    return true
                 end
                 generated += 1
-                push!(history, token)
                 empty!(bytes)
                 detokenize!(bytes, e.tokenizer, (token,); special = true)
                 released = feed!(stopper, decode!(decoder, bytes))
@@ -161,12 +187,26 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                 end
                 if !isnothing(stopper.hit)
                     finish = :stop
-                    break
+                    return true
                 end
-                (generated == spec.max_tokens || pos >= e.nctx) && break
-                forward!(st, m, pos)
-                push!(e.held, token)
-                pos += 1
+                return generated == spec.max_tokens || n + generated - 1 >= e.nctx
+            end
+            if isnothing(e.draft)
+                sampler = Sampler(spec.sampling, st.logits; seed = spec.seed)
+                window = spec.sampling.penalty_last_n
+                history = collect(Int32, tokens)
+                pos = n
+                while true
+                    sample!(st, sampler, view(history, max(firstindex(history), lastindex(history) - window + 1):lastindex(history)))
+                    token = only(Array(st.row))
+                    consume(token) && break
+                    push!(history, token)
+                    forward!(st, m, pos)
+                    push!(e.held, token)
+                    pos += 1
+                end
+            else
+                speculate!(e, consume, tokens, spec)
             end
             keep!(e, length(e.held))
             text *= feed!(stopper, flush!(decoder))
@@ -203,8 +243,10 @@ function resume!(e::Engine, tokens)
     if !isnothing(best)
         restore!(st, best.snap)
         best.stamp = (e.tick += 1)
+        isnothing(e.draft) || copyto!(e.draft.speculator.pending, best.pending)
     elseif iszero(start)
         reset!(st)
+        isnothing(e.draft) || fill!(e.draft.speculator.pending, 0)
     end
     # Snapshots after `start` describe positions that are about to be overwritten.
     filter!(e.saved) do s
@@ -228,7 +270,7 @@ function keep!(e::Engine, pos::Integer)
             snap = snapshot!(e.saved[j].snap, e.state)
             deleteat!(e.saved, j)
         end
-        push!(e.saved, SavedState(snap, pos, 0))
+        push!(e.saved, SavedState(snap, pos, 0, isnothing(e.draft) ? Float32[] : Array(e.draft.speculator.pending)))
         i = lastindex(e.saved)
     end
     e.saved[i].stamp = (e.tick += 1)
@@ -240,10 +282,42 @@ end
 function run_prompt!(e::Engine, tokens, start)
     st, m = e.state, e.model
     n = length(tokens)
-    start < n - 1 && prefill!(st, m, view(tokens, (start + 1):(n - 1)), start)
+    # With a draft head, the head runs the same positions right after the state does.
+    run(ts, pos) = isnothing(e.draft) ? prefill!(st, m, ts, pos) : AnviLLM.prefill_prompt!(e.draft.speculator, ts, pos)
+    start < n - 1 && run(view(tokens, (start + 1):(n - 1)), start)
     append!(e.held, view(tokens, (length(e.held) + 1):(n - 1)))
     n > 1 && keep!(e, n - 1)
-    prefill!(st, m, view(tokens, n:n), n - 1)
+    run(view(tokens, n:n), n - 1)
     push!(e.held, tokens[n])
+    return nothing
+end
+
+# Decodes the reply with the draft head: `consume` takes each token the speculator chooses
+# and says whether the reply ends with it. Cycles are sized so that the tokens they choose
+# stay within `max_tokens` and the context; a stop string or end-of-generation token can
+# fall inside a cycle, and `settle!` then leaves the state as plain decoding would.
+function speculate!(e::Engine, consume, tokens, spec::GenSpec)
+    sp = e.draft.speculator
+    n = length(tokens)
+    AnviLLM.configure!(sp, spec.sampling, spec.seed)
+    new = [AnviLLM.first_token!(sp, tokens)]
+    consumed = 0
+    done = false
+    while !done
+        for token in new
+            consumed += 1
+            if consume(token)
+                done = true
+                break
+            end
+        end
+        done && break
+        remaining = spec.max_tokens < 0 ? typemax(Int) : spec.max_tokens - consumed - 1
+        new = AnviLLM.cycle!(sp; nmax = max(0, min(e.draft.nmax, remaining, e.nctx - 1 - sp.n)))
+    end
+    # Plain decoding leaves the last token chosen, an end-of-generation token included, unrun.
+    len = n + consumed - 1
+    AnviLLM.settle!(sp, len)
+    append!(e.held, view(sp.history, (length(e.held) + 1):len))
     return nothing
 end
