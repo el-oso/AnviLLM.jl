@@ -61,6 +61,10 @@ kept the token after them is drawn from `p`. Both `p` and `q` are the distributi
 `sample!` with the same parameters (penalties, top-k, top-p, min-p, temperature),
 computed over the whole vocabulary on the device by [`sample_probs!`](@ref).
 
+## In the server
+
+`anvillm serve --draft FILE` decodes every reply this way; see [Server](server.md).
+
 ## Speed
 
 R9700, Qwen3.8-27B-pi Q4_K_M with its Q8_0 draft head, Float16 caches, greedy, 128 tokens,

@@ -151,8 +151,16 @@ split-K for small row counts).
      drafts: 46.1 tokens/s against 31.7 plain at short context, 36.2 against 27.4 at 32K,
      with 88–94% of drafts kept; llama.cpp's draft-mtp on the same files reaches 65.0 and
      60.3. Open: the verification chunk of 3 tokens takes about 1.4 decode steps
-     (`matvec_cols!`, Q4_K at the VGPR cap with spills), a rejected suffix re-runs the kept
-     tokens (about 15% of a cycle), and the server does not use drafts yet.
+     (`matvec_cols!`, Q4_K at the VGPR cap with spills) and a rejected suffix re-runs the kept
+     tokens (about 15% of a cycle). The server uses them: `anvillm serve model.gguf --draft
+     mtp.gguf [--draft-max N]` (default 2) decodes every completion with the head, all
+     endpoints; greedy replies equal the replies without it token for token, the head's cache
+     and the model's output at the last position travel with the prefix-reuse snapshots, and a
+     reply that ends inside a cycle (stop string, end-of-generation token) is settled to the
+     state plain decoding would leave. Through the server, 128 tokens greedy: 46.3 tokens/s
+     against 31.9 at 32 tokens, 36.2 against 27.8 at 34006 tokens (streamed: 46.6, 36.4), with
+     89-90% of proposals kept; llama-server's draft-mtp on the same files: 60.2 and 50.0 whole,
+     65.5 and 58.0 streamed (`bench/remeasure/server_speed.sh`).
    Order: (a), (b), (c), (d) make the server usable from pi and opencode; then (e), (f), (g).
 
 ## Backlog (after the remaining work)

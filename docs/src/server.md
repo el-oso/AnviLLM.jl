@@ -13,7 +13,7 @@ pkg> app develop /path/to/AnviLLM.jl/AnviLLMServer
 anvillm serve model.gguf --port 8080 --ctx 32768
 ```
 
-`anvillm --help` lists the options: `--host`, `--port`, `--ctx`, `--chunk`, `--alias` (the
+`anvillm --help` lists the options: `--host`, `--port`, `--ctx`, `--chunk`, `--draft`, `--draft-max` (see below), `--alias` (the
 model name in the API, by default the file name without `.gguf`) and `--api-key` (then
 required as a bearer token or `x-api-key` header). `~/.julia/bin` must be on `PATH`.
 
@@ -22,6 +22,54 @@ llama-server's and can be set per request (`temperature`, `top_k`, `top_p`, `min
 `seed`, the penalties, `stop`, `max_tokens`). Requests run one at a time. Reasoning is
 returned as `reasoning_content` (OpenAI) or `thinking` blocks (Anthropic), and tool calls
 in the Qwen 3.5 and Gemma 4 formats as structured calls, streamed as they are generated.
+
+## Speculative decoding
+
+```sh
+anvillm serve Qwen3.8-27B-pi-Q4_K_M.gguf --draft mtp-Qwen3.8-27B-pi-Q8_0.gguf --draft-max 2
+```
+
+`--draft` names the GGUF file that holds the model's next-token-prediction block (see
+[speculative decoding](speculative.md); for Qwen3.8-27B it is a separate file) and
+`--draft-max` the proposals per step (default 2, which measured as fast as 3). Every
+completion then decodes with it: both APIs, streaming or not, tool calls, stop strings,
+`max_tokens` and end-of-generation tokens behave as without it. The head and its cache take
+device memory (19.1 GiB without and 22.6 GiB with `--draft` at a 39096-token context) and the speculator keeps one more snapshot of the recurrent state.
+
+At temperature 0 the reply is the same tokens as without `--draft`. With sampling, the tokens
+are draws from the same distribution (the rejection rule of `Speculator`), but not the same
+draws as without `--draft` for a given `seed`: the proposals and the checks consume the
+random stream differently. A given seed does repeat its reply with `--draft`.
+
+Prefix reuse works as without drafts. Each saved snapshot also holds the model's output at
+its last position, which the head needs to continue from there; the head's own cache is
+rolled back by position. A reply that ends inside a cycle (a stop string, an
+end-of-generation token) leaves the state as if decoding had stopped at that token: the
+cycle's tokens up to it are run again from the snapshot taken before the cycle. A cycle never
+proposes past `max_tokens` or the context.
+
+Speed through the server (`bench/remeasure/server_speed.sh`; Qwen3.8-27B-pi Q4_K_M, greedy,
+128 tokens, the prompt already cached, median of three, CPU pinned to six cores with the
+other core complex busy; llama.cpp f280b26 Vulkan with `--spec-type draft-mtp
+--spec-draft-n-max 2` and the same two files). Whole replies are rated by tokens over the
+request's time, streamed ones by the tokens after the first over the time between the first
+and last chunk. The replies are the same text in all eight runs.
+
+| Prompt | Server | Whole, tokens/s | Streamed, tokens/s |
+|---|---|---|---|
+| 32 tokens | `anvillm serve` | 31.9 | 32.0 |
+| 32 tokens | `anvillm serve --draft` | 46.3 | 46.6 |
+| 32 tokens | llama-server | 30.5 | 31.5 |
+| 32 tokens | llama-server, draft-mtp | 60.2 | 65.5 |
+| 34006 tokens | `anvillm serve` | 27.8 | 27.8 |
+| 34006 tokens | `anvillm serve --draft` | 36.2 | 36.4 |
+| 34006 tokens | llama-server | 27.1 | 28.3 |
+| 34006 tokens | llama-server, draft-mtp | 50.0 | 58.0 |
+
+The head's proposals are kept 90% of the time at 32 tokens and 89% at 34006
+(`bench/remeasure/server_acceptance.jl`: 2.78 tokens per cycle), as in the library numbers:
+the server adds no measurable cost to the cycles. The gap to llama.cpp is the verification
+chunk and the re-run after a rejection described under [speed](speculative.md#Speed).
 
 ## opencode
 
