@@ -118,9 +118,10 @@ split-K for small row counts).
    - **(f) Long context**: prompt and decode speed and memory at 8K, 32K, 64K and 128K tokens
      on the three models, against llama.cpp; then whatever is slow there. Measured
      (`bench/remeasure/longctx.jl`, `longctx_llamacpp.sh`; llama.cpp f280b26, F16 caches,
-     flash attention, CPU clocks locked at 3.7 GHz): prompts are faster than both llama.cpp
-     builds (31B: 8K 1009, 32K 828, 128K 474 tokens/s against Vulkan's 987, 790, 446; 128K:
-     26B 1688 vs 1666, Qwen 607 vs 582; llama.cpp HIP 810, 204, 331). Chunk attention loads
+     flash attention, CPU clocks locked at 3.7 GHz; both engines on one CCD, 6 threads, two
+     fresh processes per cell): prompt tokens/s against llama.cpp Vulkan at 8K/32K/64K/128K,
+     31B 1002/789/616/430 vs 980/786/624/444, 26B 3667/2980/2363/1681 vs
+     3696/2991/2357/1659, Qwen 1016/896/770/604 vs 986/865/742/582. Chunk attention loads
      value tiles with the transposed load and, at head size 512, splits the scores' dimensions
      between the two wavefronts of a row group instead of computing them twice: 134 ms per
      global layer per 512 tokens at 130K positions on the 31B, as llama.cpp Vulkan's 132.
@@ -135,12 +136,15 @@ split-K for small row counts).
      runs its tile kernel, which accumulates in `half`. Decode at
      depth: decode attention streams runs of 64-position chunks per workgroup with an online
      softmax, loads value tiles with gfx12's transposed load, and takes its grid from
-     `tune_attention!` (timed per shape at model load, kept in `tuning_file()`). At 128K in
-     a fresh process: Qwen 22.0 vs 21.9, 31B 19.7 vs 19.4, 26B 88.1 vs 76.7 tokens/s. The
+     `tune_attention!` (timed per shape at model load, kept in `tuning_file()`). Decode
+     tokens/s at 8K/32K/64K/128K: 31B 29.0/26.5/23.8/19.8 vs 28.3/25.9/23.3/19.4, 26B
+     137.6/124.0/109.5/88.1 vs 116.5/103.9/93.1/77.0, Qwen 30.6/28.1/24.0/21.9 vs
+     30.7/28.4/25.9/21.9. The
      kernel reads its cache at 606–613 GB/s at 128K; a plain read of the same bytes reaches
-     628–631 (of 637), llama.cpp's attention 625. Open: Gemma at 8K–64K is not remeasured;
-     Qwen's 128K step varied by about 1 token/s between processes before these changes,
-     cause not found.
+     628–631 (of 637), llama.cpp's attention 625. Open: the 31B prompt at 32K and 128K measured
+     828 and 474 tokens/s in an earlier session and 789 and 430 here, with llama.cpp
+     unchanged between them; Qwen decode at 64K measured 25.7 earlier and 24.0 here. Causes
+     not found.
    - **(g) Speculative decoding** with the models' own next-token-prediction layer (qwen35:
      `nextn_predict_layers = 1`, now skipped by the recipe): draft tokens with it, check them
      in one chunk pass, keep the agreed prefix. Greedy output must equal decoding without
