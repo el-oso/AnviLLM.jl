@@ -98,6 +98,18 @@ AnviLLM.has_mma_tile(::ROCBackend) = startswith(AMDGPU.HIP.gcn_arch(AMDGPU.devic
     return map(v -> v.value, d.data)
 end
 
+# The mma attention kernel reads a key as 32 bytes from each of 16 rows `nkv * hd * sizeof(T)`
+# apart. With 512-byte head slices (hd = 256 in Float16) it takes up to 1.5 times as long when
+# an array starts at a multiple of 512 bytes, and not when it starts 256 bytes past one;
+# the pool places allocations at either. Shapes with other head slices are not affected.
+function AnviLLM.cache_array(::ROCBackend, to_device, ::Type{T}, len) where {T}
+    whole = to_device(zeros(T, len + 512 ÷ sizeof(T)))
+    skip = mod(256 - UInt(pointer(whole)), 512) ÷ sizeof(T)
+    a = view(whole, (skip + 1):(skip + len))
+    AMDGPU.unsafe_free!(whole)  # the view keeps the allocation until it is freed
+    return a
+end
+
 # --- Recorded steps: HIP graphs ------------------------------------------------------------
 
 const HIP = AMDGPU.HIP

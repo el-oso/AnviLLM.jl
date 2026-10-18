@@ -145,11 +145,13 @@ split-K for small row counts).
      than the code: the 31B prompt at 32K and 128K runs at 826 and 473 tokens/s when an 8K
      prefill ran earlier in the same process (a state created and freed without a prefill
      does not do it), and at 789 and 430 in a fresh process; why is not known. Decode
-     attention's time at a given workgroup count depends on where the K and V caches land
-     (Qwen, 65600 positions, 128 workgroups: 449 or about 680 µs per call, flipped by
-     allocations of 0.3–5 GB made before them), so a count `tuning_file()` stored in one
-     placement can be wrong in the other: Qwen 64K decodes at 25.96 or 23.97 tokens/s with
-     the stored 128, and at 25.12 with 256 in the slow placement.
+     attention's time depends on the address the K and V caches start at: with 512-byte head
+     slices (hd = 256, Float16) a cache starting at a multiple of 512 bytes takes up to 1.5 times
+     as long (Qwen, 65600 positions, 128 workgroups: about 680 against 449 µs per call), one
+     starting 256 bytes past it does not, and the pool places allocations at either (swept
+     in 64-byte steps inside one buffer; hd = 128 and 512 shapes do not depend on it). Cache
+     arrays are placed 256 bytes past a multiple of 512 (`cache_array`), which gives Qwen 64K
+     decode 25.8–25.9 tokens/s whatever was allocated before (23.95–25.87 without).
    - **(g) Speculative decoding** with the models' own next-token-prediction layer (qwen35:
      `nextn_predict_layers = 1`, now skipped by the recipe): draft tokens with it, check them
      in one chunk pass, keep the agreed prefix. Greedy output must equal decoding without

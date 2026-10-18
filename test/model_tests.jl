@@ -178,6 +178,18 @@ end
     end
 end
 
+@testitem "cache arrays start 256 bytes past a multiple of 512 and free their allocation" begin
+    using AnviLLM, AMDGPU
+
+    for T in (Float16, Float32), len in (1, 1000, 4096), _ in 1:4
+        a = AnviLLM.kv_array(ROCArray, T, len)
+        @test length(a) == len
+        @test UInt(pointer(a)) % 512 == 256
+        @test all(iszero, Array(a))
+        AnviLLM.free_arrays!(a)
+    end
+end
+
 @testitem "gemma-4-31B forward pass matches llama.cpp (real GGUF)" begin
     using AnviLLM, GGUFForge, AMDGPU, Random
 

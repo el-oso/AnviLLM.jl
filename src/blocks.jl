@@ -102,12 +102,19 @@ end
 
 free_arrays!(c::KVCache) = (free_arrays!(c.k); free_arrays!(c.v))
 
+# `len` zeros of `T` for a cache's keys or values, placed on the device by `cache_array`.
+kv_array(to_device, ::Type{T}, len) where {T} = cache_array(get_backend(to_device(T[])), to_device, T, len)
+
+# Where a cache array starts decides how fast `attention!` reads it on some devices (see the
+# AMD method); the default places nothing.
+cache_array(::KernelAbstractions.Backend, to_device, ::Type{T}, len) where {T} = to_device(zeros(T, len))
+
 # A sliding window's ring holds `window + chunk - 1` positions: a chunk of `chunk` positions
 # writes all its keys before its first position's attention reads the window before it.
 function state_for(a::Attention, nctx::Int, kv_eltype, to_device, chunk::Int = 1)
     s = spec(a)
     ns = iszero(s.window) ? nctx : min(nctx, s.window + chunk - 1)
-    z() = to_device(zeros(kv_eltype, s.hd * s.nkv * ns))
+    z() = kv_array(to_device, kv_eltype, s.hd * s.nkv * ns)
     c = KVCache(z(), z(), ns)
     tune_attention!(c.k, c.v, s.hd, s.nh, s.nkv, ns, s.window)
     return c
