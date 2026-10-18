@@ -1574,28 +1574,61 @@ function lane_xor end
     return aligned ? vload8(y, i0) : load8(y, i0)
 end
 
-# This lane's query fragments of row `gr`, every tile of 16 dimensions, as their `P` parts:
-# read once for all of the row's keys.
-@inline chunk_queries(y, R, qo, gr, G, kvh, T, half, ::Val{HD}, ::Val{AL}, ::Val{P}) where {HD, AL, P} =
-    ntuple(i -> tile_parts(chunk_query8(y, R, qo, gr, G, kvh, T, HD, 16 * (i - 1) + 8 * half, Val(AL)), Val(P)), Val(HD ÷ 16))
+# This lane's query fragments of row `gr`, dimension tiles `d0 ÷ 16 .+ (0:NO-1)`, as their `P`
+# parts: read once for all of the row's keys.
+@inline chunk_queries(y, R, qo, gr, G, kvh, T, half, d0, ::Val{HD}, ::Val{NO}, ::Val{AL}, ::Val{P}) where {HD, NO, AL, P} =
+    ntuple(i -> tile_parts(chunk_query8(y, R, qo, gr, G, kvh, T, HD, d0 + 16 * (i - 1) + 8 * half, Val(AL)), Val(P)), Val(NO))
 
 # Scores of 16 keys (rows; this lane's key `kb`) against 16 query rows (columns; this lane's
-# fragments `qf`): `mma_tile` over the head's dimensions, tile by tile in order.
-@inline function chunk_scores(qf, kcache, kb, kvh, half, ::Val{HD}, ::Val{NKV}, ::Val{NS}, ::Val{P}, backend) where {HD, NKV, NS, P}
-    return scores_from(zero8(), qf, kcache, ((kb % NS) * NKV + kvh) * HD + 8 * half, Val(P), backend)
-end
+# fragments `qf`, from dimension `d0`): `mma_tile` over the fragments' tiles in order.
+@inline chunk_scores(qf, kcache, kb, kvh, half, d0, ::Val{HD}, ::Val{NKV}, ::Val{NS}, ::Val{P}, backend) where {HD, NKV, NS, P} =
+    scores_from(zero8(), qf, kcache, ((kb % NS) * NKV + kvh) * HD + d0 + 8 * half, Val(P), backend)
 @inline scores_from(s, ::Tuple{}, kcache, kb0, ::Val, backend) = s
 @inline scores_from(s, qf::Tuple, kcache, kb0, ::Val{P}, backend) where {P} =
     scores_from(mma_parts_sum(tile_parts(vload8(kcache, kb0), Val(P)), first(qf), s, backend), Base.tail(qf), kcache, kb0 + 16, Val(P), backend)
 
-# The output tiles `o` (dimension tiles `NO * ds .+ (0:NO-1)` of the lane's query row),
-# rescaled by `a` and plus the weights `p` of 16 keys from `kb` times their values: each
-# tile's product from a zero sum, added in `Float32`.
-# The values of positions `kb .+ (0:15)` (clamped to `kmax`) in dimensions `d0 .+ (0:15)`, as
-# `values8` gives them to this lane (dimension `d0 + r`, positions `kb + 8 * half .+ (0:7)`):
-# each lane reads 8 dimensions of one position with one load, and the wavefront turns the
-# tile through its own `16 × 17` part of local memory, from `tb`. A wavefront's local-memory
-# operations complete in order, so no barrier is needed.
+# The scores of the `KT` key tiles from `kb`, this lane's key `r` of each clamped to `kmax`
+# (tiles past `kmax` are zero; the mask removes them).
+@inline function chunk_scores_tiles(qf, kcache, kb, kmax, r, half, kvh, d0, ::Val{HD}, ::Val{NKV}, ::Val{NS}, ::Val{P}, ::Val{KT}, backend) where {HD, NKV, NS, P, KT}
+    return ntuple(Val(KT)) do i
+        kbi = kb + 16 * (i - 1)
+        kbi <= kmax ? chunk_scores(qf, kcache, min(kbi + r, kmax), kvh, half, d0, Val(HD), Val(NKV), Val(NS), Val(P), backend) : zero8()
+    end
+end
+
+# A lane's partial scores of a step, `8 * KT` values, written to `sx` from `base` and added
+# from another wavefront's at `ob`.
+@inline function put_partials!(sx, base, ss::NTuple{KT}) where {KT}
+    foreach(ntuple(identity, Val(KT))) do i
+        foreach(ntuple(identity, Val(8))) do k
+            sx[base + (i - 1) * 8 + k] = ss[i][k]
+        end
+    end
+    return nothing
+end
+@inline add_partials(ss::NTuple{KT}, sx, ob) where {KT} = ntuple(i -> ntuple(k -> ss[i][k] + sx[ob + (i - 1) * 8 + k], Val(8)), Val(KT))
+
+# Scores of keys `k0 .+ (0:7)` outside `lo:hi` set to -Inf; the same for `KT` tiles from `k0`.
+@inline chunk_mask(s, k0, lo, hi) = ntuple(k -> lo <= k0 + k - 1 <= hi ? s[k] : -Inf32, Val(8))
+@inline chunk_mask_tiles(ss::NTuple{KT}, k0, lo, hi) where {KT} = ntuple(i -> chunk_mask(ss[i], k0 + 16 * (i - 1), lo, hi), Val(KT))
+# The weights `exp(s - mn)` of the tiles' scores (zero when `mn` is -Inf: no key yet).
+@inline chunk_weights(ss::NTuple{KT}, mn) where {KT} = ntuple(i -> map(v -> mn == -Inf32 ? 0.0f0 : exp(v - mn), ss[i]), Val(KT))
+@inline scale_tiles(o::NTuple{NO}, a) where {NO} = ntuple(j -> map(u -> u * a, o[j]), Val(NO))
+
+# The values of positions `kb .+ (0:15)` (clamped to `kmax`) in dimension tile `dt`, as
+# `mma_tile`'s second input: straight from memory with `tile_load8` when `TR` (the lane
+# addresses row `8 * half + lane % 8` at column `8 * ((lane ÷ 8) % 2)`), else each lane reads
+# 8 dimensions of one position with one load and the wavefront turns the tile through its own
+# `16 × 17` part of local memory, from `tb`. A wavefront's local-memory operations complete in
+# order, so no barrier is needed.
+@inline function chunk_values8(vcache, kb, kmax, kvh, dt, lane, tile, tb, ::Val{HD}, ::Val{NKV}, ::Val{NS}, ::Val{TR}, backend) where {HD, NKV, NS, TR}
+    half = lane ÷ 16
+    if TR
+        return tile_load8(vcache, ((min(kb + 8 * half + lane % 8, kmax) % NS) * NKV + kvh) * HD + dt * 16 + 8 * ((lane ÷ 8) % 2), backend)
+    else
+        return values8_staged(tile, tb, vcache, kb, kmax, NS, NKV, kvh, HD, dt * 16, lane % 16, half)
+    end
+end
 @inline function values8_staged(tile, tb, vcache, kb, kmax, NS, NKV, kvh, HD, d0, r, half)
     v = vload8(vcache, ((min(kb + r, kmax) % NS) * NKV + kvh) * HD + d0 + 8 * half)
     for k in 1:8
@@ -1604,78 +1637,107 @@ end
     return ntuple(k -> tile[tb + r * 17 + 8 * half + k], Val(8))
 end
 
-@inline function chunk_pv(o::NTuple{NO}, a, p, tile, tb, vcache, kb, kmax, kvh, ds, r, half, ::Val{HD}, ::Val{NKV}, ::Val{NS}, ::Val{P}, backend) where {NO, HD, NKV, NS, P}
+# The output tiles `o` (dimension tiles `NO * ds .+ (0:NO-1)` of the lane's query row) plus
+# the weights `p` of 16 keys from `kb` times their values, accumulated by `mma_tile`.
+@inline function chunk_pv(o::NTuple{NO}, p, vcache, kb, kmax, kvh, ds, lane, tile, tb, ::Val{HD}, ::Val{NKV}, ::Val{NS}, ::Val{P}, ::Val{TR}, backend) where {NO, HD, NKV, NS, P, TR}
     pp = tile_parts(p, Val(P))
     return ntuple(Val(NO)) do j
-        dt = ds * NO + j - 1
-        v = values8_staged(tile, tb, vcache, kb, kmax, NS, NKV, kvh, HD, dt * 16, r, half)
-        map((u, w) -> u * a + w, o[j], mma_parts_sum(tile_parts(v, Val(P)), pp, zero8(), backend))
+        v = chunk_values8(vcache, kb, kmax, kvh, ds * NO + j - 1, lane, tile, tb, Val(HD), Val(NKV), Val(NS), Val(TR), backend)
+        mma_parts_sum(tile_parts(v, Val(P)), pp, o[j], backend)
     end
+end
+# The same over the key tiles from `kb` whose weights are `ps`, skipping those past `kmax`.
+@inline chunk_pv_tiles(o, ::Tuple{}, vcache, kb, kmax, kvh, ds, lane, tile, tb, vhd, vnkv, vns, vp, vtr, backend) = o
+@inline function chunk_pv_tiles(o, ps::Tuple, vcache, kb, kmax, kvh, ds, lane, tile, tb, vhd, vnkv, vns, vp, vtr, backend)
+    kb <= kmax && (o = chunk_pv(o, first(ps), vcache, kb, kmax, kvh, ds, lane, tile, tb, vhd, vnkv, vns, vp, vtr, backend))
+    return chunk_pv_tiles(o, Base.tail(ps), vcache, kb + 16, kmax, kvh, ds, lane, tile, tb, vhd, vnkv, vns, vp, vtr, backend)
+end
+
+# `o` scaled by `zi`, to `out` from `base`: tile `j` at `16 * (j - 1)`.
+@inline function store_tiles!(out, base, o::NTuple{NO}, zi) where {NO}
+    foreach(ntuple(identity, Val(NO))) do j
+        foreach(ntuple(identity, Val(8))) do k
+            out[base + 16 * (j - 1) + k] = o[j][k] * zi
+        end
+    end
+    return nothing
 end
 
 # Each wavefront takes 16 query rows of key/value head `kvh` (see `chunk_row`) and the
-# dimension split `ds` of `DS`: workgroup (kvh + 1, g + 1) holds `4 ÷ DS` row groups. Token `t`
-# is at position `p0 + t` and attends `first_position(p0 + t, window):(p0 + t)` in the caches.
-# The wavefront goes through those keys 16 at a time: scores (keys × query rows, a lane
-# holding 8 keys of one row, the lane `xor 16` the other 8), masked, an online softmax per
-# row that rescales the running output by `exp(m_old - m_new)`, then the weights (already in
-# the layout of `mma_tile`'s second input) times the values.
+# dimension split `ds` of `DS` (`HD ÷ 16 ÷ DS` output tiles); a workgroup of `NWV` wavefronts
+# holds `NWV ÷ DS` row groups. Token `t` is at position `p0 + t` and attends
+# `first_position(p0 + t, window):(p0 + t)` in the caches. The wavefront goes through those
+# keys `KT` tiles of 16 at a time: scores (keys × query rows, a lane holding 8 keys of one
+# row, the lane `xor 16` the other 8) over its own dimensions, the `DS` partial sums of a row
+# group added through `sx`; masked; an online softmax per row that rescales the running output
+# by `exp(m_old - m_new)`; then the weights (already in the layout of `mma_tile`'s second
+# input) times the values. With `DS > 1` the key loop, which holds the barriers, is the same
+# for every wavefront of the workgroup: it runs over the keys of all the workgroup's rows,
+# a row's mask removing the keys past its own. `sx` holds two steps' partial sums, written
+# in turn, so one barrier per step orders the writes before the reads.
 @kernel function chunk_attention_kernel!(
-        out, y, R, qo, kcache, vcache, p0, window, ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{DS}, ::Val{AL}, ::Val{P}, backend
-    ) where {HD, NH, NKV, NS, DS, AL, P}
+        out, y, R, qo, kcache, vcache, p0, window, ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{DS}, ::Val{NWV}, ::Val{KT}, ::Val{AL}, ::Val{P}, ::Val{TR}, backend
+    ) where {HD, NH, NKV, NS, DS, NWV, KT, AL, P, TR}
     li = @index(Local, Linear)
     gk, gq = @index(Group, NTuple)
     kvh = gk - 1
     G = NH ÷ NKV
     T = length(out) ÷ (NH * HD)
     NO = HD ÷ 16 ÷ DS
+    RG = NWV ÷ DS
     wave, lane = divrem(li - 1, 32)
     rg, ds = divrem(wave, DS)
     r = lane % 16
     half = lane ÷ 16
-    row0 = ((gq - 1) * (4 ÷ DS) + rg) * 16
-    tile = @localmem Float32 (4 * 16 * 17,)
-    t_lo = row0 ÷ G
+    row0 = ((gq - 1) * RG + rg) * 16
+    tile = @localmem Float32 (TR ? 1 : NWV * 16 * 17,)
+    sx = @localmem Float32 (DS > 1 ? 2 * NWV * 32 * 8 * KT : 1,)
+    rlo = DS > 1 ? (gq - 1) * RG * 16 : row0
+    rhi = rlo + (DS > 1 ? RG : 1) * 16 - 1
+    t_lo = rlo ÷ G
     if t_lo < T
-        t_hi = min(T - 1, (row0 + 15) ÷ G)
+        t_hi = min(T - 1, rhi ÷ G)
         kmax = p0 + t_hi
         tr, h = chunk_row(row0 + r, G, kvh)
         plast = p0 + min(tr, T - 1)
         pfirst = first_position(plast, window)
         m = -Inf32
         z = 0.0f0
-        o = ntuple(_ -> zero8(), Val(NO))
-        # Key tiles start at multiples of 16 positions, so a row sums the same tiles in the same order
-        # wherever the chunk starts; tiles before its window are masked entirely and change nothing.
+        o = zeros8(Val(NO))
+        # Key tiles start at multiples of 16 positions, so a row sums the same tiles in the same
+        # order wherever the chunk starts; tiles before its window are masked entirely and
+        # change nothing.
         kb = first_position(p0 + t_lo, window) ÷ 16 * 16
-        qf = chunk_queries(y, R, qo, row0 + r, G, kvh, T, half, Val(HD), Val(AL), Val(P))
+        qf = chunk_queries(y, R, qo, row0 + r, G, kvh, T, half, ds * NO * 16, Val(HD), Val(NO), Val(AL), Val(P))
+        par = 0
         while kb <= kmax
-            s = chunk_scores(qf, kcache, min(kb + r, kmax), kvh, half, Val(HD), Val(NKV), Val(NS), Val(P), backend)
-            s = chunk_mask(s, kb + 8 * half, pfirst, min(plast, kmax))
-            mn = max(m, chunk_max(s, backend))
+            ss = chunk_scores_tiles(qf, kcache, kb, kmax, r, half, kvh, ds * NO * 16, Val(HD), Val(NKV), Val(NS), Val(P), Val(KT), backend)
+            if DS > 1
+                put_partials!(sx, (par * NWV + wave) * 32 * 8 * KT + lane * 8 * KT, ss)
+                @synchronize
+                for d in 0:(DS - 1)
+                    if d != ds
+                        ss = add_partials(ss, sx, (par * NWV + rg * DS + d) * 32 * 8 * KT + lane * 8 * KT)
+                    end
+                end
+                par = 1 - par
+            end
+            ss = chunk_mask_tiles(ss, kb + 8 * half, pfirst, min(plast, kmax))
+            mx = maximum(maximum, ss)
+            mn = max(m, max(mx, lane_xor(mx, 16, backend)))
             a = mn == -Inf32 ? 1.0f0 : exp(m - mn)
-            p = map(v -> mn == -Inf32 ? 0.0f0 : exp(v - mn), s)
-            z = z * a + chunk_sum(p, backend)
+            ps = chunk_weights(ss, mn)
+            zs = sum(sum, ps)
+            z = z * a + zs + lane_xor(zs, 16, backend)
             m = mn
-            o = chunk_pv(o, a, p, tile, wave * 16 * 17, vcache, kb, kmax, kvh, ds, r, half, Val(HD), Val(NKV), Val(NS), Val(P), backend)
-            kb += 16
+            o = chunk_pv_tiles(scale_tiles(o, a), ps, vcache, kb, kmax, kvh, ds, lane, tile, wave * 16 * 17, Val(HD), Val(NKV), Val(NS), Val(P), Val(TR), backend)
+            kb += 16 * KT
         end
         if tr < T
-            zi = 1.0f0 / z
-            for j in 1:NO
-                for k in 1:8
-                    out[tr * NH * HD + h * HD + (ds * NO + j - 1) * 16 + 8 * half + k] = o[j][k] * zi
-                end
-            end
+            store_tiles!(out, tr * NH * HD + h * HD + ds * NO * 16 + 8 * half, o, 1.0f0 / z)
         end
     end
 end
-
-# Scores of keys `k0 .+ (0:7)` outside `lo:hi` set to -Inf.
-@inline chunk_mask(s, k0, lo, hi) = ntuple(k -> lo <= k0 + k - 1 <= hi ? s[k] : -Inf32, Val(8))
-# The largest and the sum of a query row's 16 values: 8 in this lane, 8 in the lane `xor 16`.
-@inline chunk_max(s, backend) = (v = maximum(s); max(v, lane_xor(v, 16, backend)))
-@inline chunk_sum(p, backend) = (v = sum(p); v + lane_xor(v, 16, backend))
 
 """
     chunk_attention!(out, y, R, qo, kcache, vcache, p0, hd, nh, nkv; window = 0, parts = 2) -> out
@@ -1717,9 +1779,16 @@ function chunk_attention!(
     G = nh ÷ nkv
     # Queries are read 8 values at a time with one 16-byte load where their layout allows.
     aligned = iszero(R % 8) && iszero(qo % 8) && iszero(UInt(pointer(y)) % 16)
-    chunk_attention_kernel!(backend, (128, 1))(
-        out, y, Int(R), Int(qo), kcache, vcache, Int(p0), Int(window), Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(ns), Val(DS), Val(aligned), Val(Int(parts)), backend;
-        ndrange = (128 * nkv, cld(cld(T * G, 16), 4 ÷ DS)),
+    tr = has_tile_load(backend) && eltype(vcache) === Float16
+    # A workgroup is one row group when its wavefronts exchange scores, else four; those that
+    # exchange take two key tiles per step, which halves the barriers (on the R9700 at hd 512,
+    # 512 tokens at 130k positions: 97 ms, against 105 with one tile and 125 with four
+    # wavefronts; at hd 256 one tile is fastest).
+    NWV = isone(DS) ? 4 : DS
+    KT = isone(DS) ? 1 : 2
+    chunk_attention_kernel!(backend, (32 * NWV, 1))(
+        out, y, Int(R), Int(qo), kcache, vcache, Int(p0), Int(window), Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(ns), Val(DS), Val(NWV), Val(KT), Val(aligned), Val(Int(parts)), Val(tr), backend;
+        ndrange = (32 * NWV * nkv, cld(cld(T * G, 16), NWV ÷ DS)),
     )
     return out
 end
