@@ -141,10 +141,15 @@ split-K for small row counts).
      137.6/124.0/109.5/88.1 vs 116.5/103.9/93.1/77.0, Qwen 30.6/28.1/24.0/21.9 vs
      30.7/28.4/25.9/21.9. The
      kernel reads its cache at 606–613 GB/s at 128K; a plain read of the same bytes reaches
-     628–631 (of 637), llama.cpp's attention 625. Open: the 31B prompt at 32K and 128K measured
-     828 and 474 tokens/s in an earlier session and 789 and 430 here, with llama.cpp
-     unchanged between them; Qwen decode at 64K measured 25.7 earlier and 24.0 here. Causes
-     not found.
+     628–631 (of 637), llama.cpp's attention 625. Open, both set by the process's history rather
+     than the code: the 31B prompt at 32K and 128K runs at 826 and 473 tokens/s when an 8K
+     prefill ran earlier in the same process (a state created and freed without a prefill
+     does not do it), and at 789 and 430 in a fresh process; why is not known. Decode
+     attention's time at a given workgroup count depends on where the K and V caches land
+     (Qwen, 65600 positions, 128 workgroups: 449 or about 680 µs per call, flipped by
+     allocations of 0.3–5 GB made before them), so a count `tuning_file()` stored in one
+     placement can be wrong in the other: Qwen 64K decodes at 25.96 or 23.97 tokens/s with
+     the stored 128, and at 25.12 with 256 in the slow placement.
    - **(g) Speculative decoding** with the models' own next-token-prediction layer (qwen35:
      `nextn_predict_layers = 1`, now skipped by the recipe): draft tokens with it, check them
      in one chunk pass, keep the agreed prefix. Greedy output must equal decoding without
