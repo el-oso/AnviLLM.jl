@@ -26,7 +26,7 @@ body=$(jq -n --arg c "$context" --arg q "$question" \
 for nmax in 0 1 2; do
     args=()
     [ "$nmax" -gt 0 ] && args=(--spec-type draft-mtp -md $models/mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf --spec-draft-n-max $nmax)
-    LD_LIBRARY_PATH=$dir taskset -c 0-9 $dir/llama-server -m $models/Qwen3.8-27B-pi-Q4_K_M.gguf -ngl 99 -fa on \
+    LD_LIBRARY_PATH=$dir taskset -c "${CPUS:-0-5,12-17}" $dir/llama-server -m $models/Qwen3.8-27B-pi-Q4_K_M.gguf -ngl 99 -fa on -t ${THREADS:-6} \
         -ctk f16 -ctv f16 -c $((depth / 3 + 4096)) --host 127.0.0.1 --port $port "${args[@]}" > /dev/null 2>&1 &
     server=$!
     until curl -s --max-time 2 http://127.0.0.1:$port/health | grep -q '"ok"'; do sleep 2; done

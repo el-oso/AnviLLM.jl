@@ -1,7 +1,7 @@
 # Decode speed of Qwen3.8-27B with and without speculative decoding by its next-token-prediction
 # block (src/speculate.jl), and the share of proposals kept.
 #
-#   taskset -c 0-9 julia --project=bench bench/remeasure/speculate.jl [depth] [ntokens] [nmax...]
+#   taskset -c 0-5,12-17 julia --project=bench bench/remeasure/speculate.jl [depth] [ntokens] [nmax...]
 #
 # `depth` (default 0) positions of the repository's source text come before a short chat
 # prompt; the prompt is run untimed, then `ntokens` (default 128) tokens are decoded greedily,
