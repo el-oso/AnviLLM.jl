@@ -117,10 +117,20 @@ split-K for small row counts).
      tokens: 0.38 s to the first token instead of 21 s.
    - **(f) Long context**: prompt and decode speed and memory at 8K, 32K, 64K and 128K tokens
      on the three models, against llama.cpp; then whatever is slow there. Measured
-     (`bench/remeasure/longctx.jl`, `longctx_llamacpp.sh`; llama.cpp f280b26, HIP for
-     prompts and Vulkan for decode, F16 caches, CPU clocks locked at 3.7 GHz): prompts are
-     faster at every length (128K: 26B 1149 vs 810, 31B 279 vs 204, Qwen 455 vs 331
-     tokens/s), memory is within 0.5 GiB of llama.cpp, everything fits at 128K. Decode at
+     (`bench/remeasure/longctx.jl`, `longctx_llamacpp.sh`; llama.cpp f280b26, F16 caches,
+     flash attention, CPU clocks locked at 3.7 GHz): prompts are faster than llama.cpp's
+     HIP build at every length (128K: 26B 1148 vs 810, 31B 282 vs 204, Qwen 454 vs 331
+     tokens/s) and slower than its Vulkan build, by under 10% at 8K and 20–35% from 32K on
+     Gemma (128K: 26B 1148 vs 1666, 31B 282 vs 446, Qwen 454 vs 582); not yet decomposed.
+     Memory is within 0.5 GiB of llama.cpp, everything fits at 128K. Accuracy
+     (`bench/remeasure/ppl.jl`, llama-perplexity's chunking and scoring, the Julia 1.13.2
+     `base/*.jl` sources as text): perplexity within 0.2% of llama.cpp Vulkan on Qwen and
+     within 0.1–2.5% on Gemma at 8K–128K (128K: Qwen 1.945 vs 1.947, 31B 3.984 vs 4.016, 26B
+     23.04 vs 22.62), with no rise late in the context; `bench/remeasure/needle.sh`
+     retrieves a passphrase at 10/50/90% depth in all 36 cases at 7K–118K tokens, as
+     llama.cpp Vulkan does. llama.cpp's HIP flash attention is wrong on Gemma at depth (31B
+     128K 6.81; with `-fa off` it agrees with Vulkan and AnviLLM): on gfx1201 head size 512
+     runs its tile kernel, which accumulates in `half`. Decode at
      depth: decode attention streams runs of 64-position chunks per workgroup with an online
      softmax, loads value tiles with gfx12's transposed load, and takes its grid from
      `tune_attention!` (timed per shape at model load, kept in `tuning_file()`). At 128K in
