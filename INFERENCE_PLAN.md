@@ -120,8 +120,8 @@ split-K for small row counts).
      (`bench/remeasure/longctx.jl`, `longctx_llamacpp.sh`; llama.cpp f280b26, F16 caches,
      flash attention, CPU clocks locked at 3.7 GHz; both engines on one CCD, 6 threads, two
      fresh processes per cell): prompt tokens/s against llama.cpp Vulkan at 8K/32K/64K/128K,
-     31B 1002/789/616/430 vs 980/786/624/444, 26B 3667/2980/2363/1681 vs
-     3696/2991/2357/1659, Qwen 1016/896/770/604 vs 986/865/742/582. Chunk attention loads
+     31B 1024/831/664/474 vs 980/786/624/444, 26B 3675/3112/2571/1900 vs
+     3696/2991/2357/1659, Qwen 1023/900/775/607 vs 986/865/742/582. Chunk attention loads
      value tiles with the transposed load and, at head size 512, splits the scores' dimensions
      between the two wavefronts of a row group instead of computing them twice: 134 ms per
      global layer per 512 tokens at 130K positions on the 31B, as llama.cpp Vulkan's 132.
@@ -137,17 +137,14 @@ split-K for small row counts).
      depth: decode attention streams runs of 64-position chunks per workgroup with an online
      softmax, loads value tiles with gfx12's transposed load, and takes its grid from
      `tune_attention!` (timed per shape at model load, kept in `tuning_file()`). Decode
-     tokens/s at 8K/32K/64K/128K: 31B 29.0/26.5/23.8/19.8 vs 28.3/25.9/23.3/19.4, 26B
-     137.6/124.0/109.5/88.1 vs 116.5/103.9/93.1/77.0, Qwen 30.6/28.1/24.0/21.9 vs
+     tokens/s at 8K/32K/64K/128K: 31B 29.0/26.6/23.8/19.9 vs 28.3/25.9/23.3/19.4, 26B
+     136.9/124.4/110.2/88.4 vs 116.5/103.9/93.1/77.0, Qwen 30.6/28.2/25.9/21.9 vs
      30.7/28.4/25.9/21.9. The
      kernel reads its cache at 606–613 GB/s at 128K; a plain read of the same bytes reaches
-     628–631 (of 637), llama.cpp's attention 625. The chunk attention kernel's code depended on
-     when it was compiled: the first kernel compiled in a process left `put_partials!`, written
-     with `foreach` over closures, as a call (typed IR of 36304 lines against 37742 for a later
-     compile of the same shape), and at head size 512 it took 57 ms against 44 (512 queries at
-     32K positions). That was the 31B prompt at 32K and 128K running at 789 and 430 tokens/s in
-     a fresh process against 826 and 473 after an earlier prefill. `put_partials!` is now a
-     recursion over the tuple, which compiles the same either way (fresh process: 844 and 475). Decode
+     628–631 (of 637), llama.cpp's attention 625. `put_partials!` in the chunk attention kernel is a
+     recursion over the tuple: written as `foreach` over closures, the first kernel compiled in
+     a process kept it as a call, and at head size 512 took 57 ms against 44 (512 queries at
+     32K positions), which made a fresh process's 31B prompt 5–10% slower. Decode
      attention's time depends on the address the K and V caches start at: with 512-byte head
      slices (hd = 256, Float16) a cache starting at a multiple of 512 bytes takes up to 1.5 times
      as long (Qwen, 65600 positions, 128 workgroups: about 680 against 449 µs per call), one
