@@ -74,19 +74,21 @@ median of three; the proposals come from the head's own output. See
 
 | Context | Drafts per cycle | AnviLLM tokens/s | Proposals kept | llama.cpp Vulkan tokens/s (draft-mtp) |
 |---|---|---|---|---|
-| short | none | 31.6 | | 31.4 |
-| short | 1 | 48.0 | 92% | 50.3 |
-| short | 2 | 58.2 | 88% | 65.0 |
-| short | 3 | 62.5 | 89% | |
+| short | none | 31.8 | | 31.4 |
+| short | 1 | 51.7 | 92% | 50.3 |
+| short | 2 | 65.3 | 88% | 65.0 |
+| short | 3 | 74.0 | 89% | |
 | 32K | none | 28.3 | | 28.2 |
-| 32K | 1 | 41.4 | 98% | 46.4 |
-| 32K | 2 | 47.7 | 92% | 60.3 |
-| 32K | 3 | 47.0 | 90% | |
+| 32K | 1 | 47.8 | 98% | 46.4 |
+| 32K | 2 | 58.9 | 92% | 60.3 |
+| 32K | 3 | 60.8 | 90% | |
 
 The outputs of all AnviLLM runs equal plain greedy decoding's. llama.cpp's 32K prompt is the
 same source text cut at 105000 characters, so its token count differs slightly.
 
 Three drafts per cycle (a chunk of four tokens) take the `matvec_cols!` path since `COLS_MAX`
-is 4. They are faster than two at short context (62.5 against 58.2 tokens/s) and slower at
-depth (47.0 against 47.7 at 32K, 31.2 against 34.3 at 105K positions), so the default is two.
+is 4. They are faster than two at short context (74.0 against 65.3 tokens/s) and at 32K
+positions (60.8 against 58.9), and slower at 105K positions (45.8 against 49.6), so the
+default is two. At 100 positions a chunk of three tokens takes 1.14 plain decode steps and
+a chunk of four 1.24 (36.3 and 39.6 ms against 31.8).
 A chunk of five or more leaves the path.

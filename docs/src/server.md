@@ -58,19 +58,21 @@ and last chunk. The replies are the same text in every run at a given prompt.
 
 | Prompt | Server | Whole, tokens/s | Streamed, tokens/s |
 |---|---|---|---|
-| 32 tokens | `anvillm serve` | 31.7 | 31.6 |
-| 32 tokens | `anvillm serve --draft` | 58.5 | 59.0 |
+| 32 tokens | `anvillm serve` | 31.6 | 31.7 |
+| 32 tokens | `anvillm serve --draft` | 64.7 | 65.5 |
 | 32 tokens | llama-server | 30.5 | 31.6 |
 | 32 tokens | llama-server, draft-mtp | 60.1 | 65.2 |
-| 32161 tokens | `anvillm serve` | 28.2 | 28.3 |
-| 32161 tokens | `anvillm serve --draft` | 48.1 | 48.5 |
+| 33894 tokens | `anvillm serve` | 28.2 | 28.1 |
+| 33894 tokens | `anvillm serve --draft` | 56.5 | 57.1 |
 | 32161 tokens | llama-server | 27.3 | 28.4 |
 | 32161 tokens | llama-server, draft-mtp | 51.7 | 59.7 |
 
 The head's proposals are kept 90% of the time at 32 tokens and 89% at 34006 tokens
 (`bench/remeasure/server_acceptance.jl`: 2.78 tokens per cycle), as in the library numbers:
-the server adds no measurable cost to the cycles. The rest of the gap to llama.cpp's whole-reply rate is the
-verification chunk: about 1.3 plain decode steps for three tokens, most of it the weight products.
+the server adds no measurable cost to the cycles. The long prompts are the repository's source
+text cut at 105000 characters, at two revisions of it, hence the two token counts. A
+verification chunk of three tokens takes about 1.14 plain decode steps at 100 positions,
+most of it the weight products.
 
 ## opencode
 
