@@ -498,6 +498,8 @@ function enable_trail!(st::ModelState, n::Integer)
     n > 0 || throw(ArgumentError(lazy"n = $n must be positive"))
     has_ring(st.states, st.nctx) && throw(ArgumentError("a trail cannot roll back a sliding-window ring: use a Snapshot"))
     foreach(v -> map!(x -> grow_trail(x, n), v, v), st.states)
+    # Recorded chunks write the trail arrays they were recorded with.
+    isnothing(st.graphs) || foreach(c -> c.exec = nothing, st.graphs.chunks)
     return st
 end
 

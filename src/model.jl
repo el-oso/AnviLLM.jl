@@ -188,7 +188,8 @@ the step's logits contain NaN and the next `forward!` throws.
 With `graphs` (the default on a backend with `has_graphs`, such as AMDGPU, unless
 `persistent`), `forward!` records each step's launches once and replays them while the
 blocks' `grid_key`s stay the same (for attention, every 64 positions), with the same
-results as launching them.
+results as launching them; `prefill!` does the same for each chunk of up to `COLS_MAX`
+positions, by its size.
 
 With `chunk > 0`, the state can also run prompts `chunk` positions at a time ([`prefill!`](@ref)):
 it holds buffers for a chunk, and each sliding window's cache holds `window + chunk - 1`
@@ -235,14 +236,26 @@ function record_launches end
 function replay! end
 function graph_handle end
 
-# A state's recorded step: the launches of the step at a position whose grid keys (`keys`,
-# the model's distinct `grid_keys`) gave `key`.
-mutable struct StepGraphs{H, K <: Tuple, N}
-    keys::K
+# Launches recorded for the inputs that gave `key`, or none yet.
+mutable struct Recorded{H, N}
     key::NTuple{N, Int}
     exec::Union{Nothing, H}
 end
-StepGraphs{H}(keys::Tuple) where {H} = StepGraphs{H, typeof(keys), length(keys)}(keys, ntuple(_ -> -1, length(keys)), nothing)
+Recorded{H, N}() where {H, N} = Recorded{H, N}(ntuple(_ -> -1, Val(N)), nothing)
+
+# A state's recorded launches: the step at a position whose grid keys (`keys`, the model's
+# distinct `grid_keys`) gave `key`, and in `chunks[T]` a chunk of `T <= COLS_MAX` positions,
+# keyed by whether it forms the last position's logits and its last position's grid keys.
+mutable struct StepGraphs{H, K <: Tuple, N, C}
+    keys::K
+    key::NTuple{N, Int}
+    exec::Union{Nothing, H}
+    chunks::Vector{C}
+end
+StepGraphs{H}(keys::Tuple) where {H} =
+    StepGraphs{H, typeof(keys), length(keys), Recorded{H, length(keys) + 1}}(
+    keys, ntuple(_ -> -1, length(keys)), nothing, [Recorded{H, length(keys) + 1}() for _ in 1:COLS_MAX],
+)
 
 function StepGraphs(m::Model, backend)
     keys = unique(k for kind in m.kinds for layer in kind for s in layer for k in grid_keys(s.block))

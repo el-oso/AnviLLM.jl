@@ -305,22 +305,60 @@ end
 function prefill_chunk!(st::ModelState, m::Model, tokens, p::Integer; logits = nothing)
     pre = st.pre
     T = length(tokens)
-    n = m.nembd
     copyto!(pre.rows, 1, Int32.(tokens), 1, T)
+    view(pre.pos, 1:T) .= Int32(p):Int32(p + T - 1)
+    # With a few positions' logits wanted, the product with every position's output gives the last one too.
+    head = isnothing(logits) || T > COLS_MAX
+    launch_chunk!(st.graphs, st, m, p, T, head)
+    isnothing(logits) || all_logits!(logits, st, m, T, head)
+    return nothing
+end
+
+# The chunk's launches once its token ids and positions are on the device: for up to
+# `COLS_MAX` positions in a state with `graphs`, recorded and replayed while the chunk's
+# size, `head` and its last position's grid keys stay the same (see `StepGraphs`); its
+# kernels read the positions from the device. A new recording follows a direct chunk.
+launch_chunk!(::Nothing, st, m, p, T, head) = chunk_launches!(st, m, p, T, head)
+function launch_chunk!(g::StepGraphs, st, m, p, T, head)
+    T > COLS_MAX && return chunk_launches!(st, m, p, T, head)
+    backend = get_backend(m.ids0)
+    c = g.chunks[T]
+    key = (Int(head), map(k -> grid_key(k, p + T - 1), g.keys)...)
+    if isnothing(c.exec) || key != c.key
+        chunk_launches!(st, m, p, T, head)
+        c.exec = record_launches(() -> chunk_launches!(st, m, p, T, head), backend, c.exec)
+        c.key = key
+    else
+        replay!(c.exec, backend)
+    end
+    return nothing
+end
+
+function chunk_launches!(st::ModelState, m::Model, p, T, head)
+    pre = st.pre
+    n = m.nembd
     x = view(pre.x, 1:(n * T))
     launch_dequant_rows!(m.embed.fmt, x, m.embed.data, view(pre.rows, 1:T), n)
     x .*= m.embed_scale
-    return prefill_layers!(st, m, p, T; logits)
+    return chunk_layers!(st, m, p, T, head)
 end
 
 # A chunk of `T` positions from `p` after the embedding: `pre.x` holds their residual
 # streams entering the first layer. The last position's logits are left in `st.logits`
 # and every position's normalized output in `pre.h`, `n` values each.
 function prefill_layers!(st::ModelState, m::Model, p::Integer, T::Integer; logits = nothing)
+    view(st.pre.pos, 1:T) .= Int32(p):Int32(p + T - 1)
+    head = isnothing(logits) || T > COLS_MAX
+    chunk_layers!(st, m, p, T, head)
+    isnothing(logits) || all_logits!(logits, st, m, T, head)
+    return nothing
+end
+
+# `prefill_layers!`'s launches with the positions on the device; the output head only when `head`.
+function chunk_layers!(st::ModelState, m::Model, p, T, head)
     pre = st.pre
     n = m.nembd
     x = view(pre.x, 1:(n * T))
-    view(pre.pos, 1:T) .= Int32(p):Int32(p + T - 1)
     with_layer(m, st.states, 1) do layer, _
         s = first(layer)
         for (j, w) in enumerate(s.pre)
@@ -328,14 +366,11 @@ function prefill_layers!(st::ModelState, m::Model, p::Integer, T::Integer; logit
         end
         chunk_head!(pre, s.block, T)
     end
-    # With a few positions' logits wanted, the product with every position's output gives the last one too.
-    head = isnothing(logits) || T > COLS_MAX
     for i in eachindex(m.order)
         with_layer((layer, ss) -> chunk_sublayers!(st, m, layer, ss, i, p, T, head), m, st.states, i)
     end
     c = m.output.softcap
     head && !iszero(c) && (st.logits .= c .* tanh.(st.logits ./ c))
-    isnothing(logits) || all_logits!(logits, st, m, T, head)
     return nothing
 end
 
