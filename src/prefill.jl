@@ -268,38 +268,38 @@ end
 
 # The tail product of `s` on its input `a` (none when `a` is `nothing`: the block wrote `o`), the residual step over the chunk, and the
 # first operations of the next sublayer `nxt` (for the output head: the last token only).
-function chunk_junction!(st, m, s::Sublayer, a, nxt, T)
+function chunk_junction!(st, m, s::Sublayer, a, nxt, T, head)
     pre = st.pre
     n = m.nembd
     x = view(pre.x, 1:(n * T))
     o = view(pre.o, 1:(n * T))
     isnothing(a) || chunk_matmul!(pre, o, tail_weight(s.block), a, T)
     residual_norm!(x, pre.h, o, s.post, nxt.pre, s.scale, m.eps; n)
-    chunk_next!(st, m, nxt, T)
+    chunk_next!(st, m, nxt, T, head)
     return nothing
 end
 
-chunk_next!(st, m, s::Sublayer, T) = chunk_head!(st.pre, s.block, T)
-function chunk_next!(st, m, o::OutputHead, T)
+chunk_next!(st, m, s::Sublayer, T, head) = chunk_head!(st.pre, s.block, T)
+function chunk_next!(st, m, o::OutputHead, T, head)
     n = m.nembd
-    matvec!(st.logits, o.w, view(st.pre.h, ((T - 1) * n + 1):(T * n)), m.ids0)
+    head && matvec!(st.logits, o.w, view(st.pre.h, ((T - 1) * n + 1):(T * n)), m.ids0)
     return nothing
 end
 
-function chunk_sublayers!(st, m, subs::Tuple{Any, Any, Vararg}, ss::Tuple, i, p, T)
+function chunk_sublayers!(st, m, subs::Tuple{Any, Any, Vararg}, ss::Tuple, i, p, T, head)
     s = first(subs)
     a = chunk_middle!(s.block, first(ss), st, m, p, T)
-    chunk_junction!(st, m, s, a, subs[2], T)
-    return chunk_sublayers!(st, m, Base.tail(subs), Base.tail(ss), i, p, T)
+    chunk_junction!(st, m, s, a, subs[2], T, head)
+    return chunk_sublayers!(st, m, Base.tail(subs), Base.tail(ss), i, p, T, head)
 end
 
-function chunk_sublayers!(st, m, subs::Tuple{Any}, ss::Tuple{Any}, i, p, T)
+function chunk_sublayers!(st, m, subs::Tuple{Any}, ss::Tuple{Any}, i, p, T, head)
     s = only(subs)
     a = chunk_middle!(s.block, only(ss), st, m, p, T)
     if i < nlayers(m)
-        with_layer((layer, _) -> chunk_junction!(st, m, s, a, first(layer), T), m, st.states, i + 1)
+        with_layer((layer, _) -> chunk_junction!(st, m, s, a, first(layer), T, head), m, st.states, i + 1)
     else
-        chunk_junction!(st, m, s, a, m.output, T)
+        chunk_junction!(st, m, s, a, m.output, T, head)
     end
     return nothing
 end
@@ -330,18 +330,21 @@ function prefill_layers!(st::ModelState, m::Model, p::Integer, T::Integer; logit
         end
         chunk_head!(pre, s.block, T)
     end
+    # With a few positions' logits wanted, the product with every position's output gives the last one too.
+    head = isnothing(logits) || T > COLS_MAX
     for i in eachindex(m.order)
-        with_layer((layer, ss) -> chunk_sublayers!(st, m, layer, ss, i, p, T), m, st.states, i)
+        with_layer((layer, ss) -> chunk_sublayers!(st, m, layer, ss, i, p, T, head), m, st.states, i)
     end
     c = m.output.softcap
-    iszero(c) || (st.logits .= c .* tanh.(st.logits ./ c))
-    isnothing(logits) || all_logits!(logits, st, m, T)
+    head && !iszero(c) && (st.logits .= c .* tanh.(st.logits ./ c))
+    isnothing(logits) || all_logits!(logits, st, m, T, head)
     return nothing
 end
 
 # Every one of the chunk's `T` positions' logits into `logits` (`vocabulary` values each,
-# one after another): the last is `st.logits`, the others are products of `pre.h`'s columns.
-function all_logits!(logits, st::ModelState, m::Model, T::Integer)
+# one after another), and the last into `st.logits`: all are products of `pre.h`'s columns, the
+# last one already in `st.logits` when `head`.
+function all_logits!(logits, st::ModelState, m::Model, T::Integer, head::Bool)
     n = m.nembd
     V = m.output.w.M
     length(logits) >= V * T || throw(DimensionMismatch(lazy"logits has $(length(logits)) values, $T positions need $(V * T)"))
@@ -353,9 +356,10 @@ function all_logits!(logits, st::ModelState, m::Model, T::Integer)
         end
     end
     c = m.output.softcap
-    head = view(logits, 1:((T - 1) * V))
-    iszero(c) || (head .= c .* tanh.(head ./ c))
-    copyto!(view(logits, ((T - 1) * V + 1):(T * V)), st.logits)
+    done = view(logits, 1:((head ? T - 1 : T) * V))
+    iszero(c) || (done .= c .* tanh.(done ./ c))
+    last = view(logits, ((T - 1) * V + 1):(T * V))
+    head ? copyto!(last, st.logits) : copyto!(st.logits, last)
     return nothing
 end
 

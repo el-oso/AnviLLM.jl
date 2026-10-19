@@ -66,6 +66,21 @@ end
         return out
     end
 
+    # A few positions' logits at once: the last block is also `st.logits`, and each position's
+    # logits choose the token that a prefill ending there chooses.
+    let toks = tokenize(tok, chat(first(prompts)); parse_special = true)[1:3], V = m.output.w.M
+        logits = AMDGPU.zeros(Float32, 3V)
+        reset!(st)
+        prefill!(st, m, toks, 0; logits)
+        host = Array(logits)
+        @test host[(2V + 1):(3V)] == Array(st.logits)
+        for j in 1:3
+            reset!(ref_st)
+            prefill!(ref_st, m, toks[1:j], 0)
+            @test argmax(host[((j - 1) * V + 1):(j * V)]) == argmax(Array(ref_st.logits))
+        end
+    end
+
     for text in prompts
         prompt = tokenize(tok, chat(text); parse_special = true)
         expected = plain(prompt, 120)
