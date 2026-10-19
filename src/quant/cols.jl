@@ -1,14 +1,18 @@
 # The matrix product of a weight with a few activation vectors (up to `COLS_MAX`), for
-# chunks of a few tokens. A lane takes `COLS_ROWS` rows of the weight: it unpacks the
+# chunks of a few tokens. A lane takes `cols_rows` rows of the weight: it unpacks the
 # quantized values of its chunk of each row once and multiplies them into every column's sum,
 # loading each activation once for all the rows, so the weights are read and unpacked once
-# whatever the number of columns and the activations are read once per `COLS_ROWS` rows. A
+# whatever the number of columns and the activations are read once per `cols_rows` rows. A
 # value is formed as `alpha * q + beta` (the sub-group's scale and minimum with the
 # super-scales folded in) before the multiply-add, not as `matvec_gather!` forms its dot
 # products, so the sums differ from its by float rounding.
 
 const COLS_MAX = 4
-const COLS_ROWS = 4
+# Rows per lane for `T` columns. More rows keep the activation traffic per weight byte down;
+# each adds `T` sums and a fetched chunk to the lane's registers, and the counts for Q4_K and
+# Q5_K are the most that do not spill them.
+cols_rows(::Union{Q4KFormat, Q5KFormat}, T) = T <= 1 ? 4 : T == 2 ? 5 : T == 3 ? 6 : 5
+cols_rows(fmt, T) = 4
 
 @inline raw_value(::Union{AffineMin, Offset}, q) = Float32(q)
 @inline raw_value(::Signed8, q) = Float32(reinterpret(Int8, q % UInt8))
@@ -53,25 +57,19 @@ end
     return acc
 end
 
-# Rows `r0 .+ (0:R-1)`'s dot products with `T` activation vectors, the rows' next chunks
-# fetched while the current ones are multiplied, as `row_dots` does.
+# Rows `r0 .+ (0:R-1)`'s dot products with `T` activation vectors. A lane fetches a chunk of
+# each row only when it multiplies it: holding the next chunks too leaves too few registers.
 @inline function col_dots(fmt::AbstractQuantFormat, w, x, r0, M, NSB, K, ::Val{R}, ::Val{T}, plane, Lphys, L, nreps) where {R, T}
     xp = reinterpret(Core.LLVMPtr{Float32, 1}, pointer(x))
     rows = ntuple(i -> min(r0 + i - 1, M - 1), Val(R))
-    lane0 = min(plane, L - 1)
-    j, xbase = chunk_at(fmt, 0, r0, M, NSB, 0, 0, lane0)[2:3]
-    cur = map(r -> chunk_fetch(fmt, w, chunk_at(fmt, 0, r, M, NSB, 0, 0, lane0)[1], j), rows)
     acc = ntuple(_ -> ntuple(_ -> 0.0f0, Val(T)), Val(R))
     for rep in 0:(nreps - 1)
         lane = plane + rep * Lphys
-        nlane = min(lane + Lphys, L - 1)
-        nj, nxbase = chunk_at(fmt, 0, r0, M, NSB, 0, 0, nlane)[2:3]
-        nxt = map(r -> chunk_fetch(fmt, w, chunk_at(fmt, 0, r, M, NSB, 0, 0, nlane)[1], nj), rows)
         if lane < L
+            j, xbase = chunk_at(fmt, 0, r0, M, NSB, 0, 0, lane)[2:3]
+            cur = map(r -> chunk_fetch(fmt, w, chunk_at(fmt, 0, r, M, NSB, 0, 0, lane)[1], j), rows)
             acc = chunk_dots(fmt, cur, xp, xbase, K, acc)
         end
-        cur = nxt
-        xbase = nxbase
     end
     return acc
 end
@@ -127,7 +125,7 @@ function matvec_cols!(y::DenseVector{Float32}, w::QWeight, x::DenseVector{Float3
     Lphys, _ = tiling(L, backend)
     WG = workgroup(fmt)
 
-    R = COLS_ROWS
+    R = cols_rows(fmt, T)
     SK = split_segments(M, R, 1, Lphys, L, WG)
     nreps = cld(L, Lphys * SK)
     groups = padded_groups(cld(M, WG ÷ Lphys ÷ SK * R), WG)
