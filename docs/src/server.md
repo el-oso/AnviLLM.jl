@@ -34,7 +34,8 @@ anvillm serve Qwen3.8-27B-pi-Q4_K_M.gguf --draft mtp-Qwen3.8-27B-pi-Q8_0.gguf --
 `--draft-max` the proposals per step (default 2, which measured as fast as 3). Every
 completion then decodes with it: both APIs, streaming or not, tool calls, stop strings,
 `max_tokens` and end-of-generation tokens behave as without it. The head and its cache take
-device memory (19.1 GiB without and 22.6 GiB with `--draft` at a 39096-token context) and the speculator keeps one more snapshot of the recurrent state.
+device memory (16.5 GiB in use without and 20.1 GiB with `--draft` at a 4096-token context),
+part of it a trail of `--draft-max` + 1 copies of the recurrent state.
 
 At temperature 0 the reply is the same tokens as without `--draft`. With sampling, the tokens
 are draws from the same distribution (the rejection rule of `Speculator`), but not the same
@@ -45,31 +46,31 @@ Prefix reuse works as without drafts. Each saved snapshot also holds the model's
 its last position, which the head needs to continue from there; the head's own cache is
 rolled back by position. A reply that ends inside a cycle (a stop string, an
 end-of-generation token) leaves the state as if decoding had stopped at that token: the
-cycle's tokens up to it are run again from the snapshot taken before the cycle. A cycle never
+recurrent state is rolled back to that position from the cycle's trail. A cycle never
 proposes past `max_tokens` or the context.
 
 Speed through the server (`bench/remeasure/server_speed.sh`; Qwen3.8-27B-pi Q4_K_M, greedy,
 128 tokens, the prompt already cached, median of three, CPU pinned to six cores with the
-other core complex busy; llama.cpp f280b26 Vulkan with `--spec-type draft-mtp
+other core complex idle; llama.cpp f280b26 Vulkan with `--spec-type draft-mtp
 --spec-draft-n-max 2` and the same two files). Whole replies are rated by tokens over the
 request's time, streamed ones by the tokens after the first over the time between the first
-and last chunk. The replies are the same text in all eight runs.
+and last chunk. The replies are the same text in every run at a given prompt.
 
 | Prompt | Server | Whole, tokens/s | Streamed, tokens/s |
 |---|---|---|---|
-| 32 tokens | `anvillm serve` | 31.9 | 32.0 |
-| 32 tokens | `anvillm serve --draft` | 46.3 | 46.6 |
-| 32 tokens | llama-server | 30.5 | 31.5 |
-| 32 tokens | llama-server, draft-mtp | 60.2 | 65.5 |
-| 34006 tokens | `anvillm serve` | 27.8 | 27.8 |
-| 34006 tokens | `anvillm serve --draft` | 36.2 | 36.4 |
-| 34006 tokens | llama-server | 27.1 | 28.3 |
-| 34006 tokens | llama-server, draft-mtp | 50.0 | 58.0 |
+| 32 tokens | `anvillm serve` | 31.7 | 31.6 |
+| 32 tokens | `anvillm serve --draft` | 58.5 | 59.0 |
+| 32 tokens | llama-server | 30.5 | 31.6 |
+| 32 tokens | llama-server, draft-mtp | 60.1 | 65.2 |
+| 32161 tokens | `anvillm serve` | 28.2 | 28.3 |
+| 32161 tokens | `anvillm serve --draft` | 48.1 | 48.5 |
+| 32161 tokens | llama-server | 27.3 | 28.4 |
+| 32161 tokens | llama-server, draft-mtp | 51.7 | 59.7 |
 
-The head's proposals are kept 90% of the time at 32 tokens and 89% at 34006
+The head's proposals are kept 90% of the time at 32 tokens and 89% at 34006 tokens
 (`bench/remeasure/server_acceptance.jl`: 2.78 tokens per cycle), as in the library numbers:
-the server adds no measurable cost to the cycles. The gap to llama.cpp is the verification
-chunk and the re-run after a rejection described under [speed](speculative.md#Speed).
+the server adds no measurable cost to the cycles. The rest of the gap to llama.cpp's whole-reply rate is the
+verification chunk: about 1.3 plain decode steps for three tokens, most of it the weight products.
 
 ## opencode
 

@@ -151,7 +151,10 @@ split-K for small row counts).
      starting 256 bytes past it does not, and the pool places allocations at either (swept
      in 64-byte steps inside one buffer; hd = 128 and 512 shapes do not depend on it). Cache
      arrays are placed 256 bytes past a multiple of 512 (`cache_array`), which gives Qwen 64K
-     decode 25.8–25.9 tokens/s whatever was allocated before (23.95–25.87 without).
+     decode 25.8–25.9 tokens/s whatever was allocated before (23.95–25.87 without). Open: at
+     105704 positions (Qwen) the tuner's medians are not smooth in the workgroup count (96:
+     1226 µs, 112: 751, 128: 1133, 256: 926), so a layout effect other than the cache's start
+     address may remain at depth; not investigated.
    - **(g) Speculative decoding** with the models' own next-token-prediction layer (qwen35:
      `nextn_predict_layers = 1`, now skipped by the recipe): draft tokens with it, check them
      in one chunk pass, keep the agreed prefix. Greedy output must equal decoding without
