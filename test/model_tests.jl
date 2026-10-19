@@ -123,6 +123,40 @@ end
     @test_throws "scratch needs" attention!(AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 8), 0, 1, 32, 1, 1, 2)
 end
 
+@testitem "attention! of several tokens equals one launch per token" begin
+    using AnviLLM, AMDGPU, Random
+
+    rng = MersenneTwister(9)
+    # One chunk (head kernel), many chunks (mma path), a window, a window wrapping the
+    # cache's slots, and a query stride wider than the queries.
+    for (hd, nh, nkv, ns, window, last, extra) in (
+                (256, 24, 4, 512, 0, 40, 0), (256, 24, 4, 4096, 0, 3000, 0), (256, 24, 4, 4096, 0, 3000, 24), (512, 32, 4, 400, 100, 380, 0),
+                (256, 32, 16, 200, 0, 190, 8), (256, 24, 4, 16384, 0, 12000, 0), (256, 32, 16, 128, 100, 300, 0),
+            ),
+            T in (2, 3, 4)
+        qstride = hd * nh + extra
+        q = ROCArray(randn(rng, Float32, qstride * T))
+        kc, vc = (ROCArray(Float16.(randn(rng, Float32, hd * nkv * ns))) for _ in 1:2)
+        scratch = AMDGPU.zeros(Float32, attention_scratch_length(ns, nh, hd; tokens = T))
+        first_of(l) = iszero(window) ? 0 : max(0, l - window + 1)
+        lasts = Int32[last - T + 1 + t for t in 0:(T - 1)]
+        out = AMDGPU.zeros(Float32, hd * nh * T)
+        attention!(out, q, kc, vc, scratch, first_of(last), last, hd, nh, nkv, ns; last_from = ROCArray(lasts), window, tokens = T, qstride)
+        ref = AMDGPU.zeros(Float32, hd * nh * T)
+        for t in 0:(T - 1)
+            l = Int(lasts[t + 1])
+            attention!(
+                view(ref, (t * hd * nh + 1):((t + 1) * hd * nh)), view(q, (t * qstride + 1):(t * qstride + hd * nh)), kc, vc, scratch,
+                first_of(l), l, hd, nh, nkv, ns; window,
+            )
+        end
+        @test Array(out) ≈ Array(ref) rtol = 1.0e-4
+    end
+    @test_throws "tokens need last_from" attention!(
+        AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 64 * 32), AMDGPU.zeros(Float32, 64 * 32),
+        AMDGPU.zeros(Float32, attention_scratch_length(64, 1, 32; tokens = 2)), 0, 35, 32, 1, 1, 64; tokens = 2
+    )
+end
 @testitem "tune_attention! measures once, persists the choice and clear_tuning! removes it" begin
     using AnviLLM, AMDGPU, Random
     using AnviLLM: tune_attention!, tuning_file, TUNED_GROUPS, multiprocessor_count
@@ -679,7 +713,6 @@ end
     @test Array(xd) ≈ xr .+ o rtol = 1.0e-6
     @test Array(hdv) ≈ rms(Float64.(xr .+ o)) .* w2 rtol = 1.0e-5
 end
-
 
 @testitem "conv_chunk! and delta_chunk! equal conv_step! and delta_step! position by position" begin
     using AnviLLM, AMDGPU, Random

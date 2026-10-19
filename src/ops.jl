@@ -1166,7 +1166,7 @@ function attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd
     NDS = wg ÷ W ÷ (ATTN_CHUNK ÷ 16)
     kern = attention_mma_kernel!(backend, (wg, 1))
     tr = has_tile_load(backend) && eltype(vcache) === Float16
-    args = (scratch, q, kcache, vcache, lastp, win, 1, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * G * ATTN_CHUNK), Val(G * ATTN_CHUNK), Val(tr), backend)
+    args = (scratch, q, kcache, vcache, lastp, win, 1, 1, Int(hd * nh), Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * G * ATTN_CHUNK), Val(G * ATTN_CHUNK), Val(tr), backend)
     return kern, args
 end
 
@@ -1291,14 +1291,14 @@ end
 # registers across chunks and multiplies the weights (`G` rows) by the values of each
 # position tile. Every input enters the tile multiplies as its `mma_parts`.
 @kernel function attention_mma_kernel!(
-        part, q, kcache, vcache, lastp, window, nsplits,
+        part, q, kcache, vcache, lastp, window, nsplits, ntok, qstride,
         ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{C}, ::Val{WG}, ::Val{SP}, ::Val{SC}, ::Val{TR}, backend
     ) where {HD, NH, NKV, NS, C, WG, SP, SC, TR}
     li = @index(Local, Linear)
     gk, gs = @index(Group, NTuple)
-    kvh = gk - 1
+    tok, kvh = divrem(gk - 1, NKV)
     s = gs - 1
-    if kvh < NKV
+    if tok < ntok
         G = NH ÷ NKV
         NW = WG ÷ 32
         NPT = C ÷ 16
@@ -1313,15 +1313,18 @@ end
         vt = @localmem Float32 (TR ? 1 : WG ÷ 32 * 272,)
         mz = @localmem Float32 (2 * NH,)
         al = @localmem Float32 (16,)
-        last = last_position(lastp)
+        last = last_position(lastp, tok)
         first = first_position(last, window)
         nchunks = cld(last - first + 1, C)
-        per = cld(nchunks, nsplits)
+        # Every token splits the span of the last one, so same-split workgroups read the same chunks.
+        last_chunks = ntok == 1 ? nchunks : attention_chunks(last_position(lastp, ntok - 1), window)
+        per = cld(last_chunks, nsplits)
         cs0 = s * per
         cs1 = min(cs0 + per, nchunks) - 1
         pt = wave % NPT
         ds = wave ÷ NPT
-        qb = (kvh * G + min(r, G - 1)) * HD + 8 * half
+        qb = tok * qstride + (kvh * G + min(r, G - 1)) * HD + 8 * half
+        pbase = tok * nsplits * NH * (HD + 2)
         if li <= 16
             al[li] = 1.0f0
         end
@@ -1371,14 +1374,14 @@ end
                 for k in 1:8
                     g = 8 * half + k - 1
                     if g < G
-                        part[(s * NH + kvh * G + g) * HD + dt * 16 + r + 1] = o[k]
+                        part[pbase + (s * NH + kvh * G + g) * HD + dt * 16 + r + 1] = o[k]
                     end
                 end
             end
         end
         if li <= G
             h = kvh * G + li - 1
-            moff = nsplits * NH * HD
+            moff = pbase + nsplits * NH * HD
             part[moff + 2 * (s * NH + h) + 1] = mz[2li - 1]
             part[moff + 2 * (s * NH + h) + 2] = mz[2li]
         end
@@ -1393,13 +1396,15 @@ end
 # loads.
 @kernel function attention_combine_kernel!(out, part, nchunks, ::Val{HD}, ::Val{NH}, ::Val{WG}, ::Val{DP}, ::Val{W}, backend) where {HD, NH, WG, DP, W}
     li = @index(Local, Linear)
-    h, blk = divrem(@index(Group, Linear) - 1, HD ÷ DP)
+    tok, hb = divrem(@index(Group, Linear) - 1, NH * (HD ÷ DP))
+    h, blk = divrem(hb, HD ÷ DP)
     CG = WG ÷ DP
     cg, dl = divrem(li - 1, DP)
     d = blk * DP + dl + 1
     buf = @localmem Float32 (WG,)
     wsum = @localmem Float32 (32,)
-    moff = nchunks * NH * HD
+    pbase = tok * nchunks * NH * (HD + 2)
+    moff = pbase + nchunks * NH * HD
     mloc = -Inf32
     c = li - 1
     while c < nchunks
@@ -1417,7 +1422,7 @@ end
     acc = 0.0f0
     c = cg
     while c < nchunks
-        acc = muladd(exp(part[moff + 2 * (c * NH + h) + 1] - M), part[(c * NH + h) * HD + d], acc)
+        acc = muladd(exp(part[moff + 2 * (c * NH + h) + 1] - M), part[pbase + (c * NH + h) * HD + d], acc)
         c += CG
     end
     buf[li] = acc
@@ -1427,7 +1432,7 @@ end
         for g in 0:(CG - 1)
             s += buf[g * DP + dl + 1]
         end
-        out[h * HD + d] = s / Z
+        out[(tok * NH + h) * HD + d] = s / Z
     end
 end
 
@@ -1459,6 +1464,8 @@ end
 # serves every position; `window` 0 attends every earlier position.
 @inline last_position(p::Integer) = Int(p)
 @inline last_position(p::AbstractVector) = Int(p[1])
+@inline last_position(p::Integer, tok) = Int(p)
+@inline last_position(p::AbstractVector, tok) = Int(p[tok + 1])
 @inline first_position(last, window) = iszero(window) ? 0 : max(0, last - window + 1)
 
 """
@@ -1479,11 +1486,12 @@ function position_args(last_from::AbstractVector, first, last, window)
 end
 
 """
-    attention_scratch_length(ns, nh, hd) -> Int
+    attention_scratch_length(ns, nh, hd; tokens = 1) -> Int
 
-The scratch `attention!` needs for caches of `ns` slots and `nh` query heads of `hd`.
+The scratch `attention!` needs for caches of `ns` slots and `nh` query heads of `hd`, for
+up to `tokens` queries in one call.
 """
-attention_scratch_length(ns::Integer, nh::Integer, hd::Integer) = max(cld(ns, ATTN_CHUNK) * nh * (hd + 2), nh * ATTN_CHUNK)
+attention_scratch_length(ns::Integer, nh::Integer, hd::Integer; tokens::Integer = 1) = max(tokens * cld(ns, ATTN_CHUNK) * nh * (hd + 2), nh * ATTN_CHUNK)
 
 """
     attention!(out, q, kcache, vcache, scratch, first, last, hd, nh, nkv, ns; last_from = nothing, window = 0) -> out
@@ -1505,24 +1513,48 @@ On the mma path (several chunks, a backend with `mma_tile`) the span is divided 
 `groups` workgroups in all, if given; otherwise among the number `tune_attention!` chose for
 this shape, else the number the kernel can have resident at once. Results differ by
 rounding between counts.
+
+With `tokens > 1`, `q` holds the queries of that many consecutive positions, token `t` (from
+0) starting at `t * qstride`, and `out` their results, `hd * nh` values each. `last_from` is a
+device array of the tokens' last positions, and `first:last` the span of the final token. On
+the mma path the tokens share one launch whose workgroups of the same split are adjacent, so
+they read the same cache chunks at about the same time; `scratch` needs
+`attention_scratch_length(ns, nh, hd; tokens)` values. Otherwise the tokens are attended one
+after another.
 """
 function attention!(
         out::DenseVector{Float32}, q::DenseVector{Float32}, kcache::DenseVector{<:AbstractFloat}, vcache::DenseVector{<:AbstractFloat},
         scratch::DenseVector{Float32}, first::Integer, last::Integer, hd::Integer, nh::Integer, nkv::Integer, ns::Integer;
-        last_from = nothing, window::Integer = 0, groups = nothing,
+        last_from = nothing, window::Integer = 0, groups = nothing, tokens::Integer = 1, qstride::Integer = hd * nh,
     )
     iszero(nh % nkv) || throw(ArgumentError(lazy"$nh query heads are not a multiple of $nkv key/value heads"))
     0 <= first <= last && last - first < ns || throw(ArgumentError(lazy"positions $first:$last do not fit a cache of $ns slots"))
-    length(q) == length(out) == hd * nh || throw(DimensionMismatch(lazy"q and out need hd * nh = $(hd * nh) values"))
+    length(out) == hd * nh * tokens && length(q) >= (tokens - 1) * qstride + hd * nh ||
+        throw(DimensionMismatch(lazy"out needs hd * nh * tokens = $(hd * nh * tokens) values and q $((tokens - 1) * qstride + hd * nh)"))
     length(kcache) == length(vcache) == hd * nkv * ns || throw(DimensionMismatch(lazy"caches need hd * nkv * ns = $(hd * nkv * ns) values"))
-    length(scratch) >= attention_scratch_length(ns, nh, hd) ||
-        throw(DimensionMismatch(lazy"scratch needs attention_scratch_length(ns, nh, hd) = $(attention_scratch_length(ns, nh, hd)) values"))
+    length(scratch) >= attention_scratch_length(ns, nh, hd; tokens) ||
+        throw(DimensionMismatch(lazy"scratch needs attention_scratch_length(ns, nh, hd; tokens) = $(attention_scratch_length(ns, nh, hd; tokens)) values"))
     backend = get_backend(q)
     W = default_reduction_width(backend)
     iszero(hd % W) || throw(ArgumentError(lazy"head size $hd is not a multiple of the reduction width $W"))
     wg = 256
     G = nh ÷ nkv
     nchunks = cld(last - first + 1, ATTN_CHUNK)
+    if tokens > 1
+        (last_from isa AbstractVector && length(last_from) >= tokens) ||
+            throw(ArgumentError(lazy"$tokens tokens need last_from, a device array of their last positions"))
+        if isone(nchunks) || !iszero(qstride % 8) || !mma_attention(backend, W, G, (q, kcache, vcache))
+            nq = hd * nh
+            for t in 0:(tokens - 1)
+                attention!(
+                    view(out, (t * nq + 1):((t + 1) * nq)), view(q, (t * qstride + 1):(t * qstride + nq)), kcache, vcache, scratch,
+                    first_position(last - tokens + 1 + t, window), last - tokens + 1 + t, hd, nh, nkv, ns;
+                    last_from = view(last_from, (t + 1):(t + 1)), window, groups,
+                )
+            end
+            return out
+        end
+    end
     lastp, win = position_args(last_from, first, last, window)
     # The chunk kernels' workgroups past key/value head `nkv` do nothing; one such column is
     # added when the grid would otherwise sit on the dispatch-size penalty of `padded_groups`.
@@ -1539,10 +1571,10 @@ function attention!(
         total = isnothing(groups) ? tuned_groups(backend, Int(hd), Int(nh), Int(nkv), Int(ns), Int(window), kcache, vcache) : Int(groups)
         isnothing(total) && (total = prod(resident_groups(kern, args, wg)))
         nsplits = attention_splits(nchunks, nkv, total)
-        gxs = padded_groups(nkv * nsplits, wg) == nkv * nsplits ? Int(nkv) : nkv + 1
-        kern(Base.setindex(args, nsplits, 7)...; ndrange = (wg * gxs, nsplits))
+        gxs = padded_groups(tokens * nkv * nsplits, wg) == tokens * nkv * nsplits ? tokens * Int(nkv) : tokens * Int(nkv) + 1
+        kern(Base.setindex(Base.setindex(Base.setindex(args, nsplits, 7), Int(tokens), 8), Int(qstride), 9)...; ndrange = (wg * gxs, nsplits))
         DP = combine_values(Int(hd))
-        attention_combine_kernel!(backend, wg)(out, scratch, nsplits, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * (Int(hd) ÷ DP))
+        attention_combine_kernel!(backend, wg)(out, scratch, nsplits, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * tokens * (Int(hd) ÷ DP))
     else
         attention_chunk_kernel!(backend, (wg, 1))(
             scratch, q, kcache, vcache, lastp, win, nchunks,

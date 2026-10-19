@@ -247,15 +247,13 @@ function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
     )
     att = view(pre.att, 1:(nq * T))
     if T <= COLS_MAX
-        # A few positions, one after another as `middle!` attends: the chunk kernel's grid
-        # follows the number of positions, which leaves most of the device idle.
-        for t in 0:(T - 1)
-            first = iszero(s.window) ? 0 : max(0, p + t - s.window + 1)
-            attention!(
-                view(att, (t * nq + 1):((t + 1) * nq)), view(y, (t * R + 1):(t * R + nq)), c.k, c.v, st.buf.scores, first, p + t,
-                s.hd, s.nh, s.nkv, c.nslots; last_from = view(pre.pos, (t + 1):(t + 1)), s.window,
-            )
-        end
+        # A few positions in one launch of `attention!`: the chunk kernel's grid follows the
+        # number of positions, which leaves most of the device idle.
+        last = p + T - 1
+        attention!(
+            att, y, c.k, c.v, st.buf.scores, iszero(s.window) ? 0 : max(0, last - s.window + 1), last,
+            s.hd, s.nh, s.nkv, c.nslots; last_from = view(pre.pos, 1:T), s.window, tokens = T, qstride = R,
+        )
     else
         chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window, pre.parts)
     end
