@@ -1977,10 +1977,14 @@ end
     end
 end
 
-# After `conv_chunk_kernel!`: each channel's state becomes its last `KW - 1` inputs.
-@kernel function conv_state_kernel!(state, x, T, ldx, ::Val{C}, ::Val{KW}) where {C, KW}
+# After `conv_chunk_kernel!`: each channel's state becomes its last `KW - 1` inputs; before
+# that, slot `j < nsave` of `trail` receives the state after the first `j` positions.
+@kernel function conv_state_kernel!(state, x, T, ldx, ::Val{C}, ::Val{KW}, trail, nsave) where {C, KW}
     c = @index(Global, Linear)
     if c <= C
+        for j in 0:(nsave - 1), r in 1:(KW - 1)
+            trail[(j * (KW - 1) + r - 1) * C + c] = conv_input(x, state, j - KW + r, c, ldx, C, KW)
+        end
         last = ntuple(r -> conv_input(x, state, T - KW + r, c, ldx, C, KW), Val(KW - 1))
         for r in 1:(KW - 1)
             state[(r - 1) * C + c] = last[r]
@@ -1994,11 +1998,13 @@ end
 `conv_step!` over `T` positions in order: position `t`'s `C` channels are
 `x[t * ldx .+ (1:C)]` (`C = length(state) ÷ (kw - 1)`); its outputs' first `nqk` channels
 go to `yqk[t * nqk .+ (1:nqk)]` and the rest to `yv[t * (C - nqk) .+ (1:(C - nqk))]`.
-`state` then holds the last `kw - 1` positions' inputs.
+`state` then holds the last `kw - 1` positions' inputs. With `trail` (`length(state)` values per
+slot), slot `j` receives the state after the first `j` positions, for each of its first
+`min(T, slots)` slots.
 """
 function conv_chunk!(
         yqk::DenseVector{Float32}, yv::DenseVector{Float32}, x::DenseVector{Float32}, state::DenseVector{Float32}, w::DenseVector{Float32},
-        kw::Integer, act, T::Integer; ldx::Integer, nqk::Integer,
+        kw::Integer, act, T::Integer; ldx::Integer, nqk::Integer, trail::DenseVector{Float32} = state,
     )
     kw >= 2 || throw(ArgumentError(lazy"convolution width $kw must be at least 2"))
     C, rem = divrem(length(state), kw - 1)
@@ -2008,7 +2014,8 @@ function conv_chunk!(
         throw(DimensionMismatch(lazy"x, yqk or yv is too short for $T positions"))
     backend = get_backend(x)
     conv_chunk_kernel!(backend, 256)(yqk, yv, x, state, w, act, Int(T), Int(ldx), Val(Int(C)), Val(Int(nqk)), Val(Int(kw)); ndrange = C * T)
-    conv_state_kernel!(backend, 256)(state, x, Int(T), Int(ldx), Val(Int(C)), Val(Int(kw)); ndrange = C)
+    nsave = trail === state ? 0 : min(Int(T), length(trail) ÷ length(state))
+    conv_state_kernel!(backend, 256)(state, x, Int(T), Int(ldx), Val(Int(C)), Val(Int(kw)), trail, nsave; ndrange = C)
     return yqk
 end
 
@@ -2039,7 +2046,7 @@ end
 end
 
 @kernel function delta_chunk_kernel!(
-        o, state, qk, v, y, T, ldy, ao, bo, dt_bias, a, ::Val{NK}, ::Val{NV}, ::Val{DK}, ::Val{DV}, ::Val{JB}, ::Val{IC}, ::Val{TB}, backend
+        o, state, trail, nsave, qk, v, y, T, ldy, ao, bo, dt_bias, a, ::Val{NK}, ::Val{NV}, ::Val{DK}, ::Val{DV}, ::Val{JB}, ::Val{IC}, ::Val{TB}, backend
     ) where {NK, NV, DK, DV, JB, IC, TB}
     li = @index(Local, Linear)
     g = @index(Group, Linear) - 1
@@ -2076,6 +2083,7 @@ end
         @synchronize
         for tt in 0:(n - 1)
             t = t0 + tt
+            t < nsave && store_rows!(trail, sb + t * NV * DK * DV, i0, s, Val(DV))
             qv = rows_at(qks, tt * 2DK + i0, Val(DK ÷ IC))
             kv = rows_at(qks, tt * 2DK + DK + i0, Val(DK ÷ IC))
             s = scale_state(s, gates[2tt + 1])
@@ -2095,7 +2103,9 @@ end
 """
     delta_chunk!(o, state, qk, v, y, T, ldy, ao, bo, dt_bias, a, nk, nv, dk, dv) -> o
 
-`delta_step!` over `T` positions in order. Position `t` reads its queries and keys from
+`delta_step!` over `T` positions in order. With `trail` (`length(state)` values per slot), slot `j`
+receives the state after the first `j` positions, for each of its first `min(T, slots)` slots.
+Position `t` reads its queries and keys from
 `qk[t * 2nk * dk .+ (1:2nk * dk)]` (queries first), its values from `v[t * nv * dv .+ (1:nv * dv)]`,
 and its per-head `alpha` and `beta` from `y[t * ldy + ao .+ (1:nv)]` and `y[t * ldy + bo .+ (1:nv)]`;
 its output goes to `o[t * nv * dv .+ (1:nv * dv)]`. On a backend without `mma_tile` (and the
@@ -2104,7 +2114,7 @@ lane exchanges that come with it) it runs `delta_step!` once per position.
 function delta_chunk!(
         o::DenseVector{Float32}, state::DenseVector{Float32}, qk::DenseVector{Float32}, v::DenseVector{Float32}, y::DenseVector{Float32},
         T::Integer, ldy::Integer, ao::Integer, bo::Integer, dt_bias::DenseVector{Float32}, a::DenseVector{Float32},
-        nk::Integer, nv::Integer, dk::Integer, dv::Integer
+        nk::Integer, nv::Integer, dk::Integer, dv::Integer; trail::DenseVector{Float32} = state,
     )
     iszero(nv % nk) || throw(ArgumentError(lazy"$nv value heads do not share $nk key heads evenly"))
     length(qk) >= T * 2nk * dk && length(v) >= T * nv * dv && length(o) >= T * nv * dv ||
@@ -2113,6 +2123,7 @@ function delta_chunk!(
     length(state) == nv * dk * dv || throw(DimensionMismatch(lazy"state needs $nv × $dk × $dv values, has $(length(state))"))
     length(dt_bias) == length(a) == nv || throw(DimensionMismatch(lazy"dt_bias and a need $nv values"))
     backend = get_backend(o)
+    nsave = trail === state ? 0 : min(Int(T), length(trail) ÷ length(state))
     W = default_reduction_width(backend)
     # Lanes per column: 16 rows of state each, as many as a wavefront holds; up to 256 lanes.
     ic = min(W, nextpow(2, cld(dk, 16)))
@@ -2120,6 +2131,7 @@ function delta_chunk!(
     if !has_mma_tile(backend) || !iszero(dk % ic) || !iszero(jb * ic % W)
         nq, nvd = nk * dk, nv * dv
         for t in 0:(T - 1)
+            t < nsave && copyto!(trail, t * length(state) + 1, state, 1, length(state))
             yt(off) = view(y, (t * ldy + off + 1):(t * ldy + off + nv))
             delta_step!(
                 view(o, (t * nvd + 1):((t + 1) * nvd)), state, view(qk, (2t * nq + 1):((2t + 1) * nq)), view(qk, ((2t + 1) * nq + 1):((2t + 2) * nq)),
@@ -2129,7 +2141,7 @@ function delta_chunk!(
         return o
     end
     delta_chunk_kernel!(backend, jb * ic)(
-        o, state, qk, v, y, Int(T), Int(ldy), Int(ao), Int(bo), dt_bias, a, Val(Int(nk)), Val(Int(nv)), Val(Int(dk)), Val(Int(dv)), Val(jb), Val(ic), Val(16), backend;
+        o, state, trail, nsave, qk, v, y, Int(T), Int(ldy), Int(ao), Int(bo), dt_bias, a, Val(Int(nk)), Val(Int(nv)), Val(Int(dk)), Val(Int(dv)), Val(jb), Val(ic), Val(16), backend;
         ndrange = nv * dv * ic
     )
     return o

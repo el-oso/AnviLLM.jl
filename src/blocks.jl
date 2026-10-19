@@ -388,14 +388,23 @@ residual_name(::GatedDeltaNet) = "attn_residual"
     RecurrentState(conv, s)
 
 A recurrent mixer's per-sequence state: the convolution's previous inputs and the delta
-rule's matrices.
+rule's matrices. `conv_trail` and `s_trail` hold `n` further copies of each, slot `j` (from
+0) being the state after the first `j` tokens of the latest chunk (see [`enable_trail!`](@ref));
+they are empty until then.
 """
 struct RecurrentState{C}
     conv::C
     s::C
+    conv_trail::C
+    s_trail::C
 end
 
-free_arrays!(r::RecurrentState) = (free_arrays!(r.conv); free_arrays!(r.s))
+RecurrentState(conv, s) = RecurrentState(conv, s, similar(conv, 0), similar(s, 0))
+
+free_arrays!(r::RecurrentState) = foreach(free_arrays!, (r.conv, r.s, r.conv_trail, r.s_trail))
+
+# The number of chunk positions whose states the trail holds.
+trail_slots(r::RecurrentState) = length(r.s_trail) ÷ length(r.s)
 clear_recurrent!(r::RecurrentState) = (fill!(r.conv, 0); fill!(r.s, 0); nothing)
 
 state_for(d::GatedDeltaNet, nctx::Int, kv_eltype, to_device, chunk::Int = 1) =
@@ -474,6 +483,56 @@ at the snapshot's position, which overwrites the later positions before anything
 restore!(st::ModelState, snap::Snapshot) = (transfer_state!(st.states, snap.saved); st)
 
 release!(snap::Snapshot) = (free_arrays!(snap.saved); nothing)
+
+"""
+    enable_trail!(st::ModelState, n) -> st
+
+Makes every chunk run through `st` leave the recurrent states after each of its first `n`
+positions' predecessors: slot `j` of a mixer's trail is its state after the chunk's first
+`j` tokens (`j = 0` is the state the chunk started from), for `j < n`. [`rollback!`](@ref)
+puts a slot back as the state. Allocates the slots (as much device memory as `n` copies of
+the recurrent states); `release!(st)` frees them. Throws `ArgumentError` for a state with a
+sliding-window ring of keys and values, which a trail does not cover.
+"""
+function enable_trail!(st::ModelState, n::Integer)
+    n > 0 || throw(ArgumentError(lazy"n = $n must be positive"))
+    has_ring(st.states, st.nctx) && throw(ArgumentError("a trail cannot roll back a sliding-window ring: use a Snapshot"))
+    foreach(v -> map!(x -> grow_trail(x, n), v, v), st.states)
+    return st
+end
+
+has_ring(c::KVCache, nctx) = c.nslots < nctx
+has_ring(t::Union{Tuple, AbstractArray}, nctx) = any(s -> has_ring(s, nctx), t)
+has_ring(_, nctx) = false
+
+function grow_trail(r::RecurrentState, n)
+    trail_slots(r) >= n && return r
+    free_arrays!(r.conv_trail)
+    free_arrays!(r.s_trail)
+    return RecurrentState(r.conv, r.s, similar(r.conv, n * length(r.conv)), similar(r.s, n * length(r.s)))
+end
+grow_trail(t::Tuple, n) = map(x -> grow_trail(x, n), t)
+grow_trail(s, n) = s
+
+"""
+    rollback!(st::ModelState, j) -> st
+
+Puts the recurrent states back as they were after the first `j` tokens of the latest chunk
+([`enable_trail!`](@ref)). The caches that hold every position need no rollback: running
+the next token at the position after those `j` overwrites the later ones before anything
+reads them.
+"""
+rollback!(st::ModelState, j::Integer) = (foreach(v -> foreach(x -> rollback_to!(x, j), v), st.states); st)
+
+function rollback_to!(r::RecurrentState, j)
+    0 <= j < trail_slots(r) || throw(ArgumentError(lazy"no trail slot $j: the trail holds $(trail_slots(r)) slots"))
+    for (state, trail) in ((r.conv, r.conv_trail), (r.s, r.s_trail))
+        copyto!(state, 1, trail, j * length(state) + 1, length(state))
+    end
+    return nothing
+end
+rollback_to!(t::Tuple, j) = foreach(x -> rollback_to!(x, j), t)
+rollback_to!(_, j) = nothing
 
 saved_state(a::AbstractArray, nctx) = isbitstype(eltype(a)) ? throw(ArgumentError("unexpected device array in a block state")) : map(s -> saved_state(s, nctx), a)
 saved_state(t::Union{Tuple, NamedTuple}, nctx) = map(s -> saved_state(s, nctx), t)

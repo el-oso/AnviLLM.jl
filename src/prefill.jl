@@ -167,6 +167,9 @@ function chunk_middle!(par::Parallel, (sa, sb), st, m, p, T)
     return nothing
 end
 
+# A recurrent state's trail, or the state itself (the kernels' mark for no trail) when it has none.
+trail_or(trail, state) = isempty(trail) ? state : trail
+
 # The delta net over the chunk, position by position within each kernel: the convolution
 # (`conv_chunk!`, queries and keys apart from values), the queries' and keys' norms, the
 # delta rule (`delta_chunk!`), and the gated norm.
@@ -181,10 +184,10 @@ function chunk_middle!(d::GatedDeltaNet, r::RecurrentState, st, m, p, T)
     y = view(pre.y, 1:(R * T))
     qk = view(pre.buf.qk, 1:(2nq * T))
     v = view(pre.buf.mixv, 1:(nvd * T))
-    conv_chunk!(qk, v, y, r.conv, d.conv, S.kw, silu, T; ldx = R, nqk = 2nq)
+    conv_chunk!(qk, v, y, r.conv, d.conv, S.kw, silu, T; ldx = R, nqk = 2nq, trail = trail_or(r.conv_trail, r.conv))
     l2norm!(qk, qk, m.eps, S.dk)
     att = view(pre.att, 1:(nvd * T))
-    delta_chunk!(att, r.s, qk, v, y, T, R, C + nvd + S.nv, C + nvd, d.dt_bias, d.a, S.nk, S.nv, S.dk, S.dv)
+    delta_chunk!(att, r.s, qk, v, y, T, R, C + nvd + S.nv, C + nvd, d.dt_bias, d.a, S.nk, S.nv, S.dk, S.dv; trail = trail_or(r.s_trail, r.s))
     rmsnorm!(att, att, d.norm, m.eps, S.dv; gate = y, act = silu, gate_cols = (R, C, S.nv))
     return att
 end

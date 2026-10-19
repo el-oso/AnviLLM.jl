@@ -6,8 +6,9 @@
 # target's own steps.
 #
 # The target's attention caches need no rollback (a position is rewritten before anything
-# reads it); the recurrent state does, so a cycle that keeps a shorter prefix restores the
-# [`snapshot`](@ref) taken before the chunk and runs the kept tokens again.
+# reads it); the recurrent state does: the chunk pass leaves the state after each of its
+# positions in the state's trail ([`enable_trail!`](@ref)), and a cycle that keeps a shorter
+# prefix puts the state after that prefix back ([`rollback!`](@ref)).
 
 """
     Speculator(m, head, st, ds; nmax = 2, sampling = nothing, seed = 0)
@@ -19,12 +20,11 @@ unless `sampling` is a [`SamplingParams`](@ref) with a temperature above zero, i
 the tokens are draws from `sample!`'s distribution for the target, by the rule of
 [`verify!`](@ref), reproducible from `seed`.
 """
-mutable struct Speculator{M <: Model, H <: DraftHead, S <: ModelState, D <: DraftState, N, V, I}
+mutable struct Speculator{M <: Model, H <: DraftHead, S <: ModelState, D <: DraftState, V, I}
     m::M
     head::H
     st::S
     ds::D
-    snap::N
     nmax::Int
     logits::V        # (nmax + 1) positions' logits of the target's chunk
     hidden::V        # their normalized outputs, `m.nembd` values each
@@ -46,9 +46,10 @@ function Speculator(m::Model, head::DraftHead, st::ModelState, ds::DraftState; n
     ds.chunk >= st.pre.chunk || throw(ArgumentError(lazy"the draft state's chunk ($(ds.chunk)) is smaller than the target's ($(st.pre.chunk))"))
     m.nembd == head.model.nembd || throw(DimensionMismatch("the draft head and the target have different hidden sizes"))
     z(T, len) = fill!(similar(st.x, T, len), zero(T))
+    enable_trail!(st, nmax + 1)
     n = m.nembd
     sp = Speculator(
-        m, head, st, ds, snapshot(st), Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, n * (nmax + 1)), z(Float32, n),
+        m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, n * (nmax + 1)), z(Float32, n),
         z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[],
     )
     return configure!(sp, sampling, seed)
@@ -66,7 +67,6 @@ function configure!(sp::Speculator, sampling::Union{Nothing, SamplingParams}, se
 end
 
 function release!(sp::Speculator)
-    release!(sp.snap)
     foreach(free_arrays!, (sp.logits, sp.hidden, sp.pending, sp.next, sp.drafts))
     return nothing
 end
@@ -126,7 +126,7 @@ Ends decoding with the target's state holding exactly the first `len` tokens of
 `sp.history` (the prompt and the tokens chosen so far) and the draft head's cache holding
 them too, `sp.pending` being the target's output at the last of them. `len` must be at least
 the position the last [`cycle!`](@ref) started at. The state is then as plain decoding
-leaves it after the same tokens: a cycle that ran past `len` is run again up to it.
+leaves it after the same tokens: a cycle that ran past `len` is rolled back to it.
 """
 function settle!(sp::Speculator, len::Integer)
     (; m, head, st, ds) = sp
@@ -134,10 +134,7 @@ function settle!(sp::Speculator, len::Integer)
     first_row = sp.n + 1 - length(sp.rows)   # the position the last cycle started at
     first_row <= len <= sp.n || throw(ArgumentError(lazy"cannot settle at $len tokens: the last cycle ran $first_row to $(sp.n)"))
     k = len - first_row
-    if len < sp.n
-        restore!(st, sp.snap)
-        k > 0 && prefill!(st, m, view(sp.rows, 1:k), first_row)
-    end
+    len < sp.n && rollback!(st, k)
     if k > 0
         hs = view(ds.hs, 1:(n * k))
         copyto!(view(hs, 1:n), sp.pending)
@@ -178,7 +175,6 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax)
     k = length(drafts)
     # Check: the target on the last token and the proposals.
     chunk = [last_token; drafts]
-    snapshot!(sp.snap, st)
     prefill!(st, m, chunk, sp.n; logits = sp.logits)
     copyto!(sp.hidden, 1, st.pre.h, 1, n * (k + 1))
     if isnothing(sp.rejection)
@@ -194,10 +190,7 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax)
     else
         a, extra = verify!(sp.next, sp.rejection, sp.logits, drafts, sp.history)
     end
-    if a < k
-        restore!(st, sp.snap)
-        prefill!(st, m, view(chunk, 1:(a + 1)), sp.n)
-    end
+    a < k && rollback!(st, a + 1)
     sp.cycles += 1
     sp.drafted += k
     sp.accepted += a

@@ -707,6 +707,22 @@ end
         @test Array(sa) == Array(sb)
     end
 
+    # A trail's slot `j` holds the state after the first `j` positions; slots past the
+    # chunk are left alone.
+    for T in (2, 37)
+        x = ROCArray(randn(rng, Float32, ld * T))
+        nslots = 4
+        trail = AMDGPU.fill(7.0f0, nslots * length(s0))
+        conv_chunk!(AMDGPU.zeros(Float32, nqk * T), AMDGPU.zeros(Float32, (C - nqk) * T), x, ROCArray(s0), w, kw, silu, T; ldx = ld, nqk, trail)
+        host = Array(trail)
+        for j in 0:(nslots - 1)
+            sj = ROCArray(s0)
+            0 < j < T && conv_chunk!(AMDGPU.zeros(Float32, nqk * j), AMDGPU.zeros(Float32, (C - nqk) * j), x, sj, w, kw, silu, j; ldx = ld, nqk)
+            slot = host[(j * length(s0) + 1):((j + 1) * length(s0))]
+            @test slot == (j < T ? Array(sj) : fill(7.0f0, length(s0)))
+        end
+    end
+
     # 37 positions (two blocks of 16 and a partial one), 2 key heads shared by 6 value heads.
     nk, nv, dk, dv, T = 2, 6, 128, 32, 37
     nq, nvd = nk * dk, nv * dv
@@ -730,6 +746,17 @@ end
     end
     @test Array(oa) ≈ ref rtol = 1.0e-5
     @test Array(sa) ≈ Array(sb) rtol = 1.0e-5
+    nslots = 4
+    trail = AMDGPU.fill(7.0f0, nslots * length(st0))
+    delta_chunk!(AMDGPU.zeros(Float32, nvd * T), ROCArray(st0), ROCArray(qk), ROCArray(v), ROCArray(y), T, ldy, ao, bo, dt, a, nk, nv, dk, dv; trail)
+    host = Array(trail)
+    for j in 0:(nslots - 1)
+        sj = ROCArray(st0)
+        j > 0 && delta_chunk!(
+            AMDGPU.zeros(Float32, nvd * j), sj, ROCArray(qk[1:(2nq * j)]), ROCArray(v[1:(nvd * j)]), ROCArray(y[1:(ldy * j)]), j, ldy, ao, bo, dt, a, nk, nv, dk, dv
+        )
+        @test host[(j * length(st0) + 1):((j + 1) * length(st0))] == Array(sj)
+    end
     @test_throws "too short" delta_chunk!(oa, sa, ROCArray(qk), ROCArray(v), ROCArray(y), T + 1, ldy, ao, bo, dt, a, nk, nv, dk, dv)
 end
 @testitem "qwen35 (Qwen3.8-27B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" begin
