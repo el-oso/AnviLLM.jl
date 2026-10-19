@@ -10,24 +10,25 @@
 
 const COLS_MAX = 4
 # Lanes sharing a row, at most the reduction width. A Q4_K or Q5_K chunk spans 64 contiguous
-# activations, so each lane of a row reads activations from a cache line of its own; with
-# few lanes per row, the lanes of a wavefront (on other rows) read the same lines. With 32
-# lanes per row the activation loads, not the weights, bound the product of 3 or 4 columns.
+# activations and a Q8_0 chunk 32, so each lane of a row reads activations from a cache line
+# of its own; with few lanes per row, the lanes of a wavefront (on other rows) read the same
+# lines. With 32 lanes per row the activation loads, not the weights, bound the product of 3
+# or more columns.
 cols_lanes(::Union{Q4KFormat, Q5KFormat}) = 4
+cols_lanes(::Q8_0Format) = 8
 cols_lanes(fmt) = typemax(Int)
 # Rows per lane for `T` columns. Each adds `T` sums and a fetched chunk to the lane's
 # registers and shares the lane's activation loads.
-cols_rows(::Union{Q4KFormat, Q5KFormat}, T) = 2
+cols_rows(::Union{Q4KFormat, Q5KFormat, Q8_0Format}, T) = 2
 cols_rows(fmt, T) = 4
 # Lanes below which the rows' chunks are split among segments (`split_segments`).
-cols_split_lanes(::Union{Q4KFormat, Q5KFormat}) = 1 << 14
+cols_split_lanes(::Union{Q4KFormat, Q5KFormat, Q8_0Format}) = 1 << 14
 cols_split_lanes(fmt) = SPLIT_LANES
 # Whether a chunk's products are summed apart before they are added to the lane's sums. With
 # few lanes per row a lane adds a long run of chunks, and adding each product to its sums
 # directly rounds the result two to three times as far from the exact product as
 # `matvec_gather!` does; summed apart it rounds no farther.
-sums_apart(::Union{Q4KFormat, Q5KFormat}) = true
-sums_apart(fmt) = false
+sums_apart(fmt) = cols_lanes(fmt) < 32
 
 @inline raw_value(::Union{AffineMin, Offset}, q) = Float32(q)
 @inline raw_value(::Signed8, q) = Float32(reinterpret(Int8, q % UInt8))
