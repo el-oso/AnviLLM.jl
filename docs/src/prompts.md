@@ -51,9 +51,9 @@ Use 1 part for ordinary generation. Use 2 parts to compare a prompt's logits or 
 tokens' expert selection (on a 300-token random prompt, 16 of 64 tokens chose a different
 set of 8 experts in the last layer). The router's own products always use two parts.
 
-## Chunks of up to four tokens
+## Chunks of up to eight tokens
 
-A chunk of up to `COLS_MAX` (4) tokens does not use `matmul!`, whose tiles take about as
+A chunk of up to `COLS_MAX` (8) tokens does not use `matmul!`, whose tiles take about as
 long for one token as for a hundred. Its weight products come from `matvec_cols!`, which
 reads and unpacks each weight once for all the tokens' activations and takes them at full
 precision (`prefill_parts` has no effect on them), and its attention runs position by

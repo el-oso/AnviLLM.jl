@@ -8,7 +8,7 @@
 # super-scales folded in) before the multiply-add, not as `matvec_gather!` forms its dot
 # products, so the sums differ from its by float rounding.
 
-const COLS_MAX = 4
+const COLS_MAX = 8
 # Lanes sharing a row, at most the reduction width. A Q4_K or Q5_K chunk spans 64 contiguous
 # activations and a Q8_0 chunk 32, so each lane of a row reads activations from a cache line
 # of its own; with few lanes per row, the lanes of a wavefront (on other rows) read the same
@@ -18,9 +18,10 @@ cols_lanes(::Union{Q4KFormat, Q5KFormat}) = 4
 cols_lanes(::Q8_0Format) = 8
 cols_lanes(fmt) = typemax(Int)
 # Rows per lane for `T` columns. Each adds `T` sums and a fetched chunk to the lane's
-# registers and shares the lane's activation loads.
+# registers and shares the lane's activation loads. A lane keeps at most 16 sums: with 24 or
+# more the kernel allocates its tuples of sums on the heap.
 cols_rows(::Union{Q4KFormat, Q5KFormat, Q8_0Format}, T) = 2
-cols_rows(fmt, T) = 4
+cols_rows(fmt, T) = clamp(16 ÷ T, 1, 4)
 # Lanes below which the rows' chunks are split among segments (`split_segments`).
 cols_split_lanes(::Union{Q4KFormat, Q5KFormat, Q8_0Format}) = 1 << 14
 cols_split_lanes(fmt) = SPLIT_LANES

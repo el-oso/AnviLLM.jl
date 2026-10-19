@@ -84,11 +84,11 @@ end
     for text in prompts
         prompt = tokenize(tok, chat(text); parse_special = true)
         expected = plain(prompt, 120)
-        for nmax in (0, 1, 2, 3)
+        for nmax in (0, 1, 2, 3, 6)
             sp = Speculator(m, head, st, ds; nmax)
             out = generate!(sp, prompt, 120)
             @test out == expected
-            nmax > 0 && @test sp.accepted > 0.75 * sp.drafted
+            0 < nmax <= 3 && @test sp.accepted > 0.75 * sp.drafted
             release!(sp)
         end
     end
