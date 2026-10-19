@@ -1019,29 +1019,29 @@ end
 # their values (clamped to `c1`, staged through `vt`), for the `G` query rows as `NA` tiles
 # of 16: `os[(j - 1) * NA + a]` holds rows `16 * (a - 1) .+ (0:15)` of tile `j`.
 @inline function values_step(os::NTuple{N, NTuple{8, Float32}}, al, sc, vt, vcache, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, NPT, wave, lane, ::Val{TR}, ::Val{NA}, backend) where {N, TR, NA}
-    blocks = ntuple(Val(N ÷ NA)) do j
-        values_tile(ntuple(a -> os[(j - 1) * NA + a], Val(NA)), j, al, sc, vt, vcache, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, NPT, wave, lane, Val(TR), backend)
+    half = lane ÷ 16
+    o = ntuple(i -> rescale8(os[i], al, half, 16 * ((i - 1) % NA)), Val(N))
+    for p in 0:(NPT - 1)
+        o = values_position_tile(o, p, sc, vt, vcache, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, wave, lane, Val(TR), Val(NA), backend)
     end
-    return ntuple(i -> blocks[(i - 1) ÷ NA + 1][(i - 1) % NA + 1], Val(N))
+    return o
 end
 
-# The row tiles `o` plus the weights in `sc` of this lane's row of each (positions `u0 .+
-# (0:7)` of the chunk's `nv`) times the values `vp`.
-@inline add_weighted(o::NTuple{NA}, vp, sc, r, u0, nv, G, C, backend) where {NA} = ntuple(Val(NA)) do a
-    ra = 16 * (a - 1) + r
-    mma_parts_sum(tile_parts(masked8(sc, min(ra, G - 1) * C + u0, ra < G, nv - u0)), vp, o[a], backend)
-end
-
-# The `NA` row tiles `oj` of dimension tile `wave + (j - 1) * NW`, rescaled and with the
-# chunk's weights times its values added; one load of the values serves every row tile.
-@inline function values_tile(oj::NTuple{NA}, j, al, sc, vt, vcache, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, NPT, wave, lane, ::Val{TR}, backend) where {NA, TR}
+# The sums `o` plus the weights of position tile `p` times its values. The weights' parts
+# are formed once and serve every dimension tile; forming them per dimension tile makes
+# the kernel about 10% slower at 24 query rows (Qwen3.8-27B, 4 tokens, 32K positions).
+@inline function values_position_tile(o::NTuple{N, NTuple{8, Float32}}, p, sc, vt, vcache, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, wave, lane, ::Val{TR}, ::Val{NA}, backend) where {N, TR, NA}
     r = lane % 16
     half = lane ÷ 16
-    dt = wave + (j - 1) * NW
-    o = ntuple(a -> rescale8(oj[a], al, half, 16 * (a - 1)), Val(NA))
-    if dt < HD ÷ 16
-        for p in 0:(NPT - 1)
-            u0 = p * 16 + 8 * half
+    u0 = p * 16 + 8 * half
+    wf = ntuple(Val(NA)) do a
+        ra = 16 * (a - 1) + r
+        tile_parts(masked8(sc, min(ra, G - 1) * C + u0, ra < G, nv - u0))
+    end
+    blocks = ntuple(Val(N ÷ NA)) do j
+        dt = wave + (j - 1) * NW
+        oj = ntuple(a -> o[(j - 1) * NA + a], Val(NA))
+        if dt < HD ÷ 16
             v = if TR
                 # The lane's column of the tile straight from memory: it addresses row
                 # `8 * half + lane % 8` (clamped to `c1`) at column `8 * ((lane ÷ 8) % 2)`.
@@ -1049,10 +1049,13 @@ end
             else
                 values8_staged(vt, wave * 272, vcache, c0 + p * 16, c1, NS, NKV, kvh, HD, dt * 16, r, half)
             end
-            o = add_weighted(o, tile_parts(v), sc, r, u0, nv, G, C, backend)
+            vp = tile_parts(v)
+            ntuple(a -> mma_parts_sum(wf[a], vp, oj[a], backend), Val(NA))
+        else
+            oj
         end
     end
-    return o
+    return ntuple(i -> blocks[(i - 1) ÷ NA + 1][(i - 1) % NA + 1], Val(N))
 end
 
 
