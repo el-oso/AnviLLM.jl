@@ -1,18 +1,33 @@
 # The matrix product of a weight with a few activation vectors (up to `COLS_MAX`), for
-# chunks of a few tokens. A lane takes `cols_rows` rows of the weight: it unpacks the
-# quantized values of its chunk of each row once and multiplies them into every column's sum,
-# loading each activation once for all the rows, so the weights are read and unpacked once
-# whatever the number of columns and the activations are read once per `cols_rows` rows. A
+# chunks of a few tokens. `cols_lanes` lanes share each row, and a lane takes `cols_rows`
+# rows of the weight: it unpacks the quantized values of its chunk of each row once and
+# multiplies them into every column's sum, loading each activation once for all the rows, so
+# the weights are read and unpacked once whatever the number of columns and the activations
+# are read once per `cols_rows` rows. A
 # value is formed as `alpha * q + beta` (the sub-group's scale and minimum with the
 # super-scales folded in) before the multiply-add, not as `matvec_gather!` forms its dot
 # products, so the sums differ from its by float rounding.
 
 const COLS_MAX = 4
-# Rows per lane for `T` columns. More rows keep the activation traffic per weight byte down;
-# each adds `T` sums and a fetched chunk to the lane's registers, and the counts for Q4_K and
-# Q5_K are the most that do not spill them.
-cols_rows(::Union{Q4KFormat, Q5KFormat}, T) = T <= 1 ? 4 : T == 2 ? 5 : T == 3 ? 6 : 5
+# Lanes sharing a row, at most the reduction width. A Q4_K or Q5_K chunk spans 64 contiguous
+# activations, so each lane of a row reads activations from a cache line of its own; with
+# few lanes per row, the lanes of a wavefront (on other rows) read the same lines. With 32
+# lanes per row the activation loads, not the weights, bound the product of 3 or 4 columns.
+cols_lanes(::Union{Q4KFormat, Q5KFormat}) = 4
+cols_lanes(fmt) = typemax(Int)
+# Rows per lane for `T` columns. Each adds `T` sums and a fetched chunk to the lane's
+# registers and shares the lane's activation loads.
+cols_rows(::Union{Q4KFormat, Q5KFormat}, T) = 2
 cols_rows(fmt, T) = 4
+# Lanes below which the rows' chunks are split among segments (`split_segments`).
+cols_split_lanes(::Union{Q4KFormat, Q5KFormat}) = 1 << 14
+cols_split_lanes(fmt) = SPLIT_LANES
+# Whether a chunk's products are summed apart before they are added to the lane's sums. With
+# few lanes per row a lane adds a long run of chunks, and adding each product to its sums
+# directly rounds the result two to three times as far from the exact product as
+# `matvec_gather!` does; summed apart it rounds no farther.
+sums_apart(::Union{Q4KFormat, Q5KFormat}) = true
+sums_apart(fmt) = false
 
 @inline raw_value(::Union{AffineMin, Offset}, q) = Float32(q)
 @inline raw_value(::Signed8, q) = Float32(reinterpret(Int8, q % UInt8))
@@ -45,16 +60,17 @@ end
     rule = value_rule(fmt)
     nwp = words_per_subgroup(fmt)
     epw = elems_per_word(fmt)
+    part = sums_apart(fmt) ? ntuple(_ -> zero_tuple(Val(T)), Val(R)) : acc
     for s in 0:(nsubgroups(fmt) - 1)
         abs = map(f -> sub_affine(rule, f, s), fetched)
         xoff = xbase + s * subgroup_xstride(fmt)
         for wi in 0:(nwp - 1), b in 0:(epw - 1)
             vs = map((f, ab) -> element_value(fmt, rule, f, ab, s, wi, b), fetched, abs)
             xv = ntuple(t -> unsafe_load(xp, xoff + wi * epw + b + 1 + (t - 1) * K), Val(T))
-            acc = fma_rows(acc, vs, xv)
+            part = fma_rows(part, vs, xv)
         end
     end
-    return acc
+    return sums_apart(fmt) ? map((a, p) -> map(+, a, p), acc, part) : part
 end
 
 # Rows `r0 .+ (0:R-1)`'s dot products with `T` activation vectors. A lane fetches a chunk of
@@ -87,7 +103,7 @@ end
     rslot, seg = divrem(wv, SK)
     r0 = ((gi - 1) * rowgroups + rslot) * R
     buf = @localmem Float32 (WGv,)
-    part = @localmem Float32 (WGv,)
+    part = @localmem Float32 (WGv ÷ Lpv * R * T,)
     accs = r0 < M ? flatten_rows(col_dots(fmt, w, x, r0, M, NSB, K, Val(R), Val(T), seg * Lphys + plane, Lphys * SK, L, NRv)) : zero_tuple(Val(R * T))
     accs = reduce_each(buf, li, plane, Lphys, accs, backend)
     accs = combine_segments!(part, wv, rslot, plane, accs, Val(SK))
@@ -122,11 +138,11 @@ function matvec_cols!(y::DenseVector{Float32}, w::QWeight, x::DenseVector{Float3
         throw(ArgumentError("matvec_cols! takes a weight of one matrix"))
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
     backend = KernelAbstractions.get_backend(w.data)
-    Lphys, _ = tiling(L, backend)
+    Lphys = min(cols_lanes(fmt), tiling(L, backend)[1])
     WG = workgroup(fmt)
 
     R = cols_rows(fmt, T)
-    SK = split_segments(M, R, 1, Lphys, L, WG)
+    SK = split_segments(M, R, 1, Lphys, L, WG, cols_split_lanes(fmt))
     nreps = cld(L, Lphys * SK)
     groups = padded_groups(cld(M, WG ÷ Lphys ÷ SK * R), WG)
     mv_cols!(backend, WG)(y, w.data, x, fmt, Int(ldy), Int(yoff), Val(K), Val(M), Val(Int(T)), Val(Lphys), Val(nreps), Val(WG), Val(R), Val(SK), backend; ndrange = groups * WG)

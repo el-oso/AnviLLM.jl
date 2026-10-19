@@ -159,12 +159,12 @@ end
 rows_per_segment(fmt, K, M, nu) = 1
 
 # Segments sharing each row (`mv_id!`'s `SK`): doubled while the launch would keep fewer
-# than `SPLIT_LANES` lanes busy and each segment still has chunks of its own.
+# than `target` lanes busy and each segment still has chunks of its own.
 const SPLIT_LANES = 1 << 15
-function split_segments(M, R, nu, Lphys, L, WG)
+function split_segments(M, R, nu, Lphys, L, WG, target = SPLIT_LANES)
     lanes = cld(M, R) * nu * Lphys
     sk = 1
-    while 2sk <= WG ÷ Lphys && lanes * sk < SPLIT_LANES && Lphys * 2sk <= L
+    while 2sk <= WG ÷ Lphys && lanes * sk < target && Lphys * 2sk <= L
         sk *= 2
     end
     return sk
