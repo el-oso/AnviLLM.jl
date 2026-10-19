@@ -141,10 +141,13 @@ split-K for small row counts).
      137.6/124.0/109.5/88.1 vs 116.5/103.9/93.1/77.0, Qwen 30.6/28.1/24.0/21.9 vs
      30.7/28.4/25.9/21.9. The
      kernel reads its cache at 606–613 GB/s at 128K; a plain read of the same bytes reaches
-     628–631 (of 637), llama.cpp's attention 625. Open, both set by the process's history rather
-     than the code: the 31B prompt at 32K and 128K runs at 826 and 473 tokens/s when an 8K
-     prefill ran earlier in the same process (a state created and freed without a prefill
-     does not do it), and at 789 and 430 in a fresh process; why is not known. Decode
+     628–631 (of 637), llama.cpp's attention 625. The chunk attention kernel's code depended on
+     when it was compiled: the first kernel compiled in a process left `put_partials!`, written
+     with `foreach` over closures, as a call (typed IR of 36304 lines against 37742 for a later
+     compile of the same shape), and at head size 512 it took 57 ms against 44 (512 queries at
+     32K positions). That was the 31B prompt at 32K and 128K running at 789 and 430 tokens/s in
+     a fresh process against 826 and 473 after an earlier prefill. `put_partials!` is now a
+     recursion over the tuple, which compiles the same either way (fresh process: 844 and 475). Decode
      attention's time depends on the address the K and V caches start at: with 512-byte head
      slices (hd = 256, Float16) a cache starting at a multiple of 512 bytes takes up to 1.5 times
      as long (Qwen, 65600 positions, 128 workgroups: about 680 against 449 µs per call), one

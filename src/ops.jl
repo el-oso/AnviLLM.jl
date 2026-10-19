@@ -1597,14 +1597,14 @@ end
 end
 
 # A lane's partial scores of a step, `8 * KT` values, written to `sx` from `base` and added
-# from another wavefront's at `ob`.
-@inline function put_partials!(sx, base, ss::NTuple{KT}) where {KT}
-    foreach(ntuple(identity, Val(KT))) do i
-        foreach(ntuple(identity, Val(8))) do k
-            sx[base + (i - 1) * 8 + k] = ss[i][k]
-        end
-    end
-    return nothing
+# from another wavefront's at `ob`. A recursion over the tuple: `foreach` over closures is
+# left as a call when this is the first kernel a process compiles, which costs the kernel 30%
+# at head size 512.
+@inline put_partials!(sx, base, ::Tuple{}) = nothing
+@inline function put_partials!(sx, base, ss::Tuple)
+    t = first(ss)
+    Base.Cartesian.@nexprs 8 k -> sx[base + k] = t[k]
+    return put_partials!(sx, base + 8, Base.tail(ss))
 end
 @inline add_partials(ss::NTuple{KT}, sx, ob) where {KT} = ntuple(i -> ntuple(k -> ss[i][k] + sx[ob + (i - 1) * 8 + k], Val(8)), Val(KT))
 
