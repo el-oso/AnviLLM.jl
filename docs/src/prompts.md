@@ -56,10 +56,11 @@ set of 8 experts in the last layer). The router's own products always use two pa
 A chunk of up to `COLS_MAX` (8) tokens does not use `matmul!`, whose tiles take about as
 long for one token as for a hundred. Its weight products come from `matvec_cols!`, which
 reads and unpacks each weight once for all the tokens' activations and takes them at full
-precision (`prefill_parts` has no effect on them), and its attention runs position by
-position as `forward!`'s does. On Qwen3.8-27B such a chunk takes 1.2 to 1.8 times as long as one
-`forward!` step, with each position's logits within 6e-5 (relative to the largest) of
-`forward!`'s. `prefill!` can also return every position's logits (`logits`), as
+precision (`prefill_parts` has no effect on them), and its attention takes all its positions
+in one `attention!` launch. A state with `graphs` records its launches once per chunk size
+and replays them. On Qwen3.8-27B at 100 positions a chunk of one to seven tokens takes 1.02
+to 1.70 times as long as one `forward!` step, and with up to four tokens each position's
+logits are within 6e-5 (relative to the largest) of `forward!`'s. `prefill!` can also return every position's logits (`logits`), as
 [speculative decoding](speculative.md) needs.
 
 ## Block support

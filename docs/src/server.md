@@ -31,7 +31,7 @@ anvillm serve Qwen3.8-27B-pi-Q4_K_M.gguf --draft mtp-Qwen3.8-27B-pi-Q8_0.gguf --
 
 `--draft` names the GGUF file that holds the model's next-token-prediction block (see
 [speculative decoding](speculative.md); for Qwen3.8-27B it is a separate file) and
-`--draft-max` the proposals per step (default 2, which measured as fast as 3). Every
+`--draft-max` the proposals per step (default 2; 3 measured faster, see below). Every
 completion then decodes with it: both APIs, streaming or not, tool calls, stop strings,
 `max_tokens` and end-of-generation tokens behave as without it. The head and its cache take
 device memory (16.5 GiB in use without and 20.1 GiB with `--draft` at a 4096-token context),
@@ -52,27 +52,32 @@ proposes past `max_tokens` or the context.
 Speed through the server (`bench/remeasure/server_speed.sh`; Qwen3.8-27B-pi Q4_K_M, greedy,
 128 tokens, the prompt already cached, median of three, CPU pinned to six cores with the
 other core complex idle; llama.cpp f280b26 Vulkan with `--spec-type draft-mtp
---spec-draft-n-max 2` and the same two files). Whole replies are rated by tokens over the
-request's time, streamed ones by the tokens after the first over the time between the first
-and last chunk. The replies are the same text in every run at a given prompt.
+--spec-draft-n-max` 2 or 3 and the same two files; `DRAFTS` sets both). Whole replies are
+rated by tokens over the request's time, streamed ones by the tokens after the first over
+the time between the first and last chunk. The replies are the same text in every run at a
+given prompt, for both servers.
 
 | Prompt | Server | Whole, tokens/s | Streamed, tokens/s |
 |---|---|---|---|
-| 32 tokens | `anvillm serve` | 31.6 | 31.7 |
-| 32 tokens | `anvillm serve --draft` | 64.7 | 65.5 |
+| 32 tokens | `anvillm serve` | 31.6 | 31.5 |
+| 32 tokens | `anvillm serve --draft`, 2 proposals | 65.9 | 66.6 |
+| 32 tokens | `anvillm serve --draft`, 3 proposals | 75.2 | 76.3 |
 | 32 tokens | llama-server | 30.5 | 31.6 |
-| 32 tokens | llama-server, draft-mtp | 60.1 | 65.2 |
-| 33894 tokens | `anvillm serve` | 28.2 | 28.1 |
-| 33894 tokens | `anvillm serve --draft` | 56.5 | 57.1 |
-| 32161 tokens | llama-server | 27.3 | 28.4 |
-| 32161 tokens | llama-server, draft-mtp | 51.7 | 59.7 |
+| 32 tokens | llama-server, draft-mtp, 2 proposals | 60.5 | 65.8 |
+| 32 tokens | llama-server, draft-mtp, 3 proposals | 69.3 | 76.0 |
+| 32159 tokens | `anvillm serve` | 28.3 | 28.4 |
+| 32159 tokens | `anvillm serve --draft`, 2 proposals | 60.8 | 61.6 |
+| 32159 tokens | `anvillm serve --draft`, 3 proposals | 67.1 | 68.0 |
+| 32159 tokens | llama-server | 27.3 | 28.4 |
+| 32159 tokens | llama-server, draft-mtp, 2 proposals | 52.2 | 59.9 |
+| 32159 tokens | llama-server, draft-mtp, 3 proposals | 57.4 | 67.2 |
 
 The head's proposals are kept 90% of the time at 32 tokens and 89% at 34006 tokens
 (`bench/remeasure/server_acceptance.jl`: 2.78 tokens per cycle), as in the library numbers:
-the server adds no measurable cost to the cycles. The long prompts are the repository's source
-text cut at 105000 characters, at two revisions of it, hence the two token counts. A
-verification chunk of three tokens takes about 1.14 plain decode steps at 100 positions,
-most of it the weight products.
+the server adds no measurable cost to the cycles. The long prompt is the repository's source
+text cut at 105000 characters, as of commit 49b35dc (the script reads it from the checkout).
+A verification chunk of three tokens takes 1.12 plain decode steps at 100 positions and one
+of four 1.23, most of it the weight products.
 
 ## opencode
 
