@@ -95,6 +95,51 @@ end
     @test_throws "do not fit the state's chunk" Speculator(m, head, st, ds; nmax = 64)
 end
 
+@testitem "qwen35moe speculative decoding with the model's own block equals decoding without drafts (real GGUF)" begin
+    using AnviLLM, GGUFForge, AMDGPU
+
+    f = read_gguf("/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf")
+    m = load_model(f, ROCArray; nctx = 2048)
+    head = load_draft_head(f, ROCArray, m)
+    @test head.model.kinds[1][1][2].block isa Parallel
+    tok = GGUFTokenizer(f)
+    chat(u) = "<|im_start|>user\n$u<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    prompts = [
+        "Write a Julia function that computes the n-th Fibonacci number iteratively, and explain how it works.",
+        "List the planets of the solar system in order from the sun, with one fact about each.",
+    ]
+    st = ModelState(m, ROCArray; nctx = 2048, chunk = 64)
+    ds = DraftState(head, ROCArray; nctx = 2048, chunk = 64)
+    ref_st = ModelState(m, ROCArray; nctx = 2048, chunk = 64)
+    function plain(prompt, n)
+        reset!(ref_st)
+        prefill!(ref_st, m, prompt, 0)
+        greedy!(ref_st)
+        out = [Int(only(Array(ref_st.row)))]
+        while length(out) < n
+            forward!(ref_st, m, length(prompt) + length(out) - 1)
+            greedy!(ref_st)
+            push!(out, Int(only(Array(ref_st.row))))
+        end
+        return out
+    end
+    for text in prompts
+        prompt = tokenize(tok, chat(text); parse_special = true)
+        expected = plain(prompt, 120)
+        for nmax in (0, 1, 2, 3)
+            sp = Speculator(m, head, st, ds; nmax)
+            @test generate!(sp, prompt, 120) == expected
+            # One draft is kept 72-83% of the time on these prompts (llama.cpp's draft-mtp: 54
+            # of 65 on the first, as here); a draft chained on a draft rarely is.
+            nmax == 1 && @test sp.accepted > 0.7 * sp.drafted
+            release!(sp)
+        end
+    end
+    foreach(release!, (st, ds, ref_st))
+    m = head = nothing
+    GC.gc(true)
+end
+
 @testitem "matvec_cols! gives each column the product matvec! gives it (float rounding), every format" begin
     using AnviLLM, AMDGPU, Random
 

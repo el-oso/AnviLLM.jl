@@ -459,6 +459,19 @@ end
     od = AMDGPU.zeros(Float32, 5n)
     norm_add!(od, ROCArray(vec(A)), ROCArray(wa), ROCArray(vec(B)), ROCArray(wb), 1.0f-6; n)
     @test reshape(Array(od), n, 5) ≈ reduce(hcat, [rms(Float64.(A[:, t]), 1.0e-6) .* wa .+ rms(Float64.(B[:, t]), 1.0e-6) .* wb for t in 1:5]) rtol = 1.0e-5
+    # Branches without norms, the first scaled by sigmoid of its column's gate logit; the
+    # residual step forms the same sum.
+    sig(z) = 1 / (1 + exp(-z))
+    g = randn(rng, Float32, 5)
+    norm_add!(od, ROCArray(vec(A)), NoNorm(), ROCArray(vec(B)), NoNorm(), 1.0f-6; n, gate = ROCArray(g))
+    gated = reduce(hcat, [Float64.(A[:, t]) .* sig(g[t]) .+ B[:, t] for t in 1:5])
+    @test reshape(Array(od), n, 5) ≈ gated rtol = 1.0e-6
+    X = randn(rng, Float32, n, 5)
+    xd, hd = ROCArray(vec(X)), AMDGPU.zeros(Float32, 5n)
+    AnviLLM.residual_norm_add!(xd, hd, ROCArray(vec(A)), NoNorm(), ROCArray(vec(B)), NoNorm(), NoNorm(), ROCArray(wa), 1, 1.0f-6; n, gate = ROCArray(g))
+    @test reshape(Array(xd), n, 5) ≈ X .+ gated rtol = 1.0e-6
+    @test reshape(Array(hd), n, 5) ≈ reduce(hcat, [rms(X[:, t] .+ gated[:, t], 1.0e-6) .* wa for t in 1:5]) rtol = 1.0e-5
+    @test_throws "gate has 4 values for 5 columns" norm_add!(od, ROCArray(vec(A)), NoNorm(), ROCArray(vec(B)), NoNorm(), 1.0f-6; n, gate = AMDGPU.zeros(Float32, 4))
 
     for (E, k) in ((128, 8), (100, 3), (16, 16))
         logits = randn(rng, Float32, E)
@@ -899,6 +912,98 @@ end
     GC.gc(true)
 end
 
+@testitem "qwen35moe (Ornith-1.5-35B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" begin
+    using AnviLLM, GGUFForge, AMDGPU
+
+    const ORNITH = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf"
+    # llama.cpp's (Vulkan) prompt ids, greedy continuation and per-position top-5 logits
+    # (test/data/qwen35moe_35b_ref.txt).
+    lines = filter(l -> !startswith(l, "#"), readlines(joinpath(@__DIR__, "data", "qwen35moe_35b_ref.txt")))
+    prompt_ids = parse.(Int32, split(lines[1], ','))
+    greedy = parse.(Int32, split(lines[2], ','))
+    top5 = [[(parse(Int, a), parse(Float32, b)) for (a, b) in (split(p, ':') for p in split(l, ','))] for l in lines[3:end]]
+    # The exact greedy continuation and its top logits, from a Float64 CPU forward pass
+    # (test/data/qwen35moe_35b_f64_ref.txt, from bench/remeasure/qwen35_f64_reference.jl 35b).
+    exact = only(filter(l -> startswith(l, "greedy anvillm "), readlines(joinpath(@__DIR__, "data", "qwen35moe_35b_f64_ref.txt"))))
+    steps = [split(s, ':') for s in split(exact)[3:end]]
+    ref_ids = [parse(Int32, s[2]) for s in steps]
+    ref_top = [parse(Float32, s[3]) for s in steps]
+
+    f = read_gguf(ORNITH)
+    @test tokenize(GGUFTokenizer(f), read(joinpath(pkgdir(AnviLLM), "bench", "remeasure", "layer_prompt.txt"), String)) == prompt_ids
+    m = load_model(f, ROCArray)
+    # 40 layers (the next-token-prediction block is not part of the pass): every fourth full
+    # attention, the others gated delta nets; every feed-forward sublayer the experts beside
+    # the gated shared expert.
+    @test length(m.order) == 40
+    layers = [m.kinds[k][j] for (k, j) in m.order]
+    @test all(i -> (layers[i][1].block isa Attention) == iszero(i % 4), eachindex(layers))
+    @test all(l -> l[2].block isa Parallel && l[2].block.b isa MoE && !isnothing(l[2].block.gate), layers)
+
+    function check(kv_eltype, tol, persistent)
+        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, persistent)
+        worst = 0.0f0
+        for (t, id) in enumerate(prompt_ids)
+            lg = Array(forward!(st, m, id, t - 1))
+            @test argmax(lg) - 1 == top5[t][1][1]
+            worst = max(worst, maximum(abs(lg[i + 1] - v) for (i, v) in top5[t]))
+        end
+        gen = Int32[]
+        top = Float32[]
+        lg = Array(st.logits)
+        pos = length(prompt_ids)
+        for _ in eachindex(ref_ids)
+            push!(gen, Int32(argmax(lg) - 1))
+            push!(top, maximum(lg))
+            lg = Array(forward!(st, m, gen[end], pos))
+            pos += 1
+        end
+        # llama.cpp's Vulkan greedy tokens are the exact ones too; at the sixth the top two
+        # logits are 0.013 apart.
+        @test gen == ref_ids == greedy[eachindex(ref_ids)]
+        @test maximum(abs.(top .- ref_top)) < tol
+        release!(st)
+        return worst
+    end
+    worst = [check(Float32, 1.0f-3, false), check(Float32, 1.0f-3, true), check(Float16, 1.0f-2, false), check(Float16, 1.0f-2, true)]
+    # measured 5.7e-6, 7.6e-6, 1.3e-3, 1.4e-3 from the Float64 reference. llama.cpp's
+    # layers, given its own inputs, are 0.4-1% from Float64 computations (AnviLLM's 1.3e-6).
+    @test maximum(worst) < 1.5f0     # measured 1.12
+    # The prompt in chunks: the last position's logits against `forward!`, then the greedy
+    # continuation against the Float64 reference.
+    st1 = ModelState(m, ROCArray; nctx = 64, kv_eltype = Float32)
+    for (t, id) in enumerate(prompt_ids)
+        forward!(st1, m, id, t - 1)
+    end
+    lf = Array(st1.logits)
+    release!(st1)
+    function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
+        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+        lg = Array(prefill!(st, m, prompt_ids))
+        @test maximum(abs.(lg .- lf)) < tol_fwd
+        gen = Int32[]
+        top = Float32[]
+        pos = length(prompt_ids)
+        for _ in eachindex(ref_ids)
+            push!(gen, Int32(argmax(lg) - 1))
+            push!(top, maximum(lg))
+            lg = Array(forward!(st, m, gen[end], pos))
+            pos += 1
+        end
+        @test gen == ref_ids
+        @test maximum(abs.(top .- ref_top)) < tol_ref
+        release!(st)
+        return nothing
+    end
+    check_chunks(Float32, 2, 4, 1.0e-3, 1.0e-3)       # measured 9.5e-6 and 5.7e-6
+    check_chunks(Float32, 2, 16, 1.0e-3, 1.0e-3)      # measured 1.0e-4 and 2.1e-5
+    check_chunks(Float16, 2, 16, 1.0e-2, 1.0e-2)      # measured 1.7e-3 and 1.5e-3
+    check_chunks(Float16, 1, 16, 0.3, 0.6)            # measured 0.10 and 0.33
+    # The model's device memory must be free for the next test item in this worker.
+    m = nothing
+    GC.gc(true)
+end
+
 @testitem "synthetic GGUF files: every recipe has them, and they load and run" begin
     using AnviLLM, GGUFForge, AMDGPU
 
@@ -915,7 +1020,7 @@ end
     @test_throws "AnviLLM has no kernel for ggml type Q2_K (tensor d)" AnviLLM.synthetic_gguf(Dict{String, Any}(), [("d", :Q2_K, [256])])
 
     archs = AnviLLM.recipe_archs()
-    @test sort(archs) == [:gemma4, :qwen35]
+    @test sort(archs) == [:gemma4, :qwen35, :qwen35moe]
     for arch in archs
         files = AnviLLM.synthetic_ggufs(Val(arch))
         @test !isempty(files)

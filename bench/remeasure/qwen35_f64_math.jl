@@ -1,5 +1,6 @@
-# The Float64 qwen35 forward pass on the CPU (llama.cpp's `src/models/qwen35.cpp`: gated
-# delta-net and gated attention mixers, SiLU feed-forward, pre-norms only) for any
+# The Float64 qwen35 and qwen35moe forward pass on the CPU (llama.cpp's `src/models/qwen35.cpp`
+# and `qwen35moe.cpp`: gated delta-net and gated attention mixers, SiLU feed-forward or
+# experts beside a gated shared expert, pre-norms only) for any
 # `GGUFForge.GGUFFile`, read from a file or produced by `load_hf`. Every weight is
 # dequantized by ggml's own C code (libggml-base); a sequence goes through one layer at a
 # time, all positions together, the delta-net recurrence and the causal convolution position
@@ -50,6 +51,9 @@ vec64(f, name) = Float64.(reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, nam
 
 # --- Layer math --------------------------------------------------------------------------
 
+# Metadata key `k` of the file's architecture (qwen35 or qwen35moe).
+key(md, k, default...) = AnviLLM.qwen35_key(md, k, default...)
+
 rmsnorm(x, w, eps) = x ./ sqrt.(mean(abs2, x; dims = 1) .+ eps) .* w
 sigmoid(x) = 1 / (1 + exp(-x))
 silu(x) = x * sigmoid(x)
@@ -69,11 +73,11 @@ end
 
 # Gated attention over all positions (columns of H): llama.cpp's `build_layer_attn`.
 function gated_attention(f, p, H, md, eps)
-    nh = Int(md["qwen35.attention.head_count"])
-    nkv = Int(md["qwen35.attention.head_count_kv"])
-    hd = Int(md["qwen35.attention.key_length"])
-    rot = Int(md["qwen35.rope.dimension_count"])
-    base = Float64(md["qwen35.rope.freq_base"])
+    nh = Int(key(md, "attention.head_count"))
+    nkv = Int(key(md, "attention.head_count_kv"))
+    hd = Int(key(md, "attention.key_length"))
+    rot = Int(key(md, "rope.dimension_count"))
+    base = Float64(key(md, "rope.freq_base"))
     QF = weight(f, p * "attn_q.weight")' * H              # per head: queries, then gate
     K = weight(f, p * "attn_k.weight")' * H
     V = weight(f, p * "attn_v.weight")' * H
@@ -105,11 +109,11 @@ end
 
 # The gated delta-net mixer over all positions: llama.cpp's `build_layer_attn_linear`.
 function delta_net(f, p, H, md, eps)
-    nk = Int(md["qwen35.ssm.group_count"])
-    nv = Int(md["qwen35.ssm.time_step_rank"])
-    dk = Int(md["qwen35.ssm.state_size"])
-    dv = Int(md["qwen35.ssm.inner_size"]) ÷ nv
-    kw = Int(md["qwen35.ssm.conv_kernel"])
+    nk = Int(key(md, "ssm.group_count"))
+    nv = Int(key(md, "ssm.time_step_rank"))
+    dk = Int(key(md, "ssm.state_size"))
+    dv = Int(key(md, "ssm.inner_size")) ÷ nv
+    kw = Int(key(md, "ssm.conv_kernel"))
     C = 2nk * dk + nv * dv
     X = weight(f, p * "attn_qkv.weight")' * H
     Z = weight(f, p * "attn_gate.weight")' * H
@@ -143,6 +147,38 @@ function delta_net(f, p, H, md, eps)
     return weight(f, p * "ssm_out.weight")' * O
 end
 
+# The feed-forward block over all positions: SiLU-gated, or (with `ffn_gate_inp`, llama.cpp's
+# qwen35moe `build_layer_ffn`) the `expert_used_count` experts with the largest router
+# logits, weighted by their softmax renormalized over those, plus the shared expert times
+# `sigmoid(ffn_gate_inp_shexp · h)`. Each expert's rows are dequantized once per layer.
+function feed_forward(f, p, H, md)
+    glu(g, u, d, X) = weight(f, d)' * (silu.(weight(f, g)' * X) .* (weight(f, u)' * X))
+    haskey(f.index, p * "ffn_gate_inp.weight") || return glu(p * "ffn_gate.weight", p * "ffn_up.weight", p * "ffn_down.weight", H)
+    k = Int(key(md, "expert_used_count"))
+    logits = weight(f, p * "ffn_gate_inp.weight")' * H
+    N = size(H, 2)
+    sel = [partialsortperm(view(logits, :, t), 1:k; rev = true) for t in 1:N]
+    rw = map(1:N) do t
+        w = exp.(logits[sel[t], t] .- maximum(logits[sel[t], t]))
+        w ./ sum(w)
+    end
+    F = f.tensor_infos[f.index[p * "ffn_gate_exps.weight"]].dims[2]
+    n = size(H, 1)
+    Y = zeros(n, N)
+    for e in sort(unique(reduce(vcat, sel)))
+        users = [(t, findfirst(==(e), sel[t])) for t in 1:N if e in sel[t]]
+        X = H[:, first.(users)]
+        rows = ((e - 1) * F):(e * F - 1)
+        A = silu.(weight_rows(f, p * "ffn_gate_exps.weight", rows)' * X) .* (weight_rows(f, p * "ffn_up_exps.weight", rows)' * X)
+        D = weight_rows(f, p * "ffn_down_exps.weight", ((e - 1) * n):(e * n - 1))' * A
+        for (j, (t, s)) in pairs(users)
+            Y[:, t] .+= rw[t][s] .* D[:, j]
+        end
+    end
+    gate = sigmoid.(vec64(f, p * "ffn_gate_inp_shexp.weight")' * H)
+    return Y .+ glu(p * "ffn_gate_shexp.weight", p * "ffn_up_shexp.weight", p * "ffn_down_shexp.weight", H) .* gate
+end
+
 """
     reference_forward(f, ids; targets = nothing) -> (top2, target_logprob)
 
@@ -152,17 +188,16 @@ given, the log-probability of each target.
 """
 function reference_forward(f, ids; targets = nothing)
     md = f.metadata
-    eps = Float64(md["qwen35.attention.layer_norm_rms_epsilon"])
+    eps = Float64(key(md, "attention.layer_norm_rms_epsilon"))
     recurrent = AnviLLM.qwen35_recurrent(md)
-    nlayers = Int(md["qwen35.block_count"]) - Int(get(md, "qwen35.nextn_predict_layers", 0))
+    nlayers = Int(key(md, "block_count")) - Int(key(md, "nextn_predict_layers", 0))
     X = weight_rows(f, "token_embd.weight", Int.(ids))
     for L in 0:(nlayers - 1)
         p = "blk.$L."
         H = rmsnorm(X, vec64(f, p * "attn_norm.weight"), eps)
         X .+= recurrent[L + 1] ? delta_net(f, p, H, md, eps) : gated_attention(f, p, H, md, eps)
         H = rmsnorm(X, vec64(f, p * "post_attention_norm.weight"), eps)
-        G = silu.(weight(f, p * "ffn_gate.weight")' * H) .* (weight(f, p * "ffn_up.weight")' * H)
-        X .+= weight(f, p * "ffn_down.weight")' * G
+        X .+= feed_forward(f, p, H, md)
         @printf("  layer %2d done\n", L); flush(stdout)
     end
     H = rmsnorm(X, vec64(f, "output_norm.weight"), eps)

@@ -1,23 +1,26 @@
-# A Float64 reference for the qwen35 forward pass (Qwen3.8-27B), on the CPU: llama.cpp's
-# `src/models/qwen35.cpp` (gated delta-net and gated attention mixers, SiLU feed-forward,
-# pre-norms only) in Float64 throughout, every weight dequantized by ggml's own C code
+# A Float64 reference for the qwen35 forward pass (Qwen3.8-27B) or the qwen35moe one
+# (Ornith-1.5-35B), on the CPU: llama.cpp's `src/models/qwen35.cpp` and `qwen35moe.cpp`
+# (gated delta-net and gated attention mixers, SiLU feed-forward or experts, pre-norms only) in Float64 throughout, every weight dequantized by ggml's own C code
 # (libggml-base). A sequence goes through one layer at a time, all positions together; the
 # delta-net recurrence and the causal convolution run position by position.
 #
-#   julia -t 10 --project=bench bench/remeasure/qwen35_f64_reference.jl
+#   julia -t 10 --project=bench bench/remeasure/qwen35_f64_reference.jl [27b|35b] [text]
 #
 # It computes:
-#  - greedy decoding of the test prompt (test/data/qwen35_27b_ref.txt): the reference's top
+#  - greedy decoding of the test prompt (test/data/qwen35_27b_ref.txt, qwen35moe_35b_ref.txt): the reference's top
 #    two tokens at each step along AnviLLM's 32 greedy tokens and along llama.cpp's;
 #  - the perplexity of DESIGN.md by llama-perplexity's protocol (chunks of 1024 tokens; this
 #    model adds no BOS, so the chunks are used as they are; the second half of each chunk
-#    scored), next to AnviLLM's. The text is DESIGN.md as it stands, so editing it changes
-#    the chunks and the numbers.
-# and writes test/data/qwen35_27b_f64_ref.txt.
+#    scored), next to AnviLLM's. The text is `text` (default DESIGN.md as it stands, so
+#    editing it changes the chunks and the numbers).
+# and writes test/data/qwen35_27b_f64_ref.txt (qwen35moe_35b_f64_ref.txt).
 using AMDGPU
 include("qwen35_f64_math.jl")
 
-const MODEL_FILE = "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf"
+const MODEL_FILE, REF, OUT = Dict(
+    "27b" => ("ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf", "qwen35_27b_ref.txt", "qwen35_27b_f64_ref.txt"),
+    "35b" => ("Ornith-1.5-35B-Q4_K_M.gguf", "qwen35moe_35b_ref.txt", "qwen35moe_35b_f64_ref.txt"),
+)[get(ARGS, 1, "27b")]
 const MODEL = joinpath("/home/el_oso/Documents/claude/ornith15/models", MODEL_FILE)
 const ROOT = joinpath(@__DIR__, "..", "..")
 
@@ -52,12 +55,12 @@ end
 
 f = read_gguf(MODEL)
 tok = GGUFTokenizer(f)
-reflines = filter(l -> !startswith(l, "#"), readlines(joinpath(ROOT, "test", "data", "qwen35_27b_ref.txt")))
+reflines = filter(l -> !startswith(l, "#"), readlines(joinpath(ROOT, "test", "data", REF)))
 prompt = parse.(Int, split(reflines[1], ','))
 llama_greedy = parse.(Int, split(reflines[2], ','))
 NGEN = 32
 CHUNK = 1024
-design_ids = Int.(tokenize(tok, read(joinpath(ROOT, "DESIGN.md"), String)))
+design_ids = Int.(tokenize(tok, read(get(ARGS, 2, joinpath(ROOT, "DESIGN.md")), String)))
 chunks = [design_ids[(k * CHUNK + 1):((k + 1) * CHUNK)] for k in 0:2]
 
 m = load_model(f, ROCArray)
@@ -102,4 +105,4 @@ far = findall(>(0.01), abs.(nll_ref .- nll_ours))
 println(out, "# |Δ log p| > 0.01 at: ", join(("$(scored[i][1]):$(scored[i][2]):$(round(nll_ours[i] - nll_ref[i], sigdigits = 3))" for i in far), " "))
 s = String(take!(out))
 print(s)
-write(joinpath(ROOT, "test", "data", "qwen35_27b_f64_ref.txt"), s)
+write(joinpath(ROOT, "test", "data", OUT), s)

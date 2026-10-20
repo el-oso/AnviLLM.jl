@@ -164,18 +164,22 @@ end
 @inline residual_values(xv, ov, s1, w1v, scale) = ntuple(k -> (xv[k] + scaled(ov[k] * s1, w1v, k)) * scale, Val(length(xv)))
 
 # One lane's share of the sublayer output entering the residual step: `o`'s values, or with
-# `o = (a, wa, b, wb)`, those of `rmsnorm(a) .* wa .+ rmsnorm(b) .* wb`, formed as
-# `norm_add_kernel!` forms them.
+# `o = (a, wa, b, wb, g)`, those of `rmsnorm(a) .* wa .* sigmoid(g[t + 1]) .+ rmsnorm(b) .* wb`
+# for column `t`, formed as `norm_add_kernel!` forms them.
 @inline sublayer_values(o, c, li, buf, part, N, eps, vwg, vn, vne, vw, backend) = lane_values(o, c, li, vwg, vn, vne)
-@inline function sublayer_values((a, wa, b, wb)::Tuple, c, li, buf, part, N, eps, vwg, vn, ::Val{NE}, vw, backend) where {NE}
+@inline function sublayer_values((a, wa, b, wb, g)::Tuple, c, li, buf, part, N, eps, vwg, vn, ::Val{NE}, vw, backend) where {NE}
     av = lane_values(a, c, li, vwg, vn, Val(NE))
     bv = lane_values(b, c, li, vwg, vn, Val(NE))
     wav = lane_values(wa, li, vwg, vn, Val(NE))
     wbv = lane_values(wb, li, vwg, vn, Val(NE))
-    sa = 1.0f0 / sqrt(group_sum!(buf, part, li, sumsq(av), vwg, vw, backend) / N + eps)
-    sb = 1.0f0 / sqrt(group_sum!(buf, part, li, sumsq(bv), vwg, vw, backend) / N + eps)
+    sa = gate_factor(g, c ÷ N) * inv_rms(wa, buf, part, li, sumsq(av), N, eps, vwg, vw, backend)
+    sb = inv_rms(wb, buf, part, li, sumsq(bv), N, eps, vwg, vw, backend)
     return ntuple(k -> scaled(av[k] * sa, wav, k) + scaled(bv[k] * sb, wbv, k), Val(NE))
 end
+
+# The first branch's factor in column `t`: `sigmoid` of its gate logit, or 1 without a gate.
+@inline gate_factor(::Nothing, t) = 1.0f0
+@inline gate_factor(g, t) = sigmoid(g[t + 1])
 
 # Workgroup `t + 1` takes column `t` (values `t * N .+ (1:N)` of `x` and `o`) and normalizes it
 # twice: the residual's input `o`, then the sum. Each lane loads its `NE` values of every
@@ -229,17 +233,25 @@ function residual_norm!(x::DenseVector{Float32}, h::DenseVector{Float32}, o::Den
 end
 
 # `residual_norm!(x, h, o, w1, w2, scale, eps; n)` with `o` the sublayer output
-# `norm_add!(o, a, wa, b, wb, eps; n)` would write, formed within the same launch (`o` itself
-# is not written).
-function residual_norm_add!(x::DenseVector{Float32}, h::DenseVector{Float32}, a::DenseVector{Float32}, wa, b::DenseVector{Float32}, wb, w1, w2, scale::Real, eps::Real; n::Integer = length(x))
+# `norm_add!(o, a, wa, b, wb, eps; n, gate)` would write, formed within the same launch (`o`
+# itself is not written).
+function residual_norm_add!(x::DenseVector{Float32}, h::DenseVector{Float32}, a::DenseVector{Float32}, wa, b::DenseVector{Float32}, wb, w1, w2, scale::Real, eps::Real; n::Integer = length(x), gate = nothing)
     w2s = w2 isa Tuple ? w2 : (w2,)
-    T, rem = divrem(length(x), n)
-    n > 0 && iszero(rem) || throw(ArgumentError(lazy"length(x) = $(length(x)) is not a multiple of n = $n"))
-    length(a) == length(b) == length(x) || throw(DimensionMismatch(lazy"x, a and b must have equal lengths, got $(length(x)), $(length(a)), $(length(b))"))
+    T = check_branches(x, a, wa, b, wb, gate, n)
+    return launch_residual_norm!(x, h, (a, wa, b, wb, gate), w1, w2s, scale, eps, T, n)
+end
+
+# The number of columns of `n` values in `o`, after checking that two branches `a` and `b`
+# with weights `wa` and `wb` and a gate of one logit per column fit it.
+function check_branches(o, a, wa, b, wb, gate, n)
+    T, rem = divrem(length(o), n)
+    n > 0 && iszero(rem) || throw(ArgumentError(lazy"length(o) = $(length(o)) is not a multiple of n = $n"))
+    length(a) == length(b) == length(o) || throw(DimensionMismatch(lazy"o, a and b must have equal lengths, got $(length(o)), $(length(a)), $(length(b))"))
     for w in (wa, wb)
-        isnothing(w) || length(w) == n || throw(DimensionMismatch(lazy"weight has $(length(w)) values, x $n"))
+        w isa NoNorm || isnothing(w) || length(w) == n || throw(DimensionMismatch(lazy"weight has $(length(w)) values, o $n"))
     end
-    return launch_residual_norm!(x, h, (a, wa, b, wb), w1, w2s, scale, eps, T, n)
+    isnothing(gate) || length(gate) == T || throw(DimensionMismatch(lazy"gate has $(length(gate)) values for $T columns"))
+    return T
 end
 
 function launch_residual_norm!(x, h, o, w1, w2s, scale, eps, T, n)
@@ -256,43 +268,35 @@ function launch_residual_norm!(x, h, o, w1, w2s, scale, eps, T, n)
 end
 
 # Workgroup `t + 1` takes column `t`, values `t * N .+ (1:N)` of `o`, `a` and `b`.
-@kernel function norm_add_kernel!(o, a, wa, b, wb, eps, ::Val{N}, ::Val{WG}, ::Val{W}, ::Val{NE}, backend) where {N, WG, W, NE}
+@kernel function norm_add_kernel!(o, ab, eps, ::Val{N}, ::Val{WG}, ::Val{W}, ::Val{NE}, backend) where {N, WG, W, NE}
     li = @index(Local, Linear)
     c = (@index(Group, Linear) - 1) * N
     buf = @localmem Float32 (WG,)
     part = @localmem Float32 (32,)
-    av = lane_values(a, c, li, Val(WG), Val(N), Val(NE))
-    bv = lane_values(b, c, li, Val(WG), Val(N), Val(NE))
-    wav = lane_values(wa, li, Val(WG), Val(N), Val(NE))
-    wbv = lane_values(wb, li, Val(WG), Val(N), Val(NE))
-    sa = 1.0f0 / sqrt(group_sum!(buf, part, li, sumsq(av), Val(WG), Val(W), backend) / N + eps)
-    sb = 1.0f0 / sqrt(group_sum!(buf, part, li, sumsq(bv), Val(WG), Val(W), backend) / N + eps)
+    ov = sublayer_values(ab, c, li, buf, part, N, eps, Val(WG), Val(N), Val(NE), Val(W), backend)
     for k in 1:NE
         i = li + (k - 1) * WG
         if i <= N
-            o[c + i] = scaled(av[k] * sa, wav, k) + scaled(bv[k] * sb, wbv, k)
+            o[c + i] = ov[k]
         end
     end
 end
 
 """
-    norm_add!(o, a, wa, b, wb, eps; n = length(o)) -> o
+    norm_add!(o, a, wa, b, wb, eps; n = length(o), gate = nothing) -> o
 
 `o .= rmsnorm(a) .* wa .+ rmsnorm(b) .* wb`, in one launch: two branches of a sublayer,
-each normalized, summed. Either weight may be `nothing`. With `n < length(o)`, the vectors
-hold columns of `n` values, each normalized on its own.
+each normalized, summed. Either weight may be `nothing`, or `NoNorm()` to leave its branch
+unnormalized. With `n < length(o)`, the vectors hold columns of `n` values, each normalized
+on its own. With `gate` (one logit per column), column `t`'s first term is also multiplied
+by `sigmoid(gate[t + 1])`.
 """
-function norm_add!(o::DenseVector{Float32}, a::DenseVector{Float32}, wa, b::DenseVector{Float32}, wb, eps::Real; n::Integer = length(o))
-    T, rem = divrem(length(o), n)
-    n > 0 && iszero(rem) || throw(ArgumentError(lazy"length(o) = $(length(o)) is not a multiple of n = $n"))
-    length(a) == length(b) == length(o) || throw(DimensionMismatch(lazy"o, a and b must have equal lengths, got $(length(o)), $(length(a)), $(length(b))"))
-    for w in (wa, wb)
-        isnothing(w) || length(w) == n || throw(DimensionMismatch(lazy"weight has $(length(w)) values, o $n"))
-    end
+function norm_add!(o::DenseVector{Float32}, a::DenseVector{Float32}, wa, b::DenseVector{Float32}, wb, eps::Real; n::Integer = length(o), gate = nothing)
+    T = check_branches(o, a, wa, b, wb, gate, n)
     backend = get_backend(o)
     W = default_reduction_width(backend)
     wg = clamp(nextpow(2, n), W, RESIDUAL_NORM_WG)
-    norm_add_kernel!(backend, wg)(o, a, wa, b, wb, Float32(eps), Val(Int(n)), Val(wg), Val(W), Val(cld(n, wg)), backend; ndrange = wg * T)
+    norm_add_kernel!(backend, wg)(o, (a, wa, b, wb, gate), Float32(eps), Val(Int(n)), Val(wg), Val(W), Val(cld(n, wg)), backend; ndrange = wg * T)
     return o
 end
 

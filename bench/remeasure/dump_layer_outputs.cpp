@@ -31,6 +31,8 @@ static const std::set<std::string> NAMES = {
     // gated attention and delta-net mixers (qwen35)
     "attn_pregate", "attn_gated", "attn_output", "attn_residual", "post_ffn", "conv_output_silu",
     "q_conv_predelta", "k_conv_predelta", "v_conv_predelta", "final_output", "linear_attn_out",
+    // experts beside a gated shared expert (qwen35moe)
+    "ffn_moe_out", "ffn_shexp", "ffn_shexp_gated", "post_moe",
 };
 
 struct state {

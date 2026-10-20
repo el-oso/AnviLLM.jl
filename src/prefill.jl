@@ -79,9 +79,15 @@ end
 chunk_rows(p::Parallel) = max(chunk_rows(p.a), chunk_rows(p.b))
 chunk_att(p::Parallel) = max(chunk_att(p.a), chunk_att(p.b))
 chunk_experts(p::Parallel) = max.(chunk_experts(p.a), chunk_experts(p.b))
-chunk_packed(p::Parallel, chunk, parts) = max(chunk_packed(p.a, chunk, parts), chunk_packed(p.b, chunk, parts))
-chunk_buffers(p::Parallel, chunk) =
-    merge_buffers(merge_buffers(chunk_buffers(p.a, chunk), chunk_buffers(p.b, chunk)), (branch_a = length(p.post_a) * chunk, branch_b = length(p.post_a) * chunk))
+chunk_packed(p::Parallel, chunk, parts) = max(
+    chunk_packed(p.a, chunk, parts), chunk_packed(p.b, chunk, parts),
+    isnothing(p.gate) ? 0 : matmul_scratch_length(p.gate.fmt, p.gate.K, chunk; parts),
+)
+function chunk_buffers(p::Parallel, chunk)
+    own = (branch_a = p.n * chunk, branch_b = p.n * chunk)
+    isnothing(p.gate) || (own = merge(own, (branch_gate = chunk,)))
+    return merge_buffers(merge_buffers(chunk_buffers(p.a, chunk), chunk_buffers(p.b, chunk)), own)
+end
 
 function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int)
     blocks = [s.block for kind in m.kinds for layer in kind for s in layer]
@@ -158,13 +164,22 @@ chunk_middle!(moe::MoE, ::Nothing, st, m, p, T) = (chunk_moe!(view(st.pre.o, 1:(
 
 function chunk_middle!(par::Parallel, (sa, sb), st, m, p, T)
     pre = st.pre
-    n = length(par.post_a)
+    n = par.n
     ya = view(pre.buf.branch_a, 1:(n * T))
     yb = view(pre.buf.branch_b, 1:(n * T))
     chunk_branch!(ya, par.a, sa, st, m, p, T)
     chunk_branch!(yb, par.b, sb, st, m, p, T)
-    norm_add!(view(pre.o, 1:(n * T)), ya, par.post_a, yb, par.post_b, m.eps; n)
+    gate = chunk_gate_logits!(pre, par.gate, T)
+    norm_add!(view(pre.o, 1:(n * T)), ya, par.post_a, yb, par.post_b, m.eps; n, gate)
     return nothing
+end
+
+# A `Parallel`'s gate logits over the chunk, one per token, or `nothing` without a gate.
+chunk_gate_logits!(pre::PrefillBuffers, ::Nothing, T) = nothing
+function chunk_gate_logits!(pre::PrefillBuffers, w::QWeight, T)
+    g = view(pre.buf.branch_gate, 1:T)
+    chunk_matmul!(pre, g, w, pre.h, T)
+    return g
 end
 
 # A recurrent state's trail, or the state itself (the kernels' mark for no trail) when it has none.
@@ -201,13 +216,15 @@ mma_products(backend) = has_mma_tile(backend) && default_reduction_width(backend
 
 # The experts' output over the chunk into `out`: the chunk's tokens routed together, their
 # assignments grouped by expert (`expert_slots!`) and multiplied per expert
-# (`matmul_experts!`); without the tile multiplies, one position at a time as `forward!` does.
+# (`matmul_experts!`); without the tile multiplies, or for at most `COLS_MAX` positions, one
+# position at a time as `forward!` does. The latter keeps a few positions' choice of experts
+# the one `forward!` makes, where `matmul_experts!`'s `Float16` parts could flip a near tie.
 function chunk_moe!(out, moe::MoE, st, m, T)
     pre = st.pre
     b = pre.buf
     E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
     hcopy(j) = view(pre.h, ((j - 1) * n * T + 1):(j * n * T))
-    if !mma_products(get_backend(out))
+    if T <= COLS_MAX || !mma_products(get_backend(out))
         for t in 0:(T - 1)
             col = (t * n + 1):((t + 1) * n)
             moe_column!(view(out, col), moe, j -> view(hcopy(j), col), b, m.ids0)

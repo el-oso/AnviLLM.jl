@@ -1,33 +1,42 @@
-# qwen35 (`general.architecture == "qwen35"`): llama.cpp's `src/models/qwen35.cpp`. Per
-# layer a mixer then a SiLU-gated feed-forward block, each after a norm (`attn_norm`,
-# `post_attention_norm`) and added to the residual without a norm after it. The mixer is a
-# gated delta net on the layers `qwen35_recurrent` marks, full attention on the
+# qwen35 and qwen35moe (`general.architecture`): llama.cpp's `src/models/qwen35.cpp` and
+# `src/models/qwen35moe.cpp`. Per layer a mixer then a feed-forward block, each after a norm
+# (`attn_norm`, `post_attention_norm`) and added to the residual without a norm after it.
+# The mixer is a gated delta net on the layers `qwen35_recurrent` marks, full attention on the
 # others: q/k norms, no value norm, scores scaled by 1/sqrt(head size), rotation of each
 # head's first `rope.dimension_count` values (multi-section rope reduces to this when every
 # section's position is the token's, as for text), and an output gate the query
-# projection gives interleaved with the queries, head by head. The last
-# `nextn_predict_layers` blocks (next-token prediction) are not part of the forward pass;
-# `draft_recipe` builds them as a draft head.
+# projection gives interleaved with the queries, head by head. The feed-forward block is
+# SiLU-gated; in a layer with experts (`ffn_gate_inp`, qwen35moe) it is a mixture of experts
+# (softmax over the top `expert_used_count`, renormalized) beside a shared SiLU-gated block
+# whose output is scaled by `sigmoid(ffn_gate_inp_shexp · h)`, the two summed without norms.
+# The last `nextn_predict_layers` blocks (next-token prediction) are not part of the forward
+# pass; `draft_recipe` builds them as a draft head.
+
+# Metadata key `k` of a qwen35-family file (`<architecture>.<k>`), or `default`.
+qwen35_key(md, k) = md[md["general.architecture"] * "." * k]
+qwen35_key(md, k, default) = get(md, md["general.architecture"] * "." * k, default)
 
 """
     qwen35_recurrent(metadata) -> Vector{Bool}
 
-Whether each block of a qwen35 file is a delta-net layer: `attention.recurrent_layers` when
-the file has it, else (as llama.cpp's loader does) every block before the
-`nextn_predict_layers` ones except each `full_attention_interval`-th (default 4).
+Whether each block of a qwen35 or qwen35moe file is a delta-net layer:
+`attention.recurrent_layers` when the file has it, else (as llama.cpp's loader does) every
+block before the `nextn_predict_layers` ones except each `full_attention_interval`-th
+(default 4).
 """
 function qwen35_recurrent(md)
-    haskey(md, "qwen35.attention.recurrent_layers") && return md["qwen35.attention.recurrent_layers"]
-    n = Int(md["qwen35.block_count"])
-    nmain = n - Int(get(md, "qwen35.nextn_predict_layers", 0))
-    k = Int(get(md, "qwen35.full_attention_interval", 4))
+    r = qwen35_key(md, "attention.recurrent_layers", nothing)
+    isnothing(r) || return r
+    n = Int(qwen35_key(md, "block_count"))
+    nmain = n - Int(qwen35_key(md, "nextn_predict_layers", 0))
+    k = Int(qwen35_key(md, "full_attention_interval", 4))
     return [L < nmain && !iszero((L + 1) % k) for L in 0:(n - 1)]
 end
 
 # The tensor readers, specs and layer builder shared by the model and its draft head.
 function qwen35_parts(f::GGUFForge.GGUFFile, to_device)
     md = f.metadata
-    key(k) = md["qwen35." * k]
+    key(k) = qwen35_key(md, k)
     v32(name) = to_device(Float32.(vec(collect(GGUFForge.tensor_data(f, name)))))
     q(name) = QWeight(f, name, to_device)
     # In the file's own order (ggml's: the first dimension fastest).
@@ -46,6 +55,16 @@ function qwen35_parts(f::GGUFForge.GGUFFile, to_device)
     # queries come first, then all gates.
     qrows = [h * 2hd + g * hd + r for g in 0:1 for h in 0:(nh - 1) for r in 0:(hd - 1)]
     recurrent = qwen35_recurrent(md)
+    function ffn(p)
+        haskey(f.index, p * "ffn_gate_inp.weight") || return GLU(q(p * "ffn_gate.weight"), q(p * "ffn_up.weight"), q(p * "ffn_down.weight"), silu_glu)
+        experts = MoE(
+            q(p * "ffn_gate_inp.weight"), q([p * "ffn_gate_exps.weight", p * "ffn_up_exps.weight"]), q(p * "ffn_down_exps.weight"),
+            nothing, silu_glu, Int(key("expert_used_count")), 1, 1,
+        )
+        shared = GLU(q(p * "ffn_gate_shexp.weight"), q(p * "ffn_up_shexp.weight"), q(p * "ffn_down_shexp.weight"), silu_glu)
+        gate = v32(p * "ffn_gate_inp_shexp.weight")
+        return Parallel(shared, experts, NoNorm(), NoNorm(); gate = QWeight(gate, F32Format(), length(gate), 1))
+    end
     function layer(L)
         p = "blk.$L."
         mixer = if recurrent[L + 1]
@@ -59,27 +78,27 @@ function qwen35_parts(f::GGUFForge.GGUFFile, to_device)
                 q(p * "attn_output.weight"), v32(p * "attn_q_norm.weight"), v32(p * "attn_k_norm.weight"), nothing,
             )
         end
-        ffn = GLU(q(p * "ffn_gate.weight"), q(p * "ffn_up.weight"), q(p * "ffn_down.weight"), silu_glu)
-        return (Sublayer(mixer, v32(p * "attn_norm.weight"), NoNorm(), 1.0f0), Sublayer(ffn, v32(p * "post_attention_norm.weight"), NoNorm(), 1.0f0))
+        return (Sublayer(mixer, v32(p * "attn_norm.weight"), NoNorm(), 1.0f0), Sublayer(ffn(p), v32(p * "post_attention_norm.weight"), NoNorm(), 1.0f0))
     end
     return (; key, v32, q, layer, eps = Float32(key("attention.layer_norm_rms_epsilon")))
 end
 
 function recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device)
     (; key, v32, q, layer, eps) = qwen35_parts(f, to_device)
-    nlayers = Int(key("block_count")) - Int(get(f.metadata, "qwen35.nextn_predict_layers", 0))
+    nlayers = Int(key("block_count")) - Int(qwen35_key(f.metadata, "nextn_predict_layers", 0))
     layers = map(layer, 0:(nlayers - 1))
     embd = q("token_embd.weight")
     out = haskey(f.index, "output.weight") ? q("output.weight") : embd
     return Model(layers; embed = embd, embed_scale = 1, output = OutputHead(out, v32("output_norm.weight"), 0.0f0), eps, ids0 = to_device(Int32[0]))
 end
+recipe(::Val{:qwen35moe}, f::GGUFForge.GGUFFile, to_device) = recipe(Val(:qwen35), f, to_device)
 
 # The next-token-prediction block of file `f` (its tensors `blk.<block_count - 1>.*`;
 # `token_embd.weight` and `output.weight` when the file has them, else `target`'s): llama.cpp's
-# `graph_mtp` in `src/models/qwen35.cpp`.
+# `graph_mtp` in `src/models/qwen35.cpp` and `src/models/qwen35moe.cpp`.
 function draft_recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device, target)
     (; key, v32, q, layer, eps) = qwen35_parts(f, to_device)
-    nextn = Int(get(f.metadata, "qwen35.nextn_predict_layers", 0))
+    nextn = Int(qwen35_key(f.metadata, "nextn_predict_layers", 0))
     nextn == 1 || throw(ArgumentError(lazy"the file has nextn_predict_layers = $nextn; the draft head needs exactly 1"))
     L = Int(key("block_count")) - 1
     p = "blk.$L.nextn."
@@ -89,25 +108,36 @@ function draft_recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device, target)
     head = Model([layer(L)]; embed = embd, embed_scale = 1, output = OutputHead(out, norm, 0.0f0), eps, ids0 = to_device(Int32[0]))
     return DraftHead(head, v32(p * "enorm.weight"), v32(p * "hnorm.weight"), q(p * "eh_proj.weight"))
 end
+draft_recipe(::Val{:qwen35moe}, f::GGUFForge.GGUFFile, to_device, target) = draft_recipe(Val(:qwen35), f, to_device, target)
 
 # Three delta-net layers then one attention layer, twice, each layer's weights in the next
-# quantization format.
-function synthetic_ggufs(::Val{:qwen35})
+# quantization format; for qwen35moe the feed-forward blocks are experts and a shared block,
+# the experts' down weights in the format after the others.
+synthetic_ggufs(::Val{:qwen35}) = [qwen35_synthetic("qwen35")]
+synthetic_ggufs(::Val{:qwen35moe}) = [qwen35_synthetic("qwen35moe")]
+
+function qwen35_synthetic(arch)
+    experts = arch == "qwen35moe"
+    ne, eff = 8, 256
     n, nh, nkv, hd, ff, nvocab = 256, 2, 1, 128, 512, 512
     ng, nv, ds, kc = 2, 4, 128, 4
     nl = 8
     recurrent = [L % 4 != 3 for L in 0:(nl - 1)]
     md = Dict{String, Any}(
-        "general.architecture" => "qwen35",
-        "qwen35.embedding_length" => UInt32(n), "qwen35.block_count" => UInt32(nl),
-        "qwen35.attention.head_count" => UInt32(nh), "qwen35.attention.head_count_kv" => UInt32(nkv),
-        "qwen35.attention.key_length" => UInt32(hd), "qwen35.attention.value_length" => UInt32(hd),
-        "qwen35.attention.layer_norm_rms_epsilon" => 1.0f-6, "qwen35.attention.recurrent_layers" => recurrent,
-        "qwen35.rope.dimension_count" => UInt32(64), "qwen35.rope.freq_base" => 1.0f7,
-        "qwen35.ssm.conv_kernel" => UInt32(kc), "qwen35.ssm.group_count" => UInt32(ng),
-        "qwen35.ssm.inner_size" => UInt32(nv * ds), "qwen35.ssm.state_size" => UInt32(ds),
-        "qwen35.ssm.time_step_rank" => UInt32(nv),
+        "general.architecture" => arch,
+        "$arch.embedding_length" => UInt32(n), "$arch.block_count" => UInt32(nl),
+        "$arch.attention.head_count" => UInt32(nh), "$arch.attention.head_count_kv" => UInt32(nkv),
+        "$arch.attention.key_length" => UInt32(hd), "$arch.attention.value_length" => UInt32(hd),
+        "$arch.attention.layer_norm_rms_epsilon" => 1.0f-6, "$arch.attention.recurrent_layers" => recurrent,
+        "$arch.rope.dimension_count" => UInt32(64), "$arch.rope.freq_base" => 1.0f7,
+        "$arch.ssm.conv_kernel" => UInt32(kc), "$arch.ssm.group_count" => UInt32(ng),
+        "$arch.ssm.inner_size" => UInt32(nv * ds), "$arch.ssm.state_size" => UInt32(ds),
+        "$arch.ssm.time_step_rank" => UInt32(nv),
     )
+    if experts
+        md[arch * ".expert_count"] = UInt32(ne)
+        md[arch * ".expert_used_count"] = UInt32(2)
+    end
     ts = Tuple{String, Symbol, Vector{Int}}[]
     t(name, dtype, dims...) = push!(ts, (name, dtype, collect(dims)))
     for L in 0:(nl - 1)
@@ -134,14 +164,25 @@ function synthetic_ggufs(::Val{:qwen35})
         end
         t(p * "attn_norm.weight", :Float32, n)
         t(p * "post_attention_norm.weight", :Float32, n)
-        t(p * "ffn_gate.weight", w, n, ff)
-        t(p * "ffn_up.weight", w, n, ff)
-        t(p * "ffn_down.weight", w, ff, n)
+        if experts
+            t(p * "ffn_gate_inp.weight", :Float32, n, ne)
+            t(p * "ffn_gate_exps.weight", w, n, eff, ne)
+            t(p * "ffn_up_exps.weight", w, n, eff, ne)
+            t(p * "ffn_down_exps.weight", SYNTHETIC_FORMATS[mod1(L + 2, length(SYNTHETIC_FORMATS))], eff, n, ne)
+            t(p * "ffn_gate_inp_shexp.weight", :Float32, n)
+            t(p * "ffn_gate_shexp.weight", w, n, ff)
+            t(p * "ffn_up_shexp.weight", w, n, ff)
+            t(p * "ffn_down_shexp.weight", w, ff, n)
+        else
+            t(p * "ffn_gate.weight", w, n, ff)
+            t(p * "ffn_up.weight", w, n, ff)
+            t(p * "ffn_down.weight", w, ff, n)
+        end
     end
     t("output_norm.weight", :Float32, n)
     t("token_embd.weight", :Q4_K, n, nvocab)
     t("output.weight", :Q6_K, n, nvocab)
-    return [synthetic_gguf(md, ts)]
+    return synthetic_gguf(md, ts)
 end
 
 # --- Hugging Face checkpoints ------------------------------------------------------------

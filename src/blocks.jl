@@ -203,18 +203,18 @@ normalized copy `r_copy` to logits; the `k` largest are taken, weighted by their
 renormalized over those `k` (`route_topk!`). Each selected expert `e` computes
 `escale[e] * down_e(act.(g, u))` where `[g; u] = gate_up_e h` (`h` the normalized copy
 `x_copy`; `escale` may be `nothing`), and the weighted outputs are summed. `gate_up` and
-`down` hold every expert's matrix one after another.
+`down` hold every expert's matrix one after another; they may differ in format.
 """
-struct MoE{R <: QWeight, W <: QWeight, S, A}
+struct MoE{R <: QWeight, G <: QWeight, D <: QWeight, S, A}
     router::R
-    gate_up::W
-    down::W
+    gate_up::G
+    down::D
     escale::S
     act::A
     k::Int
     x_copy::Int
     r_copy::Int
-    function MoE(router::R, gate_up::W, down::W, escale::S, act::A, k::Integer, x_copy::Integer, r_copy::Integer) where {R <: QWeight, W <: QWeight, S, A}
+    function MoE(router::R, gate_up::G, down::D, escale::S, act::A, k::Integer, x_copy::Integer, r_copy::Integer) where {R <: QWeight, G <: QWeight, D <: QWeight, S, A}
         E = router.M
         n = router.K
         gate_up.K == n && down.M == n ||
@@ -226,7 +226,7 @@ struct MoE{R <: QWeight, W <: QWeight, S, A}
         end
         isnothing(escale) || length(escale) == E || throw(DimensionMismatch(lazy"escale has $(length(escale)) values for $E experts"))
         1 <= k <= E || throw(ArgumentError(lazy"cannot route to $k of $E experts"))
-        return new{R, W, S, A}(router, gate_up, down, escale, act, k, x_copy, r_copy)
+        return new{R, G, D, S, A}(router, gate_up, down, escale, act, k, x_copy, r_copy)
     end
 end
 
@@ -262,23 +262,38 @@ end
 middle!(moe::MoE, ::Nothing, st, m, pos) = (moe!(st.o, moe, st, m); nothing)
 
 """
-    Parallel(a, b, post_a, post_b)
+    Parallel(a, b, post_a, post_b; gate = nothing)
 
 Two blocks on the same sublayer input, their outputs normalized and summed:
-`rmsnorm(a(h)) .* post_a .+ rmsnorm(b(h)) .* post_b`. The first operation of `a` is the
-first operation of the whole block; `b` has none of its own (it reads the normalized
+`rmsnorm(a(h)) .* post_a .+ rmsnorm(b(h)) .* post_b`, where a weight `NoNorm()` leaves its
+branch unnormalized. With `gate`, a weight of one row on the first normalized copy, the
+first branch's term is also multiplied by `sigmoid(gate h)`. The first operation of `a` is
+the first operation of the whole block; `b` has none of its own (it reads the normalized
 copies it names, as `MoE` does).
 """
-struct Parallel{A, B, V}
+struct Parallel{A, B, V, G}
     a::A
     b::B
     post_a::V
     post_b::V
-    function Parallel(a::A, b::B, post_a::V, post_b::V) where {A, B, V}
+    gate::G
+    n::Int
+    function Parallel(a::A, b::B, post_a::V, post_b::V; gate::G = nothing) where {A, B, V, G}
         isnothing(head(b)) || throw(ArgumentError("the second block of a Parallel must not have a first operation of its own"))
-        return new{A, B, V}(a, b, post_a, post_b)
+        n = output_length(a)
+        output_length(b) == n || throw(DimensionMismatch(lazy"the branches give $n and $(output_length(b)) values"))
+        for w in (post_a, post_b)
+            w isa NoNorm || isnothing(w) || length(w) == n || throw(DimensionMismatch(lazy"a branch weight has $(length(w)) values for $n"))
+        end
+        isnothing(gate) || gate isa QWeight && gate.M == 1 ||
+            throw(ArgumentError("the gate of a Parallel must be a weight of one row"))
+        return new{A, B, V, G}(a, b, post_a, post_b, gate, n)
     end
 end
+
+# The number of values a block outputs.
+output_length(b) = tail_weight(b).M
+output_length(moe::MoE) = moe.down.M
 
 head(p::Parallel) = head(p.a)
 tail_weight(::Parallel) = nothing
@@ -288,8 +303,9 @@ state_for(p::Parallel, nctx::Int, kv_eltype, to_device, chunk::Int = 1) =
     (state_for(p.a, nctx, kv_eltype, to_device, chunk), state_for(p.b, nctx, kv_eltype, to_device, chunk))
 
 function buffers(p::Parallel, (sa, sb))
-    n = length(p.post_a)
-    return merge_buffers(merge_buffers(buffers(p.a, sa), buffers(p.b, sb)), (branch_a = n, branch_b = n))
+    n = p.n
+    own = isnothing(p.gate) ? (branch_a = n, branch_b = n) : (branch_a = n, branch_b = n, branch_gate = 1)
+    return merge_buffers(merge_buffers(buffers(p.a, sa), buffers(p.b, sb)), own)
 end
 
 # Buffer requests by name; a name in both keeps the larger length.
@@ -317,28 +333,38 @@ branch!(y, moe::MoE, ::Nothing, st, m, pos) = moe!(y, moe, st, m)
 grid_keys(p::Parallel) = (grid_keys(p.a)..., grid_keys(p.b)...)
 
 function middle!(p::Parallel, (sa, sb), st, m, pos)
-    n = length(p.post_a)
+    n = p.n
     ya = view(st.buf.branch_a, 1:n)
     yb = view(st.buf.branch_b, 1:n)
     branch!(ya, p.a, sa, st, m, pos)
     branch!(yb, p.b, sb, st, m, pos)
-    return BranchSum(ya, p.post_a, yb, p.post_b)
+    return BranchSum(ya, p.post_a, yb, p.post_b, gate_logit!(p.gate, st, m))
 end
 
-# The output `rmsnorm(a) .* wa .+ rmsnorm(b) .* wb` of a block with two branches, which the
-# residual step forms itself (`residual!`) rather than reading it from `st.o`.
-struct BranchSum{A, W}
+# The gate's logit (`gate h`) in a vector of one value, or `nothing` without a gate.
+gate_logit!(::Nothing, st, m) = nothing
+function gate_logit!(w::QWeight, st, m)
+    g = view(st.buf.branch_gate, 1:1)
+    matvec!(g, w, view(st.h, 1:w.K), m.ids0)
+    return g
+end
+
+# The output `rmsnorm(a) .* wa .* sigmoid(g[1]) .+ rmsnorm(b) .* wb` of a block with two
+# branches (no norm for a weight `NoNorm()`, no `sigmoid` factor for `g = nothing`), which
+# the residual step forms itself (`residual!`) rather than reading it from `st.o`.
+struct BranchSum{A, W, G}
     a::A
     wa::W
     b::A
     wb::W
+    g::G
 end
 
 residual!(st::ModelState, m::Model, s::Sublayer, nxt, a::BranchSum) =
-    residual_norm_add!(st.x, st.h, a.a, a.wa, a.b, a.wb, s.post, nxt.pre, s.scale, m.eps)
+    residual_norm_add!(st.x, st.h, a.a, a.wa, a.b, a.wb, s.post, nxt.pre, s.scale, m.eps; gate = a.g)
 # Formed into `st.o` only for an observer.
 observe_middle(observe, name, i, a::BranchSum, st, m) =
-    observe === no_observe || observe(name, i, norm_add!(st.o, a.a, a.wa, a.b, a.wb, m.eps))
+    observe === no_observe || observe(name, i, norm_add!(st.o, a.a, a.wa, a.b, a.wb, m.eps; gate = a.g))
 
 """
     DeltaNetSpec(nk, nv, dk, dv, kw)

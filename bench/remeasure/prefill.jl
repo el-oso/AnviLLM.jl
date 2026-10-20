@@ -2,7 +2,7 @@
 # chunks of 512 positions, with a Float16 cache, for each number of parts (1 and 2), to
 # compare with `llama-bench -p 512,2048` (pp512, pp2048).
 #
-#   julia --project=bench bench/remeasure/prefill.jl [31b|26b|qwen27b] [reps]
+#   julia --project=bench bench/remeasure/prefill.jl [31b|26b|qwen27b|35b] [reps]
 #
 # Each prompt runs once untimed (compilation), then `reps` times (default 5) timed from the
 # same state; the median and the fastest are printed.
@@ -12,6 +12,7 @@ const MODELS = Dict(
     "31b" => "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf",
     "26b" => "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
     "qwen27b" => "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf",
+    "35b" => "Ornith-1.5-35B-Q4_K_M.gguf",
 )
 name = get(ARGS, 1, "31b")
 reps = parse(Int, get(ARGS, 2, "5"))
