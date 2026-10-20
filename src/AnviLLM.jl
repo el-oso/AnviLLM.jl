@@ -26,6 +26,7 @@ include("junction.jl")
 include("hf.jl")
 include("recipes/gemma4.jl")
 include("recipes/qwen35.jl")
+include("recipes/muse_glimmer.jl")
 include("tokenizer.jl")
 include("precompile.jl")
 

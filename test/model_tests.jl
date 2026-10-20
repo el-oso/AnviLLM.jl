@@ -1004,6 +1004,98 @@ end
     GC.gc(true)
 end
 
+@testitem "muse-glimmer (Muse-Glimmer-30B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" begin
+    using AnviLLM, GGUFForge, AMDGPU
+
+    const MUSE = "/home/el_oso/Documents/claude/ornith15/models/muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
+    # llama.cpp's (CPU) prompt ids, greedy continuation and per-position top-5 logits
+    # (test/data/muse_glimmer_ref.txt). AnviLLM has no tokenizer for this file's `llama4`
+    # pre-tokenizer, so the prompt is given as llama.cpp's ids.
+    lines = filter(l -> !startswith(l, "#"), readlines(joinpath(@__DIR__, "data", "muse_glimmer_ref.txt")))
+    prompt_ids = parse.(Int32, split(lines[1], ','))
+    top5 = [[(parse(Int, a), parse(Float32, b)) for (a, b) in (split(p, ':') for p in split(l, ','))] for l in lines[3:end]]
+    # The exact greedy continuation and its top logits, from a Float64 CPU forward pass
+    # (test/data/muse_glimmer_f64_ref.txt, from bench/remeasure/muse_glimmer_f64_reference.jl).
+    exact = only(filter(l -> startswith(l, "greedy exact "), readlines(joinpath(@__DIR__, "data", "muse_glimmer_f64_ref.txt"))))
+    steps = [split(s, ':') for s in split(exact)[3:end]]
+    ref_ids = [parse(Int32, s[2]) for s in steps]
+    ref_top = [parse(Float32, s[3]) for s in steps]
+
+    f = read_gguf(MUSE)
+    m = load_model(f, ROCArray)
+    # 52 layers: three sliding-window layers (rotated) then one full-attention layer (not
+    # rotated), each attention gated; post-norms with eps 1e-8; the embedding normalized.
+    @test length(m.order) == 52
+    layers = [m.kinds[k][j] for (k, j) in m.order]
+    specs = [AnviLLM.spec(l[1].block) for l in layers]
+    @test all(i -> iszero(specs[i].window) == iszero(specs[i].rot) == iszero(i % 4), eachindex(specs))
+    @test all(s -> s.gated && !s.vnorm, specs)
+    @test all(l -> l[1].post_eps == l[2].post_eps == 1.0f-8, layers)
+    @test m.embed_norm
+
+    function check(kv_eltype, tol, persistent)
+        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, persistent)
+        worst = 0.0f0
+        for (t, id) in enumerate(prompt_ids)
+            lg = Array(forward!(st, m, id, t - 1))
+            @test argmax(lg) - 1 == top5[t][1][1]
+            worst = max(worst, maximum(abs(lg[i + 1] - v) for (i, v) in top5[t]))
+        end
+        gen = Int32[]
+        top = Float32[]
+        lg = Array(st.logits)
+        pos = length(prompt_ids)
+        for _ in eachindex(ref_ids)
+            push!(gen, Int32(argmax(lg) - 1))
+            push!(top, maximum(lg))
+            lg = Array(forward!(st, m, gen[end], pos))
+            pos += 1
+        end
+        @test gen == ref_ids
+        @test maximum(abs.(top .- ref_top)) < tol
+        println(
+            "muse-glimmer, $kv_eltype cache, persistent = $persistent: largest top-5 logit difference from llama.cpp: ", worst,
+            "; largest top logit difference from the Float64 reference: ", maximum(abs.(top .- ref_top))
+        )
+        release!(st)
+        return worst
+    end
+    worst = [check(Float32, 1.0f-3, false), check(Float32, 1.0f-3, true), check(Float16, 0.1f0, false), check(Float16, 0.1f0, true)]
+    @test maximum(worst) < 0.3f0
+    # The prompt in chunks (`prefill!`): the last position's logits against `forward!`, then
+    # the greedy continuation against the Float64 reference.
+    st1 = ModelState(m, ROCArray; nctx = 64, kv_eltype = Float32)
+    for (t, id) in enumerate(prompt_ids)
+        forward!(st1, m, id, t - 1)
+    end
+    lf = Array(st1.logits)
+    release!(st1)
+    function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
+        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+        lg = Array(prefill!(st, m, prompt_ids))
+        @test maximum(abs.(lg .- lf)) < tol_fwd
+        gen = Int32[]
+        top = Float32[]
+        pos = length(prompt_ids)
+        for _ in eachindex(ref_ids)
+            push!(gen, Int32(argmax(lg) - 1))
+            push!(top, maximum(lg))
+            lg = Array(forward!(st, m, gen[end], pos))
+            pos += 1
+        end
+        @test gen == ref_ids
+        @test maximum(abs.(top .- ref_top)) < tol_ref
+        release!(st)
+        return nothing
+    end
+    check_chunks(Float32, 2, 4, 1.0e-3, 1.0e-3)
+    check_chunks(Float32, 2, 16, 1.0e-3, 1.0e-3)
+    check_chunks(Float16, 2, 16, 1.0e-2, 1.0e-2)
+    check_chunks(Float16, 1, 16, 5.0e-2, 5.0e-2)
+    # The model's device memory must be free for the next test item in this worker.
+    m = nothing
+    GC.gc(true)
+end
 @testitem "synthetic GGUF files: every recipe has them, and they load and run" begin
     using AnviLLM, GGUFForge, AMDGPU
 
@@ -1020,7 +1112,7 @@ end
     @test_throws "AnviLLM has no kernel for ggml type Q2_K (tensor d)" AnviLLM.synthetic_gguf(Dict{String, Any}(), [("d", :Q2_K, [256])])
 
     archs = AnviLLM.recipe_archs()
-    @test sort(archs) == [:gemma4, :qwen35, :qwen35moe]
+    @test sort(archs) == [:gemma4, Symbol("muse-glimmer"), :qwen35, :qwen35moe]
     for arch in archs
         files = AnviLLM.synthetic_ggufs(Val(arch))
         @test !isempty(files)
