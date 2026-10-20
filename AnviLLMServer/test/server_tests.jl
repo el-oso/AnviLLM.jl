@@ -366,6 +366,9 @@ end
     @test path == "m.gguf" && o == Dict(:port => 9000, :host => "0.0.0.0", :ctx => 4096, :chunk => 256, :alias => "x", :api_key => "k")
     path, o = S.parse_serve_args(["m.gguf", "--draft", "d.gguf", "--draft-max=3"])
     @test path == "m.gguf" && o == Dict(:draft => "d.gguf", :draft_max => 3)
+    path, o = S.parse_serve_args(["m.gguf", "--ui", "/ui/dist"])
+    @test path == "m.gguf" && o == Dict(:ui => "/ui/dist")
+    @test_throws "--ui needs a value" S.parse_serve_args(["m.gguf", "--ui"])
     @test_throws "--draft-max needs a positive integer" S.parse_serve_args(["m.gguf", "--draft-max", "0"])
     @test_throws "unknown option --bogus" S.parse_serve_args(["m.gguf", "--bogus", "1"])
     @test_throws "--port needs a positive integer" S.parse_serve_args(["m.gguf", "--port", "abc"])
@@ -423,6 +426,95 @@ end
             r = HTTP.get("https://127.0.0.1:$port/"; require_ssl_verification = false, retry = false)
             @test r.status == 200 && String(r.body) == "ok"
             @test_throws Exception HTTP.get("http://127.0.0.1:$port/"; retry = false, readtimeout = 3)
+        finally
+            close(server)
+        end
+    end
+end
+
+@testitem "llama.cpp web UI: props, models, disabled features, static files" begin
+    using AnviLLMServer, HTTP, JSON, Sockets
+    const S = AnviLLMServer
+
+    gzip(s) = read(pipeline(IOBuffer(s), `gzip -c`))
+    gunzip(b) = String(read(pipeline(IOBuffer(b), `gzip -dc`)))
+
+    struct FakeEngine end
+    S.model_info(::FakeEngine) = (; alias = "m", path = "/models/m.gguf", nctx = 4096, template = "{{ messages }}", bos = "<s>", eos = "</s>", speculative = true)
+
+    p = JSON.parse(JSON.json(S.props_json(S.model_info(FakeEngine()), true)))
+    @test p["role"] == "model" && p["model_alias"] == "m" && p["model_path"] == "/models/m.gguf"
+    @test p["default_generation_settings"]["n_ctx"] == 4096 && p["default_generation_settings"]["speculative"] === true
+    @test p["default_generation_settings"]["params"]["top_k"] == 40 && p["default_generation_settings"]["params"]["temperature"] ≈ 0.8
+    @test p["modalities"] == Dict("vision" => false, "video" => false, "audio" => false)
+    @test p["chat_template"] == "{{ messages }}" && p["build_info"] == S.build_info() && startswith(p["build_info"], "anvillm ")
+    @test p["ui"] === true && p["cors_proxy_enabled"] === false
+    @test JSON.parse(JSON.json(S.props_json(S.model_info(FakeEngine()), false)))["ui"] === false
+    m = JSON.parse(JSON.json(S.models_json(S.model_info(FakeEngine()))))
+    @test m["data"][1]["id"] == "m" && m["data"][1]["meta"]["n_ctx"] == 4096 && m["models"][1]["name"] == "m"
+
+    mktempdir() do dir
+        mkpath(joinpath(dir, "ui", "_gzip", "_app", "immutable"))
+        mkpath(joinpath(dir, "ui", "_app", "immutable"))
+        ui = joinpath(dir, "ui")
+        write(joinpath(ui, "index.html"), "<html>plain</html>")
+        write(joinpath(ui, "_app", "immutable", "a.js"), "plain js")
+        write(joinpath(ui, "other.txt"), "no gzip copy")
+        write(joinpath(ui, "_gzip", "index.html"), gzip("<html>gz</html>"))
+        write(joinpath(ui, "_gzip", "_app", "immutable", "a.js"), gzip("gz js"))
+        write(joinpath(dir, "secret.txt"), "secret")
+        symlink(joinpath(dir, "secret.txt"), joinpath(ui, "link.txt"))
+        root = S.ui_root(ui)
+
+        @test S.ui_root(nothing) === nothing
+        @test_throws "no index.html" S.ui_root(dir)
+        a = S.ui_asset(root, "/", true)
+        @test a.gzip && a.type == "text/html; charset=utf-8" && a.file == joinpath(root, "_gzip", "index.html")
+        a = S.ui_asset(root, "/", false)
+        @test !a.gzip && a.file == joinpath(root, "index.html")
+        @test S.ui_asset(root, "/other.txt", true).file == joinpath(root, "other.txt") && !S.ui_asset(root, "/other.txt", true).gzip
+        @test S.ui_asset(root, "/_app/immutable/a.js", true).type == "text/javascript; charset=utf-8"
+        for bad in ("/missing.js", "/_gzip/index.html", "/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/_app/../../secret.txt", "/link.txt", "/_app", "/a\0b")
+            @test isnothing(S.ui_asset(root, bad, true))
+        end
+
+        port = let l = Sockets.listen(IPv4("127.0.0.1"), 0)
+            p = Int(getsockname(l)[2])
+            close(l)
+            p
+        end
+        server = HTTP.serve!(h -> S.handle(FakeEngine(), "secret", root, h), "127.0.0.1", port; stream = true, verbose = -1)
+        url = "http://127.0.0.1:$port"
+        get(path, headers = []) = HTTP.get(url * path, headers; status_exception = false, retry = false, decompress = false)
+        try
+            # UI files need no key.
+            r = get("/", ["Accept-Encoding" => "gzip"])
+            @test r.status == 200 && HTTP.header(r, "Content-Encoding") == "gzip" && gunzip(r.body) == "<html>gz</html>"
+            @test HTTP.header(r, "Cross-Origin-Opener-Policy") == "same-origin"
+            r = get("/")
+            @test r.status == 200 && isempty(HTTP.header(r, "Content-Encoding")) && String(r.body) == "<html>plain</html>"
+            r = get("/_app/immutable/a.js", ["Accept-Encoding" => "gzip"])
+            @test occursin("immutable", HTTP.header(r, "Cache-Control"))
+            @test get("/%2e%2e/secret.txt").status == 401 # not a UI file, so it needs the key
+            @test get("/%2e%2e/secret.txt", ["Authorization" => "secret"]).status == 404
+            # API routes keep the key.
+            @test get("/props").status == 401
+            @test get("/v1/models").status == 401
+            @test get("/tools").status == 401
+            @test get("/health").status == 200
+            r = get("/props?autoload=false", ["Authorization" => "secret"])
+            @test r.status == 200 && JSON.parse(String(r.body))["model_alias"] == "m"
+            @test JSON.parse(String(get("/v1/models", ["x-api-key" => "secret"]).body))["data"][1]["id"] == "m"
+            for path in ("/tools", "/cors-proxy")
+                r = get(path, ["Authorization" => "Bearer secret"])
+                @test r.status == 403
+                e = JSON.parse(String(r.body))["error"]
+                @test e["message"] == "this feature is disabled" && e["type"] == "feature_disabled"
+                r = HTTP.post(url * path, ["Authorization" => "secret"], "{}"; status_exception = false, retry = false)
+                @test r.status == 403
+            end
+            r = HTTP.post(url * "/v1/streams/lookup", ["Authorization" => "secret"], """{"conversation_ids":["a"]}"""; retry = false)
+            @test JSON.parse(String(r.body)) == []
         finally
             close(server)
         end

@@ -20,6 +20,22 @@ file, without its trailing newline; not together with `--api-key`), and `--ssl-c
 `--ssl-key` (PEM certificate chain and private key; give both or neither) to serve HTTPS.
 `~/.julia/bin` must be on `PATH`.
 
+## llama.cpp web UI
+
+`--ui DIR` serves a llama.cpp web UI build, the `dist` directory that llama.cpp's UI build
+produces (`tools/ui`, built into `build-*/tools/ui/dist`), at `/`, as `llama-server` does. The
+files are public; the API still needs the key, which the UI takes in its settings. Files are
+read from `DIR/_gzip/` with `Content-Encoding: gzip` when the browser accepts it, else from
+`DIR`; nothing outside `DIR` is served.
+
+The UI runs in its single-model mode. The server answers `GET /props` (model alias and path,
+`--ctx`, the sampling defaults, the chat template, token strings, `anvillm <version>` as the
+build, no image or audio input) and lists the model in `/v1/models`. Chat, streaming,
+reasoning and tool calls from the UI's own tools work. `/tools` and `/cors-proxy` answer 403
+`this feature is disabled`, as `llama-server` does without them, so the UI offers no server
+tools or MCP proxy. Not supported: image and audio attachments, router-mode model loading,
+the `n_predict = 0` cache pre-fill setting, the stop-reasoning control and timing statistics.
+
 The prompt comes from the file's chat template. Sampling settings default to
 llama-server's and can be set per request (`temperature`, `top_k`, `top_p`, `min_p`,
 `seed`, the penalties, `stop`, `max_tokens`). Requests run one at a time. Reasoning is

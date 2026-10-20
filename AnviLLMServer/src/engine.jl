@@ -48,6 +48,7 @@ mutable struct Engine
     format::ReplyFormat
     nctx::Int
     alias::String
+    path::String # the GGUF file the model was loaded from
     bos::String
     eos::String
     lock::ReentrantLock
@@ -84,7 +85,7 @@ function Engine(
     end
     return Engine(
         model, state, GGUFTokenizer(f), ChatTemplate(template_source), reply_format(template_source), ctx,
-        something(alias, first(splitext(basename(path)))),
+        something(alias, first(splitext(basename(path)))), String(path),
         token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
         Int32[], SavedState[], Snapshot[], snapshots, 0, drafting,
     )

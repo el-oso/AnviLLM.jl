@@ -43,6 +43,12 @@
             @test JSON.parse(String(r.body))["data"][1]["id"] == "test-model"
             @test HTTP.get(url * "/v1/models", ["Authorization" => "secret"]).status == 200
             @test HTTP.get(url * "/v1/models", ["Authorization" => "Bearer wrong"]; status_exception = false).status == 401
+            props = JSON.parse(String(HTTP.get(url * "/props?autoload=false", ["Authorization" => "secret"]).body))
+            @test props["role"] == "model" && props["model_alias"] == "test-model" && props["model_path"] == path
+            @test props["default_generation_settings"]["n_ctx"] == 4096 && props["default_generation_settings"]["speculative"] === false
+            @test !isempty(props["chat_template"]) && props["ui"] === false
+            @test HTTP.get(url * "/props"; status_exception = false).status == 401
+            @test HTTP.get(url * "/tools", ["Authorization" => "secret"]; status_exception = false).status == 403
             @test post("/nowhere", "{}")[1] == 404
 
             # Non-streaming chat; greedy decoding repeats.

@@ -73,11 +73,6 @@ function messages(e::Engine, r::Responder, anthropic_body)
     return sse!(r, message_stop(stream, stop_reason(c), c.stop_string, c.completion_tokens))
 end
 
-function models(e::Engine, r::Responder)
-    entry = obj("id" => e.alias, "object" => "model", "created" => round(Int, time()), "owned_by" => "anvillm")
-    return send_json!(r, 200, obj("object" => "list", "data" => Any[entry]))
-end
-
 function request_body(http::HTTP.Stream)
     body = try
         JSON.parse(String(read(http)))
@@ -102,7 +97,128 @@ function error_response(e)
     return ApiError(500, "server_error", sprint(showerror, e))
 end
 
-function handle(e::Engine, api_key, http::HTTP.Stream)
+# --- model metadata and the llama.cpp web UI --------------------------------------------------
+
+"The model facts `/props` and `/v1/models` report, read from the engine."
+model_info(e::Engine) = (;
+    alias = e.alias, path = e.path, nctx = e.nctx, template = e.template.source, bos = e.bos, eos = e.eos,
+    speculative = !isnothing(e.draft),
+)
+
+build_info() = "anvillm " * string(pkgversion(@__MODULE__))
+
+"""
+    props_json(info, ui) -> JSON.Object
+
+The body of `GET /props` as llama-server sends it in single-model mode, which the llama.cpp web
+UI reads at startup. `info` is [`model_info`](@ref); `ui` says whether the UI is served.
+Sampling settings are this server's defaults; those it has no sampler for (dynamic
+temperature, XTC, typical-p, DRY) are reported at llama-server's disabled values.
+"""
+function props_json(info, ui::Bool)
+    d = SamplingParams()
+    params = obj(
+        "n_predict" => -1, "max_tokens" => -1, "seed" => -1, "stop" => Any[],
+        "temperature" => d.temperature, "top_k" => d.top_k, "top_p" => d.top_p, "min_p" => d.min_p,
+        "repeat_penalty" => d.repeat_penalty, "frequency_penalty" => d.frequency_penalty,
+        "presence_penalty" => d.presence_penalty, "repeat_last_n" => d.penalty_last_n,
+        "dynatemp_range" => 0.0, "dynatemp_exponent" => 1.0, "xtc_probability" => 0.0, "xtc_threshold" => 0.1,
+        "typ_p" => 1.0, "dry_multiplier" => 0.0, "dry_base" => 1.75, "dry_allowed_length" => 2,
+        "dry_penalty_last_n" => 64,
+    )
+    return obj(
+        "default_generation_settings" => obj("params" => params, "n_ctx" => info.nctx, "speculative" => info.speculative),
+        "total_slots" => 1,
+        "model_alias" => info.alias,
+        "model_path" => info.path,
+        "role" => "model",
+        "modalities" => obj("vision" => false, "video" => false, "audio" => false),
+        "endpoint_slots" => false,
+        "endpoint_props" => false,
+        "endpoint_metrics" => false,
+        "ui" => ui,
+        "ui_settings" => obj(),
+        "chat_template" => info.template,
+        "bos_token" => info.bos,
+        "eos_token" => info.eos,
+        "build_info" => build_info(),
+        "is_sleeping" => false,
+        "cors_proxy_enabled" => false,
+    )
+end
+
+"The body of `GET /v1/models`: the OpenAI list, with the `models` list llama-server adds."
+function models_json(info)
+    entry = obj(
+        "id" => info.alias, "aliases" => Any[], "tags" => Any[], "object" => "model", "created" => round(Int, time()),
+        "owned_by" => "anvillm", "meta" => obj("n_ctx" => info.nctx),
+    )
+    legacy = obj("name" => info.alias, "model" => info.alias, "capabilities" => Any["completion"])
+    return obj("object" => "list", "data" => Any[entry], "models" => Any[legacy])
+end
+
+const CONTENT_TYPES = Dict(
+    "html" => "text/html; charset=utf-8", "js" => "text/javascript; charset=utf-8", "css" => "text/css; charset=utf-8",
+    "json" => "application/json", "webmanifest" => "application/manifest+json", "svg" => "image/svg+xml",
+    "png" => "image/png", "ico" => "image/x-icon", "txt" => "text/plain; charset=utf-8", "wasm" => "application/wasm",
+    "woff2" => "font/woff2",
+)
+
+"""
+    ui_root(ui) -> Union{Nothing, String}
+
+The resolved path of the UI directory `ui`, `nothing` for `nothing`. Throws `ArgumentError`
+unless `ui` is a directory holding `index.html`.
+"""
+function ui_root(ui)
+    isnothing(ui) && return nothing
+    isfile(joinpath(ui, "index.html")) || throw(ArgumentError("no index.html in the UI directory $ui"))
+    return realpath(ui)
+end
+
+"""
+    ui_asset(root, path, gzip) -> Union{Nothing, NamedTuple}
+
+The file under the UI directory `root` (already a `realpath`) that the request path `path`
+names, or `nothing`. `/` is `index.html`. With `gzip`, the copy under `_gzip/` is preferred,
+the layout of a llama.cpp UI build. A path that, after percent-decoding and resolving
+symbolic links, leaves `root`, and anything under `_gzip/` itself, names nothing.
+"""
+function ui_asset(root::AbstractString, path::AbstractString, gzip::Bool)
+    rel = path == "/" ? "index.html" : lstrip(HTTP.URIs.unescapeuri(path), '/')
+    ('\0' in rel || isempty(rel) || first(splitpath(rel)) == "_gzip") && return nothing
+    function inside(dir)
+        file = normpath(joinpath(dir, rel))
+        isfile(file) || return nothing
+        real = realpath(file)
+        return startswith(real, root * "/") ? real : nothing
+    end
+    gz = gzip ? inside(joinpath(root, "_gzip")) : nothing
+    file = isnothing(gz) ? inside(root) : gz
+    isnothing(file) && return nothing
+    type = get(CONTENT_TYPES, lstrip(last(splitext(rel)), '.'), "application/octet-stream")
+    return (; file, type, gzip = !isnothing(gz), rel)
+end
+
+# Hashed build outputs never change under their name; everything else is revalidated.
+function send_asset!(r::Responder, a)
+    HTTP.setheader(r.http, "Cache-Control" => startswith(a.rel, "_app/immutable/") ? "public, max-age=31536000, immutable" : "no-cache")
+    a.gzip && HTTP.setheader(r.http, "Content-Encoding" => "gzip")
+    HTTP.setheader(r.http, "Vary" => "Accept-Encoding")
+    if a.rel == "index.html"
+        HTTP.setheader(r.http, "Cross-Origin-Embedder-Policy" => "require-corp")
+        HTTP.setheader(r.http, "Cross-Origin-Opener-Policy" => "same-origin")
+    end
+    body = read(a.file)
+    begin_response(r, 200, a.type; length = length(body))
+    write(r.http, body)
+    return nothing
+end
+
+feature_disabled() = ApiError(403, "feature_disabled", "this feature is disabled")
+
+# `e` needs a `model_info` method; only the generation routes need an `Engine`.
+function handle(e, api_key, ui, http::HTTP.Stream)
     r = Responder(http, false)
     target = http.message.target
     path = first(split(target, '?'))
@@ -113,10 +229,26 @@ function handle(e::Engine, api_key, http::HTTP.Stream)
             read(http)
             return send_json!(r, 200, obj("status" => "ok"))
         end
+        if method == "GET" && !isnothing(ui)
+            asset = ui_asset(ui, path, occursin("gzip", HTTP.header(http, "Accept-Encoding")))
+            if !isnothing(asset)
+                read(http)
+                return send_asset!(r, asset)
+            end
+        end
         authorized(http, api_key) || throw(ApiError(401, "authentication_error", "invalid API key"))
         if method == "GET" && path in ("/v1/models", "/models")
             read(http)
-            models(e, r)
+            send_json!(r, 200, models_json(model_info(e)))
+        elseif method == "GET" && path == "/props"
+            read(http)
+            send_json!(r, 200, props_json(model_info(e), !isnothing(ui)))
+        elseif path in ("/tools", "/cors-proxy") && method in ("GET", "POST")
+            read(http)
+            throw(feature_disabled())
+        elseif method == "POST" && path == "/v1/streams/lookup"
+            read(http) # no stream outlives its request, so there is nothing to resume
+            send_json!(r, 200, Any[])
         elseif method == "POST" && path in ("/v1/chat/completions", "/chat/completions")
             chat_completions(e, r, request_body(http))
         elseif anthropic && method == "POST"
@@ -167,7 +299,7 @@ Base.wait(s::ModelServer) = wait(s.http)
 """
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
-          ssl_key = nothing, draft = nothing, draft_max = 2) -> ModelServer
+          ssl_key = nothing, draft = nothing, draft_max = 2, ui = nothing) -> ModelServer
 
 Load the GGUF model at `model_path` and serve it on `host:port`: `GET /health`,
 `GET /v1/models`, `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic),
@@ -177,15 +309,18 @@ dropped) and excludes `api_key`. With `ssl_cert` and `ssl_key`, the paths of a P
 chain and its private key, the server speaks HTTPS; give both or neither. With `draft`, the path of
 the model's next-token-prediction block, replies are
 decoded speculatively with up to `draft_max` proposals per step (see [`Engine`](@ref)).
+With `ui`, the path of a llama.cpp web UI build (its `dist` directory), the UI is served at `/`
+without an API key and the endpoints it reads at startup (`GET /props`) are answered.
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
         chunk::Integer = 512, alias = nothing, api_key = nothing, api_key_file = nothing,
-        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2,
+        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2, ui = nothing,
     )
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
-    return serve(Engine(model_path; ctx, chunk, alias, draft, draft_max); host, port, api_key, ssl_cert, ssl_key)
+    ui_root(ui) # fail before the model loads
+    return serve(Engine(model_path; ctx, chunk, alias, draft, draft_max); host, port, api_key, ssl_cert, ssl_key, ui)
 end
 
 """
@@ -212,16 +347,17 @@ end
 
 """
     serve(engine::Engine; host = "127.0.0.1", port = 8080, api_key = nothing,
-          api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing) -> ModelServer
+          api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing) -> ModelServer
 
 Serve an already loaded model; see the method that loads one.
 """
 function serve(
         engine::Engine; host::AbstractString = "127.0.0.1", port::Integer = 8080, api_key = nothing,
-        api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing,
+        api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing,
     )
     api_key, sslconfig = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
-    http = HTTP.serve!(h -> handle(engine, api_key, h), host, port; stream = true, verbose = -1, sslconfig)
+    root = ui_root(ui)
+    http = HTTP.serve!(h -> handle(engine, api_key, root, h), host, port; stream = true, verbose = -1, sslconfig)
     return ModelServer(engine, http, String(host), Int(port))
 end
 
@@ -245,6 +381,7 @@ options:
   --ssl-key FILE   the certificate's PEM private key (needs --ssl-cert)
   --draft FILE     GGUF file with the model's next-token-prediction block: decode with it
   --draft-max N    tokens proposed per step with --draft (default 2)
+  --ui DIR         serve the llama.cpp web UI build in DIR (its dist directory) at /, without an API key
   --help           show this text
 """
 
@@ -258,7 +395,7 @@ values, values that are not numbers, `--api-key` with `--api-key-file`, and only
 function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui)
     numeric = (:port, :ctx, :chunk, :draft_max)
     i = firstindex(args)
     while i <= lastindex(args)

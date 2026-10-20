@@ -35,7 +35,8 @@ ExecStart=/home/el_oso/.julia/bin/anvillm serve \
   --host 0.0.0.0 --port 443 \
   --ssl-cert /home/el_oso/Documents/claude/ornith15/tls/server.crt \
   --ssl-key /home/el_oso/Documents/claude/ornith15/tls/server.key \
-  --api-key-file /home/el_oso/Documents/claude/ornith15/tls/apikey
+  --api-key-file /home/el_oso/Documents/claude/ornith15/tls/apikey \
+  --ui /home/el_oso/Documents/claude/llama.cpp/build-vulkan/tools/ui/dist
 
 Restart=on-failure
 RestartSec=5
