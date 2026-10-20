@@ -137,6 +137,53 @@ block, so a decode token runs 20 of each.
   too, on this prompt); the perplexity of DESIGN.md (3 chunks of 1024, no BOS) is 7.8577,
   8.9591, 9.2606 for both to the fourth decimal; per scored position |Δ log p| has median
   8.1e-7 and maximum 3.4e-5.
+- Hybrid recurrent models with experts (`qwen35moe`, Ornith-1.5-35B-A3B, the same recipe):
+  the feed-forward sublayer is `Parallel(GLU, MoE, NoNorm(), NoNorm(); gate)`, llama.cpp's
+  `qwen35moe.cpp`: the routed experts (softmax over the top 8 of 256, renormalized) beside a
+  shared SiLU-gated expert scaled by `sigmoid(ffn_gate_inp_shexp · h)`, summed without
+  norms. The gate is a one-row F32 matvec on the sublayer's input; the residual step
+  (`residual_norm_add!`) applies its sigmoid and the sum in its own launch. The shared
+  expert's gate/up pair is the block's first operation; the experts' gate and up tensors are
+  stacked per expert at load, their down tensors are Q4_K or Q6_K by layer. A `MoE` chunk
+  of at most `COLS_MAX` positions runs position by position (`moe_column!`): with
+  `matmul_experts!`'s `Float16` parts, single-token chunks moved the logits by up to 1.1
+  from `forward!`'s through changed experts and broke speculative decoding's equality with
+  plain decoding; position by position they stay within 1.1e-3 over 110 steps.
+
+  Given llama.cpp's own layer inputs (Vulkan build, 12 prompt positions), delta-net layers
+  0 and 18, attention layers 3 and 39 and the feed-forward sublayers of layers 0, 3, 17 and
+  39 are within 1.3e-6 of Float64 computations; llama.cpp Vulkan's outputs are 0.4–1.0% from
+  them, its ROCm build's 4–11%. AnviLLM's top token equals llama.cpp Vulkan's at every
+  prompt position (top-5 within 1.12), and its 40 greedy tokens equal Vulkan's; the ROCm
+  build leaves them at the sixth, where the Float64 reference's top two logits are 0.013
+  apart. Against the Float64 forward pass (`qwen35_f64_reference.jl 35b`,
+  `test/data/qwen35moe_35b_f64_ref.txt`): the 32 greedy tokens are the exact ones (top logit
+  within 5.7e-6 with an F32 cache, 1.3e-3 with F16). Perplexity of this file at commit
+  7a339f2 (3 chunks of 1024, no BOS), running values:
+
+  | | chunk 1 | 2 | 3 |
+  |---|---|---|---|
+  | Float64 reference | 13.2345 | 14.9116 | 15.0927 |
+  | AnviLLM, F32 cache | 13.2345 | 14.9116 | 15.0757 |
+  | llama.cpp Vulkan | 13.0415 | 14.8685 | 15.0577 |
+  | llama.cpp ROCm | 13.1361 | 14.9739 | 15.1341 |
+
+  Per scored position |Δ log p| has median 1.9e-6; the positions above 0.01 are all in
+  chunk 3 from position 796, after position 795 where layer 7's 8th and 9th router logits
+  are equal in Float32.
+
+  Speed (F16 cache, fresh processes interleaved with llama-bench, Vulkan, `-fa 1`):
+  decode 143.2–143.8 tokens/s at positions 12–75 and 143.6–144.2 at 1000–1031 against
+  130.8–131.2 (tg128) and 124.3 (tg32 `-d 1000`); prompts of 512 and 2048 random tokens
+  3013–3016 and 3019–3022 tokens/s (1 part; 1744–1786 with 2) against 3217–3222 (pp512) and
+  3128–3139 (pp2048). With the model's own next-token-prediction block drafting
+  (`MODEL=35b speculate.jl`, 128 tokens, outputs equal to plain decoding): 144.8 tokens/s
+  plain, 171.7 with one draft (84% kept), 143.2 with two (52%), 115.6 with three;
+  llama-server's draft-mtp (`speculate_llamacpp.sh`) 124.2, 150.4 (81%) and 129.1 (48%).
+  A draft chained on a draft is rarely kept by either (llama.cpp's draft-mtp: 54 of 65
+  drafts kept with one on the first test prompt, 59 of 119 with two; AnviLLM 54 of 65 and
+  60 of 118). gemma-4-26B-A4B decode with the gated `Parallel`: 158.6–159.8 and
+  150.7–151.4 tokens/s against 158.5–160.2 and 151.2–151.8 before it.
 - `src/junction.jl`: the junction as one persistent kernel, on a backend with device-scope
   atomics (`has_grid_sync`; the AMDGPU extension provides it), with
   `ModelState(...; persistent = true)`; separate launches are the default. The kernel has no
