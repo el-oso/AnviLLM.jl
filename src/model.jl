@@ -104,20 +104,29 @@ rows(::Nothing) = 0
 apply!(y, ::Nothing, x, ids) = nothing
 
 """
-    Sublayer(block, pre, post, scale)
+    Sublayer(block, pre, post, scale; post_eps = nothing)
 
 One residual step: `x = (x + rmsnorm(block(rmsnorm(x) .* pre)) .* post) * scale`. `pre`
 may be a tuple of weights: the block then reads one normalized copy per weight (in
-`ModelState.h`, one after another; its first operation reads the first).
+`ModelState.h`, one after another; its first operation reads the first). The norm with
+`post` adds `post_eps` to the mean square, or the model's `eps` when it is `nothing`.
 """
-struct Sublayer{B, P <: Tuple, V}
+struct Sublayer{B, P <: Tuple, V, E <: Union{Nothing, Float32}}
     block::B
     pre::P
     post::V
     scale::Float32
-    Sublayer(block::B, pre::P, post::V, scale) where {B, P <: Tuple, V} = new{B, P, V}(block, pre, post, scale)
+    post_eps::E
+    Sublayer(block::B, pre::P, post::V, scale; post_eps = nothing) where {B, P <: Tuple, V} =
+        new{B, P, V, typeof(post_eps_f32(post_eps))}(block, pre, post, scale, post_eps_f32(post_eps))
 end
-Sublayer(block, pre, post, scale) = Sublayer(block, (pre,), post, scale)
+Sublayer(block, pre, post, scale; post_eps = nothing) = Sublayer(block, (pre,), post, scale; post_eps)
+
+post_eps_f32(::Nothing) = nothing
+post_eps_f32(e::Real) = Float32(e)
+
+# The eps of the norm with `s.post`.
+post_norm_eps(s::Sublayer, m) = something(s.post_eps, m.eps)
 
 """
     OutputHead(w, pre, softcap)
@@ -135,24 +144,26 @@ head(s::Sublayer) = head(s.block)
 head(o::OutputHead) = Matvec(o.w)
 
 """
-    Model(layers; embed, embed_scale, output, eps, ids0)
+    Model(layers; embed, embed_scale, output, eps, ids0, embed_norm = false)
 
 A loaded model. Each layer is a tuple of [`Sublayer`](@ref)s; layers of the same concrete
 type form a kind, stored together in `kinds` (a tuple of vectors), and `order` lists each
-layer's `(kind, index)`. Built by [`load_model`](@ref) from a recipe.
+layer's `(kind, index)`. A token's embedding row is RMS-normalized without a weight
+when `embed_norm`, then multiplied by `embed_scale`. Built by [`load_model`](@ref) from a recipe.
 """
 struct Model{K <: Tuple, E <: QWeight, O <: OutputHead, I}
     kinds::K
     order::Vector{Tuple{Int, Int}}
     embed::E
     embed_scale::Float32
+    embed_norm::Bool
     output::O
     nembd::Int
     eps::Float32
     ids0::I                 # [0]: the expert id of a dense weight
 end
 
-function Model(layers::AbstractVector; embed::QWeight, embed_scale::Real, output::OutputHead, eps::Real, ids0)
+function Model(layers::AbstractVector; embed::QWeight, embed_scale::Real, output::OutputHead, eps::Real, ids0, embed_norm::Bool = false)
     isempty(layers) && throw(ArgumentError("a model needs at least one layer"))
     types = unique(map(typeof, layers))
     kinds = Tuple(collect(T, filter(l -> typeof(l) === T, layers)) for T in types)
@@ -162,7 +173,7 @@ function Model(layers::AbstractVector; embed::QWeight, embed_scale::Real, output
         counts[k] += 1
         (k, counts[k])
     end
-    return Model(kinds, collect(Tuple{Int, Int}, order), embed, Float32(embed_scale), output, embed.K, Float32(eps), ids0)
+    return Model(kinds, collect(Tuple{Int, Int}, order), embed, Float32(embed_scale), embed_norm, output, embed.K, Float32(eps), ids0)
 end
 
 nlayers(m::Model) = length(m.order)
@@ -329,7 +340,7 @@ function junction!(::Nothing, st::ModelState, m::Model, s::Sublayer, a, nxt)
 end
 
 # The residual step after sublayer `s`, whose middle returned `a`.
-residual!(st::ModelState, m::Model, s::Sublayer, nxt, a) = residual_norm!(st.x, st.h, st.o, s.post, nxt.pre, s.scale, m.eps)
+residual!(st::ModelState, m::Model, s::Sublayer, nxt, a) = residual_norm!(st.x, st.h, st.o, s.post, nxt.pre, s.scale, m.eps; post_eps = post_norm_eps(s, m))
 # Observes a block's output (`st.o`) or the input of its last matvec.
 observe_middle(observe, name, i, a, st, m) = observe(name, i, something(a, st.o))
 
@@ -416,6 +427,7 @@ function launch_step!(st::ModelState, m::Model, pos::Integer, observe)
     n = m.nembd
     # st.row is in range: checked by the token method, or chosen by greedy! among the rows.
     launch_dequant_rows!(m.embed.fmt, st.x, m.embed.data, st.row, n)
+    m.embed_norm && rmsnorm!(st.x, st.x, nothing, m.eps, n)
     st.x .*= m.embed_scale
     observe("inp_scaled", -1, st.x)
     return launch_layers!(st, m, pos, observe)

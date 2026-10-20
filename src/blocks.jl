@@ -24,7 +24,7 @@ grid_keys(::Any) = ()
 The shape and options of an attention block: `nh` query heads and `nkv` key/value heads
 of `hd` values; `window` positions attended (0: every earlier position); `values_are_keys`
 when the values are the keys before their norm and rotation (no value projection); NEOX
-rotation of each head's first `rot` values with base `rope_base`; values normalized
+rotation of each head's first `rot` values with base `rope_base` (none with `rot = 0`); values normalized
 (without a weight) when `vnorm`; scores scaled by `scale`; with `gated`, the output
 multiplied by `sigmoid` of a gate that the projections give after the queries.
 """
@@ -361,7 +361,7 @@ struct BranchSum{A, W, G}
 end
 
 residual!(st::ModelState, m::Model, s::Sublayer, nxt, a::BranchSum) =
-    residual_norm_add!(st.x, st.h, a.a, a.wa, a.b, a.wb, s.post, nxt.pre, s.scale, m.eps; gate = a.g)
+    residual_norm_add!(st.x, st.h, a.a, a.wa, a.b, a.wb, s.post, nxt.pre, s.scale, m.eps; gate = a.g, post_eps = post_norm_eps(s, m))
 # Formed into `st.o` only for an observer.
 observe_middle(observe, name, i, a::BranchSum, st, m) =
     observe === no_observe || observe(name, i, norm_add!(st.o, a.a, a.wa, a.b, a.wb, m.eps; gate = a.g))

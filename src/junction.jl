@@ -153,13 +153,14 @@ end
 # The sum of `v[off .+ (1:n)]` over the wave, as a Float64.
 @inline part_total(v, off, n, lane, ::Val{W}, backend) where {W} = Float64(wave_sum(strided_sum(v, off, n, lane, Val(W)), Val(W), backend))
 
-# y1 = W1 a (or, without W1, y1 as given);  x = (x + rmsnorm(y1) .* n1) * scale;
+# y1 = W1 a (or, without W1, y1 as given);  x = (x + rmsnorm(y1) .* n1) * scale, that norm
+# with `post_eps`;
 # h = rmsnorm(x) .* n2 for each weight of the tuple `n2s`, one copy after another;
 # y3 = W3a h, or act.(W3a h, W3b h) (or nothing, without W3a). `ctr` holds this launch's
 # counters, from index `c0`; the launch clears those at `c2`. A wave that gave up waiting
 # writes NaN for its rows of y3.
 @kernel function junction_kernel!(
-        y3, h, x, y1, a, w1, fmt1, w3a, w3b, fmt3, act, n1, n2s, scale, eps, ctr, err, part,
+        y3, h, x, y1, a, w1, fmt1, w3a, w3b, fmt3, act, n1, n2s, scale, post_eps, eps, ctr, err, part,
         c0, c2, ::Val{N}, v1::Tuple, v3::Tuple, ::Val{W}, backend
     ) where {N, W}
     li = @index(Local, Linear)
@@ -172,13 +173,13 @@ end
     nlast = isnothing(w3a) ? nitems : stage_items(v3..., Val(W))
     if !count_reached(ctr, isnothing(w3a) ? c0 + DONE_RES : c0 + TAKE_HEAD, nlast, lane, backend)
         junction_stages!(
-            y3, h, x, y1, a, w1, fmt1, w3a, w3b, fmt3, act, n1, n2s, scale, eps, ctr, err, part, c0, lane, Val(N), v1, v3, Val(W), backend
+            y3, h, x, y1, a, w1, fmt1, w3a, w3b, fmt3, act, n1, n2s, scale, post_eps, eps, ctr, err, part, c0, lane, Val(N), v1, v3, Val(W), backend
         )
     end
 end
 
 @inline function junction_stages!(
-        y3, h, x, y1, a, w1, fmt1, w3a, w3b, fmt3, act, n1, n2s, scale, eps, ctr, err, part, c0, lane, ::Val{N}, v1, v3, ::Val{W}, backend
+        y3, h, x, y1, a, w1, fmt1, w3a, w3b, fmt3, act, n1, n2s, scale, post_eps, eps, ctr, err, part, c0, lane, ::Val{N}, v1, v3, ::Val{W}, backend
     ) where {N, W}
     IV = W * JUNCTION_ITEM
     nitems = cld(N, IV)
@@ -225,7 +226,7 @@ end
         ta = part_total(part, JUNCTION_MAX_ITEMS, nitems, lane, Val(W), backend)
         tb = part_total(part, 2JUNCTION_MAX_ITEMS, nitems, lane, Val(W), backend)
         tc = part_total(part, 3JUNCTION_MAX_ITEMS, nitems, lane, Val(W), backend)
-        s1 = inv_rms_of(n1, Float32(td), N, eps)
+        s1 = inv_rms_of(n1, Float32(td), N, post_eps)
         sq = Float64(scale)^2 * (ta + 2 * Float64(s1) * tb + Float64(s1)^2 * tc)
         s2 = Float32(1 / sqrt(sq / N + Float64(eps)))
         while it < nitems
@@ -271,7 +272,7 @@ GridSync(to_device) = GridSync(
 # step to follow within the kernel, and its junction runs as separate launches.
 junction!(g::GridSync, st::ModelState, m::Model, s::Sublayer, a, nxt) =
     isnothing(tail_weight(s.block)) ? junction!(nothing, st, m, s, a, nxt) :
-    junction!(g, head_output(st, nxt), st.h, st.x, st.o, a, tail_weight(s.block), head(nxt), s.post, nxt.pre, s.scale, m.eps)
+    junction!(g, head_output(st, nxt), st.h, st.x, st.o, a, tail_weight(s.block), head(nxt), s.post, nxt.pre, s.scale, m.eps; post_eps = post_norm_eps(s, m))
 
 # The weights of a block's first operation, for the kernel's last stage.
 head_weights(op::Matvec) = (op.w, nothing, nothing)
@@ -292,7 +293,7 @@ data_or_nothing(::Nothing) = nothing
 fmt_or_nothing(w::QWeight) = w.fmt
 fmt_or_nothing(::Nothing) = nothing
 
-function junction!(g::GridSync, y3, h, x, y1, a, w1, op, n1, n2, scale, eps)
+function junction!(g::GridSync, y3, h, x, y1, a, w1, op, n1, n2, scale, eps; post_eps = eps)
     w3a, w3b, act = head_weights(op)
     n2s = n2 isa Tuple ? n2 : (n2,)
     N = length(x)
@@ -314,7 +315,7 @@ function junction!(g::GridSync, y3, h, x, y1, a, w1, op, n1, n2, scale, eps)
     kern = junction_kernel!(backend, JUNCTION_WG)
     args = (
         y3, h, x, y1, a, data_or_nothing(w1), fmt_or_nothing(w1), data_or_nothing(w3a), data_or_nothing(w3b), fmt_or_nothing(w3a), act,
-        n1, n2s, Float32(scale), Float32(eps), g.ctr, g.err, g.part, c0, c2, Val(N), phase_sizes(w1, nothing, backend), phase_sizes(w3a, w3b, backend),
+        n1, n2s, Float32(scale), Float32(post_eps), Float32(eps), g.ctr, g.err, g.part, c0, c2, Val(N), phase_sizes(w1, nothing, backend), phase_sizes(w3a, w3b, backend),
         Val(W), backend,
     )
     ng = get!(g.groups, typeof(args)) do

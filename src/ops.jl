@@ -185,7 +185,7 @@ end
 # twice: the residual's input `o`, then the sum. Each lane loads its `NE` values of every
 # input first, so the kernel waits on memory once. `w2s` is a tuple of weights: the `j`-th
 # normalized copy of column `t` goes to `h[(j * T + t) * N .+ (1:N)]`, `T` columns in all.
-@kernel function residual_norm_kernel!(x, h, o, w1, w2s, scale, eps, ::Val{N}, ::Val{WG}, ::Val{W}, ::Val{NE}, backend) where {N, WG, W, NE}
+@kernel function residual_norm_kernel!(x, h, o, w1, w2s, scale, post_eps, eps, ::Val{N}, ::Val{WG}, ::Val{W}, ::Val{NE}, backend) where {N, WG, W, NE}
     li = @index(Local, Linear)
     t = @index(Group, Linear) - 1
     T = length(x) ÷ N
@@ -196,7 +196,7 @@ end
     xv = lane_values(x, c, li, Val(WG), Val(N), Val(NE))
     w1v = lane_values(w1, li, Val(WG), Val(N), Val(NE))
     w2vs = lane_values_each(w2s, li, Val(WG), Val(N), Val(NE))
-    s1 = inv_rms(w1, buf, part, li, sumsq(ov), N, eps, Val(WG), Val(W), backend)
+    s1 = inv_rms(w1, buf, part, li, sumsq(ov), N, post_eps, Val(WG), Val(W), backend)
     xn = residual_values(xv, ov, s1, w1v, scale)
     s2 = 1.0f0 / sqrt(group_sum!(buf, part, li, sumsq(xn), Val(WG), Val(W), backend) / N + eps)
     for k in 1:NE
@@ -216,29 +216,30 @@ end
 end
 
 """
-    residual_norm!(x, h, o, w1, w2, scale, eps; n = length(x)) -> x
+    residual_norm!(x, h, o, w1, w2, scale, eps; n = length(x), post_eps = eps) -> x
 
 The residual step between two sublayers, in one launch: `x .= (x .+ rmsnorm(o) .* w1) .* scale`,
-then `h .= rmsnorm(x) .* w2` (the next sublayer's input). Either weight may be `nothing`.
+then `h .= rmsnorm(x) .* w2` (the next sublayer's input); the first norm adds `post_eps` to
+the mean square, the second `eps`. Either weight may be `nothing`.
 With a tuple of weights `w2`, `h` holds one normalized copy per weight, one after another.
 With `n < length(x)`, `x` and `o` hold `T = length(x) ÷ n` columns of `n` values, each
 normalized on its own, and `h` holds the copies one after another, each `T` columns long.
 """
-function residual_norm!(x::DenseVector{Float32}, h::DenseVector{Float32}, o::DenseVector{Float32}, w1, w2, scale::Real, eps::Real; n::Integer = length(x))
+function residual_norm!(x::DenseVector{Float32}, h::DenseVector{Float32}, o::DenseVector{Float32}, w1, w2, scale::Real, eps::Real; n::Integer = length(x), post_eps::Real = eps)
     w2s = w2 isa Tuple ? w2 : (w2,)
     T, rem = divrem(length(x), n)
     n > 0 && iszero(rem) || throw(ArgumentError(lazy"length(x) = $(length(x)) is not a multiple of n = $n"))
     length(o) == length(x) || throw(DimensionMismatch(lazy"x and o must have equal lengths, got $(length(x)) and $(length(o))"))
-    return launch_residual_norm!(x, h, o, w1, w2s, scale, eps, T, n)
+    return launch_residual_norm!(x, h, o, w1, w2s, scale, post_eps, eps, T, n)
 end
 
-# `residual_norm!(x, h, o, w1, w2, scale, eps; n)` with `o` the sublayer output
+# `residual_norm!(x, h, o, w1, w2, scale, eps; n, post_eps)` with `o` the sublayer output
 # `norm_add!(o, a, wa, b, wb, eps; n, gate)` would write, formed within the same launch (`o`
 # itself is not written).
-function residual_norm_add!(x::DenseVector{Float32}, h::DenseVector{Float32}, a::DenseVector{Float32}, wa, b::DenseVector{Float32}, wb, w1, w2, scale::Real, eps::Real; n::Integer = length(x), gate = nothing)
+function residual_norm_add!(x::DenseVector{Float32}, h::DenseVector{Float32}, a::DenseVector{Float32}, wa, b::DenseVector{Float32}, wb, w1, w2, scale::Real, eps::Real; n::Integer = length(x), gate = nothing, post_eps::Real = eps)
     w2s = w2 isa Tuple ? w2 : (w2,)
     T = check_branches(x, a, wa, b, wb, gate, n)
-    return launch_residual_norm!(x, h, (a, wa, b, wb, gate), w1, w2s, scale, eps, T, n)
+    return launch_residual_norm!(x, h, (a, wa, b, wb, gate), w1, w2s, scale, post_eps, eps, T, n)
 end
 
 # The number of columns of `n` values in `o`, after checking that two branches `a` and `b`
@@ -254,7 +255,7 @@ function check_branches(o, a, wa, b, wb, gate, n)
     return T
 end
 
-function launch_residual_norm!(x, h, o, w1, w2s, scale, eps, T, n)
+function launch_residual_norm!(x, h, o, w1, w2s, scale, post_eps, eps, T, n)
     length(h) >= length(x) * length(w2s) || throw(DimensionMismatch(lazy"h has $(length(h)) values, $(length(w2s)) normalized copies of $(length(x)) need $(length(x) * length(w2s))"))
     for w in (w1, w2s...)
         w isa NoNorm && continue
@@ -263,7 +264,7 @@ function launch_residual_norm!(x, h, o, w1, w2s, scale, eps, T, n)
     backend = get_backend(x)
     W = default_reduction_width(backend)
     wg = clamp(nextpow(2, n), W, RESIDUAL_NORM_WG)
-    residual_norm_kernel!(backend, wg)(x, h, o, w1, w2s, Float32(scale), Float32(eps), Val(Int(n)), Val(wg), Val(W), Val(cld(n, wg)), backend; ndrange = wg * T)
+    residual_norm_kernel!(backend, wg)(x, h, o, w1, w2s, Float32(scale), Float32(post_eps), Float32(eps), Val(Int(n)), Val(wg), Val(W), Val(cld(n, wg)), backend; ndrange = wg * T)
     return x
 end
 
@@ -643,8 +644,8 @@ end
 
 Prepares one position's attention inputs in one launch. Each head of `q` (`nh` of `hd`) is
 RMS-normalized times `qw`, its first `rot` values rotated (NEOX pairs `i`, `i + rot/2`,
-angle `pos * base^(-2i/rot) / factors[i+1]`; the rest pass through), and multiplied by
-`qscale`, in place. Each head of `k` (`nkv`) is normalized times `kw`, rotated, and
+angle `pos * base^(-2i/rot) / factors[i+1]`; the rest pass through, all of them for
+`rot = 0`), and multiplied by `qscale`, in place. Each head of `k` (`nkv`) is normalized times `kw`, rotated, and
 written to `kcache` at position `positions[1]`'s slot. Each head of `v` is normalized
 without a weight (unless `vnorm` is false) and written to `vcache`. `v` may be `k`: it is
 read unnormalized. The caches are `hd × nkv × ns`, slot slowest, of any float type (values
@@ -656,7 +657,7 @@ function attn_heads!(
         rot::Integer = hd, vnorm::Bool = true, qscale::Real = 1
     )
     iseven(hd) || throw(ArgumentError(lazy"head size $hd is odd"))
-    iseven(rot) && 0 < rot <= hd || throw(ArgumentError(lazy"rotated size $rot must be even and in 2:$hd"))
+    iseven(rot) && 0 <= rot <= hd || throw(ArgumentError(lazy"rotated size $rot must be even and in 0:$hd"))
     length(q) == hd * nh || throw(DimensionMismatch(lazy"q has $(length(q)) values, not hd * nh = $(hd * nh)"))
     length(k) == length(v) == hd * nkv || throw(DimensionMismatch(lazy"k and v need hd * nkv = $(hd * nkv) values"))
     length(kcache) == length(vcache) && length(kcache) >= hd * nkv && iszero(length(kcache) % (hd * nkv)) ||
@@ -684,7 +685,7 @@ function attn_heads!(
     )
     T = length(positions)
     iseven(hd) || throw(ArgumentError(lazy"head size $hd is odd"))
-    iseven(rot) && 0 < rot <= hd || throw(ArgumentError(lazy"rotated size $rot must be even and in 2:$hd"))
+    iseven(rot) && 0 <= rot <= hd || throw(ArgumentError(lazy"rotated size $rot must be even and in 0:$hd"))
     length(y) == T * R || throw(DimensionMismatch(lazy"y has $(length(y)) values, not $T columns of R = $R"))
     max(qo + hd * nh, ko + hd * nkv, vo + hd * nkv) <= R || throw(DimensionMismatch(lazy"the heads do not fit in a column of R = $R values"))
     length(kcache) == length(vcache) && length(kcache) >= hd * nkv && iszero(length(kcache) % (hd * nkv)) ||

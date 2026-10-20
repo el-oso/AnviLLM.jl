@@ -289,7 +289,7 @@ function chunk_junction!(st, m, s::Sublayer, a, nxt, T, head)
     x = view(pre.x, 1:(n * T))
     o = view(pre.o, 1:(n * T))
     isnothing(a) || chunk_matmul!(pre, o, tail_weight(s.block), a, T)
-    residual_norm!(x, pre.h, o, s.post, nxt.pre, s.scale, m.eps; n)
+    residual_norm!(x, pre.h, o, s.post, nxt.pre, s.scale, m.eps; n, post_eps = post_norm_eps(s, m))
     chunk_next!(st, m, nxt, T, head)
     return nothing
 end
@@ -356,6 +356,7 @@ function chunk_launches!(st::ModelState, m::Model, p, T, head)
     n = m.nembd
     x = view(pre.x, 1:(n * T))
     launch_dequant_rows!(m.embed.fmt, x, m.embed.data, view(pre.rows, 1:T), n)
+    m.embed_norm && rmsnorm!(x, x, nothing, m.eps, n)
     x .*= m.embed_scale
     return chunk_layers!(st, m, p, T, head)
 end
