@@ -6,6 +6,7 @@ Downloads = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
 GGUFForge = "89730939-f9c1-4f5e-8c07-c188a4890faa"
 HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+MbedTLS = "739be429-bea8-5141-9913-cc70e7f3736d"
 Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 TestItemRunner = "f8b46487-2199-4994-9208-9a1283c18c0a"
@@ -15,3 +16,6 @@ AMDGPU = {path = "/home/el_oso/Documents/claude/upstream/AMDGPU.jl"}
 AnviLLM = {path = "../.."}
 AnviLLMServer = {path = ".."}
 GGUFForge = {path = "/home/el_oso/Documents/claude/GGUFForge.jl"}
+
+[compat]
+MbedTLS = "1.1"

@@ -9,6 +9,7 @@ AnviLLM = "45591fc9-6922-4e16-a14a-6bc36f7a8639"
 GGUFForge = "89730939-f9c1-4f5e-8c07-c188a4890faa"
 HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
 JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+MbedTLS = "739be429-bea8-5141-9913-cc70e7f3736d"
 Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 
 [sources]
@@ -21,6 +22,7 @@ AMDGPU = "2"
 GGUFForge = "0.1"
 HTTP = "1.10"
 JSON = "1.7"
+MbedTLS = "1.1"
 Printf = "1.11.0"
 julia = "1.12"
 

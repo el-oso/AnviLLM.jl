@@ -165,28 +165,62 @@ Base.wait(s::ModelServer) = wait(s.http)
 
 """
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
-          alias = nothing, api_key = nothing, draft = nothing, draft_max = 2) -> ModelServer
+          alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
+          ssl_key = nothing, draft = nothing, draft_max = 2) -> ModelServer
 
 Load the GGUF model at `model_path` and serve it on `host:port`: `GET /health`,
 `GET /v1/models`, `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic),
 streaming and not. One request runs at a time. With `api_key`, requests need it as a bearer
-token or `x-api-key`. With `draft`, the path of the model's next-token-prediction block, replies are
+token or `x-api-key`; `api_key_file` reads the key from a file instead (its trailing newline is
+dropped) and excludes `api_key`. With `ssl_cert` and `ssl_key`, the paths of a PEM certificate
+chain and its private key, the server speaks HTTPS; give both or neither. With `draft`, the path of
+the model's next-token-prediction block, replies are
 decoded speculatively with up to `draft_max` proposals per step (see [`Engine`](@ref)).
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
-        chunk::Integer = 512, alias = nothing, api_key = nothing, draft = nothing, draft_max::Integer = 2,
+        chunk::Integer = 512, alias = nothing, api_key = nothing, api_key_file = nothing,
+        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2,
     )
-    return serve(Engine(model_path; ctx, chunk, alias, draft, draft_max); host, port, api_key)
+    # Resolved before the model loads so that bad options fail at once.
+    api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
+    return serve(Engine(model_path; ctx, chunk, alias, draft, draft_max); host, port, api_key, ssl_cert, ssl_key)
 end
 
 """
-    serve(engine::Engine; host = "127.0.0.1", port = 8080, api_key = nothing) -> ModelServer
+    serve_credentials(api_key, api_key_file, ssl_cert, ssl_key) -> (api_key, sslconfig)
+
+Resolve the key (from `api_key_file` when given) and build the `MbedTLS.SSLConfig` for the
+certificate and key files, or `nothing` without them. Throws `ArgumentError` when both
+`api_key` and `api_key_file` are given, when only one of `ssl_cert` and `ssl_key` is, or when
+a file is missing or the key file is empty.
+"""
+function serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
+    isnothing(api_key) || isnothing(api_key_file) || throw(ArgumentError("give api_key or api_key_file, not both"))
+    isnothing(ssl_cert) == isnothing(ssl_key) || throw(ArgumentError("ssl_cert and ssl_key go together: give both or neither"))
+    for f in (api_key_file, ssl_cert, ssl_key)
+        isnothing(f) || isfile(f) || throw(ArgumentError("no such file: $f"))
+    end
+    if !isnothing(api_key_file)
+        api_key = chomp(read(api_key_file, String))
+        isempty(api_key) && throw(ArgumentError("the API key file $api_key_file is empty"))
+    end
+    sslconfig = isnothing(ssl_cert) ? nothing : MbedTLS.SSLConfig(ssl_cert, ssl_key)
+    return api_key, sslconfig
+end
+
+"""
+    serve(engine::Engine; host = "127.0.0.1", port = 8080, api_key = nothing,
+          api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing) -> ModelServer
 
 Serve an already loaded model; see the method that loads one.
 """
-function serve(engine::Engine; host::AbstractString = "127.0.0.1", port::Integer = 8080, api_key = nothing)
-    http = HTTP.serve!(h -> handle(engine, api_key, h), host, port; stream = true, verbose = -1)
+function serve(
+        engine::Engine; host::AbstractString = "127.0.0.1", port::Integer = 8080, api_key = nothing,
+        api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing,
+    )
+    api_key, sslconfig = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
+    http = HTTP.serve!(h -> handle(engine, api_key, h), host, port; stream = true, verbose = -1, sslconfig)
     return ModelServer(engine, http, String(host), Int(port))
 end
 
@@ -205,6 +239,9 @@ options:
   --chunk N        prompt tokens processed per pass (default 512)
   --alias NAME     model name in the API (default: the file name without extension)
   --api-key KEY    require this key as a bearer token or x-api-key header
+  --api-key-file F read the key from file F (not with --api-key)
+  --ssl-cert FILE  serve HTTPS with this PEM certificate chain (needs --ssl-key)
+  --ssl-key FILE   the certificate's PEM private key (needs --ssl-cert)
   --draft FILE     GGUF file with the model's next-token-prediction block: decode with it
   --draft-max N    tokens proposed per step with --draft (default 2)
   --help           show this text
@@ -214,12 +251,13 @@ options:
     parse_serve_args(args) -> (path, options)
 
 Parse the arguments after `serve`. Throws `ArgumentError` for unknown options, missing
-values and values that are not numbers.
+values, values that are not numbers, `--api-key` with `--api-key-file`, and only one of
+`--ssl-cert` and `--ssl-key`.
 """
 function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--draft" => :draft, "--draft-max" => :draft_max)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max)
     numeric = (:port, :ctx, :chunk, :draft_max)
     i = firstindex(args)
     while i <= lastindex(args)
@@ -251,6 +289,8 @@ function parse_serve_args(args)
         i += 1
     end
     isnothing(path) && throw(ArgumentError("serve needs a model file"))
+    haskey(options, :api_key) && haskey(options, :api_key_file) && throw(ArgumentError("--api-key and --api-key-file exclude each other"))
+    haskey(options, :ssl_cert) == haskey(options, :ssl_key) || throw(ArgumentError("--ssl-cert and --ssl-key go together"))
     return path, options
 end
 
@@ -278,8 +318,15 @@ function run_cli(args::Vector{String})
     isnothing(draft) || isfile(draft) || (println(stderr, "anvillm: no such file: $draft"); return 1)
     haskey(options, :draft_max) && isnothing(draft) && (println(stderr, "anvillm: --draft-max needs --draft"); return 2)
     println(stderr, "loading $path")
-    server = serve(path; options...)
-    println(stderr, "serving \"", server.engine.alias, "\" on http://", server.host, ":", server.port, "/v1")
+    server = try
+        serve(path; options...)
+    catch e
+        e isa ArgumentError || rethrow()
+        println(stderr, "anvillm: ", e.msg)
+        return 2
+    end
+    scheme = haskey(options, :ssl_cert) ? "https" : "http"
+    println(stderr, "serving \"", server.engine.alias, "\" on ", scheme, "://", server.host, ":", server.port, "/v1")
     try
         wait(server)
     catch e

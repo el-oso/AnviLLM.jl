@@ -1,0 +1,42 @@
+[Unit]
+Description=AnviLLM server - Qwen3.8-27B-pi (AMDGPU, MTP draft)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=el_oso
+Group=el_oso
+
+# Single-CCD pinning: cgroup cpuset, catches EVERY thread
+AllowedCPUs=0-5,12-17
+
+# The host has 30 GB of RAM and an out-of-memory kill takes interactive sessions with it
+MemoryMax=20G
+MemorySwapMax=0
+
+SupplementaryGroups=render video
+
+# The ~/.julia/bin/anvillm shim sets JULIA_DEPOT_PATH and JULIA_LOAD_PATH itself and runs
+# an absolute julia path with --startup-file=no; Julia needs HOME for its scratch spaces.
+Environment="HOME=/home/el_oso"
+
+# Bind port 443 without running as root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+ExecStart=/home/el_oso/.julia/bin/anvillm serve \
+  /home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf \
+  --alias qwenpi-27b \
+  --draft /home/el_oso/Documents/claude/ornith15/models/mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf \
+  --draft-max 3 --ctx 65536 \
+  --host 0.0.0.0 --port 443 \
+  --ssl-cert /home/el_oso/Documents/claude/ornith15/tls/server.crt \
+  --ssl-key /home/el_oso/Documents/claude/ornith15/tls/server.key \
+  --api-key-file /home/el_oso/Documents/claude/ornith15/tls/apikey
+
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -13,6 +13,7 @@ using AnviLLM: Model, ModelState, GGUFTokenizer, SamplingParams, Sampler, Snapsh
 import AnviLLM
 using GGUFForge: read_gguf
 import HTTP
+import MbedTLS
 import JSON
 import Printf
 

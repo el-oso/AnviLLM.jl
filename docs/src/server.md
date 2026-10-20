@@ -14,14 +14,36 @@ anvillm serve model.gguf --port 8080 --ctx 32768
 ```
 
 `anvillm --help` lists the options: `--host`, `--port`, `--ctx`, `--chunk`, `--draft`, `--draft-max` (see below), `--alias` (the
-model name in the API, by default the file name without `.gguf`) and `--api-key` (then
-required as a bearer token or `x-api-key` header). `~/.julia/bin` must be on `PATH`.
+model name in the API, by default the file name without `.gguf`), `--api-key` (then
+required as a bearer token or `x-api-key` header) or `--api-key-file` (the key read from a
+file, without its trailing newline; not together with `--api-key`), and `--ssl-cert` and
+`--ssl-key` (PEM certificate chain and private key; give both or neither) to serve HTTPS.
+`~/.julia/bin` must be on `PATH`.
 
 The prompt comes from the file's chat template. Sampling settings default to
 llama-server's and can be set per request (`temperature`, `top_k`, `top_p`, `min_p`,
 `seed`, the penalties, `stop`, `max_tokens`). Requests run one at a time. Reasoning is
 returned as `reasoning_content` (OpenAI) or `thinking` blocks (Anthropic), and tool calls
 in the Qwen 3.5 and Gemma 4 formats as structured calls, streamed as they are generated.
+
+## Running as a service
+
+`AnviLLMServer/deploy/anvillm.service` runs `anvillm serve` under systemd on port 443 with
+TLS and an API key file, as an unprivileged user that holds only `CAP_NET_BIND_SERVICE`.
+Adjust the paths, `--ctx` and the memory limit to the machine, then install it in place of a
+llama-server unit:
+
+```sh
+sudo cp AnviLLMServer/deploy/anvillm.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl disable --now llama-qwen
+sudo systemctl enable --now anvillm
+journalctl -u anvillm -f
+```
+
+The certificate must name the host clients connect to (`openssl x509 -noout -ext
+subjectAltName -in server.crt`), and the key and API key files must be readable by the
+service's user.
 
 ## Speculative decoding
 

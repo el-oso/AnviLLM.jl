@@ -372,6 +372,11 @@ end
     @test_throws "--port needs a value" S.parse_serve_args(["m.gguf", "--port"])
     @test_throws "serve needs a model file" S.parse_serve_args(["--port", "1"])
     @test_throws "unexpected argument b.gguf" S.parse_serve_args(["a.gguf", "b.gguf"])
+    path, o = S.parse_serve_args(["m.gguf", "--ssl-cert", "c.crt", "--ssl-key=c.key", "--api-key-file", "k"])
+    @test o == Dict(:ssl_cert => "c.crt", :ssl_key => "c.key", :api_key_file => "k")
+    @test_throws "--ssl-cert and --ssl-key go together" S.parse_serve_args(["m.gguf", "--ssl-cert", "c.crt"])
+    @test_throws "--ssl-cert and --ssl-key go together" S.parse_serve_args(["m.gguf", "--ssl-key", "c.key"])
+    @test_throws "--api-key and --api-key-file exclude each other" S.parse_serve_args(["m.gguf", "--api-key", "a", "--api-key-file", "k"])
     redirect_stderr(devnull) do
         redirect_stdout(devnull) do
             @test S.run_cli(String[]) == 2
@@ -382,6 +387,44 @@ end
             @test S.run_cli(["serve", "/nonexistent/model.gguf"]) == 1
             @test S.run_cli(["serve", "--draft", "/nonexistent/draft.gguf", @__FILE__]) == 1
             @test S.run_cli(["serve", "--draft-max", "2", @__FILE__]) == 2
+            @test S.run_cli(["serve", "--ssl-cert", "/nonexistent.crt", "--ssl-key", "/nonexistent.key", @__FILE__]) == 2
+        end
+    end
+end
+
+@testitem "TLS and API key options" begin
+    using AnviLLMServer, HTTP, MbedTLS, Sockets
+    const S = AnviLLMServer
+
+    mktempdir() do dir
+        crt, key, keyfile = joinpath(dir, "s.crt"), joinpath(dir, "s.key"), joinpath(dir, "apikey")
+        run(pipeline(`openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout $key -out $crt`; stderr = devnull))
+        write(keyfile, "secret\n")
+
+        @test S.serve_credentials("k", nothing, nothing, nothing) == ("k", nothing)
+        @test S.serve_credentials(nothing, keyfile, nothing, nothing) == ("secret", nothing)
+        @test S.serve_credentials(nothing, nothing, crt, key)[2] isa MbedTLS.SSLConfig
+        @test_throws "give api_key or api_key_file, not both" S.serve_credentials("k", keyfile, nothing, nothing)
+        @test_throws "go together" S.serve_credentials(nothing, nothing, crt, nothing)
+        @test_throws "go together" S.serve_credentials(nothing, nothing, nothing, key)
+        @test_throws "no such file" S.serve_credentials(nothing, nothing, joinpath(dir, "none.crt"), key)
+        write(keyfile, "\n")
+        @test_throws "is empty" S.serve_credentials(nothing, keyfile, nothing, nothing)
+
+        # The configuration serves HTTPS through HTTP.serve!, as `serve` does.
+        port = let l = Sockets.listen(IPv4("127.0.0.1"), 0)
+            p = Int(getsockname(l)[2])
+            close(l)
+            p
+        end
+        _, sslconfig = S.serve_credentials(nothing, nothing, crt, key)
+        server = HTTP.serve!(h -> (HTTP.setstatus(h, 200); HTTP.startwrite(h); write(h, "ok")), "127.0.0.1", port; stream = true, verbose = -1, sslconfig)
+        try
+            r = HTTP.get("https://127.0.0.1:$port/"; require_ssl_verification = false, retry = false)
+            @test r.status == 200 && String(r.body) == "ok"
+            @test_throws Exception HTTP.get("http://127.0.0.1:$port/"; retry = false, readtimeout = 3)
+        finally
+            close(server)
         end
     end
 end
