@@ -41,6 +41,8 @@
             @test JSON.parse(String(r.body))["error"]["type"] == "authentication_error"
             r = HTTP.get(url * "/v1/models", ["x-api-key" => "secret"])
             @test JSON.parse(String(r.body))["data"][1]["id"] == "test-model"
+            @test HTTP.get(url * "/v1/models", ["Authorization" => "secret"]).status == 200
+            @test HTTP.get(url * "/v1/models", ["Authorization" => "Bearer wrong"]; status_exception = false).status == 401
             @test post("/nowhere", "{}")[1] == 404
 
             # Non-streaming chat; greedy decoding repeats.

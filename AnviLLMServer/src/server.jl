@@ -91,7 +91,8 @@ end
 function authorized(http::HTTP.Stream, api_key)
     isnothing(api_key) && return true
     HTTP.header(http, "x-api-key") == api_key && return true
-    return HTTP.header(http, "Authorization") == "Bearer " * api_key
+    # As llama-server: the Authorization header may carry the key with or without "Bearer ".
+    return chopprefix(HTTP.header(http, "Authorization"), "Bearer ") == api_key
 end
 
 function error_response(e)
