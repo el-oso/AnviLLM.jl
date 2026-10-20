@@ -6,6 +6,8 @@ authors = ["el_oso <15278831+el-oso@users.noreply.github.com>"]
 [deps]
 GGUFForge = "89730939-f9c1-4f5e-8c07-c188a4890faa"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
+Mmap = "a63ad114-7e13-5084-954f-fe012c677804"
 PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 StrictMode = "0e98b4f4-d0e6-42ac-af0a-707c24852f32"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
@@ -23,6 +25,8 @@ AnviLLMAMDGPUExt = "AMDGPU"
 [compat]
 GGUFForge = "0.1"
 KernelAbstractions = "0.9.44"
+Libdl = "1"
+Mmap = "1"
 PrecompileTools = "1.2"
 StrictMode = "0.5"
 TOML = "1"
