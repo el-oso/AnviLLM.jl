@@ -252,10 +252,8 @@ function moe_column!(out, moe::MoE, copy_view, buf, ids0)
     rw = view(buf.rw, 1:k)
     matvec!(logits, moe.router, copy_view(moe.r_copy), ids0)
     route_topk!(ids, rw, logits, moe.escale)
-    gu = view(buf.gu, 1:(2F * k))
-    matvec_gather!(moe.gate_up.fmt, gu, moe.gate_up.data, copy_view(moe.x_copy), ids, n, 2F, 0)
     a = view(buf.act, 1:(F * k))
-    glu_split!(a, gu, F, moe.act)
+    glu_gather!(a, moe.gate_up, copy_view(moe.x_copy), ids, moe.act)
     matvec_gather_routed!(moe.down.fmt, view(buf.stage, 1:(n * k)), out, moe.down.data, a, ids, rw, F, n, F)
     return out
 end

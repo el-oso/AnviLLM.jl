@@ -71,6 +71,14 @@ function glu_matvec!(y, g::QWeight, u::QWeight, x, ids, act)
     return y
 end
 
+# y[s * F .+ (1:F)] = act.(G x, U x) for each slot `s`, in one launch, where `gu` holds each
+# expert's `F` gate rows followed by its `F` up rows and `ids[s + 1]` is slot `s`'s expert.
+function glu_gather!(y, gu::QWeight, x, ids, act)
+    check_weight_eltype(gu.fmt, gu.data)
+    launch_mv_id2!(gu.fmt, y, y, gu.data, gu.data, x, ids, gu.K, gu.M ÷ 2, 0, act, Val(true))
+    return y
+end
+
 """
     Matvec(w)
     GatedMatvec(gate, up, act)

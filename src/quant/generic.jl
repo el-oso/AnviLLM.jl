@@ -358,24 +358,27 @@ end
     map((a, c) -> combine(rule, chunk_parts(fmt, c, xp, xbase)..., a), acc, cur)
 
 """
-    row_dot2(fmt, w1, w2, x, e, r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps)
+    row_dot2(fmt, w1, w2, x, e1, e2, r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps)
 
 Two-matrix twin of `row_dot`, for a gate+up fusion sharing one activation buffer: the
-same decode, applied to `w1` and `w2` at the same chunk, with the same next-chunk loads.
+same decode, applied to row `r` of expert `e1` of `w1` and of expert `e2` of `w2` at the
+same chunk, with the same next-chunk loads.
 """
-@inline function row_dot2(fmt::AbstractQuantFormat, w1, w2, x, e, r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps)
+@inline function row_dot2(fmt::AbstractQuantFormat, w1, w2, x, e1, e2, r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps)
     xp = reinterpret(Core.LLVMPtr{Float32, 1}, pointer(x))
     rule = value_rule(fmt)
-    base, j, xbase = chunk_at(fmt, e, r, M, NSB, XSTRIDE, slot, min(plane, L - 1))
-    cur1 = chunk_fetch(fmt, w1, base, j)
-    cur2 = chunk_fetch(fmt, w2, base, j)
+    base1, j, xbase = chunk_at(fmt, e1, r, M, NSB, XSTRIDE, slot, min(plane, L - 1))
+    base2 = chunk_at(fmt, e2, r, M, NSB, XSTRIDE, slot, min(plane, L - 1))[1]
+    cur1 = chunk_fetch(fmt, w1, base1, j)
+    cur2 = chunk_fetch(fmt, w2, base2, j)
     acc1 = 0.0f0
     acc2 = 0.0f0
     for rep in 0:(nreps - 1)
         lane = plane + rep * Lphys
-        nbase, nj, nxbase = chunk_at(fmt, e, r, M, NSB, XSTRIDE, slot, min(lane + Lphys, L - 1))
-        nxt1 = chunk_fetch(fmt, w1, nbase, nj)
-        nxt2 = chunk_fetch(fmt, w2, nbase, nj)
+        nbase1, nj, nxbase = chunk_at(fmt, e1, r, M, NSB, XSTRIDE, slot, min(lane + Lphys, L - 1))
+        nbase2 = chunk_at(fmt, e2, r, M, NSB, XSTRIDE, slot, min(lane + Lphys, L - 1))[1]
+        nxt1 = chunk_fetch(fmt, w1, nbase1, nj)
+        nxt2 = chunk_fetch(fmt, w2, nbase2, nj)
         if lane < L
             d1, dmin1, sc_dot1, mn_xs1 = chunk_parts(fmt, cur1, xp, xbase)
             d2, dmin2, sc_dot2, mn_xs2 = chunk_parts(fmt, cur2, xp, xbase)

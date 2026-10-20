@@ -202,8 +202,8 @@ end
 # once per lane and computing both dot products in the same dispatch avoids a second,
 # otherwise-identical pass over the same activations. With `epi === nothing` the two dot
 # products go to `y1` and `y2`; otherwise `epi(dot1, dot2)` goes to `y1` (a gated
-# activation, `y2` unused).
-@kernel function mv_id2!(y1, y2, w1, w2, x, ids, fmt, epi, ::Val{Kv}, ::Val{Mv}, ::Val{XSv}, ::Val{Lpv}, ::Val{NRv}, ::Val{WGv}, backend) where {Kv, Mv, XSv, Lpv, NRv, WGv}
+# activation, `y2` unused). `halves` (`expert_pair`) says where slot `s`'s two matrices are.
+@kernel function mv_id2!(y1, y2, w1, w2, x, ids, fmt, epi, halves, ::Val{Kv}, ::Val{Mv}, ::Val{XSv}, ::Val{Lpv}, ::Val{NRv}, ::Val{WGv}, backend) where {Kv, Mv, XSv, Lpv, NRv, WGv}
     K = Kv; M = Mv; XSTRIDE = XSv; Lphys = Lpv; nreps = NRv; WG = WGv
     NSB = K ÷ block_elems(fmt)
     L = chunks_per_block(fmt) * NSB
@@ -218,13 +218,19 @@ end
 
     buf1 = @localmem Float32 (WGv,)
     buf2 = @localmem Float32 (WGv,)
-    acc1, acc2 = r < M ? row_dot2(fmt, w1, w2, x, Int(ids[slot + 1]), r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps) : (0.0f0, 0.0f0)
+    acc1, acc2 = r < M ? row_dot2(fmt, w1, w2, x, expert_pair(halves, Int(ids[slot + 1]))..., r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps) : (0.0f0, 0.0f0)
     acc1 = tree_reduce!(buf1, li, plane, Lphys, acc1, backend)
     acc2 = tree_reduce!(buf2, li, plane, Lphys, acc2, backend)
     if r < M && iszero(plane)
         store2!(epi, y1, y2, slot * M + r + 1, acc1, acc2)
     end
 end
+
+# The experts of `w1` and of `w2` that slot `s`, routed to expert `e`, multiplies: `e` of each
+# (`Val(false)`), or, with each expert's two matrices stacked in one buffer that is then read
+# as experts of half the rows (`Val(true)`), its first and second halves.
+@inline expert_pair(::Val{false}, e) = (e, e)
+@inline expert_pair(::Val{true}, e) = (2e, 2e + 1)
 
 @inline function store2!(::Nothing, y1, y2, i, a, b)
     y1[i] = a
@@ -236,7 +242,7 @@ end
     return nothing
 end
 
-function launch_mv_id2!(fmt, y1::DenseVector{Float32}, y2::DenseVector{Float32}, w1::DenseVector, w2::DenseVector, x::DenseVector{Float32}, ids::DenseVector{<:Integer}, K, M, xstride, epi = nothing)
+function launch_mv_id2!(fmt, y1::DenseVector{Float32}, y2::DenseVector{Float32}, w1::DenseVector, w2::DenseVector, x::DenseVector{Float32}, ids::DenseVector{<:Integer}, K, M, xstride, epi = nothing, halves::Val = Val(false))
     nu = length(ids)
     check_matvec_args(K, M, xstride, nu, length(w1) * sizeof(eltype(w1)), block_bytes(fmt), block_elems(fmt), length(x), length(y1))
     length(w2) == length(w1) ||
@@ -250,7 +256,7 @@ function launch_mv_id2!(fmt, y1::DenseVector{Float32}, y2::DenseVector{Float32},
     rows_per_wg = WG ÷ Lphys
     gx = padded_groups(cld(M, rows_per_wg), WG)
     kern = mv_id2!(backend, (WG, 1))
-    kern(y1, y2, w1, w2, x, ids, fmt, epi, Val(K), Val(M), Val(xstride), Val(Lphys), Val(nreps), Val(WG), backend; ndrange = (gx * WG, nu))
+    kern(y1, y2, w1, w2, x, ids, fmt, epi, halves, Val(K), Val(M), Val(xstride), Val(Lphys), Val(nreps), Val(WG), backend; ndrange = (gx * WG, nu))
     return nothing
 end
 

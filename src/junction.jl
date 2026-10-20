@@ -92,7 +92,7 @@ const COUNTER_STRIDE = 32
 @inline head_dots(fmt, wa, ::Nothing, x, r0, ::Val{R}, M, NSB, plane, Lp, L, ::Val{NR}) where {R, NR} =
     row_dots(fmt, wa, x, 0, r0, Val(R), M, NSB, 0, 0, plane, Lp, L, Val(NR))
 @inline head_dots(fmt, wa, wb::AbstractArray, x, r0, ::Val{1}, M, NSB, plane, Lp, L, ::Val{NR}) where {NR} =
-    (row_dot2(fmt, wa, wb, x, 0, r0, M, NSB, 0, 0, plane, Lp, L, NR),)
+    (row_dot2(fmt, wa, wb, x, 0, 0, r0, M, NSB, 0, 0, plane, Lp, L, NR),)
 @inline zero_heads(::Nothing, ::Val{R}) where {R} = zero_tuple(Val(R))
 @inline zero_heads(wb::AbstractArray, ::Val{1}) = ((0.0f0, 0.0f0),)
 @inline reduce_head(::Nothing, plane, Lp, a, backend) = tree_reduce!(nothing, 0, plane, Lp, a, backend)

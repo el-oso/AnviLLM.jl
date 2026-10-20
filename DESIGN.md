@@ -96,8 +96,8 @@ block, so a decode token runs 20 of each.
   third (`ffn_gate_inp.scale / sqrt(n_embd)`). `MoE` runs on the device without host
   synchronization: router matvec (F32), `route_topk!` (one workgroup: top-k by repeated
   argmax, softmax renormalized over the k, times `ffn_down_exps.scale`), the experts'
-  fused gate/up rows by `matvec_gather!`, `glu_split!` for the GELU-gated halves, and the
-  down rows by `matvec_gather_routed!` (each expert's output scaled by its weight, then
+  fused gate/up rows with the GELU-gated product formed in the same launch (`glu_gather!`),
+  and the down rows by `matvec_gather_routed!` (each expert's output scaled by its weight, then
   summed). `norm_add!` then normalizes the two branches and sums them into the sublayer
   output; the block has no last matvec of its own, so the junction after it starts at the
   residual step. Layer 0's feed-forward sublayer, given llama.cpp's own input
