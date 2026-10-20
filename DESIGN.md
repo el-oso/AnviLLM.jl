@@ -34,12 +34,11 @@ block, so a decode token runs 20 of each.
   singleton plus the buffers and validates every shape argument and the weight eltype
   before dispatching). Q4_K launches use 64-thread workgroups, the others 256.
 - `src/quant/common.jl`: the one parametric `@kernel` set for every format — matvec-gather
-  (`y[:, slot] = W[ids[slot]]' * x`), a routing-weight-fused variant that stages one scaled
-  row per slot, and a gate+up fused variant that loads the activation once for two weight
+  (`y[:, slot] = W[ids[slot]]' * x`), a routing-weight-fused variant that sums the slots' scaled
+  rows within the launch, and a gate+up fused variant that loads the activation once for two weight
   matrices — plus the per-row lane tiling (`Lphys = min(width, nextpow(2, L))`,
   `nreps = cld(L, Lphys)`, so a row's chunk count need not be a power of two or fit one
-  reduction group), the generic `@localmem` tree reduction, and the cross-expert combine
-  kernel whose slot count is a runtime argument.
+  reduction group), and the generic `@localmem` tree reduction.
 - `src/quant/generic.jl`: the layout descriptor (each format's block layout as trait data,
   including Q4_K's branch-free `scale_min` unpacking) and `row_dot`/`row_dot2`, the one
   row-dot implementation every format uses. No source file is specific to one format. Each

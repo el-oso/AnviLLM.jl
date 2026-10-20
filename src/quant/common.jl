@@ -65,8 +65,8 @@ function expert_count(K, M, wbytes, blockbytes, blockelems)
 end
 
 
-# The routing-weight-fused launches additionally stage one `M`-row per slot and combine
-# them into `yout`.
+# The routing-weight-fused launches also take `ystage`, room for one `M`-row per slot, which
+# the kernel does not need (it sums the slots within the launch), and write `yout`.
 function check_routed_args(nu, M, rwlen, ystagelen, youtlen)
     rwlen >= nu || throw(ArgumentError(lazy"rw has $rwlen routing weights but ids has $nu slots"))
     ystagelen >= nu * M ||
@@ -254,27 +254,36 @@ function launch_mv_id2!(fmt, y1::DenseVector{Float32}, y2::DenseVector{Float32},
     return nothing
 end
 
-# Matvec with each slot's routing weight folded into the store, so the cross-expert
-# combine (`launch_reduce_experts!`) needs no separate scale pass over each expert's
-# output.
-@kernel function mv_id_rw!(ystage, w, x, ids, rw, fmt, ::Val{Kv}, ::Val{Mv}, ::Val{XSv}, ::Val{Lpv}, ::Val{NRv}, ::Val{WGv}, backend) where {Kv, Mv, XSv, Lpv, NRv, WGv}
+# Matvec with each slot's routing weight folded in and the slots summed into `yout`, in one
+# launch: a workgroup's `S = WG ÷ Lphys` segments share one row, segment `seg` taking slots
+# `seg`, `seg + S`, …, and their sums are added in workgroup memory in segment order. With
+# at most `S` slots, each row is summed slot by slot in slot order. `nu` is the slot count,
+# a per-launch batch quantity rather than a model-shape constant, so it stays an ordinary
+# kernel argument: a new slot count reuses the compiled kernel.
+@kernel function mv_id_rw!(yout, w, x, ids, rw, fmt, nu, ::Val{Kv}, ::Val{Mv}, ::Val{XSv}, ::Val{Lpv}, ::Val{NRv}, ::Val{WGv}, backend) where {Kv, Mv, XSv, Lpv, NRv, WGv}
     K = Kv; M = Mv; XSTRIDE = XSv; Lphys = Lpv; nreps = NRv; WG = WGv
     NSB = K ÷ block_elems(fmt)
     L = chunks_per_block(fmt) * NSB
-    rows_per_wg = WG ÷ Lphys
+    S = WG ÷ Lphys
 
     li = @index(Local, Linear)
-    gi, gj = @index(Group, NTuple)
-    tid = li - 1
-    slot = gj - 1
-    rloc, plane = divrem(tid, Lphys)
-    r = (gi - 1) * rows_per_wg + rloc
+    r = @index(Group, Linear) - 1
+    seg, plane = divrem(li - 1, Lphys)
 
     buf = @localmem Float32 (WGv,)
-    acc = r < M ? row_dot(fmt, w, x, Int(ids[slot + 1]), r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps) : 0.0f0
-    acc = tree_reduce!(buf, li, plane, Lphys, acc, backend)
-    if r < M && iszero(plane)
-        ystage[slot * M + r + 1] = rw[slot + 1] * acc
+    part = @localmem Float32 (WGv,)
+    acc = 0.0f0
+    # Every lane takes the same number of rounds: the reduction's barriers need all of them.
+    for k in 0:(cld(nu, S) - 1)
+        slot = seg + k * S
+        ok = r < M && slot < nu
+        a = ok ? row_dot(fmt, w, x, Int(ids[slot + 1]), r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps) : 0.0f0
+        a = tree_reduce!(buf, li, plane, Lphys, a, backend)
+        acc = ok ? (iszero(k) ? rw[slot + 1] * a : acc + rw[slot + 1] * a) : acc
+    end
+    total = combine_segments!(part, seg, 0, plane, (acc,), Val(S))[1]
+    if r < M && isone(li)
+        yout[r + 1] = total
     end
 end
 
@@ -286,36 +295,7 @@ function launch_mv_id_rw!(fmt, ystage::DenseVector{Float32}, yout::DenseVector{F
     backend = KernelAbstractions.get_backend(w)
     Lphys, nreps = tiling(L, backend)
     WG = workgroup(fmt)
-    rows_per_wg = WG ÷ Lphys
-    gx = padded_groups(cld(M, rows_per_wg), WG)
-    kern = mv_id_rw!(backend, (WG, 1))
-    kern(ystage, w, x, ids, rw, fmt, Val(K), Val(M), Val(xstride), Val(Lphys), Val(nreps), Val(WG), backend; ndrange = (gx * WG, nu))
-    launch_reduce_experts!(yout, ystage, M, nu)
-    return nothing
-end
-
-# Sums `NU` per-expert staging rows (`ystage`, laid out expert-major, `M` values per
-# expert) into one `M`-length output. Shared by every quant type's routing-weight-fused
-# matvec, which writes its `ystage` rows already scaled by that expert's routing weight.
-# `NU` is the slot count, a per-launch batch quantity rather than a model-shape constant,
-# so it stays an ordinary kernel argument: a new slot count reuses the compiled kernel
-# instead of specializing a fresh one.
-@kernel function reduce_experts_kernel!(yout, ystage, ::Val{Mv}, NU) where {Mv}
-    M = Mv
-    gidx = @index(Global, Linear)
-    r = gidx - 1
-    if r < M
-        acc = 0.0f0
-        for s in 0:(NU - 1)
-            acc += ystage[s * M + r + 1]
-        end
-        yout[r + 1] = acc
-    end
-end
-
-function launch_reduce_experts!(yout, ystage, M, NU)
-    backend = KernelAbstractions.get_backend(yout)
-    kern = reduce_experts_kernel!(backend, 256)
-    kern(yout, ystage, Val(M), NU; ndrange = M)
+    kern = mv_id_rw!(backend, WG)
+    kern(yout, w, x, ids, rw, fmt, nu, Val(K), Val(M), Val(xstride), Val(Lphys), Val(nreps), Val(WG), backend; ndrange = padded_groups(M, WG) * WG)
     return nothing
 end
