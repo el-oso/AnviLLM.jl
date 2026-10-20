@@ -315,10 +315,12 @@ end
 
 # Up to `FETCH_ALL_MAX` chunks per lane: every chunk's weights are fetched before any is
 # computed, so all of the lane's loads are in flight at once; each row's chunks are
-# accumulated in the same order as above, so the results are the same.
+# accumulated in the same order as above, so the results are the same. With more chunks,
+# `PF` chooses between fetching each next chunk ahead (above) and fetching a chunk only
+# when it is multiplied (`row_dots_each`).
 const FETCH_ALL_MAX = 4
-@inline function row_dots(fmt::AbstractQuantFormat, w, x, e, r0, ::Val{R}, M, NSB, XSTRIDE, slot, plane, Lphys, L, ::Val{NR}) where {R, NR}
-    NR > FETCH_ALL_MAX && return row_dots(fmt, w, x, e, r0, Val(R), M, NSB, XSTRIDE, slot, plane, Lphys, L, NR)
+@inline function row_dots(fmt::AbstractQuantFormat, w, x, e, r0, ::Val{R}, M, NSB, XSTRIDE, slot, plane, Lphys, L, ::Val{NR}, ::Val{PF} = Val(true)) where {R, NR, PF}
+    NR > FETCH_ALL_MAX && return (PF ? row_dots : row_dots_each)(fmt, w, x, e, r0, Val(R), M, NSB, XSTRIDE, slot, plane, Lphys, L, NR)
     xp = reinterpret(Core.LLVMPtr{Float32, 1}, pointer(x))
     rows = ntuple(i -> min(r0 + i - 1, M - 1), Val(R))
     chunks = ntuple(Val(NR)) do k
@@ -327,6 +329,23 @@ const FETCH_ALL_MAX = 4
         (xb, map(r -> chunk_fetch(fmt, w, chunk_at(fmt, e, r, M, NSB, XSTRIDE, slot, lane)[1], j), rows))
     end
     return accumulate_chunks(fmt, value_rule(fmt), ntuple(_ -> 0.0f0, Val(R)), chunks, xp, plane, Lphys, L, 0)
+end
+# `row_dots` with each chunk fetched only when it is multiplied, so a lane holds one chunk
+# per row; the results are the same.
+@inline function row_dots_each(fmt::AbstractQuantFormat, w, x, e, r0, ::Val{R}, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps) where {R}
+    xp = reinterpret(Core.LLVMPtr{Float32, 1}, pointer(x))
+    rule = value_rule(fmt)
+    rows = ntuple(i -> min(r0 + i - 1, M - 1), Val(R))
+    acc = ntuple(_ -> 0.0f0, Val(R))
+    for rep in 0:(nreps - 1)
+        lane = plane + rep * Lphys
+        if lane < L
+            j, xbase = chunk_at(fmt, e, r0, M, NSB, XSTRIDE, slot, lane)[2:3]
+            cur = map(r -> chunk_fetch(fmt, w, chunk_at(fmt, e, r, M, NSB, XSTRIDE, slot, lane)[1], j), rows)
+            acc = accumulate_rows(fmt, rule, acc, cur, xp, xbase)
+        end
+    end
+    return acc
 end
 @inline accumulate_chunks(fmt, rule, acc, ::Tuple{}, xp, plane, Lphys, L, k) = acc
 @inline function accumulate_chunks(fmt, rule, acc, chunks::Tuple, xp, plane, Lphys, L, k)

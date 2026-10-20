@@ -106,7 +106,7 @@ end
 # `Lphys`-lane segments computes `R` consecutive rows: segment `seg` takes every `SK`-th
 # run of `Lphys` chunks (split-K, for matrices with too few rows to fill the device), and
 # each activation value is loaded once for all `R` rows.
-@kernel function mv_id!(y, w, x, ids, fmt, ::Val{Kv}, ::Val{Mv}, ::Val{XSv}, ::Val{Lpv}, ::Val{NRv}, ::Val{WGv}, ::Val{R}, ::Val{SK}, backend) where {Kv, Mv, XSv, Lpv, NRv, WGv, R, SK}
+@kernel function mv_id!(y, w, x, ids, fmt, ::Val{Kv}, ::Val{Mv}, ::Val{XSv}, ::Val{Lpv}, ::Val{NRv}, ::Val{WGv}, ::Val{R}, ::Val{SK}, ::Val{PF}, backend) where {Kv, Mv, XSv, Lpv, NRv, WGv, R, SK, PF}
     K = Kv; M = Mv; XSTRIDE = XSv; Lphys = Lpv; nreps = NRv; WG = WGv
     NSB = K ÷ block_elems(fmt)
     L = chunks_per_block(fmt) * NSB
@@ -124,7 +124,7 @@ end
     # the type parameter itself, not the local `WG`.
     buf = @localmem Float32 (WGv,)
     part = @localmem Float32 (WGv,)
-    accs = r0 < M ? row_dots(fmt, w, x, Int(ids[slot + 1]), r0, Val(R), M, NSB, XSTRIDE, slot, seg * Lphys + plane, Lphys * SK, L, Val(nreps)) : zero_tuple(Val(R))
+    accs = r0 < M ? row_dots(fmt, w, x, Int(ids[slot + 1]), r0, Val(R), M, NSB, XSTRIDE, slot, seg * Lphys + plane, Lphys * SK, L, Val(nreps), Val(PF)) : zero_tuple(Val(R))
     accs = reduce_each(buf, li, plane, Lphys, accs, backend)
     accs = combine_segments!(part, wv, rslot, plane, accs, Val(SK))
     if iszero(plane) && iszero(seg)
@@ -158,6 +158,13 @@ end
 # where sharing those reads pays define their own method (contracts.jl).
 rows_per_segment(fmt, K, M, nu) = 1
 
+# Lanes sharing each row (`mv_id!`'s `Lphys`, capped at the reduction width); formats whose
+# products run faster with fewer define their own method (contracts.jl). Below the
+# reduction width a lane reads the activations of a run of chunks while lanes on other rows
+# of its wavefront read the same lines, and it fetches each chunk only when it multiplies it,
+# leaving the registers to its `R` rows.
+mv_lanes(fmt, nu) = typemax(Int)
+
 # Segments sharing each row (`mv_id!`'s `SK`): doubled while the launch would keep fewer
 # than `target` lanes busy and each segment still has chunks of its own.
 const SPLIT_LANES = 1 << 15
@@ -178,15 +185,16 @@ function launch_mv_id!(fmt, y::DenseVector{Float32}, w::DenseVector, x::DenseVec
     check_matvec_args(K, M, xstride, nu, length(w) * sizeof(eltype(w)), block_bytes(fmt), block_elems(fmt), length(x), length(y))
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
     backend = KernelAbstractions.get_backend(w)
-    Lphys, _ = tiling(L, backend)
+    width, _ = tiling(L, backend)
+    Lphys = min(mv_lanes(fmt, nu), width)
     WG = workgroup(fmt)
     R = rows_per_segment(fmt, K, M, nu)
-    SK = split_segments(M, R, nu, Lphys, L, WG)
+    SK = split_segments(M, R, nu, Lphys, L, WG, Lphys < width ? cols_split_lanes(fmt) : SPLIT_LANES)
     nreps = cld(L, Lphys * SK)
     rows_per_wg = WG ÷ Lphys ÷ SK * R
     gx = padded_groups(cld(M, rows_per_wg), WG)
     kern = mv_id!(backend, (WG, 1))
-    kern(y, w, x, ids, fmt, Val(K), Val(M), Val(xstride), Val(Lphys), Val(nreps), Val(WG), Val(R), Val(SK), backend; ndrange = (gx * WG, nu))
+    kern(y, w, x, ids, fmt, Val(K), Val(M), Val(xstride), Val(Lphys), Val(nreps), Val(WG), Val(R), Val(SK), Val(Lphys == width), backend; ndrange = (gx * WG, nu))
     return nothing
 end
 

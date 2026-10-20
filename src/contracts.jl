@@ -126,13 +126,17 @@ workgroup(::Union{Q4KFormat, Q5KFormat}) = 64
 workgroup(::Q6KFormat) = 256
 workgroup(::Union{Q4_0Format, Q8_0Format, F32Format}) = 256
 
-# Q4_K rows reread the whole activation vector from cache, 4K bytes against 0.56K of
-# weights, and at large K computing two rows per pass (sharing those reads) pays. Measured
-# on the R9700 with qwen35's matrices, cycled so the weights come from memory: Q4_K
-# 17408→5120 104.4 → 91.8 µs; at K = 5120 within ±4%, as for Q6_K, Q8_0 and gemma-4's
-# Q4_0 at K = 21504; four rows slower on every shape (fewer waves fit). Single-slot
-# launches only: expert launches were not measured.
-rows_per_segment(::Q4KFormat, K, M, nu) = nu == 1 && K >= 8192 ? 2 : 1
+# A Q4_K or Q5_K row rereads the whole activation vector from cache, 4K bytes against
+# 0.56K (0.69K) of weights, and with 32 lanes per row each lane of a wavefront reads its 64
+# activations from cache lines of its own, so those reads, not the weights, bound the
+# product. Eight lanes per row, two rows per lane, each lane sharing its activation reads
+# between its rows and its wavefront's lanes on other rows reading the same lines: on the
+# R9700 with Qwen3.8-27B's matrices, cycled so the weights come from memory, Q4_K 5120→6144
+# 37.1 → 34.3 µs, 5120→10240 58.3 → 56.2, 5120→17408 95.3 → 87.2, 17408→5120 90.6 → 86.6,
+# Q5_K 17408→5120 110.3 → 106.5. Q6_K, Q8_0 and Q4_0 gained nothing or lost; expert
+# launches (several slots) lost and keep 32 lanes and one row.
+mv_lanes(::Union{Q4KFormat, Q5KFormat}, nu) = nu == 1 ? 8 : typemax(Int)
+rows_per_segment(::Union{Q4KFormat, Q5KFormat}, K, M, nu) = nu == 1 ? 2 : 1
 
 function matvec_gather!(fmt::AbstractQuantFormat, y::DenseVector, w::DenseVector, x::DenseVector, ids::DenseVector, K, M, xstride)
     check_weight_eltype(fmt, w)
