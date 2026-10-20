@@ -2,7 +2,8 @@
 # per norm weight of the sublayer). Every block is a first operation on the first copy
 # (`head`, writing `buf.y`; `nothing` if it has none), a middle
 # (`middle!(block, state, st, m, pos)`, returning the input of the last matvec, or
-# `nothing` when it has written the block's output to `st.o` itself), and a last matvec
+# `nothing` when it has written the block's output to `st.o` itself, or a `BranchSum` the
+# residual step forms the output from), and a last matvec
 # (`tail_weight`, or `nothing`) whose output is the sublayer's output. The forward pass
 # joins each block's last matvec, the residual step and the next block's first operation
 # (`junction!`), the same way for any pair of blocks.
@@ -321,9 +322,23 @@ function middle!(p::Parallel, (sa, sb), st, m, pos)
     yb = view(st.buf.branch_b, 1:n)
     branch!(ya, p.a, sa, st, m, pos)
     branch!(yb, p.b, sb, st, m, pos)
-    norm_add!(st.o, ya, p.post_a, yb, p.post_b, m.eps)
-    return nothing
+    return BranchSum(ya, p.post_a, yb, p.post_b)
 end
+
+# The output `rmsnorm(a) .* wa .+ rmsnorm(b) .* wb` of a block with two branches, which the
+# residual step forms itself (`residual!`) rather than reading it from `st.o`.
+struct BranchSum{A, W}
+    a::A
+    wa::W
+    b::A
+    wb::W
+end
+
+residual!(st::ModelState, m::Model, s::Sublayer, nxt, a::BranchSum) =
+    residual_norm_add!(st.x, st.h, a.a, a.wa, a.b, a.wb, s.post, nxt.pre, s.scale, m.eps)
+# Formed into `st.o` only for an observer.
+observe_middle(observe, name, i, a::BranchSum, st, m) =
+    observe === no_observe || observe(name, i, norm_add!(st.o, a.a, a.wa, a.b, a.wb, m.eps))
 
 """
     DeltaNetSpec(nk, nv, dk, dv, kw)

@@ -323,12 +323,18 @@ junction!(st::ModelState, m::Model, s::Sublayer, a, nxt) = junction!(st.sync, st
 
 function junction!(::Nothing, st::ModelState, m::Model, s::Sublayer, a, nxt)
     tail!(st, m, tail_weight(s.block), a)
-    residual_norm!(st.x, st.h, st.o, s.post, nxt.pre, s.scale, m.eps)
+    residual!(st, m, s, nxt, a)
     apply!(head_output(st, nxt), head(nxt), st.h, m.ids0)
     return nothing
 end
 
-# A block without a last matvec (`tail_weight` is `nothing`) has written `st.o` itself.
+# The residual step after sublayer `s`, whose middle returned `a`.
+residual!(st::ModelState, m::Model, s::Sublayer, nxt, a) = residual_norm!(st.x, st.h, st.o, s.post, nxt.pre, s.scale, m.eps)
+# Observes a block's output (`st.o`) or the input of its last matvec.
+observe_middle(observe, name, i, a, st, m) = observe(name, i, something(a, st.o))
+
+# A block without a last matvec (`tail_weight` is `nothing`) has written `st.o` itself or
+# returned a `BranchSum`.
 tail!(st::ModelState, m::Model, w::QWeight, a) = matvec!(st.o, w, a, m.ids0)
 tail!(::ModelState, ::Model, ::Nothing, a) = nothing
 
@@ -343,7 +349,7 @@ end
 @inline function run_sublayers!(st, m, subs::Tuple{Any, Any, Vararg}, ss::Tuple, i, pos, observe)
     s = first(subs)
     a = middle!(s.block, first(ss), st, m, pos)
-    observe(middle_name(s.block), i - 1, something(a, st.o))
+    observe_middle(observe, middle_name(s.block), i - 1, a, st, m)
     junction!(st, m, s, a, subs[2])
     observe(residual_name(s.block), i - 1, st.x)
     return run_sublayers!(st, m, Base.tail(subs), Base.tail(ss), i, pos, observe)
@@ -352,7 +358,7 @@ end
 @inline function run_sublayers!(st, m, subs::Tuple{Any}, ss::Tuple{Any}, i, pos, observe)
     s = only(subs)
     a = middle!(s.block, only(ss), st, m, pos)
-    observe(middle_name(s.block), i - 1, something(a, st.o))
+    observe_middle(observe, middle_name(s.block), i - 1, a, st, m)
     if i < nlayers(m)
         with_layer((layer, _) -> junction!(st, m, s, a, first(layer)), m, st.states, i + 1)
     else

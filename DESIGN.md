@@ -98,9 +98,9 @@ block, so a decode token runs 20 of each.
   argmax, softmax renormalized over the k, times `ffn_down_exps.scale`), the experts'
   fused gate/up rows with the GELU-gated product formed in the same launch (`glu_gather!`),
   and the down rows by `matvec_gather_routed!` (each expert's output scaled by its weight, then
-  summed). `norm_add!` then normalizes the two branches and sums them into the sublayer
-  output; the block has no last matvec of its own, so the junction after it starts at the
-  residual step. Layer 0's feed-forward sublayer, given llama.cpp's own input
+  summed). The block has no last matvec of its own, so the junction after it starts at the
+  residual step, which normalizes the two branches and sums them as `norm_add!` would
+  within the same launch (`residual_norm_add!`). Layer 0's feed-forward sublayer, given llama.cpp's own input
   (`attn_out-0`), equals a Float64 computation to 2e-7 with the same experts at all 13
   prompt positions; llama.cpp's output there is 0.13–1.1% from the Float64 one, and
   several positions have router margins (8th vs 9th logit) of 0.002–0.01, so its int8

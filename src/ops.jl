@@ -163,6 +163,20 @@ end
 @inline sumsq(t) = sum(abs2, t)
 @inline residual_values(xv, ov, s1, w1v, scale) = ntuple(k -> (xv[k] + scaled(ov[k] * s1, w1v, k)) * scale, Val(length(xv)))
 
+# One lane's share of the sublayer output entering the residual step: `o`'s values, or with
+# `o = (a, wa, b, wb)`, those of `rmsnorm(a) .* wa .+ rmsnorm(b) .* wb`, formed as
+# `norm_add_kernel!` forms them.
+@inline sublayer_values(o, c, li, buf, part, N, eps, vwg, vn, vne, vw, backend) = lane_values(o, c, li, vwg, vn, vne)
+@inline function sublayer_values((a, wa, b, wb)::Tuple, c, li, buf, part, N, eps, vwg, vn, ::Val{NE}, vw, backend) where {NE}
+    av = lane_values(a, c, li, vwg, vn, Val(NE))
+    bv = lane_values(b, c, li, vwg, vn, Val(NE))
+    wav = lane_values(wa, li, vwg, vn, Val(NE))
+    wbv = lane_values(wb, li, vwg, vn, Val(NE))
+    sa = 1.0f0 / sqrt(group_sum!(buf, part, li, sumsq(av), vwg, vw, backend) / N + eps)
+    sb = 1.0f0 / sqrt(group_sum!(buf, part, li, sumsq(bv), vwg, vw, backend) / N + eps)
+    return ntuple(k -> scaled(av[k] * sa, wav, k) + scaled(bv[k] * sb, wbv, k), Val(NE))
+end
+
 # Workgroup `t + 1` takes column `t` (values `t * N .+ (1:N)` of `x` and `o`) and normalizes it
 # twice: the residual's input `o`, then the sum. Each lane loads its `NE` values of every
 # input first, so the kernel waits on memory once. `w2s` is a tuple of weights: the `j`-th
@@ -174,7 +188,7 @@ end
     c = t * N
     buf = @localmem Float32 (WG,)
     part = @localmem Float32 (32,)
-    ov = lane_values(o, c, li, Val(WG), Val(N), Val(NE))
+    ov = sublayer_values(o, c, li, buf, part, N, eps, Val(WG), Val(N), Val(NE), Val(W), backend)
     xv = lane_values(x, c, li, Val(WG), Val(N), Val(NE))
     w1v = lane_values(w1, li, Val(WG), Val(N), Val(NE))
     w2vs = lane_values_each(w2s, li, Val(WG), Val(N), Val(NE))
@@ -211,6 +225,24 @@ function residual_norm!(x::DenseVector{Float32}, h::DenseVector{Float32}, o::Den
     T, rem = divrem(length(x), n)
     n > 0 && iszero(rem) || throw(ArgumentError(lazy"length(x) = $(length(x)) is not a multiple of n = $n"))
     length(o) == length(x) || throw(DimensionMismatch(lazy"x and o must have equal lengths, got $(length(x)) and $(length(o))"))
+    return launch_residual_norm!(x, h, o, w1, w2s, scale, eps, T, n)
+end
+
+# `residual_norm!(x, h, o, w1, w2, scale, eps; n)` with `o` the sublayer output
+# `norm_add!(o, a, wa, b, wb, eps; n)` would write, formed within the same launch (`o` itself
+# is not written).
+function residual_norm_add!(x::DenseVector{Float32}, h::DenseVector{Float32}, a::DenseVector{Float32}, wa, b::DenseVector{Float32}, wb, w1, w2, scale::Real, eps::Real; n::Integer = length(x))
+    w2s = w2 isa Tuple ? w2 : (w2,)
+    T, rem = divrem(length(x), n)
+    n > 0 && iszero(rem) || throw(ArgumentError(lazy"length(x) = $(length(x)) is not a multiple of n = $n"))
+    length(a) == length(b) == length(x) || throw(DimensionMismatch(lazy"x, a and b must have equal lengths, got $(length(x)), $(length(a)), $(length(b))"))
+    for w in (wa, wb)
+        isnothing(w) || length(w) == n || throw(DimensionMismatch(lazy"weight has $(length(w)) values, x $n"))
+    end
+    return launch_residual_norm!(x, h, (a, wa, b, wb), w1, w2s, scale, eps, T, n)
+end
+
+function launch_residual_norm!(x, h, o, w1, w2s, scale, eps, T, n)
     length(h) >= length(x) * length(w2s) || throw(DimensionMismatch(lazy"h has $(length(h)) values, $(length(w2s)) normalized copies of $(length(x)) need $(length(x) * length(w2s))"))
     for w in (w1, w2s...)
         w isa NoNorm && continue
