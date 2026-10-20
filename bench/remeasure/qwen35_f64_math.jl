@@ -6,7 +6,7 @@
 # by position. Included by qwen35_f64_reference.jl and hf_forward_cmp.jl.
 using AnviLLM, GGUFForge, LinearAlgebra, Libdl, Printf, Statistics
 
-const LIBGGML_BASE = "/home/el_oso/Documents/claude/llama.cpp/build/bin/libggml-base.so"
+const LIBGGML_BASE = AnviLLM.libggml_base()
 
 # --- Weights -----------------------------------------------------------------------------
 

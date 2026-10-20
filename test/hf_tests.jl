@@ -28,4 +28,7 @@
     @test reinterpret(Float16, q[1:2])[1] == Float16(d)
     @test reinterpret(Int8, q[3:34]) == round.(Int8, b .* (1 / d), RoundNearestTiesAway)
     @test_throws ArgumentError AnviLLM.ggml_quantize(GGUFForge.GGML_TYPE_Q8_0, w[1:48, :])
+    withenv("ANVILLM_LIBGGML_BASE" => "/nonexistent/libggml-base.so") do
+        @test_throws "set ANVILLM_LIBGGML_BASE" AnviLLM.libggml_base()
+    end
 end

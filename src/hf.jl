@@ -4,7 +4,18 @@
 # taken from llama.cpp's converter (`convert_hf_to_gguf.py` and `conversion/`); this file
 # applies such a table and quantizes with ggml's own C code (libggml-base).
 
-const LIBGGML_BASE = "/home/el_oso/Documents/claude/llama.cpp/build/bin/libggml-base.so"
+"""
+    libggml_base() -> String
+
+The ggml library that quantizes for `load_hf`: the environment variable
+`ANVILLM_LIBGGML_BASE` if set, otherwise `build/bin/libggml-base.so` of a llama.cpp checkout
+at `~/Documents/claude/llama.cpp`. Throws `ArgumentError` if there is no such file.
+"""
+function libggml_base()
+    path = get(() -> joinpath(homedir(), "Documents", "claude", "llama.cpp", "build", "bin", "libggml-base.so"), ENV, "ANVILLM_LIBGGML_BASE")
+    isfile(path) || throw(ArgumentError(lazy"no libggml-base at $path: build llama.cpp there, or set ANVILLM_LIBGGML_BASE to its libggml-base.so"))
+    return path
+end
 
 """
     HFRule(pattern, name, transform = identity)
@@ -44,12 +55,12 @@ function ggml_order(a::AbstractArray)
 end
 
 """
-    ggml_quantize(t::GGMLType, x::AbstractArray{Float32}; libggml = LIBGGML_BASE) -> Vector{UInt8}
+    ggml_quantize(t::GGMLType, x::AbstractArray{Float32}; libggml = libggml_base()) -> Vector{UInt8}
 
 The bytes ggml stores for `x` (first dimension contiguous: the rows) in type `t`, from
 ggml's `ggml_quantize_chunk` without an importance matrix; rows split across threads.
 """
-function ggml_quantize(t::GGUFForge.GGMLType, x::AbstractArray{Float32}; libggml = LIBGGML_BASE)
+function ggml_quantize(t::GGUFForge.GGMLType, x::AbstractArray{Float32}; libggml = libggml_base())
     x = Array(x)
     K = size(x, 1)
     nrows = length(x) ÷ K
@@ -79,7 +90,7 @@ a vector of `HFRule`, and `metadata(hp; mtp)` the GGUF metadata the recipes read
 function hf_conversion end
 
 """
-    load_hf(dir, path; type = hf_default_type(GGML_TYPE_Q8_0), mtp = true, libggml) -> GGUFFile
+    load_hf(dir, path; type = hf_default_type(GGML_TYPE_Q8_0), mtp = true, libggml = libggml_base()) -> GGUFFile
 
 The Hugging Face checkpoint in `dir` as a GGUF file's tensors and metadata, for the recipes
 (`load_model`). Tensor data goes to `path` (overwritten), one tensor at a time, and is
@@ -89,7 +100,7 @@ ggml dimensions. `mtp = false` leaves out the next-token-prediction layers, as l
 """
 function load_hf(
         dir::AbstractString, path::AbstractString;
-        type = hf_default_type(GGUFForge.GGML_TYPE_Q8_0), mtp::Bool = true, libggml = LIBGGML_BASE,
+        type = hf_default_type(GGUFForge.GGML_TYPE_Q8_0), mtp::Bool = true, libggml = libggml_base(),
     )
     src = GGUFForge.HFModelSource(dir)
     cfg = src.config
@@ -118,5 +129,8 @@ function load_hf(
     end
     index = Dict(info.name => i for (i, info) in pairs(infos))
     length(index) == length(infos) || throw(ArgumentError("two checkpoint tensors convert to the same GGUF name"))
-    return GGUFForge.GGUFFile(md, infos, index, Mmap.mmap(path), alignment)
+    # A view, as `read_gguf` gives: `raw_tensor_bytes` of it then has Int lengths, which the
+    # device copies require (a plain Vector's UInt64-ranged view has UInt64 lengths).
+    data = Mmap.mmap(path)
+    return GGUFForge.GGUFFile(md, infos, index, @view(data[1:end]), alignment)
 end
