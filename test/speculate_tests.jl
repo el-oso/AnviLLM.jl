@@ -34,6 +34,8 @@ end
 
     @test_throws "outside the vocabulary" draft_step!(ds, head, ROCArray(hin[:, 1]), 5; token = head.model.embed.M + 5)
     @test_throws "nextn_predict_layers = 0" load_draft_head(read_gguf("/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"), ROCArray)
+    release!(ds)
+    release!(head)
 end
 
 @testitem "qwen35 speculative decoding equals decoding without drafts (real GGUF)" begin
@@ -93,6 +95,13 @@ end
         end
     end
     @test_throws "do not fit the state's chunk" Speculator(m, head, st, ds; nmax = 64)
+    # The model's device memory must be free for the next test item in this worker: the
+    # next model does not fit beside it, and an allocation that fails and is retried after a
+    # garbage collection leaves ROCr warning ("Can't find memory handle") and at times
+    # aborting at exit.
+    foreach(release!, (st, ds, ref_st))
+    release!(head)
+    release!(m)
 end
 
 @testitem "qwen35moe speculative decoding with the model's own block equals decoding without drafts (real GGUF)" begin
