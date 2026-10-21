@@ -142,12 +142,16 @@ function AnviLLM.spawn_on_device(f, ::ROCBackend)
     return Threads.@spawn (AMDGPU.device!(dev); f())
 end
 
+# With ROCm 7.2.3's virtual-memory heap for pools (unless DEBUG_HIP_MEM_POOL_VMHEAP=0), freed
+# memory the heap keeps for reuse counts as used here and `reclaim` does not release it, so
+# this undercounts what can be allocated.
+AnviLLM.free_device_memory(::ROCBackend) = AMDGPU.free()
+AnviLLM.reclaim_device_memory!(::ROCBackend) = (AMDGPU.reclaim(); nothing)
+
 # Device-wide synchronization, then a 4 KiB pinned host allocation and free: with both, the
 # small uploads that follow a large `hipFreeAsync` keep their data (bench/remeasure/
 # rocm_free_repro.cpp; without them they read back as zeros, ROCm 7.1–7.14 on gfx1201). Why
 # this prevents it is not known (DESIGN.md, "Freed memory and zeroed uploads").
-AnviLLM.free_device_memory(::ROCBackend) = AMDGPU.free()
-AnviLLM.reclaim_device_memory!(::ROCBackend) = (AMDGPU.reclaim(); nothing)
 
 function AnviLLM.settle_frees!(::ROCBackend)
     HIP.device_synchronize()
