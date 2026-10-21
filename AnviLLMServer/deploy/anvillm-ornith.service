@@ -1,7 +1,7 @@
 [Unit]
 Description=AnviLLM server - Ornith-1.5-35B-A3B (AMDGPU, MTP draft)
 After=network-online.target
-Conflicts=anvillm.service
+Conflicts=anvillm.service anvillm-muse.service
 Wants=network-online.target
 
 [Service]
