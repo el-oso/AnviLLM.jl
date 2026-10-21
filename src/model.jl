@@ -480,6 +480,7 @@ function load_model(
     arch = get(f.metadata, "general.architecture", nothing)
     arch isa AbstractString || throw(ArgumentError(lazy"the GGUF has no general.architecture: $(repr(arch))"))
     settle_frees!(get_backend(to_device(UInt8[])))
+    check_fits(f, get_backend(to_device(UInt8[])))
     loader = WeightLoader(to_device; deferred = warm)
     m = recipe(Val(Symbol(arch)), f, loader)
     warm || return m
@@ -563,6 +564,27 @@ end
 function free_reachable!(x, seen)
     (isbits(x) || x isa Union{Module, Type, Function, AbstractString, Symbol}) && return nothing
     foreach(i -> isdefined(x, i) && free_reachable!(getfield(x, i), seen), 1:nfields(x))
+    return nothing
+end
+
+# Device memory the backend can still allocate, in bytes, or `nothing` if it cannot tell;
+# and a way to give back what it keeps for reuse.
+free_device_memory(::KernelAbstractions.Backend) = nothing
+reclaim_device_memory!(::KernelAbstractions.Backend) = nothing
+
+# Throws before anything is uploaded when the file's tensors do not fit in the device
+# memory left, after collecting garbage and reclaiming what the backend keeps. An
+# allocation that fails at full device memory is not safe to recover from on every driver.
+# The file's size is an upper bound: a recipe may leave some of its tensors out.
+function check_fits(f::GGUFForge.GGUFFile, backend)
+    need = sum(t -> length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos; init = 0)
+    free = free_device_memory(backend)
+    (isnothing(free) || free >= need) && return nothing
+    GC.gc(true)
+    reclaim_device_memory!(backend)
+    free = something(free_device_memory(backend), 0)
+    free >= need ||
+        error(lazy"the model's tensors take $(round(need / 2^30; digits = 2)) GiB; $(round(free / 2^30; digits = 2)) GiB of device memory are free")
     return nothing
 end
 

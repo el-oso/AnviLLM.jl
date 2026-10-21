@@ -146,6 +146,9 @@ end
 # small uploads that follow a large `hipFreeAsync` keep their data (bench/remeasure/
 # rocm_free_repro.cpp; without them they read back as zeros, ROCm 7.1–7.14 on gfx1201). Why
 # this prevents it is not known (DESIGN.md, "Freed memory and zeroed uploads").
+AnviLLM.free_device_memory(::ROCBackend) = AMDGPU.free()
+AnviLLM.reclaim_device_memory!(::ROCBackend) = (AMDGPU.reclaim(); nothing)
+
 function AnviLLM.settle_frees!(::ROCBackend)
     HIP.device_synchronize()
     p = Ref{Ptr{Cvoid}}()
