@@ -159,7 +159,9 @@ same token ids as llama.cpp's `llama_tokenize`. The scheme follows the metadata:
   for bytes that no token covers;
 - `tokenizer.ggml.model == "gpt2"` with `tokenizer.ggml.pre == "qwen35"`: byte-level BPE
   (each byte a symbol, named by GPT-2's byte alphabet) within the words of llama.cpp's
-  Qwen3.5 pre-tokenizer (`word_end`).
+  Qwen3.5 pre-tokenizer (`word_end`);
+- `tokenizer.ggml.model == "gpt2"` with `tokenizer.ggml.pre == "llama4"`: the same
+  byte-level BPE within the words of llama.cpp's GPT-4o pattern (`word_end_llama4`).
 
 Throws `ArgumentError` for any other tokenizer model or pre-tokenizer. BOS (and EOS) are
 added as llama.cpp adds them: always for gemma4, otherwise as `tokenizer.ggml.add_bos_token`
@@ -182,6 +184,7 @@ See [`tokenize`](@ref) and [`detokenize`](@ref).
 """
 struct GGUFTokenizer <: AbstractTokenizer
     scheme::UInt8                       # SCHEME_SPACE_MARKER or SCHEME_BYTE_LEVEL
+    pre::UInt8                          # byte-level: PRE_QWEN35 or PRE_LLAMA4; else PRE_NONE
     nvocab::Int32
     attr::Vector{UInt8}                 # ATTR_* flags per token id + 1
     eog::Vector{Int32}                  # tokens that end generation, sorted
@@ -272,6 +275,11 @@ const UTF8_LEN = ntuple(i -> (1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 4)[((
 const SCHEME_SPACE_MARKER = 0x01
 const SCHEME_BYTE_LEVEL = 0x02
 
+# The byte-level scheme's pre-tokenizer.
+const PRE_NONE = 0x00
+const PRE_QWEN35 = 0x01
+const PRE_LLAMA4 = 0x02
+
 include("tokenizer_unicode.jl")
 
 # Code point classes for the byte-level pre-tokenizer, as llama.cpp's `unicode_cpt_flags`
@@ -329,13 +337,14 @@ function GGUFTokenizer(md::AbstractDict{String})
     pre = get(md, "tokenizer.ggml.pre", nothing)
     scheme = if model == "gemma4"
         SCHEME_SPACE_MARKER
-    elseif model == "gpt2" && pre == "qwen35"
+    elseif model == "gpt2" && (pre == "qwen35" || pre == "llama4")
         SCHEME_BYTE_LEVEL
     elseif model == "gpt2"
         throw(ArgumentError(lazy"AnviLLM has no pre-tokenizer for tokenizer.ggml.pre = $(repr(pre)) (tokenizer.ggml.model = \"gpt2\")"))
     else
         throw(ArgumentError(lazy"AnviLLM has no tokenizer for tokenizer.ggml.model = $(repr(model))"))
     end
+    pretok = pre == "qwen35" ? PRE_QWEN35 : pre == "llama4" ? PRE_LLAMA4 : PRE_NONE
     tokens = md["tokenizer.ggml.tokens"]::Vector{String}
     types = md["tokenizer.ggml.token_type"]
     merges = md["tokenizer.ggml.merges"]::Vector{String}
@@ -357,6 +366,11 @@ function GGUFTokenizer(md::AbstractDict{String})
     if !isnothing(s_id) && "<|tool_response>" in tokens
         delete!(eog, s_id - 1)
         attr[s_id] = ATTR_NORMAL
+    end
+    # As in llama.cpp: these are user-defined whatever their type, so they are matched in
+    # text without `parse_special` and always decoded.
+    for (i, t) in pairs(tokens)
+        t in ("<|channel|>", "<|message|>", "<|start|>", "<|constrain|>") && (attr[i] = ATTR_USER_DEFINED)
     end
 
     ids = Dict{String, Int32}()
@@ -449,7 +463,7 @@ function GGUFTokenizer(md::AbstractDict{String})
     add_bos && bos < 0 && throw(ArgumentError("the vocabulary adds BOS but has no tokenizer.ggml.bos_token_id"))
     add_eos && eos < 0 && throw(ArgumentError("the vocabulary adds EOS but has no tokenizer.ggml.eos_token_id"))
     tok = GGUFTokenizer(
-        scheme, Int32(length(tokens)), attr, sort!(collect(eog)), table, merges_buf, pair_bufs[1].v, pair_bufs[2].v, merge_result, pair_compact, pair_real, pair_bufs, short_bpe,
+        scheme, pretok, Int32(length(tokens)), attr, sort!(collect(eog)), table, merges_buf, pair_bufs[1].v, pair_bufs[2].v, merge_result, pair_compact, pair_real, pair_bufs, short_bpe,
         joins, joinbits, class_id, asciicuts, chars, ascii, newline_runs,
         byte_token, byte_sym, specials, special_next, bos, eos, add_bos, add_eos, pieces, pieceoff, CachedPiece[], BPEWorkspace[], Vector{Int32}[], BPEWorkspace[],
         Ref(false), ReentrantLock(),
@@ -670,7 +684,7 @@ end
 
 function tokenize_parallel!(out, tok, s, parse_special)
     nw = Threads.nthreads()
-    bounds = chunk_bounds(s, 4 * nw, tok.scheme)
+    bounds = chunk_bounds(s, 4 * nw, tok.scheme, tok.pre)
     parts = take_parts!(tok, length(bounds) - 1)
     workers = take_workers!(tok, nw)
     try
@@ -735,14 +749,15 @@ const PARALLEL_MIN_BYTES = 1 << 20
 
 # Starts of `n` chunks of `s` (and length(s) + 1), each start just after a run of
 # newlines: with the byte-level scheme, followed by a character other than ASCII
-# whitespace (the pre-tokenizer's whitespace words end at a newline run's end only then).
+# whitespace (the pre-tokenizer's whitespace words end at a newline run's end only then),
+# and with llama4's, other than '/' (`[\r\n/]*` after punctuation takes it).
 # llama.cpp always splits text there, and no special token contains a newline, so the
 # chunks tokenize independently.
-function chunk_bounds(s, n, scheme = SCHEME_SPACE_MARKER)
+function chunk_bounds(s, n, scheme = SCHEME_SPACE_MARKER, pre = PRE_NONE)
     bounds = [1]
     for k in 1:(n - 1)
         p = max(last(bounds), (k * length(s)) ÷ n) + 1
-        while p <= length(s) && !(s[p - 1] == UInt8('\n') && chunk_start(s[p], scheme))
+        while p <= length(s) && !(s[p - 1] == UInt8('\n') && chunk_start(s[p], scheme) && !(pre == PRE_LLAMA4 && s[p] == UInt8('/')))
             p += 1
         end
         p <= length(s) && p > last(bounds) && push!(bounds, p)
@@ -1633,7 +1648,11 @@ function split_words!(out, ws, tok, src, a, b)
     while true
         stop = 0
         GC.@preserve out owner ws tok begin
-            k, stop = split_words_raw!(RawVec(out), k, ws, tok, RawVec(src), start, b)
+            k, stop = if tok.pre == PRE_LLAMA4
+                split_words_raw!(RawVec(out), k, ws, tok, RawVec(src), start, b, Llama4Words())
+            else
+                split_words_raw!(RawVec(out), k, ws, tok, RawVec(src), start, b)
+            end
         end
         iszero(stop) && break
         resize!(out, max(2 * length(out), k + (b - stop + 1) ÷ 2 + 16, k + 64))
@@ -1652,7 +1671,7 @@ end
 # them, computing the key and inline-cache slot of each word of at most 15 bytes and
 # starting to load that slot; then each word is looked up in the inline cache, whose
 # entries hold up to 4 ids, and the rest go through `encode_unit!`.
-function split_words_raw!(ov, k, ws, tok, src, a, b)
+function split_words_raw!(ov, k, ws, tok, src, a, b, words = Qwen35Words())
     batch = ws.batch
     icache = InlineView(ws)
     scan = WordScan(a)
@@ -1660,7 +1679,7 @@ function split_words_raw!(ov, k, ws, tok, src, a, b)
     # with raw pointers, so that its few values stay in registers.
     base = pointer(ov)
     while true
-        n, scan = fill_words!(batch, scan, src, b, icache)
+        n, scan = fill_words!(batch, scan, src, b, icache, words)
         iszero(n) && return k, 0
         # In range: batch[1:(n + 1)] was written by `fill_words!`, n <= WORD_BATCH, and
         # `batch` has WORD_BATCH + 1 entries.
@@ -1796,11 +1815,31 @@ struct WordScan
 end
 WordScan(a) = WordScan(a, a, true, false, 0, 0, 0)
 
+# The byte-level pre-tokenizers, as `fill_words!`'s last argument.
+struct Qwen35Words end
+struct Llama4Words end
+
+# `fill_words!` for llama4's pre-tokenizer: every word end from `word_end_llama4`. Only
+# `pos` of the `WordScan` is used.
+@noinline function fill_words!(batch, s::WordScan, src, b, icache, ::Llama4Words)
+    pos = s.pos
+    tail = length(src) - 15
+    n = 0
+    while n < WORD_BATCH && pos <= b
+        e = word_end_llama4(src, pos, b)
+        n += 1
+        batch[n] = batch_word(src, pos, e, icache, tail)
+        pos = e
+    end
+    batch[n + 1] = BatchWord(long_key(0), pos, 1)
+    return n, WordScan(pos)
+end
+
 # Splits up to WORD_BATCH words from `scan.pos` (up to `b`) into batch[1:n], with
 # batch[n + 1].start the end of the last; returns n and the splitter's new position. Word
 # ends come from `block_starts` where it decides them, else from `word_end`. A separate
 # call, so that the splitter's state lives in registers for the whole batch.
-@noinline function fill_words!(batch, s::WordScan, src, b, icache)
+@noinline function fill_words!(batch, s::WordScan, src, b, icache, ::Qwen35Words = Qwen35Words())
     pos, scan, first, have, starts, full, bad = s.pos, s.scan, s.first, s.have, s.starts, s.full, s.bad
     tail = length(src) - 15
     n = 0
@@ -2174,6 +2213,135 @@ function word_end(src, pos, b)
     nws > 1 && q <= b && return lastws
     nws > 0 && return q
     return p1
+end
+
+# Character classes of llama4's pre-tokenizer. llama.cpp has no hand-written splitter for
+# its pattern and runs it with std::regex over the text with each code point collapsed to
+# one byte (`unicode_regex_split`): ASCII stays itself, and every other code point becomes
+# a byte for whitespace, a letter, a number, or anything else. A non-ASCII letter is then
+# both upper and lower case, and a mark (\p{M}) is neither a letter nor whitespace.
+const L4_UPPER = 0x01      # A-Z, and non-ASCII letters
+const L4_LOWER = 0x02      # a-z, and non-ASCII letters
+const L4_DIGIT = 0x04      # 0-9, and non-ASCII numbers
+const L4_SPACE = 0x08      # \t \n \v \f \r, space, and llama.cpp's non-ASCII whitespace
+const L4_OTHER = 0x10
+const L4_LETTER = L4_UPPER | L4_LOWER
+
+const L4_ASCII = ntuple(256) do i
+    c = UInt8(i - 1)
+    UInt8('A') <= c <= UInt8('Z') ? L4_UPPER :
+        UInt8('a') <= c <= UInt8('z') ? L4_LOWER :
+        UInt8('0') <= c <= UInt8('9') ? L4_DIGIT :
+        (c == UInt8(' ') || 0x09 <= c <= 0x0d) ? L4_SPACE : L4_OTHER
+end
+
+# Class (L4_* bits) and byte length of the character at src[i], or (0x00, 0) past `b`.
+@inline function l4_char(src, i, b)
+    i > b && return 0x00, 0
+    c = src[i]
+    c < 0x80 && return L4_ASCII[Int(c) + 1], 1
+    n = UTF8_LEN[c + 1]
+    g = CP_CLASS[codepoint_at(src, i, n) + 1]
+    f = !iszero(g & CP_SPACE) ? L4_SPACE : !iszero(g & CP_LETTER) ? L4_LETTER : !iszero(g & CP_NUMBER) ? L4_DIGIT : L4_OTHER
+    return f, n
+end
+
+# End of the run of characters of a class in `mask` that starts at src[p].
+@inline function l4_run(src, p, b, mask)
+    while true
+        f, n = l4_char(src, p, b)
+        iszero(f & mask) && return p
+        p += n
+    end
+    return
+end
+
+# End after the optional contraction `(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?` at src[p].
+@inline function l4_contraction(src, p, b)
+    (p + 1 <= b && src[p] == UInt8('\'')) || return p
+    c1 = ascii_lower(src[p + 1])
+    (c1 == UInt8('s') || c1 == UInt8('t') || c1 == UInt8('m') || c1 == UInt8('d')) && return p + 2
+    if p + 2 <= b
+        c2 = ascii_lower(src[p + 2])
+        ((c1 == UInt8('r') && c2 == UInt8('e')) || (c1 == UInt8('v') && c2 == UInt8('e')) || (c1 == UInt8('l') && c2 == UInt8('l'))) &&
+            return p + 3
+    end
+    return p
+end
+
+# End of the letter word at src[q] (a letter): the first alternative that matches, as a
+# backtracking matcher takes them, of `U*L+C?` and `U+L*C?` (U upper, L lower, C a
+# contraction). The greedy U* gives back characters only down to the last one that is
+# also lower case.
+@inline function l4_letters(src, q, b)
+    u = l4_run(src, q, b, L4_UPPER)
+    f, _ = l4_char(src, u, b)
+    if !iszero(f & L4_LOWER)
+        return l4_contraction(src, l4_run(src, u, b, L4_LOWER), b)
+    end
+    # U* backtracks to the last character of the run that is also lower case (non-ASCII),
+    # and L+ is that character alone: every character after it in the run is A-Z.
+    j = 0
+    p = q
+    while p < u
+        g, n = l4_char(src, p, b)
+        g == L4_LETTER && (j = p + n)
+        p += n
+    end
+    j > 0 && return l4_contraction(src, j, b)
+    # U+L*C?: the whole run; it is followed by no lower-case letter.
+    return l4_contraction(src, u, b)
+end
+
+# End (exclusive) of the word that starts at src[pos], for valid UTF-8 text ending at `b`,
+# as llama.cpp splits it for `tokenizer.ggml.pre == "llama4"` (`LLAMA_VOCAB_PRE_TYPE_GPT4O`):
+# `[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`,
+# with the classes of `l4_char` and the alternatives tried in order.
+function word_end_llama4(src, pos, b)
+    f, n = l4_char(src, pos, b)
+    p1 = pos + n
+    !iszero(f & L4_LETTER) && return l4_letters(src, pos, b)
+    if iszero(f & L4_DIGIT) && !is_crlf(src[pos])
+        # [^\r\n\p{L}\p{N}] before a letter word
+        g, _ = l4_char(src, p1, b)
+        iszero(g & L4_LETTER) || return l4_letters(src, p1, b)
+    end
+    # \p{N}{1,3}
+    if !iszero(f & L4_DIGIT)
+        p = p1
+        for _ in 1:2
+            g, m = l4_char(src, p, b)
+            iszero(g & L4_DIGIT) && break
+            p += m
+        end
+        return p
+    end
+    # ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+    p = src[pos] == UInt8(' ') ? p1 : pos
+    g, _ = l4_char(src, p, b)
+    if g == L4_OTHER
+        p = l4_run(src, p, b, L4_OTHER)
+        while p <= b && (is_crlf(src[p]) || src[p] == UInt8('/'))
+            p += 1
+        end
+        return p
+    end
+    # `\s*[\r\n]+`, `\s+(?!\S)`, `\s+`; here src[pos] is whitespace
+    q = pos
+    nws = 0
+    lastnl = 0
+    lastws = pos
+    while true
+        g, m = l4_char(src, q, b)
+        g == L4_SPACE || break
+        is_crlf(src[q]) && (lastnl = q + 1)
+        lastws = q
+        nws += 1
+        q += m
+    end
+    lastnl > 0 && return lastnl
+    nws > 1 && q <= b && return lastws
+    return q
 end
 
 # Units of at most SHORT_BPE_MAX bytes are merged by `merge_short!` (`bpe_short!`,

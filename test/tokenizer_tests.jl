@@ -272,3 +272,56 @@ end
     end
     @test check_random(4000) > 2000
 end
+
+@testitem "llama4 tokenizer matches llama.cpp (Muse-Glimmer-30B, real GGUF)" begin
+    using AnviLLM, GGUFForge
+
+    const MUSE = "/home/el_oso/Documents/claude/ornith15/models/muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
+
+    tok = GGUFTokenizer(read_gguf(MUSE))
+    @test tok.add_bos
+
+    # Reference ids from llama.cpp's llama-tokenize, written by
+    # bench/remeasure/llama4_tokenizer_reference.jl.
+    cases = Tuple{Bool, String, Vector{Int32}}[]
+    for line in eachline(joinpath(@__DIR__, "data", "llama4_tokenizer_ref.txt"))
+        ps, txt, ids = split(line, '\t'; limit = 3)
+        push!(cases, (ps == "1", unescape_string(txt), isempty(ids) ? Int32[] : parse.(Int32, split(ids, ','))))
+    end
+    @test length(cases) == 976
+    for (parse_special, text, ref) in cases
+        @test tokenize(tok, text; parse_special) == ref
+    end
+    # Again, with the piece caches now holding every case.
+    for (parse_special, text, ref) in cases
+        @test tokenize!(Int32[7], tok, text; parse_special) == [Int32(7); ref]
+    end
+
+    # Text survives a round trip, BOS aside (invalid UTF-8 is tokenized as U+FFFD).
+    for (parse_special, text, _) in cases
+        (parse_special || !isvalid(text)) && continue
+        @test detokenize(tok, tokenize(tok, text)) == text
+    end
+    chat = "<|image_start|><|image|><|image_end|>Hi<|eot|>"
+    ids = tokenize(tok, chat; parse_special = true)
+    @test ids == Int32[200000, 200080, 200090, 200081, 25181, 200008]
+    @test detokenize(tok, ids) == "Hi"
+    @test detokenize(tok, ids; special = true) == "<|begin_of_text|>" * chat
+    # <|start|> and <|message|> are user-defined, as llama.cpp makes them: matched and
+    # decoded without the special flags.
+    @test tokenize(tok, "<|start|>x<|message|>") == Int32[200000, 200022, 100, 200023]
+    @test detokenize(tok, Int32[200022, 200023]) == "<|start|><|message|>"
+
+    @test is_eog(tok, Int32(200001))    # <|end_of_text|>
+    @test is_eog(tok, Int32(200008))    # <|eot|>
+    @test !is_eog(tok, Int32(200000))
+
+    # Chunked tokenizing gives the single-task ids, also where every newline is followed
+    # by '/', which the punctuation word before it takes ("!\n/").
+    for big in (join((c[2] for c in cases if isvalid(c[2])), "\n")^20, "x!\n/y "^200000 * "end\nz")
+        @test ncodeunits(big) >= AnviLLM.PARALLEL_MIN_BYTES
+        serial = AnviLLM.tokenize_range!(Int32[], tok, AnviLLM.BPEWorkspace(tok), codeunits(big), 1, ncodeunits(big), false)
+        @test AnviLLM.tokenize_parallel!(Int32[], tok, codeunits(big), false) == serial
+        @test tokenize(tok, big)[2:end] == serial
+    end
+end

@@ -96,5 +96,7 @@
         end
         big = bl_text^(cld(PARALLEL_MIN_BYTES, ncodeunits(bl_text)) + 1)
         tokenize_parallel!(Int32[], tok, codeunits(big), false)
+        tok4 = GGUFTokenizer(merge(bl_md, Dict("tokenizer.ggml.pre" => "llama4")))
+        tokenize!(tokenize(tok4, bl_text), tok4, bl_text; parse_special = true)
     end
 end
