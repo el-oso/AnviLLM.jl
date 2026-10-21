@@ -1,10 +1,13 @@
-# Reference rows from ggml's own C dequantizers (libggml-base, from the llama.cpp checkout
-# next to this package), called through `ccall`: an oracle independent of both AnviLLM's
-# kernels and the transcription of ggml's dequantizers in `refcpu_setup.jl`.
+# Reference rows from ggml's own C dequantizers (`AnviLLM.libggml_base()`, so
+# `ANVILLM_LIBGGML_BASE` selects the library), called through `ccall`: an oracle independent
+# of both AnviLLM's kernels and the transcription of ggml's dequantizers in `refcpu_setup.jl`.
+# A libggml-base from llama.cpp's HIP build links its own libamdhip64; if that is not the HIP
+# runtime AMDGPU.jl loads, the process holds two runtimes and AMDGPU finds no device.
 
 using Libdl
+using AnviLLM: libggml_base
 
-const LIBGGML_BASE = "/home/el_oso/Documents/claude/llama.cpp/build/bin/libggml-base.so"
+const LIBGGML_BASE = libggml_base()
 
 # ggml's symbol for a GGUF type name: `:Q4_K` -> `dequantize_row_q4_K`, `:IQ4_XS` ->
 # `dequantize_row_iq4_xs`.
