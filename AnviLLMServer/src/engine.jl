@@ -29,8 +29,8 @@ next-token-prediction block, replies are decoded speculatively: the block propos
 `draft_max` tokens after each one and the model checks them in one pass
 (`AnviLLM.Speculator`). Greedy replies are the same tokens as without it; sampled replies
 follow the same distribution but not the same random stream. The chat template, tokenizer and reply format come from the
-file. [`complete`](@ref) runs requests one at a time. `close(engine)` frees the state; the
-weights go with the engine once nothing refers to it.
+file. [`complete`](@ref) runs requests one at a time. `close(engine)` frees the state and
+the weights.
 
 The engine remembers the tokens its state holds, and a request whose tokens start with
 some of them continues from there instead of running them again. The caches that hold every
@@ -109,9 +109,14 @@ function Base.close(e::Engine)
         if !isnothing(e.draft)
             release!(e.draft.speculator)
             release!(e.draft.state)
+            release!(e.draft.speculator.head)
         end
         release!(e.state)
         release!(e.tokenizer)
+        # Freed now rather than by the garbage collector: another model loaded meanwhile
+        # does not fit beside these weights, and an allocation retried after a collection
+        # leaves ROCr warning ("Can't find memory handle") and at times aborting at exit.
+        release!(e.model)
     end
     return nothing
 end
