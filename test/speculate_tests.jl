@@ -96,9 +96,9 @@ end
     end
     @test_throws "do not fit the state's chunk" Speculator(m, head, st, ds; nmax = 64)
     # The model's device memory must be free for the next test item in this worker: the
-    # next model does not fit beside it, and an allocation that fails and is retried after a
-    # garbage collection leaves ROCr warning ("Can't find memory handle") and at times
-    # aborting at exit.
+    # next model does not fit beside it, and a pool allocation that fails for lack of memory
+    # corrupts HIP's runtime heap on ROCm 7.1 (ROCr warns "Can't find memory handle", the
+    # process aborts at exit) unless HIP's memory-pool VM heap is off.
     foreach(release!, (st, ds, ref_st))
     release!(head)
     release!(m)

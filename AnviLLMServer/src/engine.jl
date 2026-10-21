@@ -114,8 +114,9 @@ function Base.close(e::Engine)
         release!(e.state)
         release!(e.tokenizer)
         # Freed now rather than by the garbage collector: another model loaded meanwhile
-        # does not fit beside these weights, and an allocation retried after a collection
-        # leaves ROCr warning ("Can't find memory handle") and at times aborting at exit.
+        # does not fit beside these weights, and a pool allocation that fails for lack of
+        # memory corrupts HIP's runtime heap on ROCm 7.1 (ROCr warns "Can't find memory
+        # handle", the process aborts at exit) unless HIP's memory-pool VM heap is off.
         release!(e.model)
     end
     return nothing
