@@ -2,7 +2,7 @@
 # positions 1000–1031, with the next token chosen on the device and read back (4 bytes)
 # every token.
 #
-#   julia --project=bench bench/remeasure/decode.jl [Float32|Float16] [separate|direct|persistent] [31b|26b|qwen27b|35b]
+#   julia --project=bench bench/remeasure/decode.jl [Float32|Float16] [separate|direct|persistent] [31b|26b|qwen27b|35b|muse]
 #
 # The second argument chooses how each step is launched: `separate` (the default) is
 # `ModelState`'s default, separate launches for the junctions between blocks, recorded and
@@ -21,6 +21,7 @@ const MODELS = Dict(
     "26b" => ("gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "gemma4_26b_ref.txt"),
     "qwen27b" => ("ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf", "qwen35_27b_ref.txt"),
     "35b" => ("Ornith-1.5-35B-Q4_K_M.gguf", "qwen35moe_35b_ref.txt"),
+    "muse" => ("muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf", "muse_glimmer_ref.txt"),
 )
 file, ref = MODELS[get(ARGS, 3, "31b")]
 kv_eltype = Dict("Float32" => Float32, "Float16" => Float16)[get(ARGS, 1, "Float16")]
