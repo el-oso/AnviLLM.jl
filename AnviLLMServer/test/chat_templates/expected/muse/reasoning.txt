@@ -1,0 +1,9 @@
+<|start|>system<|message|>You are a helpful AI assistant.
+Knowledge cutoff: 2026-01-04.
+Current date: 2026-10-21.
+
+Reasoning strength: high.
+
+# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>What is 17 * 23?<|eot|><|start|>assistant to=self<|message|>17 * 23 = 17 * 20 + 17 * 3 = 340 + 51 = 391.<|eom|><|start|>assistant to=user<|message|>17 * 23 = 391.<|eot|><|start|>user<|message|>And 391 + 9?<|eot|><|start|>assistant to=self<|message|>
+391 + 9 = 400.
+<|eom|><|start|>assistant to=user<|message|>400.<|eot|><|start|>user<|message|>Thanks.<|eot|><|start|>assistant

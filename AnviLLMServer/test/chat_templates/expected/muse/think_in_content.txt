@@ -1,0 +1,12 @@
+<|start|>system<|message|>You are a helpful AI assistant.
+Knowledge cutoff: 2026-01-04.
+Current date: 2026-10-21.
+
+Reasoning strength: high.
+
+# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Add 2 and 3.<|eot|><|start|>assistant to=user<|message|><think>
+Two plus three.
+</think>
+
+The sum is 5.<|eot|><|start|>user<|message|>Now multiply them.<|eot|><|start|>assistant to=user<|message|><|channel>thought
+Multiply.<channel|>The product is 6.<|eot|><|start|>user<|message|>Thanks.<|eot|><|start|>assistant

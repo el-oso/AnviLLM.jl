@@ -1481,7 +1481,10 @@ end
 # Evaluation
 # ---------------------------------------------------------------------------
 
-const GLOBAL_FUNCTIONS = ("namespace", "range", "raise_exception")
+const GLOBAL_FUNCTIONS = ("namespace", "range", "raise_exception", "strftime_now")
+
+# The scope entry holding the render's current time; no template variable can have this name.
+const NOW_KEY = "%now"
 
 evaluate(e::Lit, sc::Scope) = e.value
 
@@ -1601,6 +1604,10 @@ function call_value(f::BuiltinFunction, pos, kw, sc)
             ns[k] = v
         end
         return ns
+    elseif f.name == "strftime_now"
+        isempty(kw) && length(pos) == 1 && pos[1] isa AbstractString || tplerror("strftime_now() takes one string")
+        # Local time, as llama.cpp's std::localtime.
+        return Libc.strftime(pos[1], sc[NOW_KEY])
     elseif f.name == "range"
         isempty(kw) || tplerror("range() takes no keyword arguments")
         1 <= length(pos) <= 3 || tplerror("range() takes 1 to 3 arguments")
@@ -1753,14 +1760,16 @@ end
 ChatTemplate(source::AbstractString) = ChatTemplate(String(source), parse_template(String(source)))
 
 """
-    render(template::ChatTemplate, context::AbstractDict)::String
+    render(template::ChatTemplate, context::AbstractDict; now = time())::String
 
 Render `template` with the top-level variables in `context` (string keys). Values are plain
-Julia: dictionaries, vectors, strings, numbers, `Bool` and `nothing` (Jinja `none`).
+Julia: dictionaries, vectors, strings, numbers, `Bool` and `nothing` (Jinja `none`). `now`
+(Unix time) is the instant `strftime_now(format)` formats, in local time.
 Throws [`ChatTemplateError`](@ref) on a runtime error and for `raise_exception(...)`.
 """
-function render(t::ChatTemplate, context::AbstractDict)::String
+function render(t::ChatTemplate, context::AbstractDict; now::Real = time())::String
     sc = Scope(
+        NOW_KEY => now,
         "true" => true, "True" => true, "false" => false, "False" => false,
         "none" => nothing, "None" => nothing,
     )
@@ -1859,8 +1868,9 @@ end
 The variables llama.cpp's server hands to a chat template for an OpenAI chat-completions
 `request` (a parsed JSON body): `messages`, `tools` (when given), `bos_token`, `eos_token`,
 `enable_thinking`, `add_generation_prompt` (set only when true, default true) and every entry
-of `request["chat_template_kwargs"]`; `reasoning_effort` is passed on as a template variable
-and `"none"` turns thinking off.
+of `request["chat_template_kwargs"]`. A request's `reasoning_effort` replaces the kwarg of that
+name; a string value is set as both `reasoning_effort` and `reasoning_strength` (unless the
+kwargs set the latter), and `"none"` turns thinking off and leaves both unset.
 
 Messages are normalized: the `developer` role becomes `system`; content is a string, with
 text parts joined by a newline, unless `typed_content` asks for arrays of `{type, text}`
@@ -1892,11 +1902,18 @@ function template_context(
     if tools isa AbstractVector && !isempty(tools)
         ctx["tools"] = Any[tool_context(t) for t in tools]
     end
+    if effort isa AbstractString && !isempty(effort)
+        kwargs = copy(kwargs)
+        effort == "none" ? delete!(kwargs, "reasoning_effort") : (kwargs["reasoning_effort"] = String(effort))
+    end
+    # A string `reasoning_effort` also sets `reasoning_strength`, the name some templates read
+    # (Muse Glimmer); an explicit `reasoning_strength` in the kwargs wins.
+    level = get(kwargs, "reasoning_effort", nothing)
+    if level isa AbstractString && !isempty(level)
+        ctx["reasoning_effort"] = ctx["reasoning_strength"] = String(level)
+    end
     for (k, v) in kwargs
         ctx[String(k)] = v
-    end
-    if effort isa AbstractString && !isempty(effort) && effort != "none"
-        ctx["reasoning_effort"] = String(effort)
     end
     if get(request, "add_generation_prompt", true) === true
         ctx["add_generation_prompt"] = true

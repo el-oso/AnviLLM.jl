@@ -40,7 +40,33 @@ The prompt comes from the file's chat template. Sampling settings default to
 llama-server's and can be set per request (`temperature`, `top_k`, `top_p`, `min_p`,
 `seed`, the penalties, `stop`, `max_tokens`). Requests run one at a time. Reasoning is
 returned as `reasoning_content` (OpenAI) or `thinking` blocks (Anthropic), and tool calls
-in the Qwen 3.5 and Gemma 4 formats as structured calls, streamed as they are generated.
+in the Qwen 3.5, Gemma 4 and Muse Glimmer formats as structured calls, streamed as they are
+generated.
+
+The reply format is chosen from the chat template, and each follows `llama-server`'s parser
+for the same template:
+
+| Model | Reasoning | Tool calls |
+|:--|:--|:--|
+| Qwen 3.5, Qwen3-Coder, Ornith | `<think>` ... `</think>` | `<tool_call><function=NAME><parameter=KEY>VALUE` |
+| Gemma 4 | `<\|channel>thought` ... `<channel\|>` | `<\|tool_call>call:NAME{key:value}` |
+| Muse Glimmer | ` to=self` messages ending in `<\|eom\|>` | `<atem:function_calls><atem:invoke name="NAME">` with one `<atem:parameter name="KEY">` per argument |
+| other | none: the text is the content | none |
+
+Muse Glimmer writes a turn as `<|start|>assistant to=RECIPIENT<|message|>TEXT` messages: its
+reasoning goes to `self`, its answer to `user` (up to `<|eot|>` or `<|eom|>`), and a call to the
+tool's name. A reply after a call or an answer may continue with further calls after `<|eom|>`.
+Generation ends at `<|eot|>` or `<|end_of_text|>`, not at `<|eom|>`, as in `llama-server`. A
+reply that fits neither an answer nor a call to one of the request's tools is rejected with a
+500 error, as `llama-server` does; without `tools`, or with `tool_choice: "none"`, a call is
+such a reply.
+
+`reasoning_effort` in a request (and `chat_template_kwargs.reasoning_effort`) reaches the
+template as both `reasoning_effort` and `reasoning_strength`, the name the Muse Glimmer
+template reads for its `Reasoning strength:` line; `"none"` turns thinking off and leaves both
+unset. An explicit `chat_template_kwargs.reasoning_strength` wins. Anthropic `thinking` budgets
+are not mapped to an effort, as in `llama-server`. Templates may call `strftime_now(format)`,
+which formats the current local time.
 
 ## Running as a service
 

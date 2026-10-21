@@ -1,0 +1,7 @@
+<|start|>system<|message|>You are a helpful assistant.
+
+Reasoning strength: high.
+
+# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Hi!<|eot|><|start|>assistant to=user<|message|>Hello! How can I help?<|eot|><|start|>user<|message|>Tell me a joke.<|eot|><|start|>assistant to=user<|message|>Why did the chicken cross the road?
+
+To get to the other side.<|eot|><|start|>user<|message|>Another one, please. Use unicode: café → 日本語.<|eot|><|start|>assistant

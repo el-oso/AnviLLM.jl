@@ -20,6 +20,7 @@ import Printf
 include("chat_template.jl")
 include("text.jl")
 include("reply.jl")
+include("muse_reply.jl")
 include("api.jl")
 include("engine.jl")
 include("server.jl")

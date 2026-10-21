@@ -1,0 +1,7 @@
+<|start|>system<|message|>You are a helpful AI assistant.
+Knowledge cutoff: 2026-01-04.
+Current date: 2026-10-21.
+
+Reasoning strength: high.
+
+# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>What is 2 + 2?<|eot|><|start|>assistant to=self<|message|>2 + 2 = 4.<|eom|><|start|>assistant to=user<|message|>4.<|eot|><|start|>user<|message|>And 3 + 3?<|eot|><|start|>assistant to=self<|message|>3 + 3 = 6.<|eom|><|start|>assistant to=user<|message|>6.<|eot|><|start|>user<|message|>Thanks.<|eot|><|start|>assistant

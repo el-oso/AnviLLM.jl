@@ -1,0 +1,6 @@
+{
+  "chat_template_kwargs": {"reasoning_strength": "low", "knowledge_cutoff": "2025-06-01"},
+  "messages": [
+    {"role": "user", "content": "Hi."}
+  ]
+}

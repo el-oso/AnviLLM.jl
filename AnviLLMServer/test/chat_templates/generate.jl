@@ -11,10 +11,11 @@
 
 using Downloads, JSON, GGUFForge
 
-const LLAMA_SERVER = "/home/el_oso/Documents/claude/llama.cpp/build/bin/llama-server"
+const LLAMA_SERVER = get(ENV, "LLAMA_SERVER", "/home/el_oso/Documents/claude/llama.cpp/build/bin/llama-server")
 const MODELS = "/home/el_oso/Documents/claude/ornith15/models"
 const PORT = 8099
-const CPUS = "0-9"
+const CPUS = get(ENV, "LLAMA_CPUS", "0-9")
+const NGL = get(ENV, "LLAMA_NGL", "99") # "0" hosts the template on the CPU
 
 # template name => (GGUF file carrying the template, GGUF file hosting the server)
 const TEMPLATES = [
@@ -22,6 +23,7 @@ const TEMPLATES = [
     "qwen35" => ("Qwen3.8-27B-pi-Q4_K_M.gguf", "Ornith-1.5-9B-Q4_K_M.gguf"),
     "gemma4" => ("gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "gemma4-v2-Q6_K.gguf"),
     "gemma4_v2" => ("gemma4-v2-Q6_K.gguf", "gemma4-v2-Q6_K.gguf"),
+    "muse" => ("muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf", "muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"),
 ]
 
 const HERE = @__DIR__
@@ -59,15 +61,17 @@ function generate(name, template_gguf, host_gguf; work_dir = mktempdir())
     write(template_file, template)
     host = joinpath(MODELS, host_gguf)
     log = joinpath(work_dir, "llama-server-$name.log")
-    cmd = `taskset -c $CPUS $LLAMA_SERVER -m $host -ngl 99 -c 4096 --port $PORT --jinja --chat-template-file $template_file`
+    cmd = `taskset -c $CPUS $LLAMA_SERVER -m $host -ngl $NGL --no-warmup --no-repack -c 4096 --port $PORT --jinja --chat-template-file $template_file`
     proc = run(pipeline(cmd; stdout = log, stderr = log); wait = false)
     try
         wait_healthy(proc, log)
         outdir = joinpath(HERE, "expected", name)
         mkpath(outdir)
-        for file in sort(readdir(joinpath(HERE, "requests")))
+        # muse_requests/ holds requests written for the Muse Glimmer template alone.
+        dirs = name == "muse" ? ["requests", "muse_requests"] : ["requests"]
+        for dir in dirs, file in sort(readdir(joinpath(HERE, dir)))
             endswith(file, ".json") || continue
-            prompt = apply_template(read(joinpath(HERE, "requests", file), String))
+            prompt = apply_template(read(joinpath(HERE, dir, file), String))
             write(joinpath(outdir, replace(file, ".json" => ".txt")), prompt)
             println(name, "/", file, ": ", ncodeunits(prompt), " bytes")
         end

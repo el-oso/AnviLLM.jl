@@ -1,0 +1,3 @@
+<|start|>system<|message|>Be brief. Reasoning strength: low.
+
+# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Hi.<|eot|><|start|>assistant

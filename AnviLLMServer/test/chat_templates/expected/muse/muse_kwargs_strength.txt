@@ -1,0 +1,7 @@
+<|start|>system<|message|>You are a helpful AI assistant.
+Knowledge cutoff: 2025-06-01.
+Current date: 2026-10-21.
+
+Reasoning strength: low.
+
+# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Hi.<|eot|><|start|>assistant

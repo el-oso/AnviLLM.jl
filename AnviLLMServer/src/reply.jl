@@ -1,11 +1,12 @@
-# Parsing a model's reply into reasoning, content and tool calls, for the two reply
-# formats the supported chat templates define:
+# Parsing a model's reply into reasoning, content and tool calls, for the reply formats the
+# supported chat templates define:
 #
 #  - `QwenReply` (Qwen3-Coder / Qwen3.5 / Ornith): `<think>` ... `</think>`, then content,
 #    then calls written as
 #    `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>`;
 #  - `GemmaReply` (Gemma 4): `<|channel>thought` ... `<channel|>`, then content, then calls
-#    written as `<|tool_call>call:NAME{key:<|"|>text<|"|>,n:1}<tool_call|>`.
+#    written as `<|tool_call>call:NAME{key:<|"|>text<|"|>,n:1}<tool_call|>`;
+#  - `MuseReply` (Muse Glimmer): see muse_reply.jl.
 #
 # The rules follow llama.cpp's parsers for the same formats. The parsed text is the template's
 # generation prompt followed by the generated text, so a `<think>` the template already wrote
@@ -46,6 +47,7 @@ The reply format a chat template defines, found the way llama.cpp finds it from 
 template text; templates of other families give plain content.
 """
 function reply_format(src::AbstractString)
+    occursin("<atem:function_calls>", src) && occursin("<|eom|>", src) && return MuseReply()
     occursin("'<|tool_call>call:'", src) && return GemmaReply()
     all(m -> occursin(m, src), ("<tool_call>", "<function=", "<parameter=")) && return QwenReply()
     return PlainReply()

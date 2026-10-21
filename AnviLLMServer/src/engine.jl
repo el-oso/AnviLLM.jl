@@ -119,11 +119,12 @@ end
 # The prompt text for a request, and the part of it the template appends to open the reply
 # (`<think>\n`, for instance), which the reply parser needs to see.
 function render_prompt(e::Engine, body::AbstractDict)
-    prompt = render(e.template, template_context(body; bos_token = e.bos, eos_token = e.eos))
+    now = time() # one instant for both renderings, so that they differ only in the generation prompt
+    prompt = render(e.template, template_context(body; bos_token = e.bos, eos_token = e.eos); now)
     e.format isa PlainReply && return prompt, ""
     opening = copy(body)
     opening["add_generation_prompt"] = false
-    without = render(e.template, template_context(opening; bos_token = e.bos, eos_token = e.eos))
+    without = render(e.template, template_context(opening; bos_token = e.bos, eos_token = e.eos); now)
     genprompt = startswith(prompt, without) ? slice(prompt, ncodeunits(without) + 1, ncodeunits(prompt)) : ""
     if e.format isa GemmaReply && endswith(prompt, "<turn|>\n")
         # A template that ends the prompt with a closed turn leaves the model's turn to us.

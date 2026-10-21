@@ -1,0 +1,7 @@
+{
+  "reasoning_effort": "none",
+  "messages": [
+    {"role": "system", "content": "Be brief. Reasoning effort: low."},
+    {"role": "user", "content": "Hi."}
+  ]
+}

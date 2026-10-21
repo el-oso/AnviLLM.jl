@@ -1,0 +1,5 @@
+<|start|>system<|message|>You are a concise assistant.
+
+Reasoning strength: high.
+
+# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>What is the capital of France?<|eot|><|start|>assistant
