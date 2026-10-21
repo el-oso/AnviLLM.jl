@@ -22,6 +22,12 @@ SupplementaryGroups=render video
 # an absolute julia path with --startup-file=no; Julia needs HOME for its scratch spaces.
 Environment="HOME=/home/el_oso"
 
+# ROCm's virtual-memory heap for stream-ordered pools releases a handle it never created
+# when an allocation fails at full VRAM (and can crash the process later), and hands out
+# memory that kernels read as zeros right after it is mapped (ROCm/rocm-systems#11693).
+# HIP reads this once, before the first HIP call.
+Environment="DEBUG_HIP_MEM_POOL_VMHEAP=0"
+
 # Bind port 443 without running as root
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
