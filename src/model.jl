@@ -538,6 +538,38 @@ function release!(st::ModelState)
 end
 
 """
+    release!(m::Model) -> nothing
+
+Frees the device memory of `m`'s weights now, instead of when the garbage collector
+finalizes them; `m`, and anything sharing its weights (a draft head loaded with `m` as its
+target), must not be used afterwards.
+"""
+function release!(m::Model)
+    backend = get_backend(m.embed.data)
+    free_reachable!(m, IdSet{Any}())
+    settle_frees!(backend)
+    return nothing
+end
+
+# Every device array reachable from `x` through fields and array elements, each freed once
+# (a model's embedding and output projection may be the same array).
+function free_reachable!(a::AbstractArray, seen)
+    a in seen && return nothing
+    push!(seen, a)
+    if !isbitstype(eltype(a))
+        foreach(x -> free_reachable!(x, seen), a)
+    elseif get_backend(a) isa KernelAbstractions.GPU
+        KernelAbstractions.unsafe_free!(a)
+    end
+    return nothing
+end
+function free_reachable!(x, seen)
+    (isbits(x) || x isa Union{Module, Type, Function, AbstractString, Symbol}) && return nothing
+    foreach(i -> isdefined(x, i) && free_reachable!(getfield(x, i), seen), 1:nfields(x))
+    return nothing
+end
+
+"""
     settle_frees!(backend)
 
 Called after device memory is freed and before anything is uploaded to the device again;

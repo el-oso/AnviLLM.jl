@@ -65,6 +65,18 @@ function DraftState(head::DraftHead, to_device; nctx::Integer = 4096, kv_eltype:
     return DraftState(st, z(n * chunk), z(n * chunk), z(n * chunk), z(2n * chunk), z(n * chunk), packed, Int(chunk))
 end
 
+"""
+    release!(head::DraftHead) -> nothing
+
+Frees the device memory of the head's weights now, including any it took from its target
+model; neither may be used afterwards.
+"""
+function release!(head::DraftHead)
+    free_reachable!(head, IdSet{Any}())
+    settle_frees!(get_backend(head.eh.data))
+    return nothing
+end
+
 function release!(ds::DraftState)
     release!(ds.st)
     foreach(free_arrays!, (ds.emb, ds.en, ds.hn, ds.cat, ds.hs, ds.packed))

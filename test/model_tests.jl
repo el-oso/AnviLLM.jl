@@ -371,8 +371,7 @@ end
     release!(st_plain)
     release!(st_chunk)
     # The model's device memory must be free for the next test item in this worker.
-    m = nothing
-    GC.gc(true)
+    release!(m)
 end
 
 @testitem "residual_norm!, attn_heads! and greedy! equal plain CPU versions" begin
@@ -622,10 +621,10 @@ end
     end
     @test iszero(differ)
     @test_throws "graphs = true needs persistent = false" ModelState(m, ROCArray; nctx = 64, persistent = true, graphs = true)
-    sg = sd = nothing
+    release!(sg)
+    release!(sd)
     # The model's device memory must be free for the next test item in this worker.
-    m = nothing
-    GC.gc(true)
+    release!(m)
 end
 
 @testitem "conv_step!, l2norm!, delta_step!, gated rmsnorm!, partial rotation and NoNorm equal plain CPU versions" begin
@@ -908,8 +907,7 @@ end
     @test Array(st.logits) == lf
     release!(st)
     # The model's device memory must be free for the next test item in this worker.
-    m = nothing
-    GC.gc(true)
+    release!(m)
 end
 
 @testitem "qwen35moe (Ornith-1.5-35B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" begin
@@ -1000,8 +998,7 @@ end
     check_chunks(Float16, 2, 16, 1.0e-2, 1.0e-2)      # measured 1.7e-3 and 1.5e-3
     check_chunks(Float16, 1, 16, 0.3, 0.6)            # measured 0.10 and 0.33
     # The model's device memory must be free for the next test item in this worker.
-    m = nothing
-    GC.gc(true)
+    release!(m)
 end
 
 @testitem "muse-glimmer (Muse-Glimmer-30B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" begin
@@ -1094,8 +1091,7 @@ end
     check_chunks(Float16, 2, 16, 2.0e-2, 1.0e-2)     # measured 0.0117 against the Float32 cache
     check_chunks(Float16, 1, 16, 5.0e-2, 5.0e-2)
     # The model's device memory must be free for the next test item in this worker.
-    m = nothing
-    GC.gc(true)
+    release!(m)
 end
 @testitem "synthetic GGUF files: every recipe has them, and they load and run" begin
     using AnviLLM, GGUFForge, AMDGPU
@@ -1341,7 +1337,6 @@ end
         println(basename(path), ": snapshot ", bytes(snap.saved) / 2^20, " MiB of the state's ", bytes(st.states) / 2^20)
         release!(snap)
         release!(st)
-        m = nothing
-        GC.gc(true)
+        release!(m)
     end
 end

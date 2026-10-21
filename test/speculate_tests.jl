@@ -136,8 +136,8 @@ end
         end
     end
     foreach(release!, (st, ds, ref_st))
-    m = head = nothing
-    GC.gc(true)
+    release!(head)
+    release!(m)
 end
 
 @testitem "matvec_cols! gives each column the product matvec! gives it (float rounding), every format" begin
