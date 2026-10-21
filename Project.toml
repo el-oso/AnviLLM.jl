@@ -24,7 +24,7 @@ AnviLLMAMDGPUExt = "AMDGPU"
 
 [compat]
 GGUFForge = "0.1"
-KernelAbstractions = "0.9.44"
+KernelAbstractions = "0.10.1"
 Libdl = "1"
 Mmap = "1"
 PrecompileTools = "1.2"

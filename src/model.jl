@@ -556,11 +556,8 @@ end
 function free_reachable!(a::AbstractArray, seen)
     a in seen && return nothing
     push!(seen, a)
-    if !isbitstype(eltype(a))
-        foreach(x -> free_reachable!(x, seen), a)
-    elseif get_backend(a) isa KernelAbstractions.GPU
-        KernelAbstractions.unsafe_free!(a)
-    end
+    # `unsafe_free!` does nothing to host arrays
+    isbitstype(eltype(a)) ? KernelAbstractions.unsafe_free!(a) : foreach(x -> free_reachable!(x, seen), a)
     return nothing
 end
 function free_reachable!(x, seen)

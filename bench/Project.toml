@@ -10,7 +10,7 @@ StrictMode = "0e98b4f4-d0e6-42ac-af0a-707c24852f32"
 
 [sources]
 AMDGPU = {path = "/home/el_oso/Documents/claude/upstream/AMDGPU.jl"}
-AnviLLM = {path = "/home/el_oso/Documents/claude/AnviLLM.jl"}
+AnviLLM = {path = ".."}
 GGUFForge = {path = "/home/el_oso/Documents/claude/GGUFForge.jl"}
 
 [compat]

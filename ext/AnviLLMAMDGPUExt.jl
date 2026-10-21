@@ -161,18 +161,31 @@ const UA = AMDGPU.UnsafeAtomics
 AnviLLM.has_grid_sync(::ROCBackend) = true
 
 const KA = AnviLLM.KernelAbstractions
+const KI = KA.KernelInterface
+
+# `@index` computes in `Int` rather than KernelAbstractions' default `Int32` on this
+# backend. With `Int32` indices LLVM no longer proves the local-memory stores of
+# `mm_kernel!` in bounds: for Q6_K at K = 5376, M = 8192, 512 columns it keeps 15 more bounds
+# checks, takes 244 VGPRs instead of 177 (occupancy 5 instead of 8) and runs 815 µs
+# instead of 570 µs, and gemma-4-31B's prompt speed drops by 14%. Token steps take the same
+# time either way.
+KA.narrow_index_type(::ROCBackend) = Int
 
 # The occupancy HIP reports for the kernel exactly as `ROCBackend` compiles it for these
-# argument types (the same `@roc` call as its launch, so the compilation is shared). The
-# range queried is one workgroup, in the dimensions of the kernel's static workgroup size.
+# argument types (the same context, argument conversion and compiler options as
+# `KA.launch_kernel`, so the compilation is shared). The range queried is one workgroup,
+# in the dimensions of the kernel's static workgroup size; it selects the same launch
+# configuration (an `NDLaunch`) as the kernels' real ranges.
 function AnviLLM.resident_groups(kern::KA.Kernel{ROCBackend}, args::Tuple, groupsize::Integer)
     ws = KA.workgroupsize(kern)
     dims = ws <: KA.NDIteration.StaticSize ? length(KA.NDIteration.get(ws)) : 1
-    ndrange, _, iterspace, _ = KA.launch_config(kern, ntuple(i -> isone(i) ? Int(groupsize) : 1, dims), nothing)
-    ctx = KA.mkcontext(kern, ndrange, iterspace)
-    hk = AMDGPU.@roc launch = false maxthreads = groupsize kern.f(ctx, args...)
+    ndrange, wgs, iterspace, _ = KA.launch_config(kern, ntuple(i -> isone(i) ? Int(groupsize) : 1, dims), nothing)
+    launch = KA.select_launch(kern, wgs, iterspace)
+    ctx = KA.mkcontext(kern, ndrange, iterspace, launch; subgroups = KA.kernel_subgroups(kern))
+    _, tt = KA.prepare_arguments(ROCBackend(), kern.f, ctx, args)
+    hk = KI.kernel_function(ROCBackend(), kern.f, tt; KA.compiler_options(kern)...)
     n = Ref{Cint}()
-    AMDGPU.HIP.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(n, hk.fun, groupsize, 0)
+    AMDGPU.HIP.hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(n, hk.kern.kernel.fun, groupsize, 0)
     mps = AMDGPU.HIP.attribute(AMDGPU.device(), AMDGPU.HIP.hipDeviceAttributeMultiprocessorCount)
     return Int(n[]), Int(mps)
 end
