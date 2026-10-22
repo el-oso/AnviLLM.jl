@@ -1,7 +1,7 @@
 # Perplexity with llama-perplexity's chunking and scoring, on the GPU, without materializing a
 # chunk's logits.
 #
-#   julia --project=bench bench/remeasure/ppl.jl <31b|26b|qwen27b> <text.txt> <llama-tokens.i32> <outdir> <ctx:chunks>...
+#   julia --project=bench bench/remeasure/ppl.jl <model> <text.txt> <llama-tokens.i32> <outdir> <ctx:chunks>...
 #
 # Each chunk is `ctx` consecutive tokens of the text's token ids (the file is llama.cpp's
 # tokenization, checked against ours). A BOS replaces the chunk's first token when the
@@ -15,6 +15,10 @@ const MODELS = Dict(
     "31b" => "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf",
     "26b" => "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
     "qwen27b" => "Qwen3.8-27B-pi-Q4_K_M.gguf",
+    "35b" => "Ornith-1.5-35B-Q4_K_M.gguf",
+    "muse" => "muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf",
+    "fcfusion" => "davidau/Qwen3.8-27B-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q4_K_M.gguf",
+    "brilliance" => "davidau/Qwen3.8-27B-Turbo-Brilliance-50X-RI-NEO-MAX-MTP-Q4_K_M.gguf",
 )
 name, textfile, tokfile, outdir = ARGS[1:4]
 cases = [(parse(Int, first(split(a, ':'))), parse(Int, last(split(a, ':')))) for a in ARGS[5:end]]

@@ -1,6 +1,7 @@
-# Decode speed of Qwen3.8-27B (or, with `MODEL=35b`, Ornith-1.5-35B) with and without
-# speculative decoding by its next-token-prediction block (src/speculate.jl), and the share of
-# proposals kept.
+# Decode speed of Qwen3.8-27B-pi (or, with `MODEL=35b`, Ornith-1.5-35B; `fcfusion` and
+# `brilliance`, two Qwen3.8-27B fine-tunes) with and without speculative decoding by its
+# next-token-prediction block (src/speculate.jl), and the share of proposals kept. Every model
+# but Qwen3.8-27B-pi holds the block in its own file.
 #
 #   [MODEL=35b] taskset -c 0-5,12-17 julia --project=bench bench/remeasure/speculate.jl [depth] [ntokens] [nmax...]
 #
@@ -16,13 +17,19 @@ depth = length(ARGS) >= 1 ? parse(Int, ARGS[1]) : 0
 ntokens = length(ARGS) >= 2 ? parse(Int, ARGS[2]) : 128
 nmaxs = length(ARGS) >= 3 ? parse.(Int, ARGS[3:end]) : [1, 2]
 outdir = joinpath(@__DIR__, "..", "results", "speculate")
-ornith = get(ENV, "MODEL", "qwen27b") == "35b"
+key = get(ENV, "MODEL", "qwen27b")
+const FILES = Dict(
+    "qwen27b" => "Qwen3.8-27B-pi-Q4_K_M.gguf",
+    "35b" => "Ornith-1.5-35B-Q4_K_M.gguf",
+    "fcfusion" => "davidau/Qwen3.8-27B-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q4_K_M.gguf",
+    "brilliance" => "davidau/Qwen3.8-27B-Turbo-Brilliance-50X-RI-NEO-MAX-MTP-Q4_K_M.gguf",
+)
 mkpath(outdir)
 
-fm = read_gguf(joinpath(MODELS, ornith ? "Ornith-1.5-35B-Q4_K_M.gguf" : "Qwen3.8-27B-pi-Q4_K_M.gguf"))
+fm = read_gguf(joinpath(MODELS, FILES[key]))
 nctx = depth + 512 + ntokens + 64
 m = load_model(fm, ROCArray; nctx)
-head = load_draft_head(ornith ? fm : read_gguf(joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")), ROCArray, m)
+head = load_draft_head(key != "qwen27b" ? fm : read_gguf(joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")), ROCArray, m)
 tok = GGUFTokenizer(fm)
 st = ModelState(m, ROCArray; nctx, chunk = 512)
 ds = DraftState(head, ROCArray; nctx, chunk = 512)
@@ -68,7 +75,7 @@ function report(name, runs, ref, extra = "")
     rate = median([(ntokens - 1) / t for (_, t) in runs])
     same = all(o == ref for (o, _) in runs)
     @printf("%-8s %7.2f tok/s  %s%s\n", name, rate, same ? "output equal" : "OUTPUT DIFFERS", extra)
-    open(joinpath(outdir, "speculate_$(ornith ? "35b_" : "")$(depth)_$(name).json"), "w") do io
+    open(joinpath(outdir, "speculate_$(key == "qwen27b" ? "" : key * "_")$(depth)_$(name).json"), "w") do io
         println(io, "{\"depth\":$depth,\"config\":\"$name\",\"ntokens\":$ntokens,\"tokens_per_s\":$rate,\"output_equal\":$same$(isempty(extra) ? "" : ",\"detail\":\"$extra\"")}")
     end
     return rate
