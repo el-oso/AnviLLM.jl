@@ -246,8 +246,8 @@ end
                 "", "The weather in Paris right now is sunny and 21°C.", Tuple{String, String}[],
             ),
         ]
-        r = S.parse_reply(S.GemmaReply(), genprompt, text, rtools, false)
-        @test (r.reasoning, r.content, [(c.name, c.arguments) for c in r.calls]) == (reasoning, content, calls)
+        parsed = S.parse_reply(S.GemmaReply(), genprompt, text, rtools, false)
+        @test (parsed.reasoning, parsed.content, [(c.name, c.arguments) for c in parsed.calls]) == (reasoning, content, calls)
         final, sreasoning, scontent, scalls, _ = accumulate(S.GemmaReply(), genprompt, text, rtools, 3)
         @test (sreasoning, scontent, scalls) == (reasoning, content, calls)
     end
