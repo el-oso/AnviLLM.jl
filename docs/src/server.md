@@ -157,8 +157,25 @@ given prompt, for both servers.
 | 32159 tokens | llama-server, draft-mtp, 2 proposals | 52.2 | 59.9 |
 | 32159 tokens | llama-server, draft-mtp, 3 proposals | 57.4 | 67.2 |
 
-(the script reads it from the checkout). Three proposals are the fastest setting measured.
-fastest setting measured.
+Three proposals are the fastest setting measured for Qwen3.8-27B-pi.
+
+The same script with `MODEL=ornith` (the model's own block as the draft head, one proposal)
+and `MODEL=muse` (no draft head). Muse's 128 tokens are all reasoning, so its streamed rate
+counts every delta (reasoning and content); llama-server's draft-mtp on Ornith takes 32.4 GB
+of device memory against 20.3 GB without it.
+
+| Model | Prompt | Server | Whole, tokens/s | Streamed, tokens/s |
+|---|---|---|---|---|
+| Ornith-1.5-35B-A3B | 32 tokens | `anvillm serve --draft`, 1 proposal | 170.3 | 171.5 |
+| Ornith-1.5-35B-A3B | 32 tokens | `anvillm serve` | 144.7 | 143.9 |
+| Ornith-1.5-35B-A3B | 32 tokens | llama-server, draft-mtp, 1 proposal | 94.4 | 100.3 |
+| Ornith-1.5-35B-A3B | 32 tokens | llama-server | 116.2 | 126.3 |
+| Ornith-1.5-35B-A3B | 32953 tokens | `anvillm serve --draft`, 1 proposal | 145.7 | 144.7 |
+| Ornith-1.5-35B-A3B | 32953 tokens | llama-server, draft-mtp, 1 proposal | 79.3 | 90.1 |
+| Muse Glimmer 30B | 75 tokens | `anvillm serve` | 32.8 | 33.6 |
+| Muse Glimmer 30B | 75 tokens | llama-server | 33.1 | 34.3 |
+| Muse Glimmer 30B | 31472 tokens | `anvillm serve` | 31.6 | 32.3 |
+| Muse Glimmer 30B | 31472 tokens | llama-server | 31.1 | 33.1 |
 
 ## opencode
 

@@ -85,9 +85,10 @@ split-K for small row counts).
      the cut is found by a radix search over keys of distance from the largest logit
      (no sort of the vocabulary), the draw is Gumbel-max with a hashed (seed, step, id)
      stream. Draws match llama.cpp's distribution by Pearson's test in eight settings
-     (ties, penalties, top-p alone over 262144 flat logits). About 170–190 µs per token at
-     262144 logits with top-k or top-p, nearly all host launch cost (13 launches); recording
-     them as a HIP graph is open.
+     (ties, penalties, top-p alone over 262144 flat logits). A top-k/top-p draw at 262144 logits takes
+     241–253 µs, set by device time: its 13 kernels take about 11 µs each on the device and
+     the host about 4.5 µs per launch, so replaying them as a HIP graph gained 0.15% of
+     sampled decode and is not done; cutting it takes fewer or shorter kernels.
    - **(c) Server** on HTTP.jl directly (no web framework), JSON.jl for requests and tool
      arguments: `/v1/chat/completions` (streaming by server-sent events and not),
      `/v1/models`, Anthropic `/v1/messages` (its streaming events); stop strings, token
@@ -103,8 +104,10 @@ split-K for small row counts).
    - **(d) Tool calls**: the model's tool-call output (as its template defines it: qwen35's
      `<tool_call>` JSON, gemma4's format) parsed into the APIs' structured calls, while
      streaming too; tool results back through the template. Done
-     (`AnviLLMServer/src/reply.jl`), following llama.cpp's parsers; Gemma 4 checked only on
-     written replies, not a running model.
+     (`AnviLLMServer/src/reply.jl`), following llama.cpp's parsers; Gemma 4 checked on running
+     gemma-4-31B and gemma-4-26B-A4B (single and parallel calls, after a tool result, thinking
+     on and off, OpenAI and Anthropic, streamed and not) against llama-server and llama.cpp's
+     parser.
    - **(e) Prefix reuse**: a request whose tokens extend a previous one's continues from that
      state instead of recomputing it. Attention caches roll back by position; the recurrent
      state (`GatedDeltaNet`) and sliding-window rings cannot roll back, so the server keeps
@@ -151,10 +154,11 @@ split-K for small row counts).
      starting 256 bytes past it does not, and the pool places allocations at either (swept
      in 64-byte steps inside one buffer; hd = 128 and 512 shapes do not depend on it). Cache
      arrays are placed 256 bytes past a multiple of 512 (`cache_array`), which gives Qwen 64K
-     decode 25.8–25.9 tokens/s whatever was allocated before (23.95–25.87 without). Open: at
-     105704 positions (Qwen) the tuner's medians are not smooth in the workgroup count (96:
-     1226 µs, 112: 751, 128: 1133, 256: 926), so a layout effect other than the cache's start
-     address may remain at depth; not investigated.
+     decode 25.8–25.9 tokens/s whatever was allocated before (23.95–25.87 without). Uneven tuning medians (at
+     105704 positions on Qwen) came from tuning beside `load_model`'s weight copies; tuning
+     now runs after them, and measured alone the curve is flat (80–128 workgroups 715–720 µs).
+     256 workgroups, the resident count, are 10–15% slower at depths that are multiples of
+     4096 positions.
    - **(g) Speculative decoding** with the models' own next-token-prediction layer (qwen35:
      `nextn_predict_layers = 1`, now skipped by the recipe): draft tokens with it, check them
      in one chunk pass, keep the agreed prefix. Greedy output must equal decoding without
