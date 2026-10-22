@@ -99,3 +99,38 @@
     @test_throws "outside the vocabulary" sample!(out, xd, s, [V])
     @test_throws "no logits" sample!(out, AMDGPU.zeros(Float32, 0), s)
 end
+
+@testitem "sample! from a recorded graph draws the tokens of direct launches" begin
+    using AnviLLM, AMDGPU, Random
+
+    rng = MersenneTwister(11)
+    V = 262144
+    settings = [
+        SamplingParams(),
+        SamplingParams(; top_k = 0, top_p = 1, min_p = 0, temperature = 1.3),
+        SamplingParams(; top_k = 0, top_p = 0.9, min_p = 0),
+        SamplingParams(; top_k = 7, top_p = 1, min_p = 0.2, repeat_penalty = 1.3, presence_penalty = 0.5),
+    ]
+    for p in settings
+        logits = [randn(rng, Float32, V) .* 3 for _ in 1:40]
+        history = Int32.(rand(rng, 0:999, 30))
+        function run(graphs)
+            xd = ROCArray(logits[1])
+            outs = [AMDGPU.zeros(Int32, 1), AMDGPU.zeros(Int32, 1)]
+            s = Sampler(p, xd; seed = 5, graphs)
+            @test isnothing(s.graph) == !graphs
+            tokens = Int32[]
+            for (j, x) in pairs(logits)
+                copyto!(xd, x)
+                # A different output vector part way records the draw again.
+                out = outs[j <= 25 ? 1 : 2]
+                sample!(out, xd, s, history)
+                push!(tokens, Array(out)[1])
+            end
+            return tokens
+        end
+        direct = run(false)
+        @test run(true) == direct
+        @test length(unique(direct)) > 1
+    end
+end
