@@ -472,7 +472,8 @@ has more than one, so that the compilation a first step needs overlaps the copyi
 step is then run once more as `forward!` runs it (recorded, where the state records
 steps). A state made with the same `nctx` and `kv_eltype` then starts compiled (attention
 kernels are specialized on the cache size). The weights are zeroed first, so that the
-step beside the copies reads zeros and copied values only.
+step beside the copies reads zeros and copied values only. Attention for the throwaway
+state's caches is tuned (`tune_attention!`) once the copies are done.
 """
 function load_model(
         f::GGUFForge.GGUFFile, to_device; warm::Bool = true, nctx::Integer = 4096, kv_eltype::Type{<:AbstractFloat} = Float16,
@@ -491,17 +492,22 @@ function load_model(
     KernelAbstractions.synchronize(backend)
     # The step's launches run directly beside the copies, and are recorded (`forward!`) only
     # after them: a HIP stream capture forbids other threads' copies and synchronizations.
-    step = spawn_on_device(backend) do
-        st = ModelState(m, to_device; nctx, kv_eltype)
-        fill!(st.row, 0)
-        fill!(st.pos, 0)
-        launch_step!(st, m, 0, no_observe)
-        greedy!(st)
-        KernelAbstractions.synchronize(backend)
-        st
-    end
-    copy_weights!(loader)
-    st = fetch(step)::ModelState
+    # Attention is tuned after the copies too (`deferring_tuning`), with the step's caches.
+    st = (
+        deferring_tuning() do
+            step = spawn_on_device(backend) do
+                st = ModelState(m, to_device; nctx, kv_eltype)
+                fill!(st.row, 0)
+                fill!(st.pos, 0)
+                launch_step!(st, m, 0, no_observe)
+                greedy!(st)
+                KernelAbstractions.synchronize(backend)
+                st
+            end
+            copy_weights!(loader)
+            fetch(step)::ModelState
+        end
+    )::ModelState
     forward!(st, m, Int32(0), 0)
     greedy!(st)
     KernelAbstractions.synchronize(backend)

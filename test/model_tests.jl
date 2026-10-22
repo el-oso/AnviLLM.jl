@@ -228,6 +228,17 @@ end
         empty!(TUNED_GROUPS)
         @test_throws "not a positive integer" tune_attention!(kc, vc, hd, nh, nkv, ns, 0)
 
+        # Inside deferring_tuning a shape is not timed or written; it is when the call returns.
+        clear_tuning!()
+        r = AnviLLM.deferring_tuning() do
+            @test isnothing(tune_attention!(kc, vc, hd, nh, nkv, ns, 0))
+            @test isempty(TUNED_GROUPS) && !isfile(tuning_file())
+            :done
+        end
+        @test r === :done
+        @test TUNED_GROUPS[(AMDGPU.device_id(), hd, nh, nkv, ns, 0, Float16, Float16)] in 1:(16 * mps)
+        @test length(Base.parsed_toml(tuning_file())["attention"]) == 1
+
         clear_tuning!()
         @test isempty(TUNED_GROUPS)
         @test !isfile(tuning_file())

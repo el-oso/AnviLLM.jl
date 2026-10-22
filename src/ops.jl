@@ -1266,7 +1266,8 @@ function tune_attention!(kcache::DenseVector, vcache::DenseVector, hd::Integer, 
     nchunks = attention_chunks(last, window)
     (isone(nchunks) || !iszero(hd % W) || !mma_attention(backend, W, G, (kcache, vcache))) && return nothing
     key = (tuning_device(backend), Int(hd), Int(nh), Int(nkv), Int(ns), Int(window), eltype(kcache), eltype(vcache))
-    return @lock TUNING_LOCK get!(TUNED_GROUPS, key) do
+    return @lock TUNING_LOCK begin
+        haskey(TUNED_GROUPS, key) && return TUNED_GROUPS[key]
         # shortcut: the version in the key does not change when the kernels are edited in a
         # development checkout, upgrade to a hash of the kernels' source if stale entries
         # bite; until then call `clear_tuning!()` after changing them.
@@ -1274,7 +1275,11 @@ function tune_attention!(kcache::DenseVector, vcache::DenseVector, hd::Integer, 
         stored = get(read_tuning(), name, nothing)
         if !isnothing(stored)
             stored isa Integer && stored > 0 || throw(ErrorException(lazy"$(tuning_file()): the entry for \"$name\" is $(repr(stored)), not a positive integer; call clear_tuning!() to remove it"))
-            return Int(stored)
+            return TUNED_GROUPS[key] = Int(stored)
+        end
+        if TUNING_DEFERRED.depth[] > 0
+            push!(TUNING_DEFERRED.requests, (kcache, vcache, hd, nh, nkv, ns, window))
+            return nothing
         end
         t0 = time_ns()
         groups, report = measure_attention_groups(backend, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks)
@@ -1282,8 +1287,40 @@ function tune_attention!(kcache::DenseVector, vcache::DenseVector, hd::Integer, 
         entries[name] = groups
         write_tuning(entries)
         @info "Tuned attention for $name: $groups workgroups (medians by total workgroups: $report) in $(round((time_ns() - t0) / 1.0e9; digits = 2)) s"
-        return groups
+        TUNED_GROUPS[key] = groups
     end
+end
+
+# The shapes `tune_attention!` was asked to measure inside `deferring_tuning`, and how many
+# `deferring_tuning` calls are running. Guarded by `TUNING_LOCK`.
+const TUNING_DEFERRED = (depth = Ref(0), requests = Any[])
+
+"""
+    deferring_tuning(f) -> f()
+
+Runs `f()` with `tune_attention!`'s measurements put off: a shape it would time is noted
+instead, and `attention!` takes its untuned grid for it meanwhile. When `f` returns and no
+other `deferring_tuning` is running, the noted shapes are timed. `load_model` runs the
+weight copies in it: timings beside the copies are several percent slower, unevenly across
+the candidates, so the count chosen there changes from run to run.
+"""
+function deferring_tuning(f)
+    @lock TUNING_LOCK TUNING_DEFERRED.depth[] += 1
+    pending = Any[]
+    local result
+    try
+        result = f()
+    finally
+        @lock TUNING_LOCK begin
+            TUNING_DEFERRED.depth[] -= 1
+            if iszero(TUNING_DEFERRED.depth[])
+                append!(pending, TUNING_DEFERRED.requests)
+                empty!(TUNING_DEFERRED.requests)
+            end
+        end
+    end
+    foreach(args -> tune_attention!(args...), pending)
+    return result
 end
 
 function measure_attention_groups(backend, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks)
