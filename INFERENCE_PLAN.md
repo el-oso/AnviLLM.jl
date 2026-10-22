@@ -202,9 +202,6 @@ AnviLLM already loads a GGUF file from any path with no import step):
   (llama.cpp's `--n-cpu-moe`), for MoE models larger than the GPU's memory.
 - **Several sequences.** More than one chat slot sharing the model's weights, each with
   its own caches, and choosing how many to give the GPU's memory to.
-- **llama-server's router endpoints** (`/models` with load status, loading and unloading
-  models from a directory), so pi's built-in llama.cpp provider (`/login llama.cpp`,
-  `/llama`) works without a `models.json` entry.
 - **A coding exam for models.** A Julia harness rating models on Julia coding tasks
   with hidden tests: tier 1 sends each task to `/v1/chat/completions`, runs the hidden
   tests on the extracted code in a sandboxed Julia process (time and memory limits),

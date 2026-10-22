@@ -30,8 +30,11 @@ function sse!(r::Responder, text::AbstractString)
     return nothing
 end
 
+# The request body with the engine's defaults for the fields it leaves out.
+with_defaults(e::Engine, body) = isempty(e.defaults) ? body : merge(e.defaults, body)
+
 function chat_completions(e::Engine, r::Responder, body)
-    spec = gen_spec(body)
+    spec = gen_spec(with_defaults(e, body))
     id = random_id("chatcmpl-")
     differ = ReplyDiffer()
     if !spec.stream
@@ -53,7 +56,7 @@ end
 
 function messages(e::Engine, r::Responder, anthropic_body)
     body = anthropic_to_openai(anthropic_body)
-    spec = gen_spec(body)
+    spec = gen_spec(with_defaults(e, body))
     id = random_id("msg_")
     differ = ReplyDiffer()
     stop_reason(c) = isnothing(c.stop_string) ? anthropic_stop_reason(c.finish, c.reply) : "stop_sequence"
@@ -217,8 +220,16 @@ end
 
 feature_disabled() = ApiError(403, "feature_disabled", "this feature is disabled")
 
-# `e` needs a `model_info` method; only the generation routes need an `Engine`.
-function handle(e, api_key, ui, http::HTTP.Stream)
+# What the routes that differ between one model and a router (router.jl) answer.
+# Single-model mode serves its model whatever a request's `model` names.
+models_body(e, target) = models_json(model_info(e))
+props_body(e, target, ui) = props_json(model_info(e), ui)
+with_engine(f, e, body, target) = f(e)
+handle_router!(e, method, path, target, http, resp) = false
+
+# `backend` is an `Engine` or a `Router`, or anything with a `model_info` method; only the
+# generation routes need an `Engine`.
+function handle(backend, api_key, ui, http::HTTP.Stream)
     r = Responder(http, false)
     target = http.message.target
     path = first(split(target, '?'))
@@ -236,13 +247,14 @@ function handle(e, api_key, ui, http::HTTP.Stream)
                 return send_asset!(r, asset)
             end
         end
-        authorized(http, api_key) || throw(ApiError(401, "authentication_error", "invalid API key"))
-        if method == "GET" && path in ("/v1/models", "/models")
+        authorized(http, api_key) || (read(http); throw(ApiError(401, "authentication_error", "invalid API key")))
+        if handle_router!(backend, method, path, target, http, r)
+        elseif method == "GET" && path in ("/v1/models", "/models")
             read(http)
-            send_json!(r, 200, models_json(model_info(e)))
+            send_json!(r, 200, models_body(backend, target))
         elseif method == "GET" && path == "/props"
             read(http)
-            send_json!(r, 200, props_json(model_info(e), !isnothing(ui)))
+            send_json!(r, 200, props_body(backend, target, !isnothing(ui)))
         elseif path in ("/tools", "/cors-proxy") && method in ("GET", "POST")
             read(http)
             throw(feature_disabled())
@@ -250,9 +262,11 @@ function handle(e, api_key, ui, http::HTTP.Stream)
             read(http) # no stream outlives its request, so there is nothing to resume
             send_json!(r, 200, Any[])
         elseif method == "POST" && path in ("/v1/chat/completions", "/chat/completions")
-            chat_completions(e, r, request_body(http))
+            body = request_body(http)
+            with_engine(e -> chat_completions(e, r, body), backend, body, target)
         elseif anthropic && method == "POST"
-            messages(e, r, request_body(http))
+            body = request_body(http)
+            with_engine(e -> messages(e, r, body), backend, body, target)
         else
             read(http)
             throw(ApiError(404, "not_found_error", "no endpoint $method $path"))
@@ -278,17 +292,20 @@ end
 """
     ModelServer
 
-A running server: the [`Engine`](@ref) and the HTTP listener. `close` stops the listener
-and frees the sequence state.
+A running server: its `engine` (an [`Engine`](@ref), or a [`Router`](@ref) in router
+mode) and the HTTP listener. `close` stops the listener and frees the loaded model.
 """
-struct ModelServer
-    engine::Engine
+struct ModelServer{B}
+    engine::B
     http::HTTP.Server
     host::String
     port::Int
 end
 
+end_streams!(engine) = nothing
+
 function Base.close(s::ModelServer)
+    end_streams!(s.engine)
     close(s.http)
     close(s.engine)
     return nothing
@@ -346,13 +363,14 @@ function serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
 end
 
 """
-    serve(engine::Engine; host = "127.0.0.1", port = 8080, api_key = nothing,
+    serve(engine; host = "127.0.0.1", port = 8080, api_key = nothing,
           api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing) -> ModelServer
 
-Serve an already loaded model; see the method that loads one.
+Serve an already loaded model (an [`Engine`](@ref); see the method that loads one), or the
+models of a [`Router`](@ref).
 """
 function serve(
-        engine::Engine; host::AbstractString = "127.0.0.1", port::Integer = 8080, api_key = nothing,
+        engine; host::AbstractString = "127.0.0.1", port::Integer = 8080, api_key = nothing,
         api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing,
     )
     api_key, sslconfig = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
@@ -365,11 +383,15 @@ end
 
 const USAGE = """
 usage: anvillm serve MODEL.gguf [options]
+       anvillm serve --models-dir DIR [options]
 
 Serve a GGUF model on the GPU with an OpenAI-compatible chat API (/v1/chat/completions,
-/v1/models) and an Anthropic-compatible one (/v1/messages).
+/v1/models) and an Anthropic-compatible one (/v1/messages). With --models-dir, serve every
+model under DIR, one at a time: a request loads the model its "model" field names.
 
 options:
+  --models-dir DIR serve the models under DIR (not with MODEL.gguf, --ctx, --alias, --draft,
+                   --draft-max; NAME.anvillm.toml beside NAME.gguf sets those per model)
   --host HOST      address to listen on (default 127.0.0.1)
   --port PORT      port to listen on (default 8080)
   --ctx N          context length in tokens (default 32768)
@@ -388,14 +410,15 @@ options:
 """
     parse_serve_args(args) -> (path, options)
 
-Parse the arguments after `serve`. Throws `ArgumentError` for unknown options, missing
-values, values that are not numbers, `--api-key` with `--api-key-file`, and only one of
-`--ssl-cert` and `--ssl-key`.
+Parse the arguments after `serve`; `path` is `nothing` with `--models-dir`. Throws
+`ArgumentError` for unknown options, missing values, values that are not numbers, `--api-key`
+with `--api-key-file`, only one of `--ssl-cert` and `--ssl-key`, a model file with
+`--models-dir` or neither, and `--models-dir` with an option for a single model.
 """
 function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir)
     numeric = (:port, :ctx, :chunk, :draft_max)
     i = firstindex(args)
     while i <= lastindex(args)
@@ -426,7 +449,14 @@ function parse_serve_args(args)
         end
         i += 1
     end
-    isnothing(path) && throw(ArgumentError("serve needs a model file"))
+    if haskey(options, :models_dir)
+        isnothing(path) || throw(ArgumentError("give a model file or --models-dir, not both"))
+        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"))
+            haskey(options, key) && throw(ArgumentError("$flag applies to one model; with --models-dir, set it in the model's .anvillm.toml file"))
+        end
+    else
+        isnothing(path) && throw(ArgumentError("serve needs a model file or --models-dir"))
+    end
     haskey(options, :api_key) && haskey(options, :api_key_file) && throw(ArgumentError("--api-key and --api-key-file exclude each other"))
     haskey(options, :ssl_cert) == haskey(options, :ssl_key) || throw(ArgumentError("--ssl-cert and --ssl-key go together"))
     return path, options
@@ -435,7 +465,8 @@ end
 """
     run_cli(args) -> Int
 
-The `anvillm` command: `anvillm serve MODEL.gguf [options]`. Returns the exit status.
+The `anvillm` command: `anvillm serve MODEL.gguf [options]` or `anvillm serve --models-dir DIR
+[options]`. Returns the exit status.
 """
 function run_cli(args::Vector{String})
     if isempty(args) || args[1] in ("--help", "-h", "help")
@@ -451,20 +482,26 @@ function run_cli(args::Vector{String})
         println(stderr, "anvillm: ", e.msg, "\nrun `anvillm --help` for usage")
         return 2
     end
-    isfile(path) || (println(stderr, "anvillm: no such file: $path"); return 1)
-    draft = get(options, :draft, nothing)
-    isnothing(draft) || isfile(draft) || (println(stderr, "anvillm: no such file: $draft"); return 1)
-    haskey(options, :draft_max) && isnothing(draft) && (println(stderr, "anvillm: --draft-max needs --draft"); return 2)
-    println(stderr, "loading $path")
+    dir = pop!(options, :models_dir, nothing)
+    if isnothing(dir)
+        isfile(path) || (println(stderr, "anvillm: no such file: $path"); return 1)
+        draft = get(options, :draft, nothing)
+        isnothing(draft) || isfile(draft) || (println(stderr, "anvillm: no such file: $draft"); return 1)
+        haskey(options, :draft_max) && isnothing(draft) && (println(stderr, "anvillm: --draft-max needs --draft"); return 2)
+        println(stderr, "loading $path")
+    else
+        isdir(dir) || (println(stderr, "anvillm: no such directory: $dir"); return 1)
+    end
     server = try
-        serve(path; options...)
+        isnothing(dir) ? serve(path; options...) : serve_models(dir; options...)
     catch e
         e isa ArgumentError || rethrow()
         println(stderr, "anvillm: ", e.msg)
         return 2
     end
     scheme = haskey(options, :ssl_cert) ? "https" : "http"
-    println(stderr, "serving \"", server.engine.alias, "\" on ", scheme, "://", server.host, ":", server.port, "/v1")
+    what = isnothing(dir) ? "\"$(server.engine.alias)\"" : "$(length(server.engine.entries)) models from $dir"
+    println(stderr, "serving ", what, " on ", scheme, "://", server.host, ":", server.port, "/v1")
     try
         wait(server)
     catch e

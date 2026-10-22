@@ -21,7 +21,8 @@ struct Drafting
 end
 
 """
-    Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2)
+    Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2,
+           defaults = Dict(), fit_ctx = nothing)
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
@@ -31,6 +32,11 @@ next-token-prediction block, replies are decoded speculatively: the block propos
 follow the same distribution but not the same random stream. The chat template, tokenizer and reply format come from the
 file. [`complete`](@ref) runs requests one at a time. `close(engine)` frees the state and
 the weights.
+
+`defaults` holds request fields (sampling settings) that apply when a request leaves them
+out. With `fit_ctx`, a function of no arguments, the context is `fit_ctx()`, called once the
+weights and the draft head are on the device; `ctx` is then the context the weights are
+loaded for (`load_model`'s `nctx`). A load that fails frees what it had allocated.
 
 The engine remembers the tokens its state holds, and a request whose tokens start with
 some of them continues from there instead of running them again. The caches that hold every
@@ -61,11 +67,13 @@ mutable struct Engine
     max_snapshots::Int
     tick::Int
     draft::Union{Nothing, Drafting}
+    defaults::Dict{String, Any}
 end
 
 function Engine(
         path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4,
-        draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2,
+        draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2, defaults::AbstractDict = Dict{String, Any}(),
+        fit_ctx = nothing,
     )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
     draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))
@@ -76,19 +84,28 @@ function Engine(
     token_text(key) = haskey(md, key) ? String(tokens[Int(md[key]) + 1]) : ""
     template_source = String(md["tokenizer.chat_template"])
     model = load_model(f, ROCArray; nctx = ctx)
-    state = ModelState(model, ROCArray; nctx = ctx, chunk)
-    drafting = nothing
-    if !isnothing(draft)
-        head = AnviLLM.load_draft_head(read_gguf(draft), ROCArray, model)
-        ds = AnviLLM.DraftState(head, ROCArray; nctx = ctx, chunk)
-        drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = draft_max), draft_max)
+    head = state = ds = nothing
+    try
+        isnothing(draft) || (head = AnviLLM.load_draft_head(read_gguf(draft), ROCArray, model))
+        isnothing(fit_ctx) || (ctx = Int(fit_ctx()))
+        state = ModelState(model, ROCArray; nctx = ctx, chunk)
+        drafting = nothing
+        if !isnothing(head)
+            ds = AnviLLM.DraftState(head, ROCArray; nctx = ctx, chunk)
+            drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = draft_max), draft_max)
+        end
+        return Engine(
+            model, state, GGUFTokenizer(f), ChatTemplate(template_source), reply_format(template_source), ctx,
+            something(alias, first(splitext(basename(path)))), String(path),
+            token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
+            Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, Dict{String, Any}(defaults),
+        )
+    catch
+        # Freed now: the next model loaded does not fit beside them.
+        foreach(x -> isnothing(x) || release!(x), (ds, state, head))
+        release!(model)
+        rethrow()
     end
-    return Engine(
-        model, state, GGUFTokenizer(f), ChatTemplate(template_source), reply_format(template_source), ctx,
-        something(alias, first(splitext(basename(path)))), String(path),
-        token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
-        Int32[], SavedState[], Snapshot[], snapshots, 0, drafting,
-    )
 end
 
 # Forgets what the state holds; the snapshots' memory is kept for later ones.

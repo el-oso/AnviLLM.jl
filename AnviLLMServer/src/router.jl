@@ -1,0 +1,725 @@
+# Router mode: every model in a directory behind one server, one of them on the device at a time.
+
+# --- device memory of a model's state -------------------------------------------------------
+
+"""
+    MemoryLayout(weights, per_position, fixed)
+
+The device memory, in bytes, that serving a model takes: `weights` for the tensors (of the
+model's file and of a separate draft file; the files' sizes, an upper bound), and for the
+sequence states (the model's and the draft head's) `per_position` for each position of
+context plus `fixed` for the rest.
+"""
+struct MemoryLayout
+    weights::Int
+    per_position::Int
+    fixed::Int
+end
+
+state_bytes(l::MemoryLayout, ctx::Integer) = l.fixed + l.per_position * ctx
+
+# Cache values are Float16, the `ModelState` default the engine uses.
+const KV_BYTES = 2
+
+# An attention layer as its cache sees it: head size, query and key/value heads, sliding
+# window (0 for full attention).
+const AttentionShape = @NamedTuple{hd::Int, nh::Int, nkv::Int, window::Int}
+
+"""
+    layer_shapes(md) -> (attention::Vector{AttentionShape}, recurrent::Vector{Int})
+
+The attention layers of the main model in GGUF metadata `md`, and the bytes of each
+recurrent layer's state (convolution inputs and delta-rule state, `Float32`). Throws
+`ArgumentError` for an architecture whose layers it does not know.
+"""
+function layer_shapes(md::AbstractDict)
+    arch = String(md["general.architecture"])
+    key(k) = md["$arch.$k"]
+    key(k, default) = get(md, "$arch.$k", default)
+    at(v, L) = Int(v isa AbstractVector ? v[L + 1] : v)
+    nh = key("attention.head_count")
+    nkv = key("attention.head_count_kv")
+    attention, recurrent = AttentionShape[], Int[]
+    if arch in ("qwen35", "qwen35moe")
+        hd = Int(key("attention.key_length"))
+        rec = AnviLLM.qwen35_recurrent(md)
+        nv, nk, dk = Int(key("ssm.time_step_rank")), Int(key("ssm.group_count")), Int(key("ssm.state_size"))
+        dv, kw = Int(key("ssm.inner_size")) ÷ nv, Int(key("ssm.conv_kernel"))
+        rbytes = 4 * ((kw - 1) * (2nk * dk + nv * dv) + nv * dk * dv)
+        for L in 0:(Int(key("block_count")) - Int(key("nextn_predict_layers", 0)) - 1)
+            rec[L + 1] ? push!(recurrent, rbytes) : push!(attention, (; hd, nh = at(nh, L), nkv = at(nkv, L), window = 0))
+        end
+    elseif arch in ("gemma4", "muse-glimmer")
+        swa = key("attention.sliding_window_pattern")
+        window = Int(key("attention.sliding_window"))
+        for L in 0:(Int(key("block_count")) - 1)
+            sliding = Bool(swa[L + 1])
+            hd = Int(sliding && arch == "gemma4" ? key("attention.key_length_swa") : key("attention.key_length"))
+            push!(attention, (; hd, nh = at(nh, L), nkv = at(nkv, L), window = sliding ? window : 0))
+        end
+    else
+        throw(ArgumentError("no memory layout for architecture $arch"))
+    end
+    return attention, recurrent
+end
+
+# Scores scratch of attention over `ns` positions, as `buffers(::Attention, ...)` sizes it.
+scores_bytes(a::AttentionShape, ns) = 4 * AnviLLM.attention_scratch_length(ns, a.nh, a.hd; tokens = AnviLLM.COLS_MAX)
+
+# Per-position and fixed bytes of one `ModelState` over `attention` and `recurrent` layers
+# with prompt chunks of `chunk` positions, for any context of at least the longest window
+# plus `chunk`: full-attention caches grow with the context, sliding-window rings hold
+# `window + chunk - 1` positions. The shared scores scratch is bounded by the sum of the
+# largest full-attention one (linear in the context, one chunk of rounding included) and
+# the largest windowed one. The recurrent states and rings are held `copies` times (the
+# state, its snapshots, a speculator's trail).
+function state_layout(attention, recurrent, chunk, copies)
+    full = filter(a -> iszero(a.window), attention)
+    ring = filter(a -> !iszero(a.window), attention)
+    kv(a) = 2 * KV_BYTES * a.hd * a.nkv
+    per_position = sum(kv, full; init = 0)
+    rings = sum(a -> kv(a) * (a.window + chunk - 1), ring; init = 0)
+    fixed = copies * (sum(recurrent; init = 0) + rings)
+    if !isempty(full)
+        a = full[argmax([a.nh * (a.hd + 2) for a in full])]
+        # attention_scratch_length is linear in cld(ns, ATTN_CHUNK); per position its slope.
+        slope = scores_bytes(a, 2AnviLLM.ATTN_CHUNK) - scores_bytes(a, AnviLLM.ATTN_CHUNK)
+        per_position += cld(slope, AnviLLM.ATTN_CHUNK)
+        fixed += slope
+    end
+    fixed += maximum(a -> scores_bytes(a, a.window + chunk - 1), ring; init = 0)
+    return per_position, fixed
+end
+
+# Prompt-chunk buffers, logits and the speculator's rows: an estimate from the model's widths
+# (the residual stream and its normalized copies, the widest projection) for `chunk` rows.
+function scratch_bytes(md::AbstractDict, chunk, draft_max)
+    arch = String(md["general.architecture"])
+    key(k) = Int(get(md, "$arch.$k", 0))
+    n = key("embedding_length")
+    wide = max(2key("feed_forward_length"), key("expert_used_count") * 2key("expert_feed_forward_length"), 4n)
+    vocab = length(md["tokenizer.ggml.tokens"])
+    return 4 * (chunk * (8n + 2wide) + vocab * (draft_max + 3))
+end
+
+tensor_bytes(f) = sum(t -> length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos; init = 0)
+
+"""
+    memory_layout(f; chunk = 512, snapshots = 4, draft = nothing, draft_max = 0) -> MemoryLayout
+
+What serving the model in GGUF file `f` takes, with prompt chunks of `chunk` positions and
+the engine's `snapshots`. With `draft_max > 0`, decoding is speculative with the draft head
+of `draft` (a GGUF file, or `nothing` for `f`'s own): its weights (if a separate file), its
+one attention layer's cache and its chunk buffers, and a trail of `draft_max + 1` copies of
+the recurrent states.
+"""
+function memory_layout(f; chunk::Integer = 512, snapshots::Integer = 4, draft = nothing, draft_max::Integer = 0)
+    md = f.metadata
+    attention, recurrent = layer_shapes(md)
+    drafting = draft_max > 0
+    per_position, fixed = state_layout(attention, recurrent, chunk, 1 + snapshots + (drafting ? draft_max + 1 : 0))
+    fixed += scratch_bytes(md, chunk, drafting ? draft_max : 0)
+    weights = tensor_bytes(f)
+    if drafting
+        # The head is one full-attention layer of the target's shape (qwen35's nextn block).
+        hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1)
+        per_position += hp
+        fixed += hf + scratch_bytes(md, chunk, 0)
+        isnothing(draft) || (weights += tensor_bytes(draft))
+    end
+    return MemoryLayout(weights, per_position, fixed)
+end
+
+# Context lengths are multiples of this: fewer distinct cache sizes to tune attention for.
+const CTX_STEP = 4096
+
+"""
+    fit_context(free, layout; margin, trained, loaded = false) -> Int
+
+The largest context, a multiple of $CTX_STEP up to `trained` (the model's `context_length`),
+whose states fit in `free` bytes of device memory beside `margin`, and beside the weights
+unless they are already `loaded` (counted as the files' size plus [`WEIGHTS_SLACK`](@ref)).
+Throws `ArgumentError` when not even $CTX_STEP positions fit.
+"""
+function fit_context(free::Integer, l::MemoryLayout; margin::Integer, trained::Integer, loaded::Bool = false)
+    avail = free - margin - l.fixed - (loaded ? 0 : l.weights + WEIGHTS_SLACK)
+    n = fld(max(avail, 0), l.per_position)
+    ctx = n >= trained ? Int(trained) : n ÷ CTX_STEP * CTX_STEP
+    ctx >= min(CTX_STEP, trained) || throw(
+        ArgumentError(
+            "the model does not fit: $(gib(free)) GiB of device memory are free; $(loaded ? "" : "its weights take $(gib(l.weights)) GiB, ")" *
+                "its state $(gib(state_bytes(l, CTX_STEP))) GiB at $CTX_STEP positions, with $(gib(margin)) GiB kept free"
+        )
+    )
+    return ctx
+end
+
+gib(b) = round(b / 2^30; digits = 2)
+
+# Device memory kept free beyond the computed states, for what `memory_layout` leaves out and
+# for the desktop. Measured on the R9700 against the layout (three 6.7k–25.7k-token requests
+# after loading): Qwen3.8-27B-pi with 3 drafts at 147456 positions used 0.04 GiB beyond it and
+# left 0.72 GiB free at its lowest; Ornith-1.5-35B-A3B with 1 draft at 262144 used 0.16 GiB
+# beyond it; Muse Glimmer 30B at 131072 used 0.19 GiB less.
+const MARGIN = 3 * 2^28
+
+# What the weights take on the device beyond the files' tensor bytes, counted before they are
+# loaded (measured 0.40 GiB for Qwen3.8-27B-pi with its draft file, 0.97 GiB for
+# Ornith-1.5-35B-A3B, 0.42 GiB for Muse Glimmer 30B; 0.3–0.8 GiB stays in use by the process
+# after the model is freed).
+const WEIGHTS_SLACK = 2^30
+
+# --- model discovery ------------------------------------------------------------------------
+
+"""
+    ModelEntry
+
+A model the router serves: its `id` in the API, other `aliases` that select it, the GGUF
+`path`, the `draft` file of its next-token-prediction block (`nothing`: no drafting) with
+`draft_max` proposals per step, a context `ctx` set by its override file (`nothing`: the
+largest that fits), its trained context, the [`MemoryLayout`](@ref), the sampling defaults
+of its override file, and `error`, a problem with its override file reported when the model
+is requested.
+"""
+struct ModelEntry
+    id::String
+    aliases::Vector{String}
+    path::String
+    arch::String
+    draft::Union{Nothing, String}
+    draft_max::Int
+    ctx::Union{Nothing, Int}
+    trained::Int
+    layout::MemoryLayout
+    sampling::Dict{String, Any}
+    error::Union{Nothing, String}
+end
+
+# Proposals per step without an override, by architecture: the fastest measured
+# (docs/src/server.md, "Speculative decoding").
+const DEFAULT_DRAFT_MAX = Dict("qwen35" => 3, "qwen35moe" => 1)
+
+archs_of(f) = [m.sig.parameters[2].parameters[1] for m in methods(f) if m.sig isa DataType]
+
+arch_key(md, k, default = 0) = get(md, String(md["general.architecture"]) * "." * k, default)
+
+# Whether the file holds its own next-token-prediction block, as `load_draft_head` reads it.
+function has_draft_block(f)
+    md = f.metadata
+    Int(arch_key(md, "nextn_predict_layers")) >= 1 || return false
+    return haskey(f.index, "blk.$(Int(arch_key(md, "block_count")) - 1).nextn.eh_proj.weight")
+end
+
+"""
+    gguf_role(name, f) -> (role, reason)
+
+What the GGUF file `f` (named `name`) is to the router: `:main`, a model it can serve;
+`:draft`, a file that holds only next-token-prediction blocks (every block is one, or block
+0 is missing); or `:skip`, with `reason`. Projector files (`mmproj*` names, `general.type`
+`mmproj`, architecture `clip`) are skipped, as are files without a chat template and
+architectures AnviLLM has no recipe for.
+"""
+function gguf_role(name::AbstractString, f)
+    md = f.metadata
+    arch = get(md, "general.architecture", nothing)
+    arch isa AbstractString || return :skip, "no general.architecture"
+    (startswith(name, "mmproj") || get(md, "general.type", "") == "mmproj" || arch == "clip") && return :skip, "a multimodal projector"
+    blocks = Int(arch_key(md, "block_count"))
+    if Int(arch_key(md, "nextn_predict_layers")) >= max(blocks, 1) || !any(t -> startswith(t.name, "blk.0."), f.tensor_infos)
+        return :draft, "holds only next-token-prediction blocks"
+    end
+    haskey(md, "tokenizer.chat_template") || return :skip, "no chat template"
+    Symbol(arch) in archs_of(AnviLLM.recipe) || return :skip, "no recipe for architecture $arch"
+    return :main, ""
+end
+
+# The file name without `.gguf` and without a trailing quantization tag (`-Q4_K_M`,
+# `-UD-Q4_K_XL`, `-Q8_0`, `-BF16`).
+function base_name(path)
+    stem = first(splitext(basename(path)))
+    return replace(stem, r"-(UD-)?(I?Q\d\w*|BF16|F16|F32|MXFP4\w*)$"i => "")
+end
+
+"""
+    sidecar_draft(main, drafts) -> Union{Nothing, String}
+
+The draft file among `drafts` (path => GGUF file pairs of draft-only files) for the main
+model `main` (a path => file pair): one whose architecture, number of main layers,
+embedding width and vocabulary match, and whose `general.name` is the model's or whose
+name is `mtp-` and the model's, quantization tags aside (`mtp-Qwen3.8-27B-pi-Q8_0.gguf` for
+`Qwen3.8-27B-pi-Q4_K_M.gguf`). `nothing` when no file matches, and also when several do.
+"""
+function sidecar_draft(main, drafts)
+    mpath, mf = main
+    m = mf.metadata
+    layers(md) = Int(arch_key(md, "block_count")) - Int(arch_key(md, "nextn_predict_layers"))
+    named(md) = String(get(md, "general.name", ""))
+    matches = String[]
+    for (dpath, df) in drafts
+        d = df.metadata
+        d["general.architecture"] == m["general.architecture"] && has_draft_block(df) || continue
+        layers(d) == layers(m) && arch_key(d, "embedding_length") == arch_key(m, "embedding_length") || continue
+        length(d["tokenizer.ggml.tokens"]) == length(m["tokenizer.ggml.tokens"]) || continue
+        same_name = !isempty(named(m)) && named(d) == named(m)
+        (same_name || base_name(dpath) == "mtp-" * base_name(mpath)) && push!(matches, dpath)
+    end
+    return length(matches) == 1 ? only(matches) : nothing
+end
+
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "sampling")
+const SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty", "frequency_penalty", "presence_penalty")
+
+"""
+    read_override(path) -> Dict{String, Any}
+
+The settings in the override file `path`, read with the TOML standard library: `alias`
+(the model's id in the API; the file name stays an alias), `ctx`, `draft` (a GGUF file,
+relative to the override file's directory, or `false` for no drafting), `draft_max` and a
+`sampling` table of request defaults. Throws `ArgumentError` for other keys, values of the
+wrong type, and a `draft` file that does not exist.
+"""
+function read_override(path::AbstractString)
+    t = try
+        TOML.parsefile(path)
+    catch e
+        e isa TOML.ParserError || rethrow()
+        throw(ArgumentError("$path: " * sprint(showerror, e)))
+    end
+    bad(msg) = throw(ArgumentError("$path: $msg"))
+    for k in keys(t)
+        k in OVERRIDE_KEYS || bad("unknown key $k (known: $(join(OVERRIDE_KEYS, ", ")))")
+    end
+    haskey(t, "alias") && !(t["alias"] isa String && !isempty(t["alias"])) && bad("alias must be a non-empty string")
+    for k in ("ctx", "draft_max")
+        haskey(t, k) && !(t[k] isa Integer && t[k] >= 1) && bad("$k must be a positive integer")
+    end
+    if haskey(t, "draft")
+        d = t["draft"]
+        if d isa String
+            t["draft"] = d = abspath(dirname(path), d)
+            isfile(d) || bad("the draft file $d does not exist")
+        elseif d !== false
+            bad("draft must be a file name or false")
+        end
+    end
+    s = get(t, "sampling", Dict{String, Any}())
+    s isa AbstractDict || bad("sampling must be a table")
+    for (k, v) in s
+        k in SAMPLING_KEYS || bad("unknown sampling key $k (known: $(join(SAMPLING_KEYS, ", ")))")
+        v isa Real && !(v isa Bool) || bad("sampling.$k must be a number")
+    end
+    return t
+end
+
+override_path(model_path) = joinpath(dirname(model_path), first(splitext(basename(model_path))) * ".anvillm.toml")
+
+"""
+    discover_models(dir; chunk = 512, snapshots = 4, log = devnull) -> Vector{ModelEntry}
+
+The models under `dir` (searched recursively, in name order): every GGUF file
+[`gguf_role`](@ref) calls `:main`, with id the file name without `.gguf`. A model's draft
+head is its own next-token-prediction block when the file has one, else a matching
+draft-only file ([`sidecar_draft`](@ref)), used with [`DEFAULT_DRAFT_MAX`](@ref) proposals;
+architectures without a draft recipe, or without a default, decode without one. A file
+`NAME.anvillm.toml` beside `NAME.gguf` overrides these ([`read_override`](@ref)); a broken
+one is kept as the entry's `error`. Skipped files and the choices made are written to `log`.
+Throws `ArgumentError` when two models would answer to the same name.
+"""
+function discover_models(dir::AbstractString; chunk::Integer = 512, snapshots::Integer = 4, log::IO = devnull)
+    isdir(dir) || throw(ArgumentError("no such directory: $dir"))
+    paths = String[]
+    for (root, _, files) in walkdir(dir), name in files
+        endswith(lowercase(name), ".gguf") && push!(paths, joinpath(root, name))
+    end
+    sort!(paths)
+    mains, drafts = Pair{String, Any}[], Pair{String, Any}[]
+    for p in paths
+        f = try
+            read_gguf(p)
+        catch e
+            println(log, "skipping $p: ", sprint(showerror, e))
+            continue
+        end
+        role, reason = gguf_role(basename(p), f)
+        role === :main && push!(mains, p => f)
+        role === :draft && push!(drafts, p => f)
+        role === :skip && println(log, "skipping $p: ", reason)
+    end
+    draftable = archs_of(AnviLLM.draft_recipe)
+    entries = ModelEntry[]
+    for (p, f) in mains
+        md = f.metadata
+        arch = String(md["general.architecture"])
+        id = first(splitext(basename(p)))
+        o, err = Dict{String, Any}(), nothing
+        if isfile(override_path(p))
+            try
+                o = read_override(override_path(p))
+            catch e
+                e isa ArgumentError || rethrow()
+                err = e.msg
+            end
+        end
+        own = Symbol(arch) in draftable && has_draft_block(f)
+        draft = get(o, "draft", own ? p : Symbol(arch) in draftable ? sidecar_draft(p => f, drafts) : nothing)
+        draft === false && (draft = nothing)
+        draft_max = isnothing(draft) ? 0 : get(o, "draft_max", get(DEFAULT_DRAFT_MAX, arch, 0))
+        iszero(draft_max) && (draft = nothing)
+        layout = try
+            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_gguf(draft), draft_max)
+        catch e
+            e isa ArgumentError || rethrow()
+            println(log, "skipping $p: ", e.msg)
+            continue
+        end
+        alias = get(o, "alias", id)
+        push!(
+            entries, ModelEntry(
+                alias, alias == id ? String[] : [id], p, arch, draft, draft_max, get(o, "ctx", nothing),
+                Int(arch_key(md, "context_length", 4096)), layout, Dict{String, Any}(get(o, "sampling", Dict())), err,
+            )
+        )
+        println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
+        isnothing(err) || println(log, "  its override file is not usable: ", err)
+    end
+    seen = Dict{String, String}()
+    for e in entries, name in [e.id; e.aliases]
+        haskey(seen, name) && throw(ArgumentError("two models answer to \"$name\": $(seen[name]) and $(e.path); give one an alias in its override file"))
+        seen[name] = e.path
+    end
+    return entries
+end
+
+# --- the router -----------------------------------------------------------------------------
+
+"""
+    Router(entries, load; free = nothing, margin = MARGIN, log = stderr)
+
+Serves the models `entries` ([`discover_models`](@ref)) one at a time: `load(entry)` returns
+the engine for one (an [`Engine`](@ref) for real models), `close(engine)` frees it. A request
+for a model that is not the loaded one waits for the running request, closes the loaded
+model and loads the requested one. `free()` returns the free device memory, used for the
+contexts `/v1/models` reports for models not loaded (`nothing`: none reported). Status changes
+go to the `/models/sse` listeners and, with load and unload times, to `log`.
+"""
+mutable struct Router
+    const entries::Vector{ModelEntry}
+    const load::Any
+    const free::Any
+    const margin::Int
+    const log::IO
+    # Held while a model loads or unloads and while a request runs.
+    const lock::ReentrantLock
+    # Guards the fields below, which listings read without waiting for `lock`.
+    const status_lock::ReentrantLock
+    current::Any
+    current_id::Union{Nothing, String}
+    loading::Union{Nothing, String}
+    failed::Dict{String, String}
+    listeners::Vector{Channel{Any}}
+    # Free device memory with no model loaded, when last measured.
+    baseline::Union{Nothing, Int}
+end
+
+function Router(entries, load; free = nothing, margin::Integer = MARGIN, log::IO = stderr)
+    r = Router(entries, load, free, margin, log, ReentrantLock(), ReentrantLock(), nothing, nothing, nothing, Dict{String, String}(), Channel{Any}[], nothing)
+    isnothing(free) || (r.baseline = free())
+    return r
+end
+
+log_line(r::Router, parts...) = (println(r.log, parts...); flush(r.log))
+
+"""
+    find_model(r, name) -> ModelEntry
+
+The entry `name` selects, by id or alias. Throws an `ApiError` (400) for a missing or unknown name.
+"""
+function find_model(r::Router, name)
+    (name isa AbstractString && !isempty(name)) || throw(bad_request("model name is missing from the request"))
+    e = lookup_model(r, name)
+    isnothing(e) && throw(bad_request("model '$name' not found"))
+    return e
+end
+
+lookup_model(r::Router, name) = (i = findfirst(e -> e.id == name || name in e.aliases, r.entries); isnothing(i) ? nothing : r.entries[i])
+
+function notify!(r::Router, id, event, data)
+    msg = obj("model" => id, "event" => event, "data" => data)
+    lock(r.status_lock) do
+        foreach(ch -> isopen(ch) && put!(ch, msg), r.listeners) # closed: the server is stopping
+    end
+    return nothing
+end
+
+"Closes the loaded model, if any. Needs `r.lock`."
+function unload!(r::Router)
+    isnothing(r.current) && return nothing
+    id = r.current_id
+    t = @elapsed close(r.current)
+    lock(r.status_lock) do
+        r.current, r.current_id = nothing, nothing
+    end
+    isnothing(r.free) || (r.baseline = r.free())
+    log_line(r, "unloaded ", id, " in ", round(t; digits = 1), " s", isnothing(r.baseline) ? "" : ", $(gib(r.baseline)) GiB of device memory free")
+    notify!(r, id, "status_change", obj("status" => "unloaded", "exit_code" => 0))
+    return nothing
+end
+
+"""
+    ensure_loaded!(r, entry) -> engine
+
+The engine of `entry`, loading it (and closing the loaded model first) unless it is the
+loaded one. Needs `r.lock`. A load that fails is reported in `/v1/models` and rethrown.
+"""
+function ensure_loaded!(r::Router, e::ModelEntry)
+    r.current_id == e.id && return r.current
+    unload!(r)
+    lock(r.status_lock) do
+        r.loading = e.id
+        delete!(r.failed, e.id)
+    end
+    notify!(r, e.id, "status_change", obj("status" => "loading"))
+    log_line(r, "loading ", e.id, " from ", e.path)
+    engine = try
+        isnothing(e.error) || throw(ArgumentError(e.error))
+        t = @elapsed engine = r.load(e)
+        log_line(r, "loaded ", e.id, " in ", round(t; digits = 1), " s: context ", model_info(engine).nctx, isnothing(r.free) ? "" : ", $(gib(r.free())) GiB of device memory free")
+        engine
+    catch err
+        msg = err isa ArgumentError ? err.msg : sprint(showerror, err)
+        lock(r.status_lock) do
+            r.loading = nothing
+            r.failed[e.id] = msg
+        end
+        log_line(r, "loading ", e.id, " failed: ", msg)
+        isnothing(r.free) || (r.baseline = r.free())
+        notify!(r, e.id, "status_change", obj("status" => "unloaded", "exit_code" => 1))
+        rethrow()
+    end
+    lock(r.status_lock) do
+        r.current, r.current_id, r.loading = engine, e.id, nothing
+    end
+    notify!(r, e.id, "status_change", obj("status" => "loaded"))
+    return engine
+end
+
+Base.close(r::Router) = lock(() -> unload!(r), r.lock)
+
+# Ends the `/models/sse` streams, which otherwise stay open and keep the listener from closing.
+function end_streams!(r::Router)
+    lock(r.status_lock) do
+        foreach(close, r.listeners)
+    end
+    return nothing
+end
+
+"""
+    with_model(f, r, name; autoload = true)
+
+`f(engine)` for the model `name` selects, loading it first unless `autoload` is false (then
+an `ApiError` if it is not loaded). Runs while no other request does.
+"""
+function with_model(f, r::Router, name; autoload::Bool = true)
+    e = find_model(r, name)
+    return lock(r.lock) do
+        autoload || r.current_id == e.id || throw(bad_request("model is not loaded"))
+        f(ensure_loaded!(r, e))
+    end
+end
+
+# The context `/v1/models` reports: the loaded engine's, else the one `load_engine` would
+# choose with the device memory free when nothing was loaded.
+function planned_ctx(r::Router, e::ModelEntry)
+    r.current_id == e.id && return model_info(r.current).nctx
+    isnothing(e.ctx) || return e.ctx
+    isnothing(r.baseline) && return nothing
+    try
+        return fit_context(r.baseline, e.layout; margin = r.margin, trained = e.trained)
+    catch err
+        err isa ArgumentError || rethrow()
+        return nothing
+    end
+end
+
+"""
+    router_models_json(r) -> JSON.Object
+
+The body of `GET /v1/models` in router mode, as llama-server's router lists its models: each
+with its `status` (`value` `loaded`, `loading` or `unloaded`, the settings it runs with as
+`args`, and `failed` with an `exit_code` and the `error` after a failed load), and `meta`
+with the context (`n_ctx`) and the trained context (`n_ctx_train`). `source` is `preset`, the
+llama-server source whose unloaded models clients may request directly (they load on first use).
+"""
+function router_models_json(r::Router)
+    t = round(Int, time())
+    data = lock(r.status_lock) do
+        map(r.entries) do e
+            value = e.id == r.loading ? "loading" : e.id == r.current_id ? "loaded" : "unloaded"
+            ctx = planned_ctx(r, e)
+            args = Any[]
+            isnothing(ctx) || append!(args, ["--ctx", string(ctx)])
+            isnothing(e.draft) || append!(args, ["--draft", e.draft, "--draft-max", string(e.draft_max)])
+            status = obj("value" => value, "args" => args)
+            if haskey(r.failed, e.id)
+                status["failed"] = true
+                status["exit_code"] = 1
+                status["error"] = r.failed[e.id]
+            end
+            obj(
+                "id" => e.id, "aliases" => e.aliases, "tags" => Any[], "object" => "model", "owned_by" => "anvillm", "created" => t,
+                "status" => status, "path" => e.path,
+                "architecture" => obj("input_modalities" => Any["text"], "output_modalities" => Any["text"]),
+                "source" => "preset", "can_remove" => false,
+                "meta" => obj("n_ctx" => something(ctx, 0), "n_ctx_train" => e.trained),
+            )
+        end
+    end
+    return obj("data" => data, "object" => "list")
+end
+
+"The body of `GET /props` without `model` in router mode, as llama-server's router sends it."
+function router_props_json(r::Router)
+    return obj(
+        "role" => "router", "max_instances" => 1, "models_autoload" => true,
+        "model_alias" => "anvillm", "model_path" => "none",
+        "default_generation_settings" => obj("params" => obj(), "n_ctx" => 0),
+        "ui_settings" => obj(), "build_info" => build_info(), "cors_proxy_enabled" => false,
+    )
+end
+
+"""
+    device_free() -> Int
+
+The free device memory, in bytes, once freed arrays are collected and the memory pool has
+given back what it keeps for reuse (a released state stays in the pool until then).
+"""
+function device_free()
+    GC.gc(true)
+    AMDGPU.reclaim()
+    AnviLLM.settle_frees!(AMDGPU.ROCBackend())
+    return Int(AMDGPU.free())
+end
+
+"""
+    load_engine(entry; chunk = 512, margin = MARGIN) -> Engine
+
+Loads `entry` with the largest context that fits ([`fit_context`](@ref)): estimated from the
+free device memory before loading (the context the weights are loaded and compiled for), then
+computed from the free memory once the weights and the draft head are on the device. A
+context set by the override file is checked against the same memory instead.
+"""
+function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARGIN)
+    free = device_free
+    if isnothing(e.ctx)
+        ctx = fit_context(free(), e.layout; margin, trained = e.trained)
+        fit = () -> fit_context(free(), e.layout; margin, trained = e.trained, loaded = true)
+    else
+        ctx = e.ctx
+        fit = function ()
+            need = state_bytes(e.layout, ctx) + margin
+            need <= free() || throw(ArgumentError("ctx $ctx needs $(gib(need)) GiB of device memory beside the weights, with $(gib(margin)) GiB kept free; $(gib(free())) GiB are free"))
+            return ctx
+        end
+    end
+    return Engine(e.path; ctx, chunk, alias = e.id, draft = e.draft, draft_max = max(e.draft_max, 1), defaults = e.sampling, fit_ctx = fit)
+end
+
+"""
+    serve_models(dir; chunk = 512, host, port, api_key, api_key_file, ssl_cert, ssl_key, ui) -> ModelServer
+
+Serve the models under `dir` ([`discover_models`](@ref)) through a [`Router`](@ref), each
+loaded with [`load_engine`](@ref) when a request names it. The other options are
+[`serve`](@ref)'s.
+"""
+function serve_models(dir::AbstractString; chunk::Integer = 512, api_key = nothing, api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing, kw...)
+    serve_credentials(api_key, api_key_file, ssl_cert, ssl_key) # fail before reading the models
+    ui_root(ui)
+    entries = discover_models(dir; chunk, log = stderr)
+    isempty(entries) && throw(ArgumentError("no models to serve in $dir"))
+    r = Router(entries, e -> load_engine(e; chunk); free = device_free)
+    return serve(r; api_key, api_key_file, ssl_cert, ssl_key, ui, kw...)
+end
+
+# --- router endpoints -----------------------------------------------------------------------
+
+models_body(r::Router, target) = router_models_json(r)
+
+function props_body(r::Router, target, ui)
+    name = query_param(target, "model")
+    isnothing(name) && return router_props_json(r)
+    return with_model(e -> props_json(model_info(e), ui), r, name; autoload = autoload_param(target))
+end
+
+with_engine(f, r::Router, body, target) = with_model(f, r, get(body, "model", nothing); autoload = autoload_param(target))
+
+# A query parameter of the request target, or `nothing`.
+function query_param(target, key)
+    q = HTTP.URIs.queryparams(HTTP.URIs.URI(target))
+    return get(q, key, nothing)
+end
+
+# As llama-server's `autoload` parameter: requests load their model unless it is false or 0.
+autoload_param(target) = something(query_param(target, "autoload"), "true") in ("true", "1")
+
+# The SSE stream of `/models/sse`: one `data:` line per status change until the client leaves.
+function models_sse!(r::Router, resp::Responder)
+    ch = Channel{Any}(Inf)
+    lock(() -> push!(r.listeners, ch), r.status_lock)
+    try
+        start_sse!(resp)
+        for msg in ch
+            sse!(resp, sse(msg))
+        end
+    finally
+        lock(() -> filter!(c -> c !== ch, r.listeners), r.status_lock)
+    end
+    return nothing
+end
+
+# Runs `f` in a task of its own, logging an error it throws (the request has been answered).
+function in_background(f, r::Router, what)
+    Threads.@spawn try
+        f()
+    catch err
+        log_line(r, what, " failed: ", sprint(showerror, err))
+    end
+    return nothing
+end
+
+"""
+    handle_router!(r, method, path, target, http, resp) -> Bool
+
+Answers the routes only router mode has; false for any other route. `POST /models/load` and
+`POST /models/unload` reply at once and do their work after the running request, as in
+llama-server; `/models/sse` reports the status changes.
+"""
+function handle_router!(r::Router, method, path, target, http, resp)
+    if method == "POST" && path == "/models/load"
+        # As llama-server: an unknown model is a 404 here, a 400 for /models/unload.
+        e = lookup_model(r, get(request_body(http), "model", nothing))
+        isnothing(e) && throw(ApiError(404, "not_found_error", "model is not found"))
+        lock(r.status_lock) do
+            e.id in (r.current_id, r.loading) && throw(bad_request("model is already running"))
+        end
+        in_background(() -> lock(() -> ensure_loaded!(r, e), r.lock), r, "loading $(e.id)")
+    elseif method == "POST" && path == "/models/unload"
+        e = lookup_model(r, get(request_body(http), "model", nothing))
+        isnothing(e) && throw(bad_request("model is not found"))
+        lock(r.status_lock) do
+            e.id in (r.current_id, r.loading) || throw(bad_request("model is not running"))
+        end
+        in_background(r, "unloading $(e.id)") do
+            lock(r.lock) do
+                r.current_id == e.id && unload!(r)
+            end
+        end
+    elseif method == "GET" && path == "/models/sse"
+        read(http)
+        models_sse!(r, resp)
+        return true
+    else
+        return false
+    end
+    send_json!(resp, 200, obj("success" => true))
+    return true
+end

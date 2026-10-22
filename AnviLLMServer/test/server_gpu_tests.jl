@@ -383,3 +383,108 @@ end
         GC.gc(true)
     end
 end
+
+@testitem "router: contexts computed for the service models match the measured fits (model files)" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+
+    M = "/home/el_oso/Documents/claude/ornith15/models"
+    GiB = 2^30
+    # Free device memory once the weights and the draft head were loaded (R9700, 31.65 GiB free
+    # before), the context each configuration was measured to fit at, and the most device memory
+    # its states took beyond the weights over three requests of up to 25.7k tokens.
+    cases = [
+        ("$M/Qwen3.8-27B-pi-Q4_K_M.gguf", "$M/mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf", 3, 12.92, 147456, 12.197),
+        ("$M/Ornith-1.5-35B-Q4_K_M.gguf", nothing, 1, 10.475, 262144, 7.225),
+        ("$M/muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf", nothing, 0, 15.64, 131072, 2.43),
+    ]
+    if !all(c -> isfile(c[1]), cases)
+        @info "skipping: the service models are not on this machine"
+    else
+        for (path, draft, nd, free, ctx, used) in cases
+            f = S.read_gguf(path)
+            l = S.memory_layout(f; draft = isnothing(draft) ? nothing : S.read_gguf(draft), draft_max = nd)
+            trained = Int(S.arch_key(f.metadata, "context_length"))
+            @test S.fit_context(round(Int, free * GiB), l; margin = S.MARGIN, trained, loaded = true) == ctx
+            # What the states took stays within the computed layout and the margin.
+            @test used * GiB <= S.state_bytes(l, ctx) + S.MARGIN
+        end
+    end
+end
+
+@testitem "router: switching between two real models through the API (real GGUF)" begin
+    using AnviLLMServer, HTTP, JSON, AMDGPU, Sockets, TOML
+    const S = AnviLLMServer
+
+    M = "/home/el_oso/Documents/claude/ornith15/models"
+    A = "$M/hf/Qwen3.5-4B/gguf/Qwen3.5-4B-Q4_K_M.gguf"
+    B = "$M/Ornith-1.5-9B-Q4_K_M.gguf"
+    if !(isfile(A) && isfile(B))
+        @info "skipping the router test: $A or $B not found"
+    else
+        mktempdir() do dir
+            symlink(A, joinpath(dir, basename(A)))
+            symlink(B, joinpath(dir, "Ornith-9B.gguf"))
+            # A short context for both, so that the test does not tune attention for new sizes.
+            open(io -> TOML.print(io, Dict("ctx" => 8192, "alias" => "small")), joinpath(dir, "Qwen3.5-4B-Q4_K_M.anvillm.toml"), "w")
+            open(io -> TOML.print(io, Dict("ctx" => 8192)), joinpath(dir, "Ornith-9B.anvillm.toml"), "w")
+            port = let l = Sockets.listen(IPv4("127.0.0.1"), 0)
+                p = Int(getsockname(l)[2])
+                close(l)
+                p
+            end
+            url = "http://127.0.0.1:$port"
+            auth = ["Authorization" => "Bearer secret"]
+            body(model) = JSON.json(Dict("model" => model, "messages" => [Dict("role" => "user", "content" => "Name three colors.")], "max_tokens" => 40, "temperature" => 0, "chat_template_kwargs" => Dict("enable_thinking" => false)))
+            chat(model) = JSON.parse(String(HTTP.post(url * "/v1/chat/completions", auth, body(model); retry = false).body))
+            status(id) = only(m for m in JSON.parse(String(HTTP.get(url * "/models", auth).body))["data"] if m["id"] == id)["status"]["value"]
+
+            free0 = S.device_free()
+            server = S.serve_models(dir; port, api_key = "secret")
+            replies = Dict{String, Any}()
+            frees = Int[]
+            try
+                @test sort([m["id"] for m in JSON.parse(String(HTTP.get(url * "/v1/models", auth).body))["data"]]) == ["Ornith-9B", "small"]
+                r1 = chat("small")
+                @test r1["model"] == "small" && !isempty(r1["choices"][1]["message"]["content"])
+                @test status("small") == "loaded" && status("Ornith-9B") == "unloaded"
+                r2 = chat("Ornith-9B")
+                @test r2["model"] == "Ornith-9B" && status("small") == "unloaded"
+                # Back to the first model by its file name: the same reply.
+                r3 = chat("Qwen3.5-4B-Q4_K_M")
+                @test r3["choices"][1]["message"]["content"] == r1["choices"][1]["message"]["content"]
+                replies["small"], replies["Ornith-9B"] = r1, r2
+                # Unload, load again, unload: device memory returns to the same level each time.
+                for _ in 1:2
+                    @test HTTP.post(url * "/models/unload", auth, JSON.json(Dict("model" => "small")); retry = false).status == 200
+                    for _ in 1:400
+                        status("small") == "unloaded" && break
+                        sleep(0.05)
+                    end
+                    @test status("small") == "unloaded"
+                    push!(frees, S.device_free())
+                    chat("small")
+                end
+            finally
+                close(server)
+            end
+            free_end = S.device_free()
+            @info "router test: free device memory" before = free0 after_unloads = frees at_end = free_end
+            # The first load keeps some memory for the process (compiled kernels); later ones do not.
+            @test abs(frees[2] - frees[1]) <= 64 * 2^20
+            @test abs(free_end - frees[1]) <= 64 * 2^20
+            @test free0 - frees[1] <= 2^30
+
+            # The replies are those of single-model mode.
+            for (id, path) in (("small", A), ("Ornith-9B", B))
+                e = S.Engine(path; ctx = 8192, alias = id)
+                try
+                    c = S.complete(e, JSON.parse(body(id)), S.gen_spec(JSON.parse(body(id))))
+                    @test c.reply.content == replies[id]["choices"][1]["message"]["content"]
+                finally
+                    close(e)
+                end
+            end
+        end
+    end
+end

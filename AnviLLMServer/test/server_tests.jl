@@ -420,6 +420,13 @@ end
     @test_throws "--ssl-cert and --ssl-key go together" S.parse_serve_args(["m.gguf", "--ssl-cert", "c.crt"])
     @test_throws "--ssl-cert and --ssl-key go together" S.parse_serve_args(["m.gguf", "--ssl-key", "c.key"])
     @test_throws "--api-key and --api-key-file exclude each other" S.parse_serve_args(["m.gguf", "--api-key", "a", "--api-key-file", "k"])
+    path, o = S.parse_serve_args(["--models-dir", "/models", "--port", "443", "--chunk", "256"])
+    @test isnothing(path) && o == Dict(:models_dir => "/models", :port => 443, :chunk => 256)
+    @test_throws "give a model file or --models-dir, not both" S.parse_serve_args(["m.gguf", "--models-dir", "/models"])
+    for flag in ("--ctx", "--alias", "--draft", "--draft-max")
+        @test_throws "$flag applies to one model" S.parse_serve_args(["--models-dir", "/models", flag, "2"])
+    end
+    @test_throws "serve needs a model file or --models-dir" S.parse_serve_args(String[])
     redirect_stderr(devnull) do
         redirect_stdout(devnull) do
             @test S.run_cli(String[]) == 2
@@ -431,6 +438,10 @@ end
             @test S.run_cli(["serve", "--draft", "/nonexistent/draft.gguf", @__FILE__]) == 1
             @test S.run_cli(["serve", "--draft-max", "2", @__FILE__]) == 2
             @test S.run_cli(["serve", "--ssl-cert", "/nonexistent.crt", "--ssl-key", "/nonexistent.key", @__FILE__]) == 2
+            @test S.run_cli(["serve", "--models-dir", "/nonexistent"]) == 1
+            mktempdir() do dir
+                @test S.run_cli(["serve", "--models-dir", dir]) == 2 # no models in it
+            end
         end
     end
 end
@@ -558,5 +569,372 @@ end
         finally
             close(server)
         end
+    end
+end
+
+@testmodule RouterFiles begin
+    using GGUFForge, TOML
+
+    # A small GGUF file of architecture `arch` with `blocks` blocks, `nextn` of them
+    # next-token-prediction blocks, and a tensor for each block in `tensor_blocks`
+    # (`blk.L.nextn.eh_proj.weight` for the prediction blocks).
+    function qwen_file(
+            path; arch = "qwen35", blocks = 4, nextn = 0, tensor_blocks = 0:(blocks - 1), template = true,
+            name = "test model", vocab = 8, extra = Pair{String, Any}[],
+        )
+        a(k) = "$arch.$k"
+        kvs = Pair{String, Any}[
+            "general.architecture" => arch, "general.name" => name,
+            a("block_count") => UInt32(blocks), a("context_length") => UInt32(65536), a("embedding_length") => UInt32(64),
+            a("feed_forward_length") => UInt32(128), a("attention.head_count") => UInt32(4), a("attention.head_count_kv") => UInt32(2),
+            a("attention.key_length") => UInt32(32), a("attention.value_length") => UInt32(32), a("full_attention_interval") => UInt32(4),
+            a("ssm.conv_kernel") => UInt32(4), a("ssm.group_count") => UInt32(2), a("ssm.inner_size") => UInt32(64),
+            a("ssm.state_size") => UInt32(16), a("ssm.time_step_rank") => UInt32(4),
+            "tokenizer.ggml.tokens" => ["t$i" for i in 1:vocab],
+        ]
+        nextn > 0 && push!(kvs, a("nextn_predict_layers") => UInt32(nextn))
+        template && push!(kvs, "tokenizer.chat_template" => "{{ messages }}")
+        append!(kvs, extra)
+        tensors = Pair{String, Any}[]
+        for L in tensor_blocks
+            push!(tensors, (L >= blocks - nextn ? "blk.$L.nextn.eh_proj.weight" : "blk.$L.attn_norm.weight") => ones(Float32, 64))
+        end
+        mkpath(dirname(path))
+        return GGUFForge.write_gguf(path, kvs, tensors)
+    end
+
+    write_toml(path, d) = open(io -> TOML.print(io, d), path, "w")
+end
+
+@testitem "router: model discovery, draft files and override files" setup = [RouterFiles] begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+    using .RouterFiles: qwen_file, write_toml
+
+    mktempdir() do dir
+        qwen_file(joinpath(dir, "A-Q4_K_M.gguf"); name = "a model")
+        # A draft-only file for A: block 4 only; matched by its name (general.name differs).
+        qwen_file(joinpath(dir, "mtp", "mtp-A-Q8_0.gguf"); blocks = 5, nextn = 1, tensor_blocks = [4], name = "draft")
+        # Its own prediction block.
+        qwen_file(joinpath(dir, "sub", "B-Q4_K_M.gguf"); blocks = 5, nextn = 1)
+        # Matched by general.name, whatever the file names.
+        qwen_file(joinpath(dir, "C.gguf"); name = "the c model")
+        qwen_file(joinpath(dir, "other-draft.gguf"); blocks = 5, nextn = 1, tensor_blocks = [4], name = "the c model")
+        # A qwen35moe model with its own block: one proposal.
+        qwen_file(joinpath(dir, "M.gguf"); arch = "qwen35moe", blocks = 5, nextn = 1)
+        # A draft file whose shape differs from every model: never chosen.
+        qwen_file(joinpath(dir, "mtp-Z.gguf"); blocks = 9, nextn = 1, tensor_blocks = [8])
+        qwen_file(joinpath(dir, "Z.gguf"); vocab = 9)
+        # Files that are not models: a projector, no template, an architecture without a
+        # recipe, a file of prediction blocks only (as gemma4-assistant), a broken file.
+        qwen_file(joinpath(dir, "mmproj-A-F16.gguf"))
+        qwen_file(joinpath(dir, "notemplate.gguf"); template = false)
+        qwen_file(joinpath(dir, "llama.gguf"); arch = "llama")
+        qwen_file(joinpath(dir, "assistant.gguf"); blocks = 4, nextn = 4)
+        write(joinpath(dir, "broken.gguf"), "not a gguf")
+        write(joinpath(dir, "readme.txt"), "x")
+
+        log = IOBuffer()
+        entries = S.discover_models(dir; log)
+        text = String(take!(log))
+        byid = Dict(e.id => e for e in entries)
+        @test sort(collect(keys(byid))) == ["A-Q4_K_M", "B-Q4_K_M", "C", "M", "Z"]
+        @test byid["A-Q4_K_M"].draft == joinpath(dir, "mtp", "mtp-A-Q8_0.gguf") && byid["A-Q4_K_M"].draft_max == 3
+        @test byid["B-Q4_K_M"].draft == joinpath(dir, "sub", "B-Q4_K_M.gguf") && byid["B-Q4_K_M"].draft_max == 3
+        @test byid["C"].draft == joinpath(dir, "other-draft.gguf")
+        @test byid["M"].draft == joinpath(dir, "M.gguf") && byid["M"].draft_max == 1
+        @test isnothing(byid["Z"].draft) && iszero(byid["Z"].draft_max)
+        @test byid["A-Q4_K_M"].trained == 65536 && byid["A-Q4_K_M"].arch == "qwen35"
+        for (file, reason) in (
+                "mmproj-A-F16.gguf" => "a multimodal projector", "notemplate.gguf" => "no chat template",
+                "llama.gguf" => "no recipe for architecture llama", "broken.gguf" => "",
+            )
+            @test occursin("skipping $(joinpath(dir, file)): $reason", text)
+        end
+        @test !occursin("assistant.gguf", text) && !occursin("readme", text) # draft files and other files are not reported
+        # A separate draft file's tensors count with the model's.
+        @test byid["A-Q4_K_M"].layout.weights == S.tensor_bytes(S.read_gguf(joinpath(dir, "A-Q4_K_M.gguf"))) + S.tensor_bytes(S.read_gguf(joinpath(dir, "mtp", "mtp-A-Q8_0.gguf")))
+
+        @test S.gguf_role("x.gguf", S.read_gguf(joinpath(dir, "assistant.gguf"))) == (:draft, "holds only next-token-prediction blocks")
+        @test S.base_name("/m/Swift-1.5-Qwen3.8-27B-Uncensored-Dynamic-MTP-UD-Q4_K_XL.gguf") == "Swift-1.5-Qwen3.8-27B-Uncensored-Dynamic-MTP"
+        @test S.base_name("mtp-Qwen3.8-27B-pi-Q8_0.gguf") == "mtp-Qwen3.8-27B-pi" && S.base_name("gemma4-v2-Q6_K.gguf") == "gemma4-v2"
+
+        # Two draft files that both match: no default.
+        qwen_file(joinpath(dir, "mtp-A-Q4_K_M.gguf"); blocks = 5, nextn = 1, tensor_blocks = [4])
+        @test isnothing(only(e for e in S.discover_models(dir) if e.id == "A-Q4_K_M").draft)
+        rm(joinpath(dir, "mtp-A-Q4_K_M.gguf"))
+
+        # Override files.
+        write_toml(
+            joinpath(dir, "sub", "B-Q4_K_M.anvillm.toml"),
+            Dict("alias" => "bee", "ctx" => 8192, "draft_max" => 2, "sampling" => Dict("temperature" => 0.3, "top_k" => 20)),
+        )
+        write_toml(joinpath(dir, "C.anvillm.toml"), Dict("draft" => false))
+        write_toml(joinpath(dir, "Z.anvillm.toml"), Dict("draft" => "mtp/missing.gguf"))
+        write_toml(joinpath(dir, "M.anvillm.toml"), Dict("draft" => "../$(basename(dir))/mtp/mtp-A-Q8_0.gguf", "draft_max" => 4))
+        entries = S.discover_models(dir)
+        byid = Dict(e.id => e for e in entries)
+        b = byid["bee"]
+        @test b.aliases == ["B-Q4_K_M"] && b.ctx == 8192 && b.draft_max == 2 && b.sampling == Dict("temperature" => 0.3, "top_k" => 20)
+        @test isnothing(byid["C"].draft) && iszero(byid["C"].draft_max)
+        @test occursin("the draft file $(joinpath(dir, "mtp", "missing.gguf")) does not exist", byid["Z"].error)
+        @test byid["M"].draft == joinpath(dir, "mtp", "mtp-A-Q8_0.gguf") && byid["M"].draft_max == 4
+
+        bad = joinpath(dir, "bad.toml")
+        write_toml(bad, Dict("contxt" => 1))
+        @test_throws "unknown key contxt" S.read_override(bad)
+        write_toml(bad, Dict("ctx" => 0))
+        @test_throws "ctx must be a positive integer" S.read_override(bad)
+        write_toml(bad, Dict("sampling" => Dict("temp" => 1)))
+        @test_throws "unknown sampling key temp" S.read_override(bad)
+        write_toml(bad, Dict("sampling" => Dict("top_p" => "high")))
+        @test_throws "sampling.top_p must be a number" S.read_override(bad)
+        write_toml(bad, Dict("draft" => 3))
+        @test_throws "draft must be a file name or false" S.read_override(bad)
+        write(bad, "ctx = ")
+        @test_throws ArgumentError S.read_override(bad)
+
+        # Two models answering to one name.
+        write_toml(joinpath(dir, "C.anvillm.toml"), Dict("alias" => "bee"))
+        @test_throws "two models answer to \"bee\"" S.discover_models(dir)
+        @test_throws "no such directory" S.discover_models(joinpath(dir, "none"))
+    end
+end
+
+@testitem "router: context arithmetic" begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+
+    # A qwen35 model: 8 blocks, every 4th full attention (2 layers), the rest delta nets.
+    md = Dict{String, Any}(
+        "general.architecture" => "qwen35", "qwen35.block_count" => 8, "qwen35.embedding_length" => 256,
+        "qwen35.feed_forward_length" => 512, "qwen35.attention.head_count" => 4, "qwen35.attention.head_count_kv" => 2,
+        "qwen35.attention.key_length" => 128, "qwen35.full_attention_interval" => 4, "qwen35.ssm.conv_kernel" => 4,
+        "qwen35.ssm.group_count" => 2, "qwen35.ssm.inner_size" => 512, "qwen35.ssm.state_size" => 128,
+        "qwen35.ssm.time_step_rank" => 4, "tokenizer.ggml.tokens" => fill("t", 1000),
+    )
+    attention, recurrent = S.layer_shapes(md)
+    @test attention == fill((; hd = 128, nh = 4, nkv = 2, window = 0), 2)
+    @test recurrent == fill(4 * (3 * (2 * 2 * 128 + 4 * 128) + 4 * 128 * 128), 6)
+    # Keys and values of 2 heads of 128 Float16 values per layer and position, and the scores
+    # scratch: 8 tokens × 4 heads × (128 + 2) Float32 per 64 positions.
+    scores = 4 * 8 * 4 * 130
+    @test AnviLLM.attention_scratch_length(128, 4, 128; tokens = 8) * 4 - AnviLLM.attention_scratch_length(64, 4, 128; tokens = 8) * 4 == scores
+    pp, fixed = S.state_layout(attention, recurrent, 512, 5)
+    @test pp == 2 * (2 * 2 * 128 * 2) + cld(scores, 64)
+    @test fixed == 5 * 6 * recurrent[1] + scores
+
+    # With a draft head: one more full-attention layer, its scratch, and a trail of 3 + 1.
+    f = (; metadata = md, tensor_infos = [])
+    l0 = S.memory_layout(f; chunk = 512, snapshots = 4)
+    l3 = S.memory_layout(f; chunk = 512, snapshots = 4, draft_max = 3)
+    @test l0.per_position == pp && l0.fixed == fixed + S.scratch_bytes(md, 512, 0)
+    hp, hf = S.state_layout(attention[1:1], Int[], 512, 1)
+    @test l3.per_position == pp + hp
+    @test l3.fixed == 9 * 6 * recurrent[1] + scores + S.scratch_bytes(md, 512, 3) + hf + S.scratch_bytes(md, 512, 0)
+    @test S.scratch_bytes(md, 512, 3) == 4 * (512 * (8 * 256 + 2 * 1024) + 1000 * 6)
+
+    # Sliding-window layers hold window + chunk - 1 positions whatever the context.
+    g = Dict{String, Any}(
+        "general.architecture" => "gemma4", "gemma4.block_count" => 4, "gemma4.attention.head_count" => 8,
+        "gemma4.attention.head_count_kv" => Int32[4, 4, 4, 1], "gemma4.attention.key_length" => 512,
+        "gemma4.attention.key_length_swa" => 256, "gemma4.attention.sliding_window" => 1024,
+        "gemma4.attention.sliding_window_pattern" => Bool[1, 1, 1, 0],
+    )
+    attention, recurrent = S.layer_shapes(g)
+    @test attention == [fill((; hd = 256, nh = 8, nkv = 4, window = 1024), 3); (; hd = 512, nh = 8, nkv = 1, window = 0)]
+    @test isempty(recurrent)
+    pp, fixed = S.state_layout(attention, recurrent, 512, 1)
+    gscores = 4 * 8 * 8 * 514
+    @test pp == 2 * 2 * 512 * 1 + cld(gscores, 64)
+    @test fixed == 3 * 2 * 2 * 256 * 4 * 1535 + gscores + 4 * AnviLLM.attention_scratch_length(1535, 8, 256; tokens = 8)
+    @test_throws "no memory layout for architecture llama" S.layer_shapes(Dict{String, Any}("general.architecture" => "llama", "llama.attention.head_count" => 1, "llama.attention.head_count_kv" => 1))
+
+    # fit_context: free memory less the margin, the fixed part and (unless loaded) the weights
+    # with WEIGHTS_SLACK, over the per-position bytes, down to a multiple of 4096, at most the
+    # trained context.
+    GiB = 2^30
+    l = S.MemoryLayout(10GiB, 64 * 1024, GiB)
+    @test S.fit_context(20GiB, l; margin = GiB, trained = 1 << 20, loaded = true) == 18 * 16384 - 18 * 16384 % 4096
+    @test S.fit_context(20GiB, l; margin = GiB, trained = 1 << 20) == (20 - 1 - 1 - 10 - 1) * 16384
+    @test S.fit_context(20GiB, l; margin = GiB, trained = 65536) == 65536
+    @test S.fit_context(13GiB + 300 * 1024^2, l; margin = GiB, trained = 1 << 20) == 4096 # 300 MiB: 4800 positions
+    @test_throws "the model does not fit: 13.0 GiB of device memory are free; its weights take 10.0 GiB" S.fit_context(13GiB, l; margin = GiB, trained = 1 << 20)
+    @test S.fit_context(GiB + 64 * 1024 * 2100 + GiB, l; margin = GiB, trained = 2048, loaded = true) == 2048 # a trained context below 4096
+    @test S.state_bytes(l, 100) == GiB + 100 * 64 * 1024
+end
+
+@testmodule FakeRouter begin
+    using AnviLLMServer, HTTP, JSON, Sockets
+    const S = AnviLLMServer
+
+    struct FakeEngine
+        id::String
+        nctx::Int
+        log::Vector{String} # "close ID" when closed
+    end
+    FakeEngine(id, nctx) = FakeEngine(id, nctx, String[])
+    Base.close(e::FakeEngine) = push!(e.log, "close $(e.id)")
+    S.model_info(e::FakeEngine) = (; alias = e.id, path = "/m/$(e.id).gguf", nctx = e.nctx, template = "{{ m }}", bos = "", eos = "", speculative = false)
+    S.chat_completions(e::FakeEngine, r::S.Responder, body) = S.send_json!(r, 200, Dict("model" => e.id, "temperature" => get(body, "temperature", nothing)))
+    S.messages(e::FakeEngine, r::S.Responder, body) = S.send_json!(r, 200, Dict("type" => "message", "model" => e.id))
+
+    entry(id; aliases = String[], error = nothing, ctx = nothing) =
+        S.ModelEntry(id, aliases, "/m/$id.gguf", "qwen35", nothing, 0, ctx, 65536, S.MemoryLayout(2^30, 1024, 2^20), Dict{String, Any}(), error)
+
+    function free_port()
+        l = Sockets.listen(IPv4("127.0.0.1"), 0)
+        p = Int(getsockname(l)[2])
+        close(l)
+        return p
+    end
+end
+
+@testitem "router: switching models one at a time" setup = [FakeRouter] begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+    using .FakeRouter: FakeEngine, entry
+
+    events = String[]
+    loads = String[]
+    function load(e)
+        push!(loads, e.id)
+        e.id == "huge" && error("the model's tensors take 40 GiB; 30 GiB of device memory are free")
+        return FakeEngine(e.id, 4096, events)
+    end
+    r = S.Router([entry("a"; aliases = ["alpha"]), entry("b"), entry("huge"), entry("broken"; error = "x.toml: unknown key y")], load; free = () -> 8 * 2^30, log = devnull)
+
+    @test S.with_model(e -> e.id, r, "a") == "a"
+    @test S.with_model(e -> e.id, r, "alpha") == "a" # by alias, no reload
+    @test loads == ["a"] && isempty(events)
+    @test S.with_model(e -> e.id, r, "b") == "b"
+    @test loads == ["a", "b"] && events == ["close a"]
+    @test_throws "model is not loaded" S.with_model(e -> e.id, r, "a"; autoload = false)
+    @test_throws "model 'c' not found" S.with_model(identity, r, "c")
+    @test_throws "model name is missing from the request" S.with_model(identity, r, nothing)
+    # A load that fails leaves nothing loaded and is reported.
+    @test_throws "40 GiB" S.with_model(identity, r, "huge")
+    @test events == ["close a", "close b"] && isnothing(r.current)
+    st = S.router_models_json(r)["data"][3]["status"]
+    @test st["value"] == "unloaded" && st["failed"] === true && st["exit_code"] == 1 && occursin("40 GiB", st["error"])
+    @test_throws "x.toml: unknown key y" S.with_model(identity, r, "broken")
+    @test "broken" ∉ loads
+    # A later successful load clears the failure.
+    S.with_model(identity, r, "a")
+    @test !haskey(S.router_models_json(r)["data"][1]["status"], "failed")
+
+    # Requests run one at a time: a switch waits for the running request.
+    order = String[]
+    started = Channel{Nothing}(1)
+    t1 = Threads.@spawn S.with_model(r, "a") do e
+        put!(started, nothing)
+        sleep(0.5)
+        push!(order, "a done")
+    end
+    take!(started)
+    t2 = Threads.@spawn S.with_model(e -> push!(order, "b ran"), r, "b")
+    wait(t1); wait(t2)
+    @test order == ["a done", "b ran"]
+    close(r)
+    @test events[end] == "close b" && isnothing(r.current)
+end
+
+@testitem "router: endpoints and their llama-server shapes" setup = [FakeRouter] begin
+    using AnviLLMServer, HTTP, JSON
+    const S = AnviLLMServer
+    using .FakeRouter: FakeEngine, entry, free_port
+
+    gate = Channel{Nothing}(Inf) # each load waits for a token, so the tests see "loading"
+    load(e) = (take!(gate); FakeEngine(e.id, e.id == "a" ? 8192 : 4096))
+    r = S.Router([entry("a"; aliases = ["alpha"]), entry("b"; ctx = 16384)], load; free = () -> 2^30 + 2^20 + 1024 * 40960 + S.MARGIN + S.WEIGHTS_SLACK, log = devnull)
+    port = free_port()
+    server = HTTP.serve!(h -> S.handle(r, "k", nothing, h), "127.0.0.1", port; stream = true, verbose = -1)
+    url = "http://127.0.0.1:$port"
+    auth = ["Authorization" => "Bearer k"]
+    get(path) = (x = HTTP.get(url * path, auth; status_exception = false, retry = false); (x.status, JSON.parse(String(x.body))))
+    post(path, body) = (x = HTTP.post(url * path, auth, JSON.json(body); status_exception = false, retry = false); (x.status, JSON.parse(String(x.body))))
+    status(id) = only(m for m in get("/models")[2]["data"] if m["id"] == id)["status"]["value"]
+    function until(f)
+        for _ in 1:200
+            f() && return true
+            sleep(0.025)
+        end
+        return false
+    end
+    try
+        # The status feed, read from the start.
+        sse = Channel{Any}(Inf)
+        feed = @async HTTP.open("GET", url * "/models/sse", auth) do io
+            buf = ""
+            while !eof(io)
+                buf *= String(readavailable(io))
+                while occursin("\n\n", buf)
+                    rec, buf = split(buf, "\n\n"; limit = 2)
+                    put!(sse, JSON.parse(chopprefix(rec, "data: ")))
+                end
+            end
+        end
+        @test until(() -> !isempty(r.listeners))
+
+        s, m = get("/v1/models")
+        @test s == 200 && m["object"] == "list" && !haskey(m, "models")
+        a = m["data"][1]
+        @test a["id"] == "a" && a["aliases"] == ["alpha"] && a["object"] == "model" && a["owned_by"] == "anvillm" && a["created"] isa Integer
+        @test a["status"] == Dict("value" => "unloaded", "args" => ["--ctx", "40960"]) # the context that fits
+        @test a["meta"] == Dict("n_ctx" => 40960, "n_ctx_train" => 65536) && a["path"] == "/m/a.gguf"
+        @test a["architecture"] == Dict("input_modalities" => ["text"], "output_modalities" => ["text"])
+        @test a["source"] == "preset" && a["can_remove"] === false
+        @test m["data"][2]["meta"]["n_ctx"] == 16384 # set by its override file
+
+        s, p = get("/props")
+        @test s == 200 && p["role"] == "router" && p["models_autoload"] === true && p["max_instances"] == 1
+        @test p["default_generation_settings"] == Dict("params" => Dict(), "n_ctx" => 0) && startswith(p["build_info"], "anvillm ")
+        @test get("/props?model=a&autoload=false") == (400, Dict("error" => Dict("code" => 400, "message" => "model is not loaded", "type" => "invalid_request_error")))
+
+        # /models/load replies at once; the feed and the list follow the load.
+        @test post("/models/load", Dict("model" => "alpha")) == (200, Dict("success" => true))
+        @test until(() -> status("a") == "loading")
+        @test post("/models/load", Dict("model" => "a"))[1] == 400 # already running
+        put!(gate, nothing)
+        @test until(() -> status("a") == "loaded")
+        @test take!(sse) == Dict("model" => "a", "event" => "status_change", "data" => Dict("status" => "loading"))
+        @test take!(sse) == Dict("model" => "a", "event" => "status_change", "data" => Dict("status" => "loaded"))
+        @test get("/v1/models")[2]["data"][1]["meta"]["n_ctx"] == 8192 # the loaded engine's
+        s, p = get("/props?model=a&autoload=false")
+        @test s == 200 && p["role"] == "model" && p["model_alias"] == "a" && p["default_generation_settings"]["n_ctx"] == 8192
+        @test post("/models/load", Dict("model" => "nope")) == (404, Dict("error" => Dict("code" => 404, "message" => "model is not found", "type" => "not_found_error")))
+        @test post("/models/unload", Dict("model" => "b")) == (400, Dict("error" => Dict("code" => 400, "message" => "model is not running", "type" => "invalid_request_error")))
+        @test post("/models/unload", Dict("model" => "nope"))[2]["error"]["message"] == "model is not found"
+
+        # Generation routes select by `model`, loading it (and unloading the other) first.
+        put!(gate, nothing)
+        @test post("/v1/chat/completions", Dict("model" => "b", "messages" => [])) == (200, Dict("model" => "b", "temperature" => nothing))
+        @test take!(sse)["data"] == Dict("status" => "unloaded", "exit_code" => 0)
+        @test [take!(sse)["data"]["status"] for _ in 1:2] == ["loading", "loaded"]
+        @test status("a") == "unloaded" && status("b") == "loaded"
+        @test post("/v1/messages", Dict("model" => "b", "messages" => [])) == (200, Dict("type" => "message", "model" => "b"))
+        s, e = post("/v1/chat/completions", Dict("messages" => []))
+        @test s == 400 && e["error"]["message"] == "model name is missing from the request"
+        s, e = post("/v1/chat/completions", Dict("model" => "zzz", "messages" => []))
+        @test s == 400 && e["error"]["message"] == "model 'zzz' not found"
+        x = HTTP.post(url * "/v1/messages", auth, JSON.json(Dict("model" => "zzz", "messages" => [])); status_exception = false, retry = false)
+        @test x.status == 400 && JSON.parse(String(x.body)) == Dict("type" => "error", "error" => Dict("type" => "invalid_request_error", "message" => "model 'zzz' not found"))
+        s, e = post("/v1/chat/completions?autoload=false", Dict("model" => "a", "messages" => []))
+        @test s == 400 && e["error"]["message"] == "model is not loaded"
+
+        @test post("/models/unload", Dict("model" => "b")) == (200, Dict("success" => true))
+        @test until(() -> status("b") == "unloaded") && isnothing(r.current)
+        # /props?model= loads the model unless autoload is false.
+        put!(gate, nothing)
+        s, p = get("/props?model=alpha")
+        @test s == 200 && p["model_alias"] == "a"
+
+        # Single-model routes stay: health without a key, the key everywhere else.
+        @test HTTP.get(url * "/health"; retry = false).status == 200
+        @test HTTP.get(url * "/v1/models"; status_exception = false, retry = false).status == 401
+        @test HTTP.post(url * "/models/load", [], "{}"; status_exception = false, retry = false).status == 401
+    finally
+        S.end_streams!(r) # the feed would keep the listener open
+        close(server)
     end
 end

@@ -1,7 +1,8 @@
 # Server
 
-`AnviLLMServer`, in the `AnviLLMServer/` directory of the repository, serves one GGUF model
-over an OpenAI-compatible API (`/v1/chat/completions`, `/v1/models`) and an
+`AnviLLMServer`, in the `AnviLLMServer/` directory of the repository, serves one GGUF model,
+or every model in a directory one at a time ([router mode](#router-mode)), over an
+OpenAI-compatible API (`/v1/chat/completions`, `/v1/models`) and an
 Anthropic-compatible one (`/v1/messages`), both with and without streaming. It installs as
 the Pkg app `anvillm`:
 
@@ -28,13 +29,16 @@ files are public; the API still needs the key, which the UI takes in its setting
 read from `DIR/_gzip/` with `Content-Encoding: gzip` when the browser accepts it, else from
 `DIR`; nothing outside `DIR` is served.
 
-The UI runs in its single-model mode. The server answers `GET /props` (model alias and path,
-`--ctx`, the sampling defaults, the chat template, token strings, `anvillm <version>` as the
-build, no image or audio input) and lists the model in `/v1/models`. Chat, streaming,
-reasoning and tool calls from the UI's own tools work. `/tools` and `/cors-proxy` answer 403
-`this feature is disabled`, as `llama-server` does without them, so the UI offers no server
-tools or MCP proxy. Not supported: image and audio attachments, router-mode model loading,
-the `n_predict = 0` cache pre-fill setting, the stop-reasoning control and timing statistics.
+With one model the UI runs in its single-model mode. The server answers `GET /props` (model
+alias and path, `--ctx`, the sampling defaults, the chat template, token strings,
+`anvillm <version>` as the build, no image or audio input) and lists the model in
+`/v1/models`. In router mode (`--models-dir`) the UI runs in its router mode: its model
+selector lists every model with its status and loads the one chosen, following the load on
+`/models/sse`. Chat, streaming, reasoning and tool calls from the UI's own tools work.
+`/tools` and `/cors-proxy` answer 403 `this feature is disabled`, as `llama-server` does
+without them, so the UI offers no server tools or MCP proxy. Not supported: image and audio
+attachments, the `n_predict = 0` cache pre-fill setting, the stop-reasoning control and
+timing statistics.
 
 The prompt comes from the file's chat template. Sampling settings default to
 llama-server's and can be set per request (`temperature`, `top_k`, `top_p`, `min_p`,
@@ -68,40 +72,133 @@ unset. An explicit `chat_template_kwargs.reasoning_strength` wins. Anthropic `th
 are not mapped to an effort, as in `llama-server`. Templates may call `strftime_now(format)`,
 which formats the current local time.
 
-## Running as a service
-
-`AnviLLMServer/deploy/` holds three systemd units that run `anvillm serve` on port 443 with
-TLS, an API key file and the llama.cpp web UI, as an unprivileged user that holds only
-`CAP_NET_BIND_SERVICE`:
-
-| Unit | Model | Context | Drafting |
-|:--|:--|:--|:--|
-| `anvillm.service` | Qwen3.8-27B-pi | 147456 | `--draft-max 3` |
-| `anvillm-ornith.service` | Ornith-1.5-35B-A3B | 262144 | `--draft-max 1`, from the model's own file |
-| `anvillm-muse.service` | Muse Glimmer 30B | 131072 | none |
-
-The units conflict with each other, so starting one stops the others. Adjust the paths,
-`--ctx` and the memory limit to the machine, then install them in place of a llama-server
-unit:
+## Router mode
 
 ```sh
-sudo cp AnviLLMServer/deploy/anvillm*.service /etc/systemd/system/
+anvillm serve --models-dir ~/models --port 8080
+```
+
+serves every model under the directory (searched recursively) through one server, with
+one model on the GPU at a time. `/v1/models` lists them all; a request loads the model its
+`model` field names, after the running request has finished and the loaded model has been
+freed (its state, draft head, weights and tokenizer). Requests run one at a time, as with
+one model. The log reports each load and unload with its time, context and the free device
+memory. `--ctx`, `--alias`, `--draft` and `--draft-max` apply to one model and are
+rejected with `--models-dir`; the other options are the same.
+
+**Which files are models.** A GGUF file is a model when it has a chat template, an
+architecture AnviLLM has a recipe for, and block 0's tensors. Files named `mmproj*`, or
+with `general.type` `mmproj` or architecture `clip`, are projectors and are skipped. A file
+whose blocks are all next-token-prediction blocks (`nextn_predict_layers` at least
+`block_count`, as gemma4-assistant files), or that lacks block 0 (only the prediction
+block, as `mtp-Qwen3.8-27B-pi-Q8_0.gguf`), is a draft file, never listed. Skipped files are
+logged with the reason. A model's id is its file name without `.gguf`; two models with the
+same name stop the server at startup.
+
+**Drafting.** Architectures with a draft head recipe (qwen35, qwen35moe) decode with the
+model's own next-token-prediction block when its file has one (Ornith, the DavidAU and
+Swift MTP files), else with a draft file in the directory that matches it: same
+architecture, number of main layers, embedding width and vocabulary, and either the same
+`general.name` or the model's name with `mtp-` in front, quantization tags aside
+(`mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf` for `Qwen3.8-27B-pi-Q4_K_M.gguf`). When two draft files
+match, neither is used. Proposals per step: 3 for qwen35, 1 for qwen35moe (the fastest
+measured, see [speculative decoding](#speculative-decoding)).
+
+**Context.** Each model gets the largest context, a multiple of 4096 up to its trained
+`context_length`, that fits in the free device memory once its weights and draft head are
+loaded. The state's size is computed from the file's metadata: per position, the keys and
+values of every full-attention layer (`Float16`, the model's and the draft head's) and the
+attention scores scratch; fixed, the sliding-window rings (`window + chunk - 1` positions),
+the recurrent states times the copies the engine keeps (the state, 4 snapshots, a trail of
+proposals + 1 with a draft head), the prompt-chunk buffers and the logits. 0.75 GiB are kept
+free beyond that. The weights are loaded for a context estimated before loading, from the
+files' tensor bytes plus 1 GiB (they took 0.4–1.0 GiB more on the device than in the files).
+Measured on the R9700 (31.65 GiB free before loading), against the computed contexts:
+
+| Model | Drafting | Context | Free after the weights | States, computed | States, largest measured |
+|:--|:--|--:|--:|--:|--:|
+| Qwen3.8-27B-pi | 3, `mtp-` file | 147456 | 12.92 GiB | 12.16 GiB | 12.20 GiB (0.72 GiB left free) |
+| Ornith-1.5-35B-A3B | 1, own block | 262144 (trained) | 10.48 GiB | 7.07 GiB | 7.23 GiB |
+| Muse Glimmer 30B | none | 131072 (trained) | 15.64 GiB | 2.62 GiB | 2.43 GiB |
+
+"Largest measured" is the most device memory in use beyond the weights over three requests of
+6.7k–25.7k tokens, from a fresh process. After a model is freed, 0.3–0.8 GiB stays in use by the
+process (0.35 GiB after Qwen3.5-4B and Ornith-1.5-9B; 0.65–0.8 GiB after Qwen3.8-27B-pi,
+Ornith-1.5-35B-A3B and Muse Glimmer 30B in turn). It did not grow over further switches, but
+the next model does not get it: Qwen3.8-27B-pi loaded after the other two got 139264
+positions instead of 147456.
+
+Switching through `/v1/chat/completions` over `ornith15/models` (R9700, files read from disk):
+the first request to Qwen3.8-27B-pi took 105 s (66 s loading), then Ornith-1.5-35B-A3B 108 s
+(79 s), Muse Glimmer 30B 68 s (53 s) and Qwen3.8-27B-pi again 58 s (53 s); the rest of each
+first request is compilation for a model kind the process had not run yet. Unloading took
+0.2–1.1 s, and a second request to the loaded model 0.6–1.9 s.
+
+**Override files.** A file `NAME.anvillm.toml` beside `NAME.gguf` sets, all optional:
+`alias` (the model's id in the API; the file name still selects it), `ctx`, `draft` (a GGUF
+file, relative to the override file, or `false` for no drafting), `draft_max`, and a
+`[sampling]` table of request defaults (`temperature`, `top_k`, `top_p`, `min_p`,
+`repeat_penalty`, `frequency_penalty`, `presence_penalty`) that apply when a request leaves
+them out. For example, `Qwen3.8-27B-pi-Q4_K_M.anvillm.toml` holding `alias = "qwenpi-27b"`
+serves that model as `qwenpi-27b`. The file is read with Julia's TOML standard library. Unknown keys, values of the wrong type, and a `draft` file that does not exist make the model
+fail to load with that message. A `ctx` that does not fit is refused when the model loads.
+
+**Endpoints.** The routes follow `llama-server`'s router (`tools/server/server-models.cpp`):
+
+| Route | Answer |
+|:--|:--|
+| `GET /v1/models`, `GET /models` | every model: `id`, `aliases`, `status` (`value` `loaded`, `loading` or `unloaded`; `args` with its context and draft settings; `failed`, `exit_code` 1 and `error` after a failed load), `meta` (`n_ctx`: the loaded context, else the one it would get; `n_ctx_train`), `path`, `architecture`, `source` `preset` |
+| `POST /models/load` `{"model": ID}` | `{"success": true}` at once; the model loads after the running request. 404 `model is not found`, 400 `model is already running` |
+| `POST /models/unload` `{"model": ID}` | `{"success": true}`; the model is freed after the running request. 400 `model is not found`, `model is not running` |
+| `GET /models/sse` | server-sent events `{"model": ID, "event": "status_change", "data": {"status": ...}}` for each load and unload (`exit_code` 0 on unload, 1 on a failed load) |
+| `GET /props` | the router's: `role` `router`, `models_autoload` true, `max_instances` 1 |
+| `GET /props?model=ID` | the model's own `/props`; it loads first unless `autoload=false` (then 400 `model is not loaded` if it is not) |
+| `POST /v1/chat/completions`, `/v1/messages` | run on the model `model` names, loading it first unless `?autoload=false`. 400 `model name is missing from the request`, `model 'X' not found` |
+
+`source` is `preset` because llama-server's clients (pi's llama.cpp provider among them) offer
+unloaded models of that source for direct use, loading them on the first request. A load that
+fails (a model that does not fit, a broken override file) answers the request that caused it
+with the error and leaves no model loaded.
+
+## Running as a service
+
+`AnviLLMServer/deploy/anvillm.service` runs `anvillm serve --models-dir` over
+`ornith15/models` on port 443 with TLS, an API key file and the llama.cpp web UI, as an
+unprivileged user that holds only `CAP_NET_BIND_SERVICE`. Clients choose the model per
+request ([router mode](#router-mode)). Adjust the paths and the memory limit to the machine,
+then install it:
+
+```sh
+sudo cp AnviLLMServer/deploy/anvillm.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl disable --now llama-qwen
-sudo systemctl enable --now anvillm        # or anvillm-ornith, anvillm-muse
+sudo systemctl enable --now anvillm
 journalctl -u anvillm -f
 ```
+
+To replace the per-model units (`anvillm-ornith`, `anvillm-muse`, and the single-model
+`anvillm.service` that served Qwen3.8-27B-pi), stop and remove them first:
+
+```sh
+sudo systemctl disable --now anvillm anvillm-ornith anvillm-muse
+sudo rm /etc/systemd/system/anvillm-ornith.service /etc/systemd/system/anvillm-muse.service
+```
+
+Their models now answer to their file names (`Qwen3.8-27B-pi-Q4_K_M`,
+`Ornith-1.5-35B-Q4_K_M`, `Muse-Glimmer-30B-KQuant-17GB-Q4_K_M`); clients configured with the
+old aliases (`qwenpi-27b`, `ornith-35b`, `muse-30b`) need either the new names or an
+override file with `alias` for each model.
 
 The certificate must name the host clients connect to (`openssl x509 -noout -ext
 subjectAltName -in server.crt`), and the key and API key files must be readable by the
 service's user. Clients may send the API key with or without the `Bearer ` prefix in the
 `Authorization` header, as with `llama-server`.
 
-Each unit sets `DEBUG_HIP_MEM_POOL_VMHEAP=0`. With ROCm's virtual-memory heap for
+The unit sets `DEBUG_HIP_MEM_POOL_VMHEAP=0`. With ROCm's virtual-memory heap for
 stream-ordered pools, an allocation that fails at full VRAM releases a handle that was
-never created and can crash the process later, and memory can read as zeros right after it
-is mapped, after earlier frees (ROCm/rocm-systems#11693). HIP reads the variable once,
-before the first HIP call. Decode speed is the same with it.
+never created and can crash the process later, memory can read as zeros right after it is
+mapped, after earlier frees (ROCm/rocm-systems#11693), and freed memory is not given back
+for the next model. HIP reads the variable once, before the first HIP call. Decode speed is
+the same with it.
 
 `load_model` throws instead of uploading when the file's tensors take more than the free
 device memory. `close(engine)` frees the model, the caches and the draft head.
@@ -228,5 +325,9 @@ pi (`@earendil-works/pi-coding-agent`) reads custom providers from
 
 Select it with `pi --model anvillm/Qwen3.8-27B-pi-Q4_K_M`, or `/model` inside pi. `id` must
 match the name `/v1/models` reports, `contextWindow` the server's `--ctx`, and `apiKey` the
-server's `--api-key` when it has one. pi's built-in llama.cpp provider (`/login llama.cpp`)
-needs llama-server's router endpoints, which `anvillm serve` does not have.
+server's `--api-key` when it has one.
+
+With `--models-dir`, pi's built-in llama.cpp provider needs no `models.json` entry:
+`/login llama.cpp` with the server's URL (without `/v1`) and API key lists every model,
+takes each one's context from `/v1/models` (`meta.n_ctx`) and, once it is loaded, whether it
+reasons from its chat template; a model chosen with `/model` loads on its first request.
