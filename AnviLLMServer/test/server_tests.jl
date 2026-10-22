@@ -534,7 +534,8 @@ end
             close(l)
             p
         end
-        server = HTTP.serve!(h -> S.handle(FakeEngine(), "secret", root, h), "127.0.0.1", port; stream = true, verbose = -1)
+        worker = S.Worker(FakeEngine())
+        server = HTTP.serve!(h -> S.handle(worker, "secret", root, h), "127.0.0.1", port; stream = true, verbose = -1)
         url = "http://127.0.0.1:$port"
         get(path, headers = []) = HTTP.get(url * path, headers; status_exception = false, retry = false, decompress = false)
         try
@@ -568,6 +569,7 @@ end
             @test JSON.parse(String(r.body)) == []
         finally
             close(server)
+            close(worker.jobs)
         end
     end
 end
@@ -776,8 +778,8 @@ end
     FakeEngine(id, nctx) = FakeEngine(id, nctx, String[])
     Base.close(e::FakeEngine) = push!(e.log, "close $(e.id)")
     S.model_info(e::FakeEngine) = (; alias = e.id, path = "/m/$(e.id).gguf", nctx = e.nctx, template = "{{ m }}", bos = "", eos = "", speculative = false)
-    S.chat_completions(e::FakeEngine, r::S.Responder, body) = S.send_json!(r, 200, Dict("model" => e.id, "temperature" => get(body, "temperature", nothing)))
-    S.messages(e::FakeEngine, r::S.Responder, body) = S.send_json!(r, 200, Dict("type" => "message", "model" => e.id))
+    S.chat_completions(e::FakeEngine, r, body) = S.send_json!(r, 200, Dict("model" => e.id, "temperature" => get(body, "temperature", nothing)))
+    S.messages(e::FakeEngine, r, body) = S.send_json!(r, 200, Dict("type" => "message", "model" => e.id))
 
     entry(id; aliases = String[], error = nothing, ctx = nothing) =
         S.ModelEntry(id, aliases, "/m/$id.gguf", "qwen35", nothing, 0, ctx, 65536, S.MemoryLayout(2^30, 1024, 2^20), Dict{String, Any}(), error)
@@ -848,7 +850,8 @@ end
     load(e) = (take!(gate); FakeEngine(e.id, e.id == "a" ? 8192 : 4096))
     r = S.Router([entry("a"; aliases = ["alpha"]), entry("b"; ctx = 16384)], load; free = () -> 2^30 + 2^20 + 1024 * 40960 + S.MARGIN + S.WEIGHTS_SLACK, log = devnull)
     port = free_port()
-    server = HTTP.serve!(h -> S.handle(r, "k", nothing, h), "127.0.0.1", port; stream = true, verbose = -1)
+    worker = S.Worker(r)
+    server = HTTP.serve!(h -> S.handle(worker, "k", nothing, h), "127.0.0.1", port; stream = true, verbose = -1)
     url = "http://127.0.0.1:$port"
     auth = ["Authorization" => "Bearer k"]
     get(path) = (x = HTTP.get(url * path, auth; status_exception = false, retry = false); (x.status, JSON.parse(String(x.body))))
@@ -936,5 +939,6 @@ end
     finally
         S.end_streams!(r) # the feed would keep the listener open
         close(server)
+        close(worker.jobs)
     end
 end

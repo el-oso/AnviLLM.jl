@@ -31,9 +31,11 @@ function sse!(r::Responder, text::AbstractString)
 end
 
 # The request body with the engine's defaults for the fields it leaves out.
-with_defaults(e::Engine, body) = isempty(e.defaults) ? body : merge(e.defaults, body)
+with_defaults(e, body) = isempty(e.defaults) ? body : merge(e.defaults, body)
 
-function chat_completions(e::Engine, r::Responder, body)
+# `e` is an `Engine`, or anything with its `alias` and `defaults` and a `complete` method;
+# `r` is the request's `Responder`, or the `Relay` of the worker job that answers it.
+function chat_completions(e, r, body)
     spec = gen_spec(with_defaults(e, body))
     id = random_id("chatcmpl-")
     differ = ReplyDiffer()
@@ -54,7 +56,7 @@ function chat_completions(e::Engine, r::Responder, body)
     return sse!(r, sse("[DONE]"))
 end
 
-function messages(e::Engine, r::Responder, anthropic_body)
+function messages(e, r, anthropic_body)
     body = anthropic_to_openai(anthropic_body)
     spec = gen_spec(with_defaults(e, body))
     id = random_id("msg_")
@@ -223,13 +225,17 @@ feature_disabled() = ApiError(403, "feature_disabled", "this feature is disabled
 # What the routes that differ between one model and a router (router.jl) answer.
 # Single-model mode serves its model whatever a request's `model` names.
 models_body(e, target) = models_json(model_info(e))
-props_body(e, target, ui) = props_json(model_info(e), ui)
+props_body(w::Worker, resp, target, ui) = props_json(model_info(w.backend), ui)
 with_engine(f, e, body, target) = f(e)
-handle_router!(e, method, path, target, http, resp) = false
+handle_router!(w::Worker, method, path, target, http, resp) = false
 
-# `backend` is an `Engine` or a `Router`, or anything with a `model_info` method; only the
-# generation routes need an `Engine`.
-function handle(backend, api_key, ui, http::HTTP.Stream)
+# How the watchdog's report names a request's job.
+job_name(method, path, body) = (m = get(body, "model", nothing); isnothing(m) ? "$method $path" : "$method $path, model $m")
+
+# The worker's backend is an `Engine` or a `Router`, or anything with a `model_info` method;
+# only the generation routes need an `Engine`. They run as jobs on the worker.
+function handle(w::Worker, api_key, ui, http::HTTP.Stream)
+    backend = w.backend
     r = Responder(http, false)
     target = http.message.target
     path = first(split(target, '?'))
@@ -248,13 +254,13 @@ function handle(backend, api_key, ui, http::HTTP.Stream)
             end
         end
         authorized(http, api_key) || (read(http); throw(ApiError(401, "authentication_error", "invalid API key")))
-        if handle_router!(backend, method, path, target, http, r)
+        if handle_router!(w, method, path, target, http, r)
         elseif method == "GET" && path in ("/v1/models", "/models")
             read(http)
             send_json!(r, 200, models_body(backend, target))
         elseif method == "GET" && path == "/props"
             read(http)
-            send_json!(r, 200, props_body(backend, target, !isnothing(ui)))
+            send_json!(r, 200, props_body(w, r, target, !isnothing(ui)))
         elseif path in ("/tools", "/cors-proxy") && method in ("GET", "POST")
             read(http)
             throw(feature_disabled())
@@ -263,19 +269,23 @@ function handle(backend, api_key, ui, http::HTTP.Stream)
             send_json!(r, 200, Any[])
         elseif method == "POST" && path in ("/v1/chat/completions", "/chat/completions")
             body = request_body(http)
-            with_engine(e -> chat_completions(e, r, body), backend, body, target)
+            run_job!(relay -> with_engine(e -> chat_completions(e, relay, body), backend, body, target), w, r, job_name(method, path, body))
         elseif anthropic && method == "POST"
             body = request_body(http)
-            with_engine(e -> messages(e, r, body), backend, body, target)
+            run_job!(relay -> with_engine(e -> messages(e, relay, body), backend, body, target), w, r, job_name(method, path, body))
         else
             read(http)
             throw(ApiError(404, "not_found_error", "no endpoint $method $path"))
         end
-    catch err
+    catch caught
+        # What a worker job threw arrives with the job's backtrace.
+        err = caught isa CapturedException ? caught.ex : caught
         err isa InterruptException && rethrow()
         err isa Base.IOError && return nothing # the client went away
+        # The client went away; closed, the connection is not answered with an error.
+        err isa Cancelled && return close(http.stream)
         apierr = error_response(err)
-        apierr.status >= 500 && @error "request failed" exception = (err, catch_backtrace())
+        apierr.status >= 500 && @error "request failed" exception = (caught isa CapturedException ? caught : (err, catch_backtrace()))
         payload = anthropic ? anthropic_error(apierr) : openai_error(apierr)
         try
             if r.started
@@ -293,10 +303,12 @@ end
     ModelServer
 
 A running server: its `engine` (an [`Engine`](@ref), or a [`Router`](@ref) in router
-mode) and the HTTP listener. `close` stops the listener and frees the loaded model.
+mode), the [`Worker`](@ref) that runs its requests, and the HTTP listener. `close` drops the
+client connections, stops the listener and frees the loaded model.
 """
 struct ModelServer{B}
     engine::B
+    worker::Worker{B}
     http::HTTP.Server
     host::String
     port::Int
@@ -306,8 +318,10 @@ end_streams!(engine) = nothing
 
 function Base.close(s::ModelServer)
     end_streams!(s.engine)
+    # Their jobs are cancelled, and no handler waits on a client that stopped reading.
+    drop_clients!(s.http)
     close(s.http)
-    close(s.engine)
+    close(s.worker)
     return nothing
 end
 
@@ -316,11 +330,14 @@ Base.wait(s::ModelServer) = wait(s.http)
 """
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
-          ssl_key = nothing, draft = nothing, draft_max = 2, ui = nothing) -> ModelServer
+          ssl_key = nothing, draft = nothing, draft_max = 2, ui = nothing, watchdog = WATCHDOG) -> ModelServer
 
 Load the GGUF model at `model_path` and serve it on `host:port`: `GET /health`,
 `GET /v1/models`, `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic),
-streaming and not. One request runs at a time. With `api_key`, requests need it as a bearer
+streaming and not. One request runs at a time, on a [`Worker`](@ref); a request whose client
+closes the connection ends after the token or prompt chunk being run. When a request makes
+no progress (no token, no prompt chunk, no step of a model load) for `watchdog` seconds, the
+process prints where it is stuck and exits with status 1. With `api_key`, requests need it as a bearer
 token or `x-api-key`; `api_key_file` reads the key from a file instead (its trailing newline is
 dropped) and excludes `api_key`. With `ssl_cert` and `ssl_key`, the paths of a PEM certificate
 chain and its private key, the server speaks HTTPS; give both or neither. With `draft`, the path of
@@ -332,12 +349,12 @@ without an API key and the endpoints it reads at startup (`GET /props`) are answ
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
         chunk::Integer = 512, alias = nothing, api_key = nothing, api_key_file = nothing,
-        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2, ui = nothing,
+        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2, ui = nothing, watchdog::Real = WATCHDOG,
     )
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
-    return serve(Engine(model_path; ctx, chunk, alias, draft, draft_max); host, port, api_key, ssl_cert, ssl_key, ui)
+    return serve(Engine(model_path; ctx, chunk, alias, draft, draft_max); host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
 """
@@ -364,19 +381,25 @@ end
 
 """
     serve(engine; host = "127.0.0.1", port = 8080, api_key = nothing,
-          api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing) -> ModelServer
+          api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing, watchdog = WATCHDOG) -> ModelServer
 
 Serve an already loaded model (an [`Engine`](@ref); see the method that loads one), or the
 models of a [`Router`](@ref).
 """
 function serve(
         engine; host::AbstractString = "127.0.0.1", port::Integer = 8080, api_key = nothing,
-        api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing,
+        api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing, watchdog::Real = WATCHDOG,
     )
     api_key, sslconfig = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     root = ui_root(ui)
-    http = HTTP.serve!(h -> handle(engine, api_key, root, h), host, port; stream = true, verbose = -1, sslconfig)
-    return ModelServer(engine, http, String(host), Int(port))
+    worker = Worker(engine; timeout = watchdog)
+    http = try
+        HTTP.serve!(h -> handle(worker, api_key, root, h), host, port; stream = true, verbose = -1, sslconfig)
+    catch
+        close(worker.jobs) # stops the worker; the engine stays the caller's
+        rethrow()
+    end
+    return ModelServer(engine, worker, http, String(host), Int(port))
 end
 
 # --- command line ---------------------------------------------------------------------------
@@ -404,6 +427,7 @@ options:
   --draft FILE     GGUF file with the model's next-token-prediction block: decode with it
   --draft-max N    tokens proposed per step with --draft (default 2)
   --ui DIR         serve the llama.cpp web UI build in DIR (its dist directory) at /, without an API key
+  --watchdog S     exit with status 1 when a request makes no progress for S seconds (default $WATCHDOG)
   --help           show this text
 """
 
@@ -418,8 +442,8 @@ with `--api-key-file`, only one of `--ssl-cert` and `--ssl-key`, a model file wi
 function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir)
-    numeric = (:port, :ctx, :chunk, :draft_max)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog)
+    numeric = (:port, :ctx, :chunk, :draft_max, :watchdog)
     i = firstindex(args)
     while i <= lastindex(args)
         arg = args[i]
@@ -502,6 +526,8 @@ function run_cli(args::Vector{String})
     scheme = haskey(options, :ssl_cert) ? "https" : "http"
     what = isnothing(dir) ? "\"$(server.engine.alias)\"" : "$(length(server.engine.entries)) models from $dir"
     println(stderr, "serving ", what, " on ", scheme, "://", server.host, ":", server.port, "/v1")
+    # SIGTERM exits through the atexit hooks alone, and the exit waits for pending writes.
+    atexit(() -> drop_clients!(server.http))
     try
         wait(server)
     catch e

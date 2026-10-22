@@ -18,8 +18,33 @@ anvillm serve model.gguf --port 8080 --ctx 32768
 model name in the API, by default the file name without `.gguf`), `--api-key` (then
 required as a bearer token or `x-api-key` header) or `--api-key-file` (the key read from a
 file, without its trailing newline; not together with `--api-key`), and `--ssl-cert` and
-`--ssl-key` (PEM certificate chain and private key; give both or neither) to serve HTTPS.
+`--ssl-key` (PEM certificate chain and private key; give both or neither) to serve HTTPS,
+and `--watchdog` (see [below](#requests-clients-that-leave-and-the-watchdog)).
 `~/.julia/bin` must be on `PATH`.
+
+## Requests, clients that leave, and the watchdog
+
+One task, the worker, runs every request that uses the model or the device, one at a time
+in the order they arrive: generation, model loads and unloads, and `/props?model=` in router
+mode. The task that serves a request's connection writes the reply to the client as the
+worker produces it, so a slow client holds up only its own connection.
+
+A request ends early when its client goes away: when the connection closes (seen while the
+prompt runs, while a reply that does not stream is generated, and between tokens) or a write
+to it fails. The worker stops after the prompt chunk (`--chunk` tokens) or token it is
+running, and forgets the cached prompt state. A request still waiting for the worker when its
+client leaves never runs, so it does not load its model. A client that keeps its connection
+open but stops reading is dropped once a write to it has waited `--watchdog` seconds.
+
+The watchdog ends the process when the request the worker runs makes no progress, no token,
+no prompt chunk and no step of a model load, for `--watchdog` seconds (default 300). It
+prints the request and the worker task's stack to stderr and exits with status 1, so that
+systemd restarts the service (`Restart=on-failure`). The default allows for the longest
+single step seen: loading a 27B model took 36–66 s in the service's logs, including
+tuning attention for its context.
+
+The service stops on SIGTERM without waiting for clients: the connections are shut down as
+the process exits, which ends writes to clients that stopped reading.
 
 ## llama.cpp web UI
 

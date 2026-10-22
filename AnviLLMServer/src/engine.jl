@@ -84,11 +84,13 @@ function Engine(
     token_text(key) = haskey(md, key) ? String(tokens[Int(md[key]) + 1]) : ""
     template_source = String(md["tokenizer.chat_template"])
     model = load_model(f, ROCArray; nctx = ctx)
+    progress!(false)
     head = state = ds = nothing
     try
-        isnothing(draft) || (head = AnviLLM.load_draft_head(read_gguf(draft), ROCArray, model))
+        isnothing(draft) || (head = AnviLLM.load_draft_head(read_gguf(draft), ROCArray, model); progress!(false))
         isnothing(fit_ctx) || (ctx = Int(fit_ctx()))
         state = ModelState(model, ROCArray; nctx = ctx, chunk)
+        progress!(false)
         drafting = nothing
         if !isnothing(head)
             ds = AnviLLM.DraftState(head, ROCArray; nctx = ctx, chunk)
@@ -179,7 +181,9 @@ end
 
 Generate the reply to the OpenAI-style request `body` with the settings in `spec`. Waits
 for earlier requests. `on_start(prompt_tokens)` is called once the prompt is ready, and
-`on_reply(reply)` with the partly parsed reply whenever its text has grown.
+`on_reply(reply)` with the partly parsed reply whenever its text has grown. In a
+[`Worker`](@ref)'s job, it calls [`progress!`](@ref) after each prompt chunk and for each
+token, and so ends with [`Cancelled`](@ref) once the job is cancelled.
 """
 function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = identity, on_reply = identity)
     prompt, genprompt = render_prompt(e, body)
@@ -198,6 +202,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
             text, generated, finish = "", 0, :length
             # Takes the next token of the reply; true when the reply ends with it.
             function consume(token)
+                progress!()
                 if is_eog(e.tokenizer, token)
                     finish = :stop
                     return true
@@ -308,7 +313,16 @@ function run_prompt!(e::Engine, tokens, start)
     st, m = e.state, e.model
     n = length(tokens)
     # With a draft head, the head runs the same positions right after the state does.
-    run(ts, pos) = isnothing(e.draft) ? prefill!(st, m, ts, pos) : AnviLLM.prefill_prompt!(e.draft.speculator, ts, pos)
+    # `progress!` after each chunk; `prefill_prompt!` takes no callback, so it gets the
+    # chunks one call each.
+    function run(ts, pos)
+        isnothing(e.draft) && return prefill!(st, m, ts, pos; on_chunk = (_, _) -> progress!())
+        for c in Iterators.partition(eachindex(ts), st.pre.chunk)
+            AnviLLM.prefill_prompt!(e.draft.speculator, view(ts, c), pos + first(c) - firstindex(ts))
+            progress!()
+        end
+        return nothing
+    end
     start < n - 1 && run(view(tokens, (start + 1):(n - 1)), start)
     append!(e.held, view(tokens, (length(e.held) + 1):(n - 1)))
     n > 1 && keep!(e, n - 1)

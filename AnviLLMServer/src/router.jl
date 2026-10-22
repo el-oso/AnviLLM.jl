@@ -474,6 +474,7 @@ loaded one. Needs `r.lock`. A load that fails is reported in `/v1/models` and re
 function ensure_loaded!(r::Router, e::ModelEntry)
     r.current_id == e.id && return r.current
     unload!(r)
+    progress!(false)
     lock(r.status_lock) do
         r.loading = e.id
         delete!(r.failed, e.id)
@@ -644,10 +645,11 @@ end
 
 models_body(r::Router, target) = router_models_json(r)
 
-function props_body(r::Router, target, ui)
+function props_body(w::Worker{Router}, resp, target, ui)
+    r = w.backend
     name = query_param(target, "model")
     isnothing(name) && return router_props_json(r)
-    return with_model(e -> props_json(model_info(e), ui), r, name; autoload = autoload_param(target))
+    return run_job!(_ -> with_model(e -> props_json(model_info(e), ui), r, name; autoload = autoload_param(target)), w, resp, "GET /props, model $name")
 end
 
 with_engine(f, r::Router, body, target) = with_model(f, r, get(body, "model", nothing); autoload = autoload_param(target))
@@ -676,24 +678,27 @@ function models_sse!(r::Router, resp::Responder)
     return nothing
 end
 
-# Runs `f` in a task of its own, logging an error it throws (the request has been answered).
-function in_background(f, r::Router, what)
-    Threads.@spawn try
-        f()
-    catch err
-        log_line(r, what, " failed: ", sprint(showerror, err))
+# Queues `f` on the worker, logging an error it throws (the request has been answered).
+function in_background(f, w::Worker{Router}, what)
+    submit!(w, what) do _
+        try
+            f()
+        catch err
+            log_line(w.backend, what, " failed: ", sprint(showerror, err))
+        end
     end
     return nothing
 end
 
 """
-    handle_router!(r, method, path, target, http, resp) -> Bool
+    handle_router!(worker, method, path, target, http, resp) -> Bool
 
 Answers the routes only router mode has; false for any other route. `POST /models/load` and
-`POST /models/unload` reply at once and do their work after the running request, as in
-llama-server; `/models/sse` reports the status changes.
+`POST /models/unload` reply at once and do their work on the worker after the running
+request, as in llama-server; `/models/sse` reports the status changes.
 """
-function handle_router!(r::Router, method, path, target, http, resp)
+function handle_router!(w::Worker{Router}, method, path, target, http, resp)
+    r = w.backend
     if method == "POST" && path == "/models/load"
         # As llama-server: an unknown model is a 404 here, a 400 for /models/unload.
         e = lookup_model(r, get(request_body(http), "model", nothing))
@@ -701,14 +706,14 @@ function handle_router!(r::Router, method, path, target, http, resp)
         lock(r.status_lock) do
             e.id in (r.current_id, r.loading) && throw(bad_request("model is already running"))
         end
-        in_background(() -> lock(() -> ensure_loaded!(r, e), r.lock), r, "loading $(e.id)")
+        in_background(() -> lock(() -> ensure_loaded!(r, e), r.lock), w, "loading $(e.id)")
     elseif method == "POST" && path == "/models/unload"
         e = lookup_model(r, get(request_body(http), "model", nothing))
         isnothing(e) && throw(bad_request("model is not found"))
         lock(r.status_lock) do
             e.id in (r.current_id, r.loading) || throw(bad_request("model is not running"))
         end
-        in_background(r, "unloading $(e.id)") do
+        in_background(w, "unloading $(e.id)") do
             lock(r.lock) do
                 r.current_id == e.id && unload!(r)
             end
