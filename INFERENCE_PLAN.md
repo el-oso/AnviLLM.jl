@@ -190,8 +190,10 @@ split-K for small row counts).
 Features llama.cpp has that AnviLLM lacks (from a comparison of llama.cpp with Ollama;
 AnviLLM already loads a GGUF file from any path with no import step):
 
-- **A web page** served by `anvillm serve` for chatting and for the sampling settings
-  (the sampling and the API endpoints are item 6).
+- **The web page's missing endpoints.** `anvillm serve --ui DIR` serves llama.cpp's web UI
+  and the endpoints it needs in single-model mode; not supported are its stop-reasoning
+  control, the prompt-cache prefill setting (`n_predict: 0`), `/slots` and timing
+  statistics.
 - **A benchmark tool.** One command measuring prompt processing and generation
   separately at given lengths, repeated, after warm-up, reporting mean and spread (as
   `llama-bench` does), in place of the separate scripts in `bench/remeasure`.
@@ -202,11 +204,28 @@ AnviLLM already loads a GGUF file from any path with no import step):
 - **llama-server's router endpoints** (`/models` with load status, loading and unloading
   models from a directory), so pi's built-in llama.cpp provider (`/login llama.cpp`,
   `/llama`) works without a `models.json` entry.
-- **Serving on port 443 with TLS** (wanted on galen, in place of `llama-qwen.service`).
-  `--ssl-cert`/`--ssl-key`/`--api-key-file` options using HTTP.jl's TLS support, and a
-  systemd unit like `llama-qwen.service`: `AmbientCapabilities=CAP_NET_BIND_SERVICE`
-  grants port 443 to that service alone (setting the capability on the `julia` executable
-  would grant it to every Julia program), with the same files in `ornith15/tls/`.
+- **A coding exam for models.** A Julia harness rating models on Julia coding tasks
+  with hidden tests: tier 1 sends each task to `/v1/chat/completions`, runs the hidden
+  tests on the extracted code in a sandboxed Julia process (time and memory limits),
+  several samples per task; tier 2 runs pi non-interactively in a fresh directory per
+  task (`pi -p --mode json --no-session --model …`), then runs the hidden tests itself and
+  reads pi's JSON log for turns, whether the model ran the tests, false success claims,
+  time and tokens, and checks the diff against the house rules. Scores per model and task
+  to a file. Tasks: a folder per task (prompt, starting files, hidden tests), growing from
+  what models get wrong in practice.
+- **Fine-tuning for Julia**, only if the exam shows a gap that prompts and context do not
+  close. A 35B MoE in bf16 (about 70 GB) does not fit the R9700 even for LoRA, and the
+  mature training tools are Python; a Julia path would need training (backward pass,
+  optimizer) on top of AnviLLM's forward pass.
+- **More architectures.** Recipes cover gemma4, qwen35, qwen35moe and muse-glimmer.
+  Muse's own draft model (DFlash) and vision projector are not supported. Translating
+  Hugging Face `modeling_*.py` (read as text) into recipes: feasibility study done,
+  `load_hf` loads qwen35 checkpoints directly (checked on Qwen3.5-4B); the translator
+  itself is not started.
+- **Other GPU backends** (Metal, CUDA, an AMD iGPU without gfx12's matrix tiles): the
+  kernels are KernelAbstractions code behind capability hooks (`has_mma_tile`,
+  `has_tile_load`, graphs, grid sync), but only `AnviLLMAMDGPUExt` exists and only gfx1201
+  has run them.
 
 ## Goal
 
