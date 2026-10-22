@@ -211,6 +211,46 @@ end
         @test length(ids) == 2
     end
 
+    # Replies of gemma-4-31B-it and gemma-4-26B-A4B-it (greedy, served by AnviLLMServer) with the
+    # message llama.cpp's Gemma 4 parser makes of each: thinking on, thinking off (the template's
+    # generation prompt closes an empty thought), and the turn after a tool result.
+    rtools = Dict{String, Any}(
+        "get_weather" => JSON.parse("""{"type":"object","properties":{"city":{"type":"string"},"unit":{"type":"string","enum":["celsius","fahrenheit"]}}}"""),
+        "get_time" => JSON.parse("""{"type":"object","properties":{"timezone":{"type":"string"}}}"""),
+        "search" => JSON.parse("""{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"},"filters":{"type":"object"}}}"""),
+    )
+    for (genprompt, text, reasoning, content, calls) in [
+            (
+                "<|turn>model\n",
+                "<|channel>thought\nThe user is asking for a search of documents.\nI should look at the available tools to see if there is a search function.\nThe `search` tool seems appropriate.\nIt takes a `query`, `filters` (which can include `tags` and `year`), and a `limit`.\n\nUser's request:\n- Query: 'quantum error correction'\n- Year: 2024\n- Tags: 'physics', 'review'\n- Limit: 5\n\nI will map these to the `search` tool parameters:\n- `query`: 'quantum error correction'\n- `filters`: `{'year': 2024, 'tags': ['physics', 'review']}`\n- `limit`: 5<channel|><|tool_call>call:search{filters:{tags:[<|\"|>physics<|\"|>,<|\"|>review<|\"|>],year:2024},limit:5,query:<|\"|>quantum error correction<|\"|>}<tool_call|>",
+                "The user is asking for a search of documents.\nI should look at the available tools to see if there is a search function.\nThe `search` tool seems appropriate.\nIt takes a `query`, `filters` (which can include `tags` and `year`), and a `limit`.\n\nUser's request:\n- Query: 'quantum error correction'\n- Year: 2024\n- Tags: 'physics', 'review'\n- Limit: 5\n\nI will map these to the `search` tool parameters:\n- `query`: 'quantum error correction'\n- `filters`: `{'year': 2024, 'tags': ['physics', 'review']}`\n- `limit`: 5", "", [("search", "{\"filters\":{\"tags\":[\"physics\",\"review\"],\"year\":2024},\"limit\":5,\"query\":\"quantum error correction\"}")],
+            ),
+            (
+                "<|turn>model\n",
+                "<|channel>thought\nThe user wants to perform two actions:\n1. Get the weather in Paris.\n2. Get the current time in the \"Asia/Tokyo\" time zone.\n\nI should look for tools that can perform these tasks.\n- `get_weather(city: str, unit: str = None)` seems appropriate for the first task. I'll use `city=\"Paris\"`.\n- `get_time(timezone: str)` seems appropriate for the second task. I'll use `timezone=\"Asia/Tokyo\"`.\n\nThe user explicitly requested to \"Make both calls now\", implying I should generate tool calls for both.<channel|><|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_time{timezone:<|\"|>Asia/Tokyo<|\"|>}<tool_call|>",
+                "The user wants to perform two actions:\n1. Get the weather in Paris.\n2. Get the current time in the \"Asia/Tokyo\" time zone.\n\nI should look for tools that can perform these tasks.\n- `get_weather(city: str, unit: str = None)` seems appropriate for the first task. I'll use `city=\"Paris\"`.\n- `get_time(timezone: str)` seems appropriate for the second task. I'll use `timezone=\"Asia/Tokyo\"`.\n\nThe user explicitly requested to \"Make both calls now\", implying I should generate tool calls for both.", "", [("get_weather", "{\"city\":\"Paris\"}"), ("get_time", "{\"timezone\":\"Asia/Tokyo\"}")],
+            ),
+            (
+                "<|turn>model\n<|channel>thought\n<channel|>",
+                "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_time{timezone:<|\"|>Asia/Tokyo<|\"|>}<tool_call|>",
+                "", "", [("get_weather", "{\"city\":\"Paris\"}"), ("get_time", "{\"timezone\":\"Asia/Tokyo\"}")],
+            ),
+            (
+                "<|channel>thought\n",
+                "The user is asking for the current weather in Paris and specifically requested to use the tool. I have already called the `get_weather` tool with `city=\"Paris\"` and received the response \"Sunny, 21 C\". Now I need to convey this information to the user.<channel|>The current weather in Paris is sunny with a temperature of 21°C.",
+                "The user is asking for the current weather in Paris and specifically requested to use the tool. I have already called the `get_weather` tool with `city=\"Paris\"` and received the response \"Sunny, 21 C\". Now I need to convey this information to the user.", "The current weather in Paris is sunny with a temperature of 21°C.", Tuple{String, String}[],
+            ),
+            (
+                "",
+                "<|channel>thought\n<channel|>The weather in Paris right now is sunny and 21°C.",
+                "", "The weather in Paris right now is sunny and 21°C.", Tuple{String, String}[],
+            ),
+        ]
+        r = S.parse_reply(S.GemmaReply(), genprompt, text, rtools, false)
+        @test (r.reasoning, r.content, [(c.name, c.arguments) for c in r.calls]) == (reasoning, content, calls)
+        final, sreasoning, scontent, scalls, _ = accumulate(S.GemmaReply(), genprompt, text, rtools, 3)
+        @test (sreasoning, scontent, scalls) == (reasoning, content, calls)
+    end
     # A call cut off by the token limit keeps the name and the arguments so far.
     cut = S.parse_reply(S.QwenReply(), gp, "</think><tool_call>\n<function=get_weather>\n<parameter=city>\nPar", tools, false)
     @test cut.calls[1].name == "get_weather" && startswith(cut.calls[1].arguments, "{\"city\":\"Par")
