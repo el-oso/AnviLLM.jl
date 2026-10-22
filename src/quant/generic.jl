@@ -7,16 +7,18 @@
 # How one logical chunk (`row_dot`'s unit of work for one lane — one of
 # `chunks_per_block(fmt)` per block) splits into scale/min sub-groups, each of
 # `elems_per_word(fmt) * words_per_subgroup(fmt)` elements: the quantized formats pack 4
-# elements (one per byte) into each loaded 32-bit word, F32 one.
+# elements (one per byte) into each loaded 32-bit word, BF16 two, F32 one.
 elems_per_word(::AbstractQuantFormat) = 4
 elems_per_word(::F32Format) = 1
+elems_per_word(::BF16Format) = 2
 nsubgroups(::Union{Q4KFormat, Q5KFormat, Q4_0Format}) = 2
 nsubgroups(::Q6KFormat) = 4
-nsubgroups(::Union{Q8_0Format, F32Format}) = 1
+nsubgroups(::Union{Q8_0Format, F32Format, BF16Format}) = 1
 words_per_subgroup(::Union{Q4KFormat, Q5KFormat, Q8_0Format}) = 8
 words_per_subgroup(::Q6KFormat) = 1
 words_per_subgroup(::Q4_0Format) = 4
 words_per_subgroup(::F32Format) = 32
+words_per_subgroup(::BF16Format) = 16
 
 # `block_bytes(fmt)` counted in `w`'s own element type.
 block_stride(fmt::AbstractQuantFormat) = block_bytes(fmt) ÷ sizeof(weight_eltype(fmt))
@@ -45,8 +47,8 @@ end
     d16 = UInt16(w[base + 1]) | (UInt16(w[base + 2]) << 8)
     return Float32(reinterpret(Float16, d16)), 0.0f0
 end
-# F32 has no scale; the read is only the block's bounds check.
-@inline function superscale(::F32Format, w, base)
+# F32 and BF16 have no scale; the read is only the block's bounds check.
+@inline function superscale(::Union{F32Format, BF16Format}, w, base)
     w[base + 1]
     return 1.0f0, 0.0f0
 end
@@ -55,8 +57,8 @@ end
 # `AffineMin` (Q4_K and Q5_K here; also Q2_K) applies the min term over the sub-group's
 # summed activations; `Offset{C}` (Q6_K here; also Q3_K) instead folds a per-element additive
 # constant into the dot product itself via `elem_value`, so no min term is needed;
-# `Signed8` (Q8_0) reads each quant as a two's-complement byte; `Plain` (F32) reads each
-# word as the float it is.
+# `Signed8` (Q8_0) reads each quant as a two's-complement byte; `Plain` (F32, BF16) reads each
+# value as the `Float32` bits `gather_byte` gives.
 struct AffineMin end
 struct Offset{C} end
 struct Signed8 end
@@ -65,7 +67,7 @@ value_rule(::Union{Q4KFormat, Q5KFormat}) = AffineMin()
 value_rule(::Q6KFormat) = Offset{32}()
 value_rule(::Q4_0Format) = Offset{8}()
 value_rule(::Q8_0Format) = Signed8()
-value_rule(::F32Format) = Plain()
+value_rule(::Union{F32Format, BF16Format}) = Plain()
 
 @inline elem_value(::AffineMin, q) = Float32(q)
 @inline elem_value(::Offset{C}, q) where {C} = Float32(q) - Float32(C)
@@ -88,7 +90,7 @@ value_rule(::F32Format) = Plain()
     half, c = divrem(j, 8)
     return 128 * half + 4 * c
 end
-@inline chunk_xoffset(::Union{Q4_0Format, Q8_0Format, F32Format}, j) = 0
+@inline chunk_xoffset(::Union{Q4_0Format, Q8_0Format, F32Format, BF16Format}, j) = 0
 
 # Spacing, in activation elements, between this format's sub-groups (an element's full
 # activation index is `chunk_xoffset(fmt, j) + s * subgroup_xstride(fmt) + l`). Q4_K's and
@@ -120,6 +122,11 @@ end
 @inline function load_words(::F32Format, w, base, j)
     wp = reinterpret(Core.LLVMPtr{NTuple{4, VecElement{UInt32}}, 1}, pointer(w))
     return ntuple(i -> unsafe_load(wp, (base >> 2) + i, Val(16)), Val(8))
+end
+# BF16: the block's 32 values as four aligned 128-bit loads (64-byte blocks).
+@inline function load_words(::BF16Format, w, base, j)
+    wp = reinterpret(Core.LLVMPtr{NTuple{4, VecElement{UInt32}}, 1}, pointer(w))
+    return ntuple(i -> unsafe_load(wp, (base >> 2) + i, Val(16)), Val(4))
 end
 @inline function load_words(::Q6KFormat, w, base, j)
     bp = reinterpret(Core.LLVMPtr{UInt8, 1}, pointer(w))
@@ -168,7 +175,7 @@ end
     sc = Float32(reinterpret(Int8, unsafe_load(reinterpret(Core.LLVMPtr{UInt8, 1}, pointer(w)) + (sc_base + 2 * s))))
     return sc, 0.0f0
 end
-@inline decode_sub(::Union{Q4_0Format, Q8_0Format, F32Format}, w, base, j, s) = (1.0f0, 0.0f0)
+@inline decode_sub(::Union{Q4_0Format, Q8_0Format, F32Format, BF16Format}, w, base, j, s) = (1.0f0, 0.0f0)
 
 # Sub-group `s`'s word `wi` (0-based, `words_per_subgroup(fmt)` of them per sub-group),
 # packed 4 elements to a byte. Q4_K's and Q4_0's sub-group `s` is the low (`s = 0`) or high
@@ -200,7 +207,7 @@ end
 end
 @inline group_word(::Q4_0Format, words, s, wi) = (words[wi + 1] >> (4 * s)) & 0x0f0f0f0f
 @inline group_word(::Q8_0Format, words, s, wi) = words[wi + 1]
-@inline function group_word(::F32Format, words, s, wi)
+@inline function group_word(::Union{F32Format, BF16Format}, words, s, wi)
     qi, vi = divrem(wi, 4)
     return words[qi + 1][vi + 1].value
 end
@@ -209,6 +216,8 @@ end
 # value each (`group_word`).
 @inline gather_byte(::Union{Q4KFormat, Q5KFormat, Q6KFormat, Q4_0Format, Q8_0Format}, word, s, b) = (word >> (8 * b)) & 0xff
 @inline gather_byte(::F32Format, word, s, b) = word
+# BF16 value `b` of a word, widened to the bits of the `Float32` it is.
+@inline gather_byte(::BF16Format, word, s, b) = (word >> (16 * b)) << 16
 
 # One chunk's weight data: super-scale(s), sub-group (scale, min) pairs and raw words, all
 # read from `w` before any activation, so a caller can issue the next chunk's loads before

@@ -6,7 +6,7 @@ architecture throws an `ArgumentError`.
 | Architecture | Models checked | Notes |
 |:--|:--|:--|
 | `gemma4` | gemma-4-31B (dense), gemma-4-26B-A4B (mixture of experts) | |
-| `qwen35` | the Qwen3.8-27B family | Also loads Hugging Face `qwen35` checkpoints through [`load_hf`](@ref) (checked on Qwen3.5-4B). The next-token-prediction block drafts for [speculative decoding](speculative.md). |
+| `qwen35` | the Qwen3.8-27B family, including two fine-tunes with a bfloat16 output matrix and the next-token-prediction block in the same file | Also loads Hugging Face `qwen35` checkpoints through [`load_hf`](@ref) (checked on Qwen3.5-4B). The next-token-prediction block drafts for [speculative decoding](speculative.md). |
 | `qwen35moe` | Ornith-1.5-35B-A3B | The file holds its own next-token-prediction block, which serves as the draft. |
 | `muse-glimmer` | Meta Muse Glimmer 30B | No drafting (its DFlash draft model is not supported) and no vision. |
 

@@ -57,6 +57,14 @@ in 32-value blocks of 128 bytes.
 """
 struct F32Format <: AbstractQuantFormat end
 
+"""
+    BF16Format <: AbstractQuantFormat
+
+Unquantized bfloat16 values (the top half of a `Float32`), as some GGUF files store the
+output matrix; handled in 32-value blocks of 64 bytes.
+"""
+struct BF16Format <: AbstractQuantFormat end
+
 function block_bytes end
 function block_elems end
 function chunks_per_block end
@@ -80,22 +88,25 @@ quant_format(::Val{:Q5_K}) = Q5KFormat()
 quant_format(::Val{:Q4_0}) = Q4_0Format()
 quant_format(::Val{:Q8_0}) = Q8_0Format()
 quant_format(::Val{:Float32}) = F32Format()
+# GGUFForge names the bfloat16 type by its Julia type, `Core.BFloat16`.
+quant_format(::Val{Symbol("Core.BFloat16")}) = BF16Format()
 
 # Values per quantization block, and the block's size in bytes.
 block_elems(::Union{Q4KFormat, Q5KFormat, Q6KFormat}) = 256
-block_elems(::Union{Q4_0Format, Q8_0Format, F32Format}) = 32
+block_elems(::Union{Q4_0Format, Q8_0Format, F32Format, BF16Format}) = 32
 block_bytes(::Q4KFormat) = 144
 block_bytes(::Q5KFormat) = 176
 block_bytes(::Q6KFormat) = 210
 block_bytes(::Q4_0Format) = 18
 block_bytes(::Q8_0Format) = 34
 block_bytes(::F32Format) = 128
+block_bytes(::BF16Format) = 64
 
 # Element type of the device weight buffer the kernels index: Q4_K's and Q5_K's superblocks
-# (144 and 176 bytes) are read as little-endian words; every other format's block size is
-# not a multiple of 4, so its buffer is bytes. `load_expert_weights` returns buffers of
-# exactly this type.
-weight_eltype(::Union{Q4KFormat, Q5KFormat}) = UInt32
+# (144 and 176 bytes) and BF16's 64-byte blocks are read as little-endian words; the
+# quantized formats' other block sizes are not multiples of 4, so their buffers are bytes.
+# `load_expert_weights` returns buffers of exactly this type.
+weight_eltype(::Union{Q4KFormat, Q5KFormat, BF16Format}) = UInt32
 weight_eltype(::Union{Q6KFormat, Q4_0Format, Q8_0Format}) = UInt8
 weight_eltype(::F32Format) = Float32
 
@@ -112,11 +123,11 @@ end
 
 # Logical chunks per block (`L = chunks_per_block(F) * NSB`): the unit one reduction lane
 # advances by. Q4_K's and Q5_K's chunk is a 64-element sub-block pair, two per 128-value
-# half; Q6_K's is 16 elements, 4 positions across 4 output groups; Q4_0's, Q8_0's and F32's
-# is the whole 32-value block.
+# half; Q6_K's is 16 elements, 4 positions across 4 output groups; Q4_0's, Q8_0's, F32's and
+# BF16's is the whole 32-value block.
 chunks_per_block(::Union{Q4KFormat, Q5KFormat}) = 4
 chunks_per_block(::Q6KFormat) = 16
-chunks_per_block(::Union{Q4_0Format, Q8_0Format, F32Format}) = 1
+chunks_per_block(::Union{Q4_0Format, Q8_0Format, F32Format, BF16Format}) = 1
 
 # Threads per workgroup for this format's matvec launches; each workgroup covers
 # `workgroup(fmt) ÷ Lphys` rows of one expert slot, so it must be a multiple of the
@@ -124,7 +135,7 @@ chunks_per_block(::Union{Q4_0Format, Q8_0Format, F32Format}) = 1
 # `bench/remeasure/q4k_groupsize.jl`.
 workgroup(::Union{Q4KFormat, Q5KFormat}) = 64
 workgroup(::Q6KFormat) = 256
-workgroup(::Union{Q4_0Format, Q8_0Format, F32Format}) = 256
+workgroup(::Union{Q4_0Format, Q8_0Format, F32Format, BF16Format}) = 256
 
 # A Q4_K or Q5_K row rereads the whole activation vector from cache, 4K bytes against
 # 0.56K (0.69K) of weights, and with 32 lanes per row each lane of a wavefront reads its 64
@@ -215,6 +226,7 @@ end
 @verify Q4_0Format
 @verify Q8_0Format
 @verify F32Format
+@verify BF16Format
 
 """
     AbstractTokenizer

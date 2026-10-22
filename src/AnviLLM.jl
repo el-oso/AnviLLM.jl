@@ -36,7 +36,7 @@ export dequant_rows!, rmsnorm!, rope_neox!, attention!, attention_scratch_length
 export Speculator, generate!, Rejection, propose!, verify!, sample_probs!, DraftHead, DraftState, load_draft_head, draft_rows!, draft_step!
 export QWeight, forward!, prefill!, reset!, Snapshot, snapshot, snapshot!, restore!, SamplingParams, Sampler, sample!
 export load_hf, load_model, Model, ModelState, Sublayer, OutputHead, NoNorm, AttentionSpec, Attention, GLU, MoE, Parallel, DeltaNetSpec, GatedDeltaNet
-export AbstractQuantFormat, Q4KFormat, Q5KFormat, Q6KFormat, Q4_0Format, Q8_0Format, F32Format, quant_format
+export AbstractQuantFormat, Q4KFormat, Q5KFormat, Q6KFormat, Q4_0Format, Q8_0Format, F32Format, BF16Format, quant_format
 export block_bytes, block_elems, matvec_cols!, matvec_gather!, matvec_gather_routed!, matvec_gather2!
 export n_experts, check_expert_ids
 export AbstractTokenizer, GGUFTokenizer, tokenize, tokenize!, detokenize, detokenize!, is_eog, release!

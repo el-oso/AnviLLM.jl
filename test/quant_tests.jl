@@ -121,6 +121,7 @@ end
             ("gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "blk.0.ffn_down_exps.weight", Int32[1, 127]),
             ("ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf", "blk.3.attn_k.weight", Int32[0]),
             ("ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf", "blk.51.ffn_down.weight", Int32[0]),
+            ("davidau/Qwen3.8-27B-Turbo-Brilliance-50X-RI-NEO-MAX-MTP-Q4_K_M.gguf", "output.weight", Int32[0]),
         )
         f = read_gguf(joinpath(MODELS, file))
         wh, dt, K, M = load_expert_weights(f, name)
@@ -145,7 +146,8 @@ end
     # could be Inf or NaN, so they are overwritten with finite values in [0.5, 1).
     f16_fields = Dict(:Q4_K => (0, 2), :Q5_K => (0, 2), :Q6_K => (208,), :Q4_0 => (0,), :Q8_0 => (0,))
     rng = MersenneTwister(2026)
-    for dtype in (:Q4_K, :Q5_K, :Q6_K, :Q4_0, :Q8_0, :Float32), trial in 1:6
+    bf16 = Symbol("Core.BFloat16")
+    for dtype in (:Q4_K, :Q5_K, :Q6_K, :Q4_0, :Q8_0, :Float32, bf16), trial in 1:6
         fmt = quant_format(dtype)
         be = block_elems(fmt)
         bb = block_bytes(fmt)
@@ -156,6 +158,8 @@ end
         raw = rand(rng, UInt8, nb * bb)
         if dtype === :Float32
             raw = collect(reinterpret(UInt8, randn(rng, Float32, nb * be)))
+        elseif dtype === bf16
+            raw = collect(reinterpret(UInt8, map(v -> UInt16(reinterpret(UInt32, v) >> 16), randn(rng, Float32, nb * be))))
         else
             for b in 0:(nb - 1), off in f16_fields[dtype]
                 h = reinterpret(UInt16, Float16(0.5 + 0.5 * rand(rng)))
@@ -414,7 +418,7 @@ end
 
     const SWIFT_UD = "/home/el_oso/Documents/claude/ornith15/models/Swift-1.5-Qwen3.8-27B-Uncensored-Dynamic-MTP-UD-Q4_K_XL.gguf"
 
-    for (t, fmt) in ((:Q4_K, Q4KFormat()), (:Q5_K, Q5KFormat()), (:Q6_K, Q6KFormat()), (:Q4_0, Q4_0Format()), (:Q8_0, Q8_0Format()), (:Float32, F32Format()))
+    for (t, fmt) in ((:Q4_K, Q4KFormat()), (:Q5_K, Q5KFormat()), (:Q6_K, Q6KFormat()), (:Q4_0, Q4_0Format()), (:Q8_0, Q8_0Format()), (:Float32, F32Format()), (Symbol("Core.BFloat16"), BF16Format()))
         @test quant_format(t) === fmt
     end
     @test isnothing(quant_format(:IQ3_S))
@@ -659,6 +663,13 @@ end
     for T in (1, 37)
         @test relerr(Q8_0Format(), w, K, M, T, 2) < 1.0e-5
         @test relerr(Q8_0Format(), w, K, M, T, 1) < 1.0e-3
+    end
+
+    # BF16 with the same shape: the top halves of normal Float32 values.
+    wb = ROCArray(collect(reinterpret(UInt32, map(v -> UInt16(reinterpret(UInt32, v) >> 16), randn(rng, Float32, M * K)))))
+    for T in (1, 37)
+        @test relerr(BF16Format(), wb, K, M, T, 2) < 1.0e-5
+        @test relerr(BF16Format(), wb, K, M, T, 1) < 1.0e-3
     end
 
     x, y = AMDGPU.zeros(Float32, 2K), AMDGPU.zeros(Float32, 2M)

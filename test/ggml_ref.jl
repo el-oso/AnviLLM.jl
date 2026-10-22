@@ -10,8 +10,9 @@ using AnviLLM: libggml_base
 const LIBGGML_BASE = libggml_base()
 
 # ggml's symbol for a GGUF type name: `:Q4_K` -> `dequantize_row_q4_K`, `:IQ4_XS` ->
-# `dequantize_row_iq4_xs`.
-ggml_dequant_symbol(dtype::Symbol) = Symbol("dequantize_row_", replace(lowercase(String(dtype)), r"_k$" => "_K"))
+# `dequantize_row_iq4_xs`, BFloat16 -> `ggml_bf16_to_fp32_row` (the same signature).
+ggml_dequant_symbol(dtype::Symbol) = dtype === Symbol("Core.BFloat16") ? :ggml_bf16_to_fp32_row :
+    Symbol("dequantize_row_", replace(lowercase(String(dtype)), r"_k$" => "_K"))
 
 """
     ggml_row(raw, dtype, offset, K, rowbytes) -> Vector{Float32}

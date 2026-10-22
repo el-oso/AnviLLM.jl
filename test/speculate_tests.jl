@@ -155,7 +155,8 @@ end
     # Offsets of each format's f16 scale fields within a block, overwritten with finite values.
     f16_fields = Dict(:Q4_K => (0, 2), :Q5_K => (0, 2), :Q6_K => (208,), :Q4_0 => (0,), :Q8_0 => (0,))
     rng = MersenneTwister(77)
-    for dtype in (:Q4_K, :Q5_K, :Q6_K, :Q4_0, :Q8_0, :Float32), trial in 1:6
+    bf16 = Symbol("Core.BFloat16")
+    for dtype in (:Q4_K, :Q5_K, :Q6_K, :Q4_0, :Q8_0, :Float32, bf16), trial in 1:6
         fmt = quant_format(dtype)
         be = block_elems(fmt)
         bb = block_bytes(fmt)
@@ -166,6 +167,8 @@ end
         raw = rand(rng, UInt8, nb * bb)
         if dtype === :Float32
             raw = collect(reinterpret(UInt8, randn(rng, Float32, nb * be)))
+        elseif dtype === bf16
+            raw = collect(reinterpret(UInt8, map(v -> UInt16(reinterpret(UInt32, v) >> 16), randn(rng, Float32, nb * be))))
         else
             for b in 0:(nb - 1), off in f16_fields[dtype]
                 h = reinterpret(UInt16, Float16(0.5 + 0.5 * rand(rng)))
