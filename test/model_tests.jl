@@ -157,6 +157,31 @@ end
         AMDGPU.zeros(Float32, attention_scratch_length(64, 1, 32; tokens = 2)), 0, 35, 32, 1, 1, 64; tokens = 2
     )
 end
+
+@testitem "attention tuning measures again when its candidates are more than 10x apart" begin
+    using AnviLLM: consistent_times
+
+    # A measurement that returns the given times in turn, counting its calls.
+    function scripted(times...)
+        calls = Ref(0)
+        return () -> times[calls[] += 1], calls
+    end
+    describe(t) = join(t, ", ")
+    what = "tuning test"
+
+    m, calls = scripted([90.0, 1000.0], [90.0, 95.0])
+    @test (@test_logs (:warn, r"more than 10x apart; measuring again") consistent_times(m, describe, what)) == ([90.0, 95.0], "90.0, 95.0")
+    @test calls[] == 2
+
+    m, calls = scripted([90.0, 730.0 * 2], [1.0, 20.0], [5.0, 60.0])
+    @test_throws "tuning test found candidates more than 10x apart in 3 measurements, so the device was probably not running only these kernels; medians by total workgroups: 90.0, 1460.0; then 1.0, 20.0; then 5.0, 60.0" consistent_times(m, describe, what)
+    @test calls[] == 3
+
+    m, calls = scripted([90.0, 0.0], [90.0, 95.0])
+    @test_throws "timed a non-positive duration" consistent_times(m, describe, what)
+    @test calls[] == 1
+end
+
 @testitem "tune_attention! measures once, persists the choice and clear_tuning! removes it" begin
     using AnviLLM, AMDGPU, Random
     using AnviLLM: tune_attention!, tuning_file, TUNED_GROUPS, multiprocessor_count

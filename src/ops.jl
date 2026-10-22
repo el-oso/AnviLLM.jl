@@ -1169,6 +1169,8 @@ const TUNING_LOCK = ReentrantLock()
 # Positions of the span `tune_attention!` times at most (a global layer's cache is capped
 # here; a sliding layer times its window).
 const TUNING_SPAN = 131072
+# Measurements `tune_attention!` takes at most before it gives up on consistent times.
+const TUNING_ATTEMPTS = 3
 
 """
     tuning_file() -> String
@@ -1247,8 +1249,10 @@ the chosen count, or `nothing` if the backend cannot time attention or the shape
 take the mma path.
 
 Each candidate is run twice untimed, then sampled in turn (interleaved with the others),
-and its median taken. Throws if a time is not positive or if the slowest candidate takes
-more than 10 times the fastest, which means the device was not running the kernels alone.
+and its median taken. A measurement whose slowest candidate takes more than 10 times the
+fastest, which means the device was not running the kernels alone, is discarded and taken
+again, up to $TUNING_ATTEMPTS in all; only a consistent one is recorded. Throws if all are
+inconsistent, or if a time is not positive.
 """
 function tune_attention!(kcache::DenseVector, vcache::DenseVector, hd::Integer, nh::Integer, nkv::Integer, ns::Integer, window::Integer)
     backend = get_backend(kcache)
@@ -1322,22 +1326,39 @@ function time_attention_groups(backend, q, out, scratch, last_from, kcache, vcac
     end
     synchronize(backend)
     reps = clamp(cld(5_000_000, max(1, (time_ns() - t0) ÷ 4)), 1, 256)
-    samples = [Float64[] for _ in candidates]
-    for _ in 1:7, i in eachindex(candidates)
-        t0 = time_ns()
-        for _ in 1:reps
-            run(candidates[i])
+    function measure()
+        samples = [Float64[] for _ in candidates]
+        for _ in 1:7, i in eachindex(candidates)
+            t1 = time_ns()
+            for _ in 1:reps
+                run(candidates[i])
+            end
+            synchronize(backend)
+            push!(samples[i], (time_ns() - t1) / reps)
         end
-        synchronize(backend)
-        push!(samples[i], (time_ns() - t0) / reps)
+        return map(s -> sort(s)[cld(length(s), 2)], samples)
     end
-    times = map(s -> sort(s)[cld(length(s), 2)], samples)
-    report = join(("$g: $(round(t / 1.0e3; digits = 1)) µs" for (g, t) in zip(candidates, times)), ", ")
-    all(t -> isfinite(t) && t > 0, times) ||
-        throw(ErrorException(lazy"attention tuning for hd=$hd nh=$nh nkv=$nkv ns=$ns timed a non-positive duration; medians by total workgroups: $report"))
-    maximum(times) <= 10 * minimum(times) ||
-        throw(ErrorException(lazy"attention tuning for hd=$hd nh=$nh nkv=$nkv ns=$ns found candidates more than 10x apart, so the device was probably not running only these kernels; medians by total workgroups: $report"))
+    describe(times) = join(("$g: $(round(t / 1.0e3; digits = 1)) µs" for (g, t) in zip(candidates, times)), ", ")
+    times, report = consistent_times(measure, describe, "attention tuning for hd=$hd nh=$nh nkv=$nkv ns=$ns")
     return candidates[argmin(times)], report
+end
+
+# `measure()` gives one median time per candidate. A measurement whose slowest candidate takes
+# more than 10 times the fastest is discarded and repeated, up to `attempts` measurements in
+# all; returns the first consistent one and `describe` of it. Throws if every measurement is
+# inconsistent, or at once if a time is not positive.
+function consistent_times(measure, describe, what; attempts = TUNING_ATTEMPTS)
+    reports = String[]
+    for attempt in 1:attempts
+        times = measure()
+        report = describe(times)
+        all(t -> isfinite(t) && t > 0, times) ||
+            throw(ErrorException(lazy"$what timed a non-positive duration; medians by total workgroups: $report"))
+        maximum(times) <= 10 * minimum(times) && return times, report
+        push!(reports, report)
+        attempt < attempts && @warn "$what found candidates more than 10x apart; measuring again" report
+    end
+    throw(ErrorException("$what found candidates more than 10x apart in $attempts measurements, so the device was probably not running only these kernels; medians by total workgroups: " * join(reports, "; then ")))
 end
 
 # Attention over more than `C` positions with `mma_tile`, for 32-lane wavefronts and at most
