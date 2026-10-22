@@ -243,3 +243,46 @@ end
     @test occursin("watchdog: no progress for", log) && occursin("\"stuck job\"", log)
     @test occursin("stuck_in_this_function", log)
 end
+
+@testitem "worker: the kernel fails a write that the client leaves unacknowledged" begin
+    using AnviLLMServer, HTTP, Sockets
+    const S = AnviLLMServer
+
+    if !Sys.islinux()
+        @info "skipping: TCP_USER_TIMEOUT is Linux's"
+    else
+        # Writes to a client that never reads, with and without the bound: the time from the
+        # last write that completed to the one that failed, or `nothing` if none failed.
+        function stalled_write(bound)
+            l = listen(IPv4("127.0.0.1"), 0)
+            client = connect(IPv4("127.0.0.1"), Int(getsockname(l)[2]))
+            server = accept(l)
+            isnothing(bound) || S.bound_unacked!(HTTP.Connection(server), bound)
+            last = Ref(time())
+            writer = @async try
+                while true
+                    write(server, zeros(UInt8, 1 << 16))
+                    last[] = time()
+                end
+            catch err
+                err
+            end
+            for _ in 1:150
+                istaskdone(writer) && break
+                sleep(0.1)
+            end
+            result = istaskdone(writer) ? (fetch(writer), time() - last[]) : nothing
+            close(client)
+            close(l)
+            # Unblocks the write that is still waiting, so that `close` does not wait for it.
+            ccall(:shutdown, Cint, (Cint, Cint), Base._fd(server), 2)
+            wait(writer)
+            close(server)
+            return result
+        end
+        err, stalled = stalled_write(1)
+        @test err isa Base.IOError && err.code == Base.UV_ETIMEDOUT
+        @test 1 <= stalled < 15
+        @test isnothing(stalled_write(nothing)) # still waiting after 15 s without the bound
+    end
+end

@@ -184,5 +184,25 @@ function drop!(c::HTTP.Connection)
     return nothing
 end
 
+"Seconds a client may leave data unacknowledged, at most, before its connection fails."
+const UNACKED = 30
+
+const IPPROTO_TCP = 6
+const TCP_USER_TIMEOUT = 18 # <netinet/tcp.h>, Linux
+
+# Makes the kernel fail the connection's writes once data has gone unacknowledged, or the
+# client's receive window has stayed zero, for `seconds`: a client that stopped reading, or a
+# host that went silent after the client closed, otherwise keeps a write waiting until the
+# kernel's retransmissions give up (about 15 minutes with Linux's defaults). Linux only;
+# elsewhere `run_job!`'s check on stalled writes is all there is.
+function bound_unacked!(c::HTTP.Connection, seconds::Real)
+    Sys.islinux() || return nothing
+    sock = c.io isa MbedTLS.SSLContext ? c.io.bio : c.io
+    ms = Ref{Cuint}(round(Cuint, 1000 * seconds))
+    iszero(ccall(:setsockopt, Cint, (Cint, Cint, Cint, Ptr{Cuint}, Cuint), Base._fd(sock), IPPROTO_TCP, TCP_USER_TIMEOUT, ms, sizeof(Cuint))) ||
+        error("setting TCP_USER_TIMEOUT: ", Libc.strerror(Libc.errno()))
+    return nothing
+end
+
 # (`HTTP.Server`'s `connections` are internal to HTTP.jl.)
 drop_clients!(server::HTTP.Server) = lock(() -> foreach(drop!, server.connections), server.connections_lock)

@@ -236,6 +236,9 @@ job_name(method, path, body) = (m = get(body, "model", nothing); isnothing(m) ? 
 # only the generation routes need an `Engine`. They run as jobs on the worker.
 function handle(w::Worker, api_key, ui, http::HTTP.Stream)
     backend = w.backend
+    # A live client acknowledges within milliseconds; the worker's timeout is sized for the
+    # device's slowest step, so the bound on a silent client is shorter, and never longer.
+    bound_unacked!(http.stream, min(UNACKED, w.timeout))
     r = Responder(http, false)
     target = http.message.target
     path = first(split(target, '?'))
