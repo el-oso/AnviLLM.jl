@@ -13,6 +13,7 @@ makedocs(;
     ),
     pages = [
         "Home" => "index.md",
+        "Models" => "models.md",
         "Architecture" => "architecture.md",
         "Quantization" => "quantization.md",
         "Prompt chunks" => "prompts.md",

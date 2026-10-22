@@ -58,9 +58,7 @@ long for one token as for a hundred. Its weight products come from `matvec_cols!
 reads and unpacks each weight once for all the tokens' activations and takes them at full
 precision (`prefill_parts` has no effect on them), and its attention takes all its positions
 in one `attention!` launch. A state with `graphs` records its launches once per chunk size
-and replays them. On Qwen3.8-27B at 100 positions a chunk of one to seven tokens takes 1.02
-to 1.70 times as long as one `forward!` step, and with up to four tokens each position's
-logits are within 6e-5 (relative to the largest) of `forward!`'s. `prefill!` can also return every position's logits (`logits`), as
+and replays them. `prefill!` can also return every position's logits (`logits`), as
 [speculative decoding](speculative.md) needs.
 
 ## Block support

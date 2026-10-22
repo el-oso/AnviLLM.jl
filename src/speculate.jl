@@ -105,7 +105,7 @@ end
 
 Starts decoding after `prompt`, which the target and the draft head have run (the target's
 state and the head's cache hold all of it, `sp.pending` is the target's output at its last
-position); returns the first token the target chooses. [`cycle!`](@ref) continues.
+position); returns the first token the target chooses. `cycle!` continues.
 """
 function first_token!(sp::Speculator, prompt::AbstractVector{<:Integer})
     (; m, st, ds) = sp
@@ -125,7 +125,7 @@ end
 Ends decoding with the target's state holding exactly the first `len` tokens of
 `sp.history` (the prompt and the tokens chosen so far) and the draft head's cache holding
 them too, `sp.pending` being the target's output at the last of them. `len` must be at least
-the position the last [`cycle!`](@ref) started at. The state is then as plain decoding
+the position the last `cycle!` started at. The state is then as plain decoding
 leaves it after the same tokens: a cycle that ran past `len` is rolled back to it.
 """
 function settle!(sp::Speculator, len::Integer)

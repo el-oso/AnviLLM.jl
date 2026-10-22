@@ -70,22 +70,44 @@ which formats the current local time.
 
 ## Running as a service
 
-`AnviLLMServer/deploy/anvillm.service` runs `anvillm serve` under systemd on port 443 with
-TLS and an API key file, as an unprivileged user that holds only `CAP_NET_BIND_SERVICE`.
-Adjust the paths, `--ctx` and the memory limit to the machine, then install it in place of a
-llama-server unit:
+`AnviLLMServer/deploy/` holds three systemd units that run `anvillm serve` on port 443 with
+TLS, an API key file and the llama.cpp web UI, as an unprivileged user that holds only
+`CAP_NET_BIND_SERVICE`:
+
+| Unit | Model | Context | Drafting |
+|:--|:--|:--|:--|
+| `anvillm.service` | Qwen3.8-27B-pi | 147456 | `--draft-max 3` |
+| `anvillm-ornith.service` | Ornith-1.5-35B-A3B | 262144 | `--draft-max 1`, from the model's own file |
+| `anvillm-muse.service` | Muse Glimmer 30B | 131072 | none |
+
+The units conflict with each other, so starting one stops the others. Adjust the paths,
+`--ctx` and the memory limit to the machine, then install them in place of a llama-server
+unit:
 
 ```sh
-sudo cp AnviLLMServer/deploy/anvillm.service /etc/systemd/system/
+sudo cp AnviLLMServer/deploy/anvillm*.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl disable --now llama-qwen
-sudo systemctl enable --now anvillm
+sudo systemctl enable --now anvillm        # or anvillm-ornith, anvillm-muse
 journalctl -u anvillm -f
 ```
 
 The certificate must name the host clients connect to (`openssl x509 -noout -ext
 subjectAltName -in server.crt`), and the key and API key files must be readable by the
-service's user.
+service's user. Clients may send the API key with or without the `Bearer ` prefix in the
+`Authorization` header, as with `llama-server`.
+
+Each unit sets `DEBUG_HIP_MEM_POOL_VMHEAP=0`. With ROCm's virtual-memory heap for
+stream-ordered pools, an allocation that fails at full VRAM releases a handle that was
+never created and can crash the process later, and memory can read as zeros right after it
+is mapped, after earlier frees (ROCm/rocm-systems#11693). HIP reads the variable once,
+before the first HIP call. Decode speed is the same with it.
+
+`load_model` throws instead of uploading when the file's tensors take more than the free
+device memory. `close(engine)` frees the model, the caches and the draft head.
+
+Muse Glimmer 30B at `--ctx 131072` takes 19.0 GiB of device memory. A 94838-token prompt
+through the server decoded at 30.0 tokens/s (whole reply).
 
 ## Speculative decoding
 
@@ -95,11 +117,10 @@ anvillm serve Qwen3.8-27B-pi-Q4_K_M.gguf --draft mtp-Qwen3.8-27B-pi-Q8_0.gguf --
 
 `--draft` names the GGUF file that holds the model's next-token-prediction block (see
 [speculative decoding](speculative.md); for Qwen3.8-27B it is a separate file) and
-`--draft-max` the proposals per step (default 2; 3 measured faster, see below). Every
+`--draft-max` the proposals per step (default 2; 3 measured faster for Qwen3.8-27B, 1 for Ornith-1.5-35B-A3B). Every
 completion then decodes with it: both APIs, streaming or not, tool calls, stop strings,
 `max_tokens` and end-of-generation tokens behave as without it. The head and its cache take
-device memory (16.5 GiB in use without and 20.1 GiB with `--draft` at a 4096-token context),
-part of it a trail of `--draft-max` + 1 copies of the recurrent state.
+device memory, part of it a trail of `--draft-max` + 1 copies of the recurrent state.
 
 At temperature 0 the reply is the same tokens as without `--draft`. With sampling, the tokens
 are draws from the same distribution (the rejection rule of `Speculator`), but not the same
@@ -136,12 +157,8 @@ given prompt, for both servers.
 | 32159 tokens | llama-server, draft-mtp, 2 proposals | 52.2 | 59.9 |
 | 32159 tokens | llama-server, draft-mtp, 3 proposals | 57.4 | 67.2 |
 
-The head's proposals are kept 90% of the time at 32 tokens and 89% at 34006 tokens
-(`bench/remeasure/server_acceptance.jl`: 2.78 tokens per cycle), as in the library numbers:
-the server adds no measurable cost to the cycles. The long prompt is the repository's source
-text cut at 105000 characters, as of commit 49b35dc (the script reads it from the checkout).
-A verification chunk of three tokens takes 1.12 plain decode steps at 100 positions and one
-of four 1.23, most of it the weight products.
+(the script reads it from the checkout). Three proposals are the fastest setting measured.
+fastest setting measured.
 
 ## opencode
 

@@ -12,13 +12,14 @@ file selects a recipe that builds a [`Model`](@ref) from generic blocks, and eac
 GGUF tensor type selects an [`AbstractQuantFormat`](@ref). See [Architecture](architecture.md)
 and [Quantization](quantization.md).
 
-Recipes exist for the `gemma4` and `qwen35` architectures. Any other architecture makes
-[`load_model`](@ref) throw an `ArgumentError`.
+Recipes exist for the `gemma4`, `qwen35`, `qwen35moe` and `muse-glimmer` architectures; see
+[Models](models.md). Any other architecture makes [`load_model`](@ref) throw an `ArgumentError`.
 
 ## Hardware
 
 The package is developed and tested on one AMD Radeon AI PRO R9700 (gfx1201, RDNA4,
-32 GB). Measurements in `DESIGN.md` are from that device.
+32 GB). Measurements in `DESIGN.md` are from that device. The package requires
+KernelAbstractions 0.10.1 or later.
 
 ## Example
 
@@ -47,6 +48,7 @@ for _ in 1:32
 end
 println(detokenize(tok, out))
 release!(st)
+release!(m)             # frees the weights
 ```
 
 Token ids are 0-based. `forward!(st, m, token, pos)` takes the token as an argument
