@@ -334,11 +334,6 @@ end
     end
 end
 
-# The step of the random stream: a number, or the first value of a device vector (a recorded
-# draw reads it there, since a recording keeps its arguments).
-@inline stream_step(step::Integer) = UInt64(step)
-@inline stream_step(steps::AbstractVector{UInt64}) = steps[1]
-
 # Per workgroup: the argmax of `logit * inv_temp + gumbel` over the kept logits: at or above
 # the cut (with `use_cut`) and at least `minp_log` above the largest logit.
 @kernel function sample_gumbel_kernel!(
@@ -352,14 +347,13 @@ end
     thr = isinf(minp_log) ? -Inf32 : logits[maxi[1] + 1] + minp_log
     cl = use_cut ? cutl[1] : -Inf32
     ci = use_cut ? cuti[1] : typemax(Int32)
-    t = stream_step(step)
     v = -Inf32
     idx = typemax(Int32)
     for i in Strided(gl, @ndrange()[1], length(logits))
         l = logits[i]
         id = (i - 1) % Int32
         if l >= thr && (!use_cut || before(l, id, cl, ci) || (l == cl && id == ci))
-            a = l * inv_temp + gumbel(seed, t, id)
+            a = l * inv_temp + gumbel(seed, step, id)
             if better(v, idx, a, id)
                 v = a
                 idx = id
@@ -384,21 +378,15 @@ end
     end
 end
 
-@kernel function sample_advance_kernel!(steps)
-    steps[1] += UInt64(1)
-end
-
 """
-    Sampler(params::SamplingParams, logits; seed, graphs = has_graphs(get_backend(logits)))
+    Sampler(params::SamplingParams, logits; seed)
 
 The device scratch and random stream of [`sample!`](@ref) for logits like `logits` (a
 device vector, used only for its backend and length). Each `sample!` call advances the
-stream by one step, so a sequence of draws is reproducible from `seed`. With `graphs`, the
-launches of a draw with top-k or top-p (13 kernels) are recorded once (a HIP graph on AMDGPU)
-and replayed while the output and logits vectors and the settings stay the same; the draws
-are the same as without. Throws `ArgumentError` for `top_k` above $SAMPLE_CAP.
+stream by one step, so a sequence of draws is reproducible from `seed`. Throws
+`ArgumentError` for `top_k` above $SAMPLE_CAP.
 """
-mutable struct Sampler{V, I, U, W, G}
+mutable struct Sampler{V, I, U, W}
     params::SamplingParams
     seed::UInt64
     step::UInt64
@@ -417,19 +405,10 @@ mutable struct Sampler{V, I, U, W, G}
     pids::I
     pcounts::I
     zpart::V
-    # The step a recorded draw reads (`steps[1]`, advanced by the recording itself), and the
-    # value the host knows it to hold.
-    steps::W
-    device_step::UInt64
-    # The recorded draw, keyed by the output's and the logits' addresses and a hash of the
-    # logits' length and the settings; `nothing` without `graphs`.
-    graph::G
 end
 
-function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer, graphs::Bool = has_graphs(get_backend(logits)))
+function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer)
     params.top_k > SAMPLE_CAP && throw(ArgumentError(lazy"top_k = $(params.top_k) exceeds $SAMPLE_CAP"))
-    backend = get_backend(logits)
-    graphs && !has_graphs(backend) && throw(ArgumentError(lazy"graphs = true needs recorded launches, which $backend does not provide"))
     f(T, n) = similar(logits, T, n)
     nd = SAMPLE_DIGITS * GREEDY_GROUPS
     np = max(params.penalty_last_n, 1)
@@ -437,7 +416,6 @@ function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer, 
         params, UInt64(seed), UInt64(0), f(Int32, 1), f(Float32, GREEDY_GROUPS), f(Int32, GREEDY_GROUPS),
         f(UInt32, nd), f(UInt64, nd), f(Int32, 3), f(UInt32, 1), f(UInt64, 3),
         f(Float32, SAMPLE_CAP), f(Int32, SAMPLE_CAP), f(Float32, 1), f(Int32, 1), f(Int32, np), f(Int32, np), f(Float32, GREEDY_GROUPS),
-        f(UInt64, 1), typemax(UInt64), graphs ? Recorded{graph_handle(backend), 3}() : nothing,
     )
 end
 
@@ -456,44 +434,18 @@ function sample!(out::DenseVector{<:Integer}, logits::DenseVector{Float32}, s::S
     step = s.step
     s.step += 1
     s.params.temperature <= 0 && return greedy!(out, logits, s.bestv, s.besti)
-    penalize!(s, logits, history)
-    (isnothing(s.graph) || !cut_applies(s.params, length(logits))) && return draw!(out, logits, s, sample_cut!(s, logits)..., step)
-    g = s.graph
-    backend = get_backend(logits)
-    s.device_step == step || fill!(s.steps, step)
-    key = (Int(UInt(pointer(out))), Int(UInt(pointer(logits))), hash((length(logits), s.params)) % Int)
-    if isnothing(g.exec) || key != g.key
-        # Launched directly first, which compiles any kernels the recording needs.
-        recorded_draw!(out, logits, s)
-        g.exec = record_launches(() -> recorded_draw!(out, logits, s), backend, g.exec)
-        g.key = key
-    else
-        replay!(g.exec, backend)
-    end
-    s.device_step = step + 1
-    check_cut(s, true)
-    return out
+    use_cut, minp_log = sample_filter!(s, logits, history)
+    return draw!(out, logits, s, use_cut, minp_log, step)
 end
 
 sample!(st::ModelState, s::Sampler, history = ()) = sample!(st.row, st.logits, s, history)
-
-# The draw that `sample!` records: the cut, the draw at `s.steps[1]`, then that step advanced.
-function recorded_draw!(out, logits, s)
-    draw_launches!(out, logits, s, sample_cut!(s, logits)..., s.steps)
-    sample_advance_kernel!(get_backend(logits), 1)(s.steps; ndrange = 1)
-    return
-end
 
 # The penalties, then the search for the cut of top-k and top-p, for a temperature above
 # zero: returns whether a cut applies and min-p's threshold (a logit difference). The
 # largest logit's index is left in `s.maxi`.
 function sample_filter!(s::Sampler, logits::DenseVector{Float32}, history)
-    penalize!(s, logits, history)
-    return sample_cut!(s, logits)
-end
-
-function penalize!(s::Sampler, logits::DenseVector{Float32}, history)
     p = s.params
+    backend = get_backend(logits)
     V = length(logits)
     if has_penalties(p) && !isempty(history)
         counts = Dict{Int32, Int32}()
@@ -504,20 +456,11 @@ function penalize!(s::Sampler, logits::DenseVector{Float32}, history)
         n = length(counts)
         copyto!(s.pids, 1, collect(keys(counts)), 1, n)
         copyto!(s.pcounts, 1, collect(values(counts)), 1, n)
-        penalty_kernel!(get_backend(logits), 64)(logits, s.pids, s.pcounts, n, p.repeat_penalty, p.frequency_penalty, p.presence_penalty; ndrange = n)
+        penalty_kernel!(backend, 64)(logits, s.pids, s.pcounts, n, p.repeat_penalty, p.frequency_penalty, p.presence_penalty; ndrange = n)
     end
-    return
-end
-
-cut_applies(p::SamplingParams, V) = (p.top_k > 0 && p.top_k < V) || p.top_p < 1
-
-function sample_cut!(s::Sampler, logits::DenseVector{Float32})
-    p = s.params
-    backend = get_backend(logits)
-    V = length(logits)
     k = p.top_k > 0 ? min(p.top_k, V) : V
     topk = k < V
-    use_cut = cut_applies(p, V)
+    use_cut = topk || p.top_p < 1
     minp_log = p.min_p > 0 ? log(p.min_p) : -Inf32
     (use_cut || !isinf(minp_log)) && greedy!(s.maxi, logits, s.bestv, s.besti)
     wg = 256
@@ -540,12 +483,6 @@ end
 
 # The Gumbel-max draw over the kept logits.
 function draw!(out, logits::DenseVector{Float32}, s::Sampler, use_cut, minp_log, step; inv_temp = 1 / s.params.temperature)
-    draw_launches!(out, logits, s, use_cut, minp_log, step; inv_temp)
-    check_cut(s, use_cut)
-    return out
-end
-
-function draw_launches!(out, logits::DenseVector{Float32}, s::Sampler, use_cut, minp_log, step; inv_temp = 1 / s.params.temperature)
     backend = get_backend(logits)
     wg = 256
     sample_gumbel_kernel!(backend, wg)(
@@ -553,14 +490,10 @@ function draw_launches!(out, logits::DenseVector{Float32}, s::Sampler, use_cut, 
         ndrange = wg * GREEDY_GROUPS,
     )
     argmax_final_kernel!(backend, GREEDY_GROUPS)(out, s.bestv, s.besti, Val(GREEDY_GROUPS); ndrange = GREEDY_GROUPS)
-    return
-end
-
-function check_cut(s::Sampler, use_cut)
     if use_cut && !iszero(Array(view(s.plan, 3:3))[1])
         error("sample!: the cut of top-k or top-p falls among more than $SAMPLE_CAP logits with equal keys")
     end
-    return
+    return out
 end
 
 # Per workgroup: the weights `exp((logit - largest) / T)` of the kept logits (zero for the
