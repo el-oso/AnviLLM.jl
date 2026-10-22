@@ -7,7 +7,9 @@
 # whole and streamed with the prompt already in the server's cache. `depth_chars`
 # characters of the repository's source text (about 3.2 per token) come before the question.
 # Whole replies are rated by completion tokens over the request's wall time; streamed ones
-# by the tokens after the first over the time from the first to the last content chunk.
+# by the tokens after the first over the time from the first to the last content chunk, and
+# over the time from the first to the last chunk of reasoning or content (a model that reasons
+# puts most of its tokens in reasoning_content).
 # Prints medians and a hash of the reply text, which is the same when two servers agree.
 using HTTP, JSON
 
@@ -38,8 +40,10 @@ function whole()
     return j["usage"]["completion_tokens"] / t, j["choices"][1]["message"]["content"], j["usage"]["prompt_tokens"]
 end
 
+nonempty(x) = x isa AbstractString && !isempty(x)
+
 function streamed()
-    first_t = last_t = 0.0
+    first_t = last_t = first_any = last_any = 0.0
     n = 0
     text = IOBuffer()
     # curl reads the stream; HTTP.jl's client cannot read llama-server's.
@@ -54,15 +58,21 @@ function streamed()
             n = j["usage"]["completion_tokens"]
             continue
         end
-        c = get(j["choices"][1]["delta"], "content", nothing)
-        (c isa AbstractString && !isempty(c)) || continue
+        delta = j["choices"][1]["delta"]
+        c = get(delta, "content", nothing)
+        r = get(delta, "reasoning_content", nothing)
         now = time_ns() / 1.0e9
+        if nonempty(c) || nonempty(r)
+            iszero(first_any) && (first_any = now)
+            last_any = now
+        end
+        nonempty(c) || continue
         iszero(first_t) && (first_t = now)
         last_t = now
         print(text, c)
     end
     rm(file)
-    return (n - 1) / (last_t - first_t), String(take!(text))
+    return (n - 1) / (last_t - first_t), String(take!(text)), (n - 1) / (last_any - first_any)
 end
 
 _, _, prompt_tokens = whole()
@@ -73,3 +83,4 @@ median(x) = sort(x)[cld(length(x), 2)]
 println("prompt_tokens=$prompt_tokens")
 println("whole    ", round(median(first.(rates)); digits = 2), " tok/s  reply ", digest(rates[1][2]), allequal(r[2] for r in rates) ? "" : " (replies differ)")
 println("streamed ", round(median(first.(srates)); digits = 2), " tok/s  reply ", digest(srates[1][2]), allequal(r[2] for r in srates) ? "" : " (replies differ)")
+println("streamed ", round(median(last.(srates)); digits = 2), " tok/s  over all deltas (reasoning and content)")
