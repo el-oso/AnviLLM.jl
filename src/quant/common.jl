@@ -164,6 +164,7 @@ rows_per_segment(fmt, K, M, nu) = 1
 # of its wavefront read the same lines, and it fetches each chunk only when it multiplies it,
 # leaving the registers to its `R` rows.
 mv_lanes(fmt, nu) = typemax(Int)
+mv2_lanes(fmt, nu) = typemax(Int)
 
 # Segments sharing each row (`mv_id!`'s `SK`): doubled while the launch would keep fewer
 # than `target` lanes busy and each segment still has chunks of its own.
@@ -203,7 +204,9 @@ end
 # otherwise-identical pass over the same activations. With `epi === nothing` the two dot
 # products go to `y1` and `y2`; otherwise `epi(dot1, dot2)` goes to `y1` (a gated
 # activation, `y2` unused). `halves` (`expert_pair`) says where slot `s`'s two matrices are.
-@kernel function mv_id2!(y1, y2, w1, w2, x, ids, fmt, epi, halves, ::Val{Kv}, ::Val{Mv}, ::Val{XSv}, ::Val{Lpv}, ::Val{NRv}, ::Val{WGv}, backend) where {Kv, Mv, XSv, Lpv, NRv, WGv}
+# Each `Lphys`-lane segment computes `R` consecutive rows of both matrices (`mv_id!`'s
+# `rows_per_segment` and `mv2_lanes`, for a single slot).
+@kernel function mv_id2!(y1, y2, w1, w2, x, ids, fmt, epi, halves, ::Val{Kv}, ::Val{Mv}, ::Val{XSv}, ::Val{Lpv}, ::Val{NRv}, ::Val{WGv}, ::Val{R}, backend) where {Kv, Mv, XSv, Lpv, NRv, WGv, R}
     K = Kv; M = Mv; XSTRIDE = XSv; Lphys = Lpv; nreps = NRv; WG = WGv
     NSB = K ÷ block_elems(fmt)
     L = chunks_per_block(fmt) * NSB
@@ -214,15 +217,17 @@ end
     tid = li - 1
     slot = gj - 1
     rloc, plane = divrem(tid, Lphys)
-    r = (gi - 1) * rows_per_wg + rloc
+    r = ((gi - 1) * rows_per_wg + rloc) * R
 
-    buf1 = @localmem Float32 (WGv,)
-    buf2 = @localmem Float32 (WGv,)
-    acc1, acc2 = r < M ? row_dot2(fmt, w1, w2, x, expert_pair(halves, Int(ids[slot + 1]))..., r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps) : (0.0f0, 0.0f0)
-    acc1 = tree_reduce!(buf1, li, plane, Lphys, acc1, backend)
-    acc2 = tree_reduce!(buf2, li, plane, Lphys, acc2, backend)
-    if r < M && iszero(plane)
-        store2!(epi, y1, y2, slot * M + r + 1, acc1, acc2)
+    buf = @localmem Float32 (WGv,)
+    e1, e2 = expert_pair(halves, Int(ids[slot + 1]))
+    accs = r < M ? pair_dots(Val(R), fmt, w1, w2, x, e1, e2, r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps) : zero_tuple(Val(2R))
+    sums = reduce_each(buf, li, plane, Lphys, accs, backend)
+    if iszero(plane)
+        ntuple(Val(R)) do i
+            r + i - 1 < M && store2!(epi, y1, y2, slot * M + r + i, sums[i], sums[R + i])
+            nothing
+        end
     end
 end
 
@@ -231,6 +236,12 @@ end
 # as experts of half the rows (`Val(true)`), its first and second halves.
 @inline expert_pair(::Val{false}, e) = (e, e)
 @inline expert_pair(::Val{true}, e) = (2e, 2e + 1)
+
+# Row `r` of each matrix, or rows `r .+ (0:R-1)` of the first and then of the second.
+@inline pair_dots(::Val{1}, fmt, w1, w2, x, e1, e2, r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps) =
+    row_dot2(fmt, w1, w2, x, e1, e2, r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps)
+@inline pair_dots(::Val{R}, fmt, w1, w2, x, e1, e2, r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps) where {R} =
+    row_dots2_each(fmt, w1, w2, x, e1, e2, r, Val(R), M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps)
 
 @inline function store2!(::Nothing, y1, y2, i, a, b)
     y1[i] = a
@@ -251,12 +262,20 @@ function launch_mv_id2!(fmt, y1::DenseVector{Float32}, y2::DenseVector{Float32},
         throw(ArgumentError(lazy"y2 has $(length(y2)) values but $nu slots × M = $M need $(nu * M)"))
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
     backend = KernelAbstractions.get_backend(w1)
-    Lphys, nreps = tiling(L, backend)
+    width, wreps = tiling(L, backend)
+    # `mv2_lanes` lanes per row, each fetching its chunks as it multiplies them for
+    # `rows_per_segment` rows of each matrix (`row_dots2_each`), when the matrices have rows
+    # enough to keep `cols_split_lanes` lanes busy without splitting K.
+    R = rows_per_segment(fmt, K, M, nu)
+    narrow = mv2_lanes(fmt, nu) < width && cld(M, R) * mv2_lanes(fmt, nu) >= cols_split_lanes(fmt)
+    Lphys = narrow ? mv2_lanes(fmt, nu) : width
+    R = narrow ? R : 1
+    nreps = narrow ? cld(L, Lphys) : wreps
     WG = workgroup(fmt)
-    rows_per_wg = WG ÷ Lphys
+    rows_per_wg = WG ÷ Lphys * R
     gx = padded_groups(cld(M, rows_per_wg), WG)
     kern = mv_id2!(backend, (WG, 1))
-    kern(y1, y2, w1, w2, x, ids, fmt, epi, halves, Val(K), Val(M), Val(xstride), Val(Lphys), Val(nreps), Val(WG), backend; ndrange = (gx * WG, nu))
+    kern(y1, y2, w1, w2, x, ids, fmt, epi, halves, Val(K), Val(M), Val(xstride), Val(Lphys), Val(nreps), Val(WG), Val(R), backend; ndrange = (gx * WG, nu))
     return nothing
 end
 

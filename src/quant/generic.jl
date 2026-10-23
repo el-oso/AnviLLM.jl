@@ -356,6 +356,26 @@ end
     end
     return acc
 end
+# `row_dots_each` of rows `r0 .+ (0:R-1)` of expert `e1` of `w1` and of expert `e2` of `w2`
+# together, for a gate+up fusion: the `2R` rows read the same activations at each chunk, so
+# each value is loaded once for all of them.
+@inline function row_dots2_each(fmt::AbstractQuantFormat, w1, w2, x, e1, e2, r0, ::Val{R}, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps) where {R}
+    xp = reinterpret(Core.LLVMPtr{Float32, 1}, pointer(x))
+    rule = value_rule(fmt)
+    rows = ntuple(i -> min(r0 + i - 1, M - 1), Val(R))
+    acc = ntuple(_ -> 0.0f0, Val(2R))
+    for rep in 0:(nreps - 1)
+        lane = plane + rep * Lphys
+        if lane < L
+            j, xbase = chunk_at(fmt, e1, r0, M, NSB, XSTRIDE, slot, lane)[2:3]
+            cur1 = map(r -> chunk_fetch(fmt, w1, chunk_at(fmt, e1, r, M, NSB, XSTRIDE, slot, lane)[1], j), rows)
+            cur2 = map(r -> chunk_fetch(fmt, w2, chunk_at(fmt, e2, r, M, NSB, XSTRIDE, slot, lane)[1], j), rows)
+            acc = accumulate_rows(fmt, rule, acc, (cur1..., cur2...), xp, xbase)
+        end
+    end
+    return acc
+end
+
 @inline accumulate_chunks(fmt, rule, acc, ::Tuple{}, xp, plane, Lphys, L, k) = acc
 @inline function accumulate_chunks(fmt, rule, acc, chunks::Tuple, xp, plane, Lphys, L, k)
     xb, cur = first(chunks)

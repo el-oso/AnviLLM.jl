@@ -149,6 +149,12 @@ workgroup(::Union{Q4_0Format, Q8_0Format, F32Format, BF16Format}) = 256
 mv_lanes(::Union{Q4KFormat, Q5KFormat}, nu) = nu == 1 ? 8 : typemax(Int)
 rows_per_segment(::Union{Q4KFormat, Q5KFormat}, K, M, nu) = nu == 1 ? 2 : 1
 
+# Lanes per row of a single-slot gate+up product (`launch_mv_id2!`), two rows of each matrix
+# per lane: on the R9700, every layer's matrices cycled so the weights come from memory, Muse
+# Glimmer 30B's 6656→19968 pair takes 244 µs with 16 lanes against 263 with 32 and 247 with 8,
+# Qwen3.8-27B's 5120→17408 pair 166 against 167 and 169.
+mv2_lanes(::Q4KFormat, nu) = nu == 1 ? 16 : typemax(Int)
+
 function matvec_gather!(fmt::AbstractQuantFormat, y::DenseVector, w::DenseVector, x::DenseVector, ids::DenseVector, K, M, xstride)
     check_weight_eltype(fmt, w)
     launch_mv_id!(fmt, y, w, x, ids, K, M, xstride)

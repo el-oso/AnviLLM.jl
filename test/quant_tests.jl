@@ -733,3 +733,39 @@ end
     @test_throws "packed has 10 values" matmul_experts!(AMDGPU.zeros(Float32, M * k * T), w, AMDGPU.zeros(Float32, K * T), fmt, K, M, s; gather = true, packed = AMDGPU.zeros(Float16, 10))
     @test_throws "x has" matmul_experts!(AMDGPU.zeros(Float32, M * k * T), w, AMDGPU.zeros(Float32, K * T), fmt, K, M, s; packed)
 end
+
+@testitem "dense Q4_K gate+up fusion, few lanes per row (Muse Glimmer 30B, real GGUF)" setup = [GGMLRef] begin
+    using GGUFForge, AMDGPU, Random
+
+    const MUSE = "/home/el_oso/Documents/claude/ornith15/models/muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
+    f = read_gguf(MUSE)
+    wg, dg, K, M = load_expert_weights(f, "blk.0.ffn_gate.weight")
+    wu, du, _, _ = load_expert_weights(f, "blk.0.ffn_up.weight")
+    @test dg === du === :Q4_K && (K, M) == (6656, 19968)
+    w1, w2 = ROCArray(wg), ROCArray(wu)
+    xh = randn(MersenneTwister(5), Float32, K)
+    x = ROCArray(xh)
+    ids = ROCArray(Int32[0])
+    y1, y2, s1, s2 = (AMDGPU.zeros(Float32, M) for _ in 1:4)
+    AnviLLM.matvec_gather2!(Q4KFormat(), y1, y2, w1, w2, x, ids, K, M, 0)
+    # A single dense slot runs `mv2_lanes` lanes per row and two rows per lane; the unfused
+    # kernel runs 8 lanes, so the sums agree up to their order.
+    AnviLLM.matvec_gather!(Q4KFormat(), s1, w1, x, ids, K, M, 0)
+    AnviLLM.matvec_gather!(Q4KFormat(), s2, w2, x, ids, K, M, 0)
+    for (y, s) in ((y1, s1), (y2, s2))
+        @test maximum(abs.(Array(y) .- Array(s))) <= 1.0e-6 * maximum(abs, Array(s))     # measured 9.4e-8
+    end
+    # Against ggml's dequantization of the rows, the first and last of a workgroup's rows among them.
+    rowbytes = K ÷ 256 * 144
+    for (name, y) in (("blk.0.ffn_gate.weight", y1), ("blk.0.ffn_up.weight", y2))
+        raw = GGUFForge.raw_tensor_bytes(f, name)
+        rows = (0, 1, 15, 16, M ÷ 2, M - 1)
+        ref = [ggml_row_dot(raw, :Q4_K, r, K, rowbytes, xh) for r in rows]
+        got = Float64.(Array(y)[collect(rows) .+ 1])
+        @test maximum(abs.(got .- ref)) <= 1.0e-5 * maximum(abs.(ref))
+    end
+    # The gated form writes `act(gate, up)` of the same sums.
+    g = AMDGPU.zeros(Float32, M)
+    AnviLLM.launch_mv_id2!(Q4KFormat(), g, g, w1, w2, x, ids, K, M, 0, (a, b) -> a * b)
+    @test Array(g) == Array(y1) .* Array(y2)
+end
