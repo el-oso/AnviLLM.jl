@@ -86,6 +86,15 @@ end
     return nothing
 end
 
+# 16 lanes per Q6_K row instead of 32 for one slot. Measured on an Apple M6 (Ornith-1.5-9B):
+# the output head (K = 4096, M = 248320) takes 5.6 ms instead of 10.5 ms (150 GB/s instead of
+# 79) and an ffn_down (K = 12288, M = 4096) 0.43 ms instead of 0.70, and greedy decoding runs
+# at 23.3 tokens/s instead of 18.4. With 8 lanes the head takes 7.4 ms.
+AnviLLM.mv_lanes(fmt::AnviLLM.Q6KFormat, nu, ::MetalBackend) = isone(nu) ? 16 : AnviLLM.mv_lanes(fmt, nu)
+# Gate+up pairs keep the reduction width (32 lanes) per row: the narrower AMDGPU setting
+# (`mv2_lanes`) is not measured here.
+AnviLLM.mv2_lanes(fmt, nu, ::MetalBackend) = typemax(Int)
+
 # Metal has no `Float64`.
 @inline AnviLLM.mass_target(p, total, ::MetalBackend) = AnviLLM.mass_target_integer(p, total)
 

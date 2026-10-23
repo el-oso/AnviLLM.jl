@@ -165,6 +165,10 @@ rows_per_segment(fmt, K, M, nu) = 1
 # leaving the registers to its `R` rows.
 mv_lanes(fmt, nu) = typemax(Int)
 mv2_lanes(fmt, nu) = typemax(Int)
+# The lanes on `backend`: `mv_lanes(fmt, nu)` and `mv2_lanes(fmt, nu)` unless the backend's
+# extension defines a method.
+mv_lanes(fmt, nu, backend) = mv_lanes(fmt, nu)
+mv2_lanes(fmt, nu, backend) = mv2_lanes(fmt, nu)
 
 # Segments sharing each row (`mv_id!`'s `SK`): doubled while the launch would keep fewer
 # than `target` lanes busy and each segment still has chunks of its own.
@@ -187,7 +191,7 @@ function launch_mv_id!(fmt, y::DenseVector{Float32}, w::DenseVector, x::DenseVec
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
     backend = KernelAbstractions.get_backend(w)
     width, _ = tiling(L, backend)
-    Lphys = min(mv_lanes(fmt, nu), width)
+    Lphys = min(mv_lanes(fmt, nu, backend), width)
     WG = workgroup(fmt)
     R = rows_per_segment(fmt, K, M, nu)
     SK = split_segments(M, R, nu, Lphys, L, WG, Lphys < width ? cols_split_lanes(fmt) : SPLIT_LANES)
@@ -267,8 +271,8 @@ function launch_mv_id2!(fmt, y1::DenseVector{Float32}, y2::DenseVector{Float32},
     # `rows_per_segment` rows of each matrix (`row_dots2_each`), when the matrices have rows
     # enough to keep `cols_split_lanes` lanes busy without splitting K.
     R = rows_per_segment(fmt, K, M, nu)
-    narrow = mv2_lanes(fmt, nu) < width && cld(M, R) * mv2_lanes(fmt, nu) >= cols_split_lanes(fmt)
-    Lphys = narrow ? mv2_lanes(fmt, nu) : width
+    narrow = mv2_lanes(fmt, nu, backend) < width && cld(M, R) * mv2_lanes(fmt, nu, backend) >= cols_split_lanes(fmt)
+    Lphys = narrow ? mv2_lanes(fmt, nu, backend) : width
     R = narrow ? R : 1
     nreps = narrow ? cld(L, Lphys) : wreps
     WG = workgroup(fmt)
