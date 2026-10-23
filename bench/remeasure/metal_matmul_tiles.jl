@@ -1,10 +1,12 @@
-# Tile shapes of the Metal tensor-operation product (`packed_mm_kernel!` in the Metal
-# extension) on some of a model's weights: for each shape, the median of 5 timed runs after
-# a warm-up, packing excluded, in 3 rounds over all shapes (the rounds interleave the
-# shapes, so a change of clock or load affects them alike); each result checked against
-# the first shape's. Also the packing alone (`mm_pack_kernel!`).
+# Tile shapes of the extension's `packed_mm_kernel!` (tensor operations, sums in a
+# cooperative destination tensor) on some of a model's weights: `TMxTNxTHREADS` rows, columns
+# and threads per threadgroup. For each shape the median of 5 timed runs after a warm-up,
+# packing excluded, in 3 rounds over all shapes (the rounds interleave the shapes, so a change
+# of clock or load affects them alike); each result checked against the first shape's. One
+# part, 64 values of K per step. A shape's sums must fit the kernel's per-thread storage
+# (4 TM TN / THREADS bytes), which the result check guards.
 #
-#   julia --project=<env with AnviLLM, Metal> bench/remeasure/metal_matmul_tiles.jl MODEL.gguf T "TMxTNxBK,..." [names...]
+#   julia --project=<env with AnviLLM, Metal> bench/remeasure/metal_matmul_tiles.jl MODEL.gguf T "TMxTNxTHREADS,..." [names...]
 using AnviLLM, GGUFForge, Metal, Statistics, Printf
 const X = Base.get_extension(AnviLLM, :AnviLLMMetalExt)
 
@@ -30,16 +32,16 @@ for name in names
     pack!() = AnviLLM.mm_pack_kernel!(MetalBackend(), 256)(xp, x, nothing, nothing, T, fmt, Val(K), Val(KT), Val(1); ndrange = T * KT)
     tp = timed(pack!)
     ys = [Metal.zeros(Float32, M * T) for _ in shapes]
-    runs = map(zip(shapes, ys)) do ((TM, TN, BK), y)
-        () -> @metal threads = X.MMT_THREADS groups = (cld(M, TM), cld(T, TN)) X.packed_mm_kernel!(y, wq.data, xp, fmt, T, M, 0, KT, Val(K), Val(M), Val(1), Val(TM), Val(TN), Val(BK))
+    runs = map(zip(shapes, ys)) do ((TM, TN, NT), y)
+        () -> @metal threads = NT groups = (cld(M, TM), cld(T, TN)) X.packed_mm_kernel!(y, wq.data, xp, fmt, T, M, 0, KT, Val(K), Val(M), Val(1), Val(TM), Val(TN), Val(64), Val(NT))
     end
     ts = [[timed(r) for r in runs] for _ in 1:3]
     ref = Array(ys[1])
     @printf("%s K=%d M=%d T=%d, packing %.0f µs\n", name, K, M, T, tp)
-    for (i, (TM, TN, BK)) in enumerate(shapes)
+    for (i, (TM, TN, NT)) in enumerate(shapes)
         t = [ts[k][i] for k in 1:3]
         @printf(
-            "  %3d x %3d, BK %3d: %s µs (best %5.2f TFLOP/s)  max diff %.1e\n", TM, TN, BK, join((@sprintf("%6.0f", v) for v in t), " "),
+            "  %3d x %3d, %4d threads: %s µs (best %5.2f TFLOP/s)  max diff %.1e\n", TM, TN, NT, join((@sprintf("%6.0f", v) for v in t), " "),
             2.0 * M * K * T / minimum(t) / 1.0e6, maximum(abs.(Array(ys[i]) .- ref)) / maximum(abs.(ref))
         )
     end

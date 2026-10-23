@@ -115,92 +115,152 @@ AnviLLM.rows_per_segment(fmt::AnviLLM.Q4KFormat, K, M, nu, ::MetalBackend) =
 # On a device with Metal 4 tensor operations, `matmul!` multiplies the activations it packed
 # (`Float16` parts in pass order, see src/quant/matmul.jl) by the weights with MSL's
 # `tensor_ops::matmul2d` in full precision. A threadgroup of `MMT_THREADS` takes `MMT_TM`
-# weight rows by `MMT_TN` columns; per `MMT_BK` values of K it dequantizes its rows'
-# chunks into threadgroup memory as `P` `Float16` parts, in pass order (`chunk_values!`), and
-# the operation adds their products with the parts of the columns' packed activations, read
-# from device memory, to a `Float32` tile in threadgroup memory: with two parts, the products
-# of the parts `mma_parts_sum` takes (both first parts, and each first part with the other's
-# second). Partial tiles (rows past M, columns past T) are zero weights and columns the
-# operation does not read; neither is stored.
-const MMT_TM = 32
-const MMT_TN = 128
+# weight rows by `MMT_TN` columns; per `MMT_BK` values of K it dequantizes its rows' chunks
+# into threadgroup memory as `P` `Float16` parts, in pass order (`chunk_values!`), and the
+# operation adds their products with the parts of the columns' packed activations, read from
+# device memory, to `Float32` sums held in the threads' registers (a cooperative destination
+# tensor, as llama.cpp's kernel_mul_mm keeps them), stored to `y` at the end. With two parts
+# it adds the products of the parts `mma_parts_sum` takes (both first parts, and each first
+# part with the other's second). Partial tiles (rows past M, columns past T) are zero weights
+# and columns the operation does not read; neither is stored.
+const MMT_TM = 64
+const MMT_TN = 256
 const MMT_BK = 64
-const MMT_THREADS = 128
-# Measured on an Apple M6 (Ornith-1.5-9B, 512 columns, one part, best of 3 rounds): 32 × 128
-# takes ffn_gate in 4.6 ms, ffn_down 5.6 ms and attn_qkv 3.8 ms; 64 × 64 5.5, 9.1 and 5.8;
-# 16 × 256 5.9, 6.5 and 4.2; 32 × 192 5.6, 6.0 and 4.2. A step of 128 values of K, and
-# loading the next step's weights before this step's products (`mm_loads`), and 256 threads
-# of which half dequantize the next step while the others multiply, were no faster
-# (bench/remeasure/metal_matmul_tiles.jl, _prefetch.jl, _pipelined.jl; _split.jl times the
-# products and the dequantization apart: 3.6 and 0.9 ms of ffn_gate's 4.6). With `Float16`
-# operands the operation's relaxed precision gives the same sums in the same time
-# (_relaxed.jl).
+const MMT_THREADS = 256
+# Measured on an Apple M6 (Ornith-1.5-9B, 512 columns, one part, best of 3 rounds,
+# bench/remeasure/metal_matmul_tiles.jl): 64 × 256 with 256 threads takes ffn_gate in 3.6 ms,
+# ffn_down 4.2 ms and attn_qkv 2.7 ms; 64 × 128 with 256 threads 3.5, 4.8 and 3.0; 64 × 128
+# with 128 threads 3.5, 5.6 and 3.5; 32 × 128 with 128 threads 3.7, 5.8 and 3.1; 128 × 256 or
+# 64 × 512 with 512 threads 4.5, 5.2–5.5 and 3.2–3.4. With the sums in threadgroup memory
+# (32 × 128, 128 threads, the most that memory holds beside the weights) the products take
+# 4.6, 5.6 and 3.8. With `Float16` operands the operation's relaxed precision gives the same
+# sums in the same time (metal_matmul_relaxed.jl); metal_matmul_split.jl times the products
+# and the dequantization apart.
 
-AnviLLM.has_chunk_matmul(::MetalBackend) = Metal.tensor_matmul_capable()
+# The bytes of cooperative-destination storage each thread holds: the operation's tile of
+# sums spread over the threads. `mmt_storage_bytes()` checks it against what the device asks.
+const MMT_STORE = 4 * MMT_TM * MMT_TN ÷ MMT_THREADS
 
-function packed_mm_kernel!(y, w, xp, fmt, T, ldy, yoff, KT, ::Val{K}, ::Val{M}, ::Val{P}, ::Val{TM}, ::Val{TN}, ::Val{BK}) where {K, M, P, TM, TN, BK}
+# The cooperative-destination functions of MetalPerformancePrimitives (macOS 26.2 and later),
+# in the form Apple's Metal frontend emits for them (as the AIR of the MPSNDArray framework's
+# metallib calls them): the descriptor flattened into its fields where MSL passes it by value
+# and by reference to `run`; tensors as inline tensor descriptors (type 2); the activations
+# the left operand and the weights the right one in Apple's order, which `apple` swaps from
+# `MtlInlineTensor`'s (see `TensorOpsMatmul2D`).
+const TOPS_F16 = Int32(0x10000010)
+const TOPS_F32 = Int32(0x10000020)
+const TOPS_INLINE = Int32(2)
+const TOPS_DESTINATION = Int32(2)
+apple(d) = matmul2d_descriptor(d.n, d.m, d.k, d.transpose_right, d.transpose_left, d.relaxed_precision, d.matmul_mode)
+@inline coop_bytes(d, threads) = ccall(
+    "extern __tensorops_impl_matmul2d_op_cooperative_tensor_data_size", llvmcall, Int64,
+    (Int32, Int32, Int32, Int32, Int8, Int8, Int8, Int32, Int32, Int32, Int32, Int32),
+    TOPS_DESTINATION, d.m, d.n, d.k, d.transpose_left, d.transpose_right, d.relaxed_precision, Int32(d.matmul_mode),
+    TOPS_F16, TOPS_F16, TOPS_F32, threads,
+)
+@inline coop_init!(st, d, threads) = ccall(
+    "extern __tensorops_impl_matmul2d_op_cooperative_tensor_init", llvmcall, Cvoid,
+    (Int32, Int32, Int32, Int32, Int8, Int8, Int8, Int32, Ptr{Cvoid}, Int32, Int32, Int32, Int32),
+    TOPS_DESTINATION, d.m, d.n, d.k, d.transpose_left, d.transpose_right, d.relaxed_precision, Int32(d.matmul_mode),
+    st, TOPS_F16, TOPS_F16, TOPS_F32, threads,
+)
+@inline coop_run!(d, x::MtlInlineTensor, w::MtlInlineTensor, st, threads) = ccall(
+    "extern __tensorops_impl_matmul2d_op_run_cooperative_dv_f16_tg_f16_f32_v2", llvmcall, Cvoid,
+    (
+        Ref{matmul2d_descriptor}, Ref{Metal.TensorDescriptor}, Int32, Int32, Int32, Int32, Int32, Int32,
+        Ref{Metal.TensorDescriptor}, Int32, Int32, Int32, Int32, Int32, Int32, Ptr{Cvoid}, Int32,
+    ),
+    d, x.storage, TOPS_INLINE, Int32(0), Int32(0), Int32(0), Int32(-1), Int32(-1),
+    w.storage, TOPS_INLINE, Int32(0), Int32(0), Int32(0), Int32(-1), Int32(-1), st, threads,
+)
+@inline coop_store!(d, st, y::MtlInlineTensor, threads) = ccall(
+    "extern __tensorops_impl_matmul2d_op_cooperative_tensor_store_dv_f32", llvmcall, Cvoid,
+    (Int32, Int32, Int32, Int32, Int8, Int8, Int8, Int32, Ptr{Cvoid}, Ref{Metal.TensorDescriptor}, Int32, Int32, Int32, Int32, Int32),
+    TOPS_DESTINATION, d.m, d.n, d.k, d.transpose_left, d.transpose_right, d.relaxed_precision, Int32(d.matmul_mode),
+    st, y.storage, TOPS_INLINE, TOPS_F16, TOPS_F16, TOPS_F32, threads,
+)
+
+mmt_descriptor(TM, TN, BK) = apple(matmul2d_descriptor(TM, TN, BK; transpose_left = true, mode = matmul2d_multiply_accumulate))
+
+function coop_bytes_kernel!(out)
+    out[1] = coop_bytes(mmt_descriptor(MMT_TM, MMT_TN, MMT_BK), Int32(MMT_THREADS))
+    return nothing
+end
+
+const MMT_CHECKED = Ref(false)
+# Throws unless the device asks for at most `MMT_STORE` bytes of storage per thread.
+function mmt_storage_bytes()
+    out = Metal.zeros(Int64, 1)
+    @metal threads = 1 coop_bytes_kernel!(out)
+    n = only(Array(out))
+    n <= MMT_STORE || error(lazy"the tensor operation's sums take $n bytes per thread, more than the $MMT_STORE the kernel holds")
+    return n
+end
+
+AnviLLM.has_chunk_matmul(::MetalBackend) = Metal.tensor_matmul_capable() && Metal.macos_version() >= v"26.2"
+
+function packed_mm_kernel!(y, w, xp, fmt, T, ldy, yoff, KT, ::Val{K}, ::Val{M}, ::Val{P}, ::Val{TM}, ::Val{TN}, ::Val{BK}, ::Val{NT}) where {K, M, P, TM, TN, BK, NT}
     li = Int(thread_position_in_threadgroup().x)
     gm, gt = Int(threadgroup_position_in_grid().x), Int(threadgroup_position_in_grid().y)
     r0 = (gm - 1) * TM
     t0 = (gt - 1) * TN
-    # Each row's `BK` values of the step contiguous: the operation's left operand transposed.
+    D = mmt_descriptor(TM, TN, BK)
+    ST = 4 * TM * TN ÷ NT
+    # Each row's `BK` values of the step contiguous: the operation's weight operand transposed.
     wh = MtlThreadGroupArray(Float16, (BK, TM))
     wl = MtlThreadGroupArray(Float16, (BK, P == 2 ? TM : 1))
-    ct = MtlThreadGroupArray(Float32, (TM, TN))
-    for e in li:MMT_THREADS:(TM * TN)
-        ct[e] = 0.0f0
-    end
     ws = AnviLLM.PartsStore{P}(P == 2 ? (wh, wl) : (wh,))
     th = MtlInlineTensor(wh)
     tl = MtlInlineTensor(wl)
-    tc = MtlInlineTensor(ct)
     tx = MtlInlineTensor(xp, (KT, P * T))
     nt = min(TN, T - t0)
-    op = TensorOpsMatmul2D(matmul2d_descriptor(TM, TN, BK; transpose_left = true, mode = matmul2d_multiply_accumulate), Val(MMT_THREADS ÷ 32))
     CV = AnviLLM.mm_chunk_values(fmt)
     CPS = BK ÷ CV
     NSB = K ÷ AnviLLM.block_elems(fmt)
     nch = AnviLLM.mm_chunks(fmt, K)
-    k0 = 0
-    while k0 < KT
-        job = li - 1
-        while job < TM * CPS
-            rr, go = divrem(job, CPS)
-            g = k0 ÷ CV + go
-            obase = rr * BK + go * CV
-            if r0 + rr < M && g < nch
-                sb, j = divrem(g, AnviLLM.chunks_per_block(fmt))
-                base = ((r0 + rr) * NSB + sb) * AnviLLM.block_stride(fmt)
-                AnviLLM.chunk_values!(fmt, ws, w, base, j, obase, AnviLLM.mm_group_values(fmt))
-            else
-                for i in 1:CV
-                    ws[obase + i] = 0.0f0
+    st = Ref{NTuple{ST, UInt8}}()
+    GC.@preserve st begin
+        sp = Base.unsafe_convert(Ptr{Cvoid}, Base.unsafe_convert(Ptr{NTuple{ST, UInt8}}, st))
+        coop_init!(sp, D, Int32(NT))
+        k0 = 0
+        while k0 < KT
+            job = li - 1
+            while job < TM * CPS
+                rr, go = divrem(job, CPS)
+                g = k0 ÷ CV + go
+                obase = rr * BK + go * CV
+                if r0 + rr < M && g < nch
+                    sb, j = divrem(g, AnviLLM.chunks_per_block(fmt))
+                    base = ((r0 + rr) * NSB + sb) * AnviLLM.block_stride(fmt)
+                    AnviLLM.chunk_values!(fmt, ws, w, base, j, obase, AnviLLM.mm_group_values(fmt))
+                else
+                    for i in 1:CV
+                        ws[obase + i] = 0.0f0
+                    end
                 end
+                job += NT
             end
-            job += MMT_THREADS
+            threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+            xh = view(tx, (k0 + 1, t0 + 1), (BK, nt))
+            coop_run!(Ref(D), xh, th, sp, Int32(NT))
+            if P == 2
+                coop_run!(Ref(D), view(tx, (k0 + 1, T + t0 + 1), (BK, nt)), th, sp, Int32(NT))
+                coop_run!(Ref(D), xh, tl, sp, Int32(NT))
+            end
+            threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+            k0 += BK
         end
-        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
-        xh = view(tx, (k0 + 1, t0 + 1), (BK, nt))
-        op(th, xh, tc)
-        if P == 2
-            op(th, view(tx, (k0 + 1, T + t0 + 1), (BK, nt)), tc)
-            op(tl, xh, tc)
-        end
-        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
-        k0 += BK
-    end
-    for e in li:MMT_THREADS:(TM * TN)
-        tok, rr = divrem(e - 1, TM)
-        if r0 + rr < M && tok < nt
-            y[(t0 + tok) * ldy + yoff + r0 + rr + 1] = ct[e]
-        end
+        # Rows `yoff .+ (0:M-1)` of each column: the store writes no row past `M` or column past `T`.
+        ty = MtlInlineTensor(y, (yoff + M, T), (1, ldy))
+        coop_store!(D, sp, view(ty, (yoff + r0 + 1, t0 + 1), (min(TM, M - r0), nt)), Int32(NT))
     end
     return nothing
 end
 
 function AnviLLM.packed_matmul!(y, w, xp, fmt, K, M, T, KT, parts, ldy, yoff, ::MetalBackend)
+    MMT_CHECKED[] || (mmt_storage_bytes(); MMT_CHECKED[] = true)
     @metal threads = MMT_THREADS groups = (cld(M, MMT_TM), cld(T, MMT_TN)) packed_mm_kernel!(
-        y, w, xp, fmt, T, ldy, yoff, KT, Val(K), Val(M), Val(parts), Val(MMT_TM), Val(MMT_TN), Val(MMT_BK)
+        y, w, xp, fmt, T, ldy, yoff, KT, Val(K), Val(M), Val(parts), Val(MMT_TM), Val(MMT_TN), Val(MMT_BK), Val(MMT_THREADS)
     )
     return y
 end

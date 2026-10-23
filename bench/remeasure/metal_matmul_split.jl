@@ -1,70 +1,68 @@
 # Where the time of the extension's `packed_mm_kernel!` goes: the kernel as it is
 # (`MODE` 0), with the weights dequantized only in the first step (1: the products alone,
 # wrong sums), and without the products (2: the dequantization alone). Median of 5 timed
-# runs after a warm-up, 3 interleaved rounds, 32 × 128 tiles, one part.
+# runs after a warm-up, 3 interleaved rounds, the extension's tile shape, one part.
 #
 #   julia --project=<env with AnviLLM, Metal> bench/remeasure/metal_matmul_split.jl MODEL.gguf T [names...]
 using AnviLLM, GGUFForge, Metal, Statistics, Printf
-using Metal: MtlThreadGroupArray, MtlInlineTensor, TensorOpsMatmul2D, matmul2d_descriptor, matmul2d_multiply_accumulate
+using Metal: MtlThreadGroupArray, MtlInlineTensor, matmul2d_descriptor, matmul2d_multiply_accumulate
 const X = Base.get_extension(AnviLLM, :AnviLLMMetalExt)
-const MMT_THREADS = X.MMT_THREADS
+using .X: mmt_descriptor, coop_init!, coop_run!, coop_store!, MMT_TM, MMT_TN, MMT_BK, MMT_THREADS
 
-function split_mm_kernel!(y, w, xp, fmt, T, ldy, yoff, KT, ::Val{K}, ::Val{M}, ::Val{P}, ::Val{TM}, ::Val{TN}, ::Val{BK}, ::Val{MODE}) where {K, M, P, TM, TN, BK, MODE}
+function split_mm_kernel!(y, w, xp, fmt, T, ldy, yoff, KT, ::Val{K}, ::Val{M}, ::Val{P}, ::Val{TM}, ::Val{TN}, ::Val{BK}, ::Val{NT}, ::Val{MODE}) where {K, M, P, TM, TN, BK, NT, MODE}
     li = Int(thread_position_in_threadgroup().x)
     gm, gt = Int(threadgroup_position_in_grid().x), Int(threadgroup_position_in_grid().y)
     r0 = (gm - 1) * TM
     t0 = (gt - 1) * TN
-    # Each row's `BK` values of the step contiguous: the operation's left operand transposed.
+    D = mmt_descriptor(TM, TN, BK)
+    ST = 4 * TM * TN ÷ NT
+    # Each row's `BK` values of the step contiguous: the operation's weight operand transposed.
     wh = MtlThreadGroupArray(Float16, (BK, TM))
     wl = MtlThreadGroupArray(Float16, (BK, P == 2 ? TM : 1))
-    ct = MtlThreadGroupArray(Float32, (TM, TN))
-    for e in li:MMT_THREADS:(TM * TN)
-        ct[e] = 0.0f0
-    end
     ws = AnviLLM.PartsStore{P}(P == 2 ? (wh, wl) : (wh,))
     th = MtlInlineTensor(wh)
     tl = MtlInlineTensor(wl)
-    tc = MtlInlineTensor(ct)
     tx = MtlInlineTensor(xp, (KT, P * T))
     nt = min(TN, T - t0)
-    op = TensorOpsMatmul2D(matmul2d_descriptor(TM, TN, BK; transpose_left = true, mode = matmul2d_multiply_accumulate), Val(MMT_THREADS ÷ 32))
     CV = AnviLLM.mm_chunk_values(fmt)
     CPS = BK ÷ CV
     NSB = K ÷ AnviLLM.block_elems(fmt)
     nch = AnviLLM.mm_chunks(fmt, K)
-    k0 = 0
-    while k0 < KT
-        job = li - 1
-        while job < TM * CPS && (MODE != 1 || iszero(k0))
-            rr, go = divrem(job, CPS)
-            g = k0 ÷ CV + go
-            obase = rr * BK + go * CV
-            if r0 + rr < M && g < nch
-                sb, j = divrem(g, AnviLLM.chunks_per_block(fmt))
-                base = ((r0 + rr) * NSB + sb) * AnviLLM.block_stride(fmt)
-                AnviLLM.chunk_values!(fmt, ws, w, base, j, obase, AnviLLM.mm_group_values(fmt))
-            else
-                for i in 1:CV
-                    ws[obase + i] = 0.0f0
+    st = Ref{NTuple{ST, UInt8}}()
+    GC.@preserve st begin
+        sp = Base.unsafe_convert(Ptr{Cvoid}, Base.unsafe_convert(Ptr{NTuple{ST, UInt8}}, st))
+        coop_init!(sp, D, Int32(NT))
+        k0 = 0
+        while k0 < KT
+            job = li - 1
+            while job < TM * CPS && (MODE != 1 || iszero(k0))
+                rr, go = divrem(job, CPS)
+                g = k0 ÷ CV + go
+                obase = rr * BK + go * CV
+                if r0 + rr < M && g < nch
+                    sb, j = divrem(g, AnviLLM.chunks_per_block(fmt))
+                    base = ((r0 + rr) * NSB + sb) * AnviLLM.block_stride(fmt)
+                    AnviLLM.chunk_values!(fmt, ws, w, base, j, obase, AnviLLM.mm_group_values(fmt))
+                else
+                    for i in 1:CV
+                        ws[obase + i] = 0.0f0
+                    end
                 end
+                job += NT
             end
-            job += MMT_THREADS
+            threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+            xh = view(tx, (k0 + 1, t0 + 1), (BK, nt))
+            MODE != 2 && coop_run!(Ref(D), xh, th, sp, Int32(NT))
+            if P == 2
+                coop_run!(Ref(D), view(tx, (k0 + 1, T + t0 + 1), (BK, nt)), th, sp, Int32(NT))
+                coop_run!(Ref(D), xh, tl, sp, Int32(NT))
+            end
+            threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+            k0 += BK
         end
-        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
-        xh = view(tx, (k0 + 1, t0 + 1), (BK, nt))
-        MODE != 2 && op(th, xh, tc)
-        if P == 2
-            op(th, view(tx, (k0 + 1, T + t0 + 1), (BK, nt)), tc)
-            op(tl, xh, tc)
-        end
-        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
-        k0 += BK
-    end
-    for e in li:MMT_THREADS:(TM * TN)
-        tok, rr = divrem(e - 1, TM)
-        if r0 + rr < M && tok < nt
-            y[(t0 + tok) * ldy + yoff + r0 + rr + 1] = ct[e]
-        end
+        # Rows `yoff .+ (0:M-1)` of each column: the store writes no row past `M` or column past `T`.
+        ty = MtlInlineTensor(y, (yoff + M, T), (1, ldy))
+        coop_store!(D, sp, view(ty, (yoff + r0 + 1, t0 + 1), (min(TM, M - r0), nt)), Int32(NT))
     end
     return nothing
 end
@@ -90,7 +88,11 @@ for name in names
     AnviLLM.mm_pack_kernel!(MetalBackend(), 256)(xp, x, nothing, nothing, T, fmt, Val(K), Val(KT), Val(1); ndrange = T * KT)
     y = Metal.zeros(Float32, M * T)
     labels = ("whole kernel", "products alone", "dequantization alone")
-    runs = [() -> @metal threads = 128 groups = (cld(M, 32), cld(T, 128)) split_mm_kernel!(y, wq.data, xp, fmt, T, M, 0, KT, Val(K), Val(M), Val(1), Val(32), Val(128), Val(64), Val(mode)) for mode in 0:2]
+    runs = [
+        () -> @metal threads = MMT_THREADS groups = (cld(M, MMT_TM), cld(T, MMT_TN)) split_mm_kernel!(
+            y, wq.data, xp, fmt, T, M, 0, KT, Val(K), Val(M), Val(1), Val(MMT_TM), Val(MMT_TN), Val(MMT_BK), Val(MMT_THREADS), Val(mode)
+        ) for mode in 0:2
+    ]
     ts = [[timed(r) for r in runs] for _ in 1:3]
     @printf("%s K=%d M=%d T=%d\n", name, K, M, T)
     for i in 1:3
