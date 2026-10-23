@@ -100,10 +100,8 @@ end
 # 79) and an ffn_down (K = 12288, M = 4096) 0.43 ms instead of 0.70, and greedy decoding runs
 # at 23.3 tokens/s instead of 18.4. With 8 lanes the head takes 7.4 ms.
 AnviLLM.mv_lanes(fmt::AnviLLM.Q6KFormat, nu, ::MetalBackend) = isone(nu) ? 16 : AnviLLM.mv_lanes(fmt, nu)
-# Gate+up pairs keep the reduction width (32 lanes) per row: the narrower AMDGPU setting
-# (`mv2_lanes`) is not measured here.
-AnviLLM.mv2_lanes(fmt, nu, ::MetalBackend) = typemax(Int)
-
+# Gate+up pairs take `mv2_lanes`' generic 16 lanes per row for one slot: greedy decoding of
+# Ornith-1.5-9B runs at 25.6 tokens/s with them, 24.2 with 32, 24.8 with 8 and 24.7 with 4.
 # One row per segment for Q4_K with one slot, not two: greedy decoding of
 # Ornith-1.5-9B runs at 24.1 tokens/s instead of 23.3 on an Apple M6 (4 rows: 22.1; 1 row
 # with 4 or 16 lanes instead of 8: 23.7).
