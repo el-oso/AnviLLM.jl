@@ -603,10 +603,11 @@ end
         println("26B, $kv_eltype cache, persistent = $persistent: largest top logit difference from the Float64 reference: ", maximum(abs.(top .- ref_top)))
         return nothing
     end
+    # The persistent junction needs device-scope atomics, which not every backend has.
     check(Float32, 1.0f-3, false)    # measured 5.7e-6
-    check(Float32, 1.0f-3, true)     # measured 9.5e-6
+    AnviLLM.has_grid_sync(DEV_BACKEND) && check(Float32, 1.0f-3, true)     # measured 9.5e-6
     check(Float16, 0.1f0, false)     # measured 0.053
-    check(Float16, 0.1f0, true)      # measured 0.026
+    AnviLLM.has_grid_sync(DEV_BACKEND) && check(Float16, 0.1f0, true)      # measured 0.026
     # The prompt in chunks (`prefill!`, the experts grouped by expert): the last position's
     # logits against `forward!`, then the greedy continuation against the Float64 reference.
     # With one part the dense products' rounding changes some tokens' choice of experts.
@@ -640,26 +641,29 @@ end
     check_chunks(Float16, 1, 16, 0.2, 0.75)           # measured 0.049 and 0.37
     # Recorded steps against direct launches, the same logits at every position through
     # attention's first three 64-position chunks: one chunk, then two (other kernels, so
-    # a new graph), then three (the same graph updated).
-    sg, sd = (ModelState(m, DevArray; nctx = 256, graphs) for graphs in (true, false))
-    @test !isnothing(sg.graphs) && isnothing(sd.graphs)
-    differ = 0
-    for p in 0:199
-        if p < length(prompt_ids)
-            forward!(sg, m, prompt_ids[p + 1], p)
-            forward!(sd, m, prompt_ids[p + 1], p)
-        else
-            greedy!(sd)
-            copyto!(sg.row, sd.row)
-            forward!(sg, m, p)
-            forward!(sd, m, p)
+    # a new graph), then three (the same graph updated). Recorded steps need
+    # `has_graphs`.
+    if AnviLLM.has_graphs(DEV_BACKEND)
+        sg, sd = (ModelState(m, DevArray; nctx = 256, graphs) for graphs in (true, false))
+        @test !isnothing(sg.graphs) && isnothing(sd.graphs)
+        differ = 0
+        for p in 0:199
+            if p < length(prompt_ids)
+                forward!(sg, m, prompt_ids[p + 1], p)
+                forward!(sd, m, prompt_ids[p + 1], p)
+            else
+                greedy!(sd)
+                copyto!(sg.row, sd.row)
+                forward!(sg, m, p)
+                forward!(sd, m, p)
+            end
+            global differ += Array(sg.logits) != Array(sd.logits)
         end
-        global differ += Array(sg.logits) != Array(sd.logits)
+        @test iszero(differ)
+        @test_throws "graphs = true needs persistent = false" ModelState(m, DevArray; nctx = 64, persistent = true, graphs = true)
+        release!(sg)
+        release!(sd)
     end
-    @test iszero(differ)
-    @test_throws "graphs = true needs persistent = false" ModelState(m, DevArray; nctx = 64, persistent = true, graphs = true)
-    release!(sg)
-    release!(sd)
     # The model's device memory must be free for the next test item in this worker.
     release!(m)
 end
