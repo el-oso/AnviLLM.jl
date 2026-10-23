@@ -1089,6 +1089,13 @@ end
 # mma path, rather than one token per launch.
 batched_attention(::KernelAbstractions.Backend) = false
 
+# attention_partials!(part, q, kcache, vcache, last_from, window, nchunks, tokens, qstride,
+# hd, nh, nkv, ns, backend) -> Bool: a backend's own kernel for `attention_tokens_kernel!`'s
+# partial sums (the same chunks of `ATTN_CHUNK` positions from the first position the first
+# token attends, the same layout of `part`), or `false` where it has none for these
+# arguments.
+attention_partials!(part, q, kcache, vcache, last_from, window, nchunks, tokens, qstride, hd, nh, nkv, ns, backend) = false
+
 # `attention!` of `tokens` consecutive tokens, the last at position `last`, with
 # `attention_tokens_kernel!` and `attention_combine_kernel!`: as many tokens per workgroup as
 # keep its queries within 4096 values.
@@ -1097,7 +1104,8 @@ function attention_tokens!(out, q, kcache, vcache, scratch, last_from, last, hd,
     wg = 256
     TQ = max(1, 4096 ÷ (hd * (nh ÷ nkv)))
     nchunks = cld(last - first_position(last - tokens + 1, window) + 1, ATTN_CHUNK)
-    attention_tokens_kernel!(backend, (wg, 1, 1))(
+    attention_partials!(scratch, q, kcache, vcache, last_from, Int(window), nchunks, Int(tokens), Int(qstride), Int(hd), Int(nh), Int(nkv), Int(ns), backend) ||
+        attention_tokens_kernel!(backend, (wg, 1, 1))(
         scratch, q, kcache, vcache, last_from, Int(window), nchunks, Int(tokens), Int(qstride),
         Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(W), Val(Int(hd) ÷ W), Val(TQ), backend;
         ndrange = (wg * nkv, nchunks, cld(tokens, TQ)),
