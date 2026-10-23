@@ -157,6 +157,9 @@ end
 # Rows each segment computes in one pass over the activations (`mv_id!`'s `R`); formats
 # where sharing those reads pays define their own method (contracts.jl).
 rows_per_segment(fmt, K, M, nu) = 1
+# The rows on `backend`: `rows_per_segment(fmt, K, M, nu)` unless the backend's extension
+# defines a method.
+rows_per_segment(fmt, K, M, nu, backend) = rows_per_segment(fmt, K, M, nu)
 
 # Lanes sharing each row (`mv_id!`'s `Lphys`, capped at the reduction width); formats whose
 # products run faster with fewer define their own method (contracts.jl). Below the
@@ -193,7 +196,7 @@ function launch_mv_id!(fmt, y::DenseVector{Float32}, w::DenseVector, x::DenseVec
     width, _ = tiling(L, backend)
     Lphys = min(mv_lanes(fmt, nu, backend), width)
     WG = workgroup(fmt)
-    R = rows_per_segment(fmt, K, M, nu)
+    R = rows_per_segment(fmt, K, M, nu, backend)
     SK = split_segments(M, R, nu, Lphys, L, WG, Lphys < width ? cols_split_lanes(fmt) : SPLIT_LANES)
     nreps = cld(L, Lphys * SK)
     rows_per_wg = WG ÷ Lphys ÷ SK * R

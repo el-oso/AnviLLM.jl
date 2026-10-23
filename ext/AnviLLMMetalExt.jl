@@ -95,6 +95,12 @@ AnviLLM.mv_lanes(fmt::AnviLLM.Q6KFormat, nu, ::MetalBackend) = isone(nu) ? 16 : 
 # (`mv2_lanes`) is not measured here.
 AnviLLM.mv2_lanes(fmt, nu, ::MetalBackend) = typemax(Int)
 
+# One row per segment for Q4_K with one slot, not two: greedy decoding of
+# Ornith-1.5-9B runs at 24.1 tokens/s instead of 23.3 on an Apple M6 (4 rows: 22.1; 1 row
+# with 4 or 16 lanes instead of 8: 23.7).
+AnviLLM.rows_per_segment(fmt::AnviLLM.Q4KFormat, K, M, nu, ::MetalBackend) =
+    isone(nu) ? 1 : AnviLLM.rows_per_segment(fmt, K, M, nu)
+
 # Metal has no `Float64`.
 @inline AnviLLM.mass_target(p, total, ::MetalBackend) = AnviLLM.mass_target_integer(p, total)
 
