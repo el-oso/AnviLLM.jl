@@ -685,6 +685,15 @@ end
     @test Array(y1) == Array(y2)
     @test_throws "packed has 10 values but needs" AnviLLM.matmul!(y2, w, xs, Q8_0Format(), K, M; packed = devzeros(Float16, 10))
 
+    # With a pair `(u, f)` the activations are `f.(x, u)`.
+    us = DevArray(randn(rng, Float32, K * 37))
+    y3, y4 = devzeros(Float32, M * 37), devzeros(Float32, M * 37)
+    for parts in (1, 2)
+        AnviLLM.matmul!(y3, w, xs, Q8_0Format(), K, M; parts, pair = (us, *))
+        AnviLLM.matmul!(y4, w, DevArray(Array(xs) .* Array(us)), Q8_0Format(), K, M; parts)
+        @test Array(y3) == Array(y4)
+    end
+
     # A strided output: each column at `t * ldy + yoff`, the rest of `y` untouched (it takes
     # has_chunk_matmul, which not every backend has).
     if AnviLLM.has_chunk_matmul(DEV_BACKEND)

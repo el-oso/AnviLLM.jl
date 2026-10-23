@@ -268,7 +268,38 @@ function packed_mm_kernel!(y, w, xp, fmt, T, ldy, yoff, KT, ::Val{K}, ::Val{M}, 
     return nothing
 end
 
-function AnviLLM.packed_matmul!(y, w, xp, fmt, K, M, T, KT, parts, ldy, yoff, ::MetalBackend)
+# `mm_pack_kernel!`'s conversion (all of `x`'s columns in order) with `U` consecutive values
+# of one sub-group per thread, which are consecutive in `x` too, and 32-bit index arithmetic:
+# Apple GPUs have no 64-bit integer multiply. Value `i` of a column, in pass order, is in
+# chunk `i ÷ CV` of its row. Measured on an Apple M6 for 512 columns, alone: 0.47 ms instead
+# of 0.70 for ffn_gate's activations (K = 4096, Q4_K), 0.65 instead of 2.55 for ffn_down's
+# (K = 12288, Q6_K) (bench/remeasure/metal_pack.jl).
+@kernel function pack_kernel!(xp, x, pair, T, fmt, ::Val{K}, ::Val{KT}, ::Val{P}, ::Val{U}) where {K, KT, P, U}
+    g = (@index(Global, Linear) - 1) % Int32
+    tok, iu = divrem(g, Int32(KT ÷ U))
+    if tok < T
+        i0 = iu * Int32(U)
+        go, rem = divrem(i0, Int32(AnviLLM.mm_chunk_values(fmt)))
+        s, e = divrem(rem, Int32(AnviLLM.mm_group_values(fmt)))
+        sb, j = divrem(go, Int32(AnviLLM.chunks_per_block(fmt)))
+        k = sb * Int32(AnviLLM.block_elems(fmt)) + AnviLLM.chunk_xoffset(fmt, j) % Int32 + s * Int32(AnviLLM.subgroup_xstride(fmt)) + e
+        valid = go < Int32(AnviLLM.mm_chunks(fmt, K))
+        base = tok * Int32(K) + k
+        for d in Int32(0):Int32(U - 1)
+            v = valid ? AnviLLM.mm_value(x, pair, base + d + Int32(1)) : 0.0f0
+            hi = Float16(v)
+            xp[tok * Int32(KT) + i0 + d + Int32(1)] = hi
+            if P == 2
+                xp[(T + tok) * Int32(KT) + i0 + d + Int32(1)] = Float16(v - hi)
+            end
+        end
+    end
+end
+
+function AnviLLM.packed_matmul!(y, w, x, pair, xp, fmt, K, M, T, KT, parts, ldy, yoff, backend::MetalBackend)
+    parts * T * KT < typemax(Int32) || throw(ArgumentError(lazy"$T columns of $KT packed values are more than 32-bit indices reach"))
+    U = min(AnviLLM.mm_group_values(fmt), 8)
+    pack_kernel!(backend, 256)(xp, x, pair, Int32(T), fmt, Val(K), Val(KT), Val(parts), Val(U); ndrange = T * KT ÷ U)
     TN, NT = mmt_shape(T)
     check_storage(TN, NT)
     @metal threads = NT groups = (cld(M, MMT_TM), cld(T, TN)) packed_mm_kernel!(

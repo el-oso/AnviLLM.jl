@@ -222,10 +222,11 @@ chunks of more than `COLS_MAX` positions need it.
 """
 has_chunk_matmul(backend) = mma_products(backend)
 
-# packed_matmul!(y, w, xp, fmt, K, M, T, KT, parts, ldy, yoff, backend): `matmul!`'s product
-# on a backend with `has_chunk_matmul` and without `mma_tile`, from the activations
-# `mm_pack_kernel!` wrote to `xp` (`parts` planes of `T` columns of `KT` values each, in pass
-# order); column `t` goes to `y[t * ldy + yoff .+ (1:M)]`.
+# packed_matmul!(y, w, x, pair, xp, fmt, K, M, T, KT, parts, ldy, yoff, backend): `matmul!`'s
+# product on a backend with `has_chunk_matmul` and without `mma_tile`: the activations `x`
+# (or `pair`'s `f.(x, u)`) converted into `xp` as `mm_pack_kernel!` writes them (`parts`
+# planes of `T` columns of `KT` values each, in pass order), then multiplied; column `t` goes
+# to `y[t * ldy + yoff .+ (1:M)]`.
 function packed_matmul! end
 
 """
@@ -277,15 +278,15 @@ function matmul!(
     if mma || has_chunk_matmul(backend)
         KT = mm_packed_length(fmt, K, parts)
         xp = isnothing(packed) ? similar(x, Float16, need) : packed
-        mm_pack_kernel!(backend, 256)(xp, x, pair, nothing, Int(T), fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
         if mma
+            mm_pack_kernel!(backend, 256)(xp, x, pair, nothing, Int(T), fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
             WG = mm_workgroup(MM_TM, MM_TN, MM_NTW)
             mm_kernel!(backend, (WG, 1))(
                 y, w, xp, nothing, fmt, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN), Val(MM_NTW), backend;
                 ndrange = (cld(M, MM_TM) * WG, cld(T, MM_TN)),
             )
         else
-            packed_matmul!(y, w, xp, fmt, Int(K), Int(M), Int(T), KT, Int(parts), Int(ldy), Int(yoff), backend)
+            packed_matmul!(y, w, x, pair, xp, fmt, Int(K), Int(M), Int(T), KT, Int(parts), Int(ldy), Int(yoff), backend)
         end
         if isnothing(packed)
             KernelAbstractions.unsafe_free!(xp)
