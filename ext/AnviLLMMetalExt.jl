@@ -108,16 +108,15 @@ AnviLLM.mv_lanes(fmt::AnviLLM.Q6KFormat, nu, ::MetalBackend) = isone(nu) ? 16 : 
 AnviLLM.rows_per_segment(fmt::AnviLLM.Q4KFormat, K, M, nu, ::MetalBackend) =
     isone(nu) ? 1 : AnviLLM.rows_per_segment(fmt, K, M, nu)
 
-# --- One-slot Q4_K matvec in the structure of llama.cpp's kernel_mul_mv_q4_K_f32 -----------
+# --- One-slot Q4_K matvecs in the structure of llama.cpp's kernel_mul_mv_q4_K_f32 ----------
 
-# A SIMD-group takes `MV4_ROWS` rows; its lanes split into 4 groups of 8, group `ix` taking
-# blocks `ix, ix + 4, ...`, and lane `it` of a group 32 of the block's activations (16 of
-# each half: 8 at `64iq + 8ir` and 8 at `+32`, `iq, ir = divrem(it, 4)`) together with the
-# matching quants of every row, read as 16-bit words, so each activation is read once for
-# all the rows. A threadgroup holds `MV4_SG` SIMD-groups. The sums use ggml's arrangement:
-# the low and high nibbles of a 16-bit word scaled apart (`1/256`, `1/16`), and the minima
-# as `dmin * min * sum(x)`.
-const MV4_ROWS = 2
+# A SIMD-group takes two rows (`q4k_rows`); its lanes split into 4 groups of 8, group `ix`
+# taking blocks `ix, ix + 4, ...`, and lane `it` of a group 32 of the block's activations (16
+# of each half: 8 at `64iq + 8ir` and 8 at `+32`, `iq, ir = divrem(it, 4)`) together with the
+# matching quants of both rows, read as 16-bit words, so each activation is read once for
+# both. A threadgroup holds `MV4_SG` SIMD-groups. The sums use ggml's arrangement: the low and
+# high nibbles of a 16-bit word scaled apart (`1/256`, `1/16`), and the minima as
+# `dmin * min * sum(x)`.
 const MV4_SG = 2
 
 @inline function q4k_scales(w16, u, iq)
@@ -133,24 +132,73 @@ const MV4_SG = 2
     return (lo(a), hi(a), lo(b), hi(b), lo(c), hi(c), lo(d), hi(d))
 end
 
-function q4k_mv_kernel!(y, w, x, ids, ::Val{K}, ::Val{M}) where {K, M}
+# Row `row` (of expert `e`) times the lane's activations of block `ib`: the lane's part of the
+# row's dot product with that block, `w16` the weights as 16-bit words.
+@inline function q4k_block_dot(w16, e, M, nb, row, ib, iq, ir, yl, yh, s1, s2, s3, s4)
+    u = ((e * M + row) * nb + ib) * 72   # 16-bit words of the block (144 bytes)
+    d = Float32(reinterpret(Float16, unsafe_load(w16, u + 1)))
+    dmin = Float32(reinterpret(Float16, unsafe_load(w16, u + 2)))
+    sc = q4k_scales(w16, u, iq)
+    q1 = u + 8 + 16 * iq + 4 * ir
+    a1 = (0.0f0, 0.0f0, 0.0f0, 0.0f0)
+    a2 = (0.0f0, 0.0f0, 0.0f0, 0.0f0)
+    for i in 0:3
+        v1 = unsafe_load(w16, q1 + i + 1)
+        v2 = unsafe_load(w16, q1 + 32 + i + 1)
+        a1 = (
+            muladd(yl[2i + 1], Float32(v1 & 0x000f), a1[1]), muladd(yl[2i + 2], Float32(v1 & 0x0f00), a1[2]),
+            muladd(yl[2i + 9], Float32(v1 & 0x00f0), a1[3]), muladd(yl[2i + 10], Float32(v1 & 0xf000), a1[4]),
+        )
+        a2 = (
+            muladd(yh[2i + 1], Float32(v2 & 0x000f), a2[1]), muladd(yh[2i + 2], Float32(v2 & 0x0f00), a2[2]),
+            muladd(yh[2i + 9], Float32(v2 & 0x00f0), a2[3]), muladd(yh[2i + 10], Float32(v2 & 0xf000), a2[4]),
+        )
+    end
+    return d * (
+        (a1[1] + a1[2] / 256.0f0) * sc[1] + (a1[3] + a1[4] / 256.0f0) * sc[2] / 16.0f0 +
+            (a2[1] + a2[2] / 256.0f0) * sc[5] + (a2[3] + a2[4] / 256.0f0) * sc[6] / 16.0f0
+    ) - dmin * (s1 * sc[3] + s2 * sc[4] + s3 * sc[7] + s4 * sc[8])
+end
+
+# The rows a SIMD-group takes: two consecutive rows of `w1` (`PAIR` false), or the same row of
+# `w1` and of `w2` (`PAIR` true, gate and up), as (matrix, expert, row) for each.
+@inline q4k_rows(::Val{false}, w1, w2, e1, e2, gs, M) = ((w1, e1, min(2gs, M - 1)), (w1, e1, min(2gs + 1, M - 1)))
+@inline q4k_rows(::Val{true}, w1, w2, e1, e2, gs, M) = ((w1, e1, min(gs, M - 1)), (w2, e2, min(gs, M - 1)))
+
+@inline function q4k_store!(::Val{false}, y1, y2, epi, gs, M, s)
+    2gs < M && (y1[2gs + 1] = s[1])
+    2gs + 1 < M && (y1[2gs + 2] = s[2])
+    return nothing
+end
+@inline function q4k_store!(::Val{true}, y1, y2, ::Nothing, gs, M, s)
+    if gs < M
+        y1[gs + 1] = s[1]
+        y2[gs + 1] = s[2]
+    end
+    return nothing
+end
+@inline function q4k_store!(::Val{true}, y1, y2, epi, gs, M, s)
+    gs < M && (y1[gs + 1] = epi(s[1], s[2]))
+    return nothing
+end
+
+function q4k_mv_kernel!(y1, y2, w1, w2, x, ids, epi, halves, ::Val{K}, ::Val{M}, ::Val{PAIR}) where {K, M, PAIR}
     lane = Int(Metal.thread_index_in_simdgroup()) - 1
     sg = Int(Metal.simdgroup_index_in_threadgroup()) - 1
-    tg = Int(threadgroup_position_in_grid().x) - 1
+    gs = (Int(threadgroup_position_in_grid().x) - 1) * MV4_SG + sg
     nb = K ÷ 256
     ix, it = divrem(lane, 8)
     iq, ir = divrem(it, 4)
-    first_row = (tg * MV4_SG + sg) * MV4_ROWS
-    e = Int(ids[1])
-    w16 = reinterpret(Core.LLVMPtr{UInt16, Metal.AS.Device}, pointer(w))
+    e1, e2 = AnviLLM.expert_pair(halves, Int(ids[1]))
+    rows = q4k_rows(Val(PAIR), w1, w2, e1, e2, gs, M)
     # The rows' first and last words, behind ordinary bounds checks: an expert id past the
     # weights traps here instead of reading past them below.
-    for j in 0:(MV4_ROWS - 1)
-        row = min(first_row + j, M - 1)
+    for (w, e, row) in rows
         checkbounds(w, (e * M + row) * nb * 36 + 1)
         checkbounds(w, (e * M + row + 1) * nb * 36)
     end
-    acc = ntuple(_ -> 0.0f0, Val(MV4_ROWS))
+    ptrs = map(((w, e, row),) -> (reinterpret(Core.LLVMPtr{UInt16, Metal.AS.Device}, pointer(w)), e, row), rows)
+    acc = (0.0f0, 0.0f0)
     ib = ix
     while ib < nb
         y0 = ib * 256 + 64 * iq + 8 * ir
@@ -161,52 +209,34 @@ function q4k_mv_kernel!(y, w, x, ids, ::Val{K}, ::Val{M}) where {K, M}
         s3 = sum(ntuple(i -> yh[i], Val(8)))
         s4 = sum(ntuple(i -> yh[8 + i], Val(8)))
         acc = let acc = acc, yl = yl, yh = yh, s1 = s1, s2 = s2, s3 = s3, s4 = s4, ib = ib
-            ntuple(Val(MV4_ROWS)) do j
-                row = min(first_row + j - 1, M - 1)
-                u = ((e * M + row) * nb + ib) * 72   # 16-bit words of the block (144 bytes)
-                d = Float32(reinterpret(Float16, unsafe_load(w16, u + 1)))
-                dmin = Float32(reinterpret(Float16, unsafe_load(w16, u + 2)))
-                sc = q4k_scales(w16, u, iq)
-                q1 = u + 8 + 16 * iq + 4 * ir
-                a1 = (0.0f0, 0.0f0, 0.0f0, 0.0f0)
-                a2 = (0.0f0, 0.0f0, 0.0f0, 0.0f0)
-                for i in 0:3
-                    v1 = unsafe_load(w16, q1 + i + 1)
-                    v2 = unsafe_load(w16, q1 + 32 + i + 1)
-                    a1 = (
-                        muladd(yl[2i + 1], Float32(v1 & 0x000f), a1[1]), muladd(yl[2i + 2], Float32(v1 & 0x0f00), a1[2]),
-                        muladd(yl[2i + 9], Float32(v1 & 0x00f0), a1[3]), muladd(yl[2i + 10], Float32(v1 & 0xf000), a1[4]),
-                    )
-                    a2 = (
-                        muladd(yh[2i + 1], Float32(v2 & 0x000f), a2[1]), muladd(yh[2i + 2], Float32(v2 & 0x0f00), a2[2]),
-                        muladd(yh[2i + 9], Float32(v2 & 0x00f0), a2[3]), muladd(yh[2i + 10], Float32(v2 & 0xf000), a2[4]),
-                    )
-                end
-                acc[j] + d * (
-                    (a1[1] + a1[2] / 256.0f0) * sc[1] + (a1[3] + a1[4] / 256.0f0) * sc[2] / 16.0f0 +
-                        (a2[1] + a2[2] / 256.0f0) * sc[5] + (a2[3] + a2[4] / 256.0f0) * sc[6] / 16.0f0
-                ) -
-                    dmin * (s1 * sc[3] + s2 * sc[4] + s3 * sc[7] + s4 * sc[8])
+            ntuple(Val(2)) do j
+                w16, e, row = ptrs[j]
+                acc[j] + q4k_block_dot(w16, e, M, nb, row, ib, iq, ir, yl, yh, s1, s2, s3, s4)
             end
         end
         ib += 4
     end
-    for j in 1:MV4_ROWS
-        s = acc[j]
+    sums = map(acc) do s
         o = 16
         while o >= 1
             s += Metal.simd_shuffle_xor(s, o)
             o ÷= 2
         end
-        row = first_row + j - 1
-        iszero(lane) && row < M && (y[row + 1] = s)
+        s
     end
+    iszero(lane) && q4k_store!(Val(PAIR), y1, y2, epi, gs, M, sums)
     return nothing
 end
 
 function AnviLLM.single_matvec!(::AnviLLM.Q4KFormat, y, w, x, ids, K, M, ::MetalBackend)
     isone(length(ids)) || return false
-    @metal threads = 32 * MV4_SG groups = cld(M, MV4_SG * MV4_ROWS) q4k_mv_kernel!(y, w, x, ids, Val(K), Val(M))
+    @metal threads = 32 * MV4_SG groups = cld(M, 2MV4_SG) q4k_mv_kernel!(y, y, w, w, x, ids, nothing, Val(false), Val(K), Val(M), Val(false))
+    return true
+end
+
+function AnviLLM.pair_matvec!(::AnviLLM.Q4KFormat, y1, y2, w1, w2, x, ids, K, M, epi, halves, ::MetalBackend)
+    isone(length(ids)) || return false
+    @metal threads = 32 * MV4_SG groups = cld(M, MV4_SG) q4k_mv_kernel!(y1, y2, w1, w2, x, ids, epi, halves, Val(K), Val(M), Val(true))
     return true
 end
 

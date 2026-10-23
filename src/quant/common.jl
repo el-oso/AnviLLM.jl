@@ -266,6 +266,11 @@ end
     return nothing
 end
 
+# pair_matvec!(fmt, y1, y2, w1, w2, x, ids, K, M, epi, halves, backend) -> Bool: a backend's
+# own kernel for `launch_mv_id2!` with one slot, or `false` where it has none for these
+# arguments.
+pair_matvec!(fmt, y1, y2, w1, w2, x, ids, K, M, epi, halves, backend) = false
+
 function launch_mv_id2!(fmt, y1::DenseVector{Float32}, y2::DenseVector{Float32}, w1::DenseVector, w2::DenseVector, x::DenseVector{Float32}, ids::DenseVector{<:Integer}, K, M, xstride, epi = nothing, halves::Val = Val(false))
     nu = length(ids)
     check_matvec_args(K, M, xstride, nu, length(w1) * sizeof(eltype(w1)), block_bytes(fmt), block_elems(fmt), length(x), length(y1))
@@ -275,6 +280,7 @@ function launch_mv_id2!(fmt, y1::DenseVector{Float32}, y2::DenseVector{Float32},
         throw(ArgumentError(lazy"y2 has $(length(y2)) values but $nu slots × M = $M need $(nu * M)"))
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
     backend = KernelAbstractions.get_backend(w1)
+    pair_matvec!(fmt, y1, y2, w1, w2, x, ids, K, M, epi, halves, backend) && return nothing
     width, wreps = tiling(L, backend)
     # `mv2_lanes` lanes per row, each fetching its chunks as it multiplies them for
     # `rows_per_segment` rows of each matrix (`row_dots2_each`), when the matrices have rows
