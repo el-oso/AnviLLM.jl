@@ -132,7 +132,7 @@ end
                 (256, 24, 4, 512, 0, 40, 0), (256, 24, 4, 4096, 0, 3000, 0), (256, 24, 4, 4096, 0, 3000, 24), (512, 32, 4, 400, 100, 380, 0),
                 (256, 32, 16, 200, 0, 190, 8), (256, 24, 4, 16384, 0, 12000, 0), (256, 32, 16, 128, 100, 300, 0),
             ),
-            T in (2, 3, 4)
+            T in (2, 3, 4, 7)
         qstride = hd * nh + extra
         q = DevArray(randn(rng, Float32, qstride * T))
         kc, vc = (DevArray(Float16.(randn(rng, Float32, hd * nkv * ns))) for _ in 1:2)
@@ -895,7 +895,9 @@ end
         )
         return worst
     end
-    worst = [check(Float32, 1.0f-3, false), check(Float32, 1.0f-3, true), check(Float16, 0.1f0, false), check(Float16, 0.1f0, true)]
+    # The persistent junction needs device-scope atomics, which not every backend has.
+    persistents = AnviLLM.has_grid_sync(DEV_BACKEND) ? (false, true) : (false,)
+    worst = [check(kv, tol, p) for (kv, tol) in ((Float32, 1.0f-3), (Float16, 0.1f0)) for p in persistents]
     # llama.cpp's int8 activations move its logits (a gated attention layer, given llama.cpp's
     # own input, is 2.4% from a Float64 computation for llama.cpp and 3e-7 for AnviLLM).
     @test maximum(worst) < 0.3f0     # measured 0.118

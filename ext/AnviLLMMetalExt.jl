@@ -78,6 +78,10 @@ end
 @inline AnviLLM.lane_xor(v::Float32, ::Val{M}, b::MetalBackend) where {M} = AnviLLM.lane_xor(v, M, b)
 AnviLLM.has_lane_xor(::MetalBackend) = true
 
+# Several tokens to a workgroup: one per launch, Ornith-1.5-9B's 512-token prefill spent 130 ms in
+# attention on an Apple M6.
+AnviLLM.batched_attention(::MetalBackend) = true
+
 # Metal has no 64-bit atomic addition: the low word is added first, and an addition that
 # wraps it carries one into the high word, so once every lane has added, the pair holds the
 # 64-bit sum (modulo 2^64, as a 64-bit atomic would), whatever the order. Apple GPUs are

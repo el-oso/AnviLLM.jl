@@ -996,6 +996,118 @@ end
 
 const VSTEP = 8
 
+# Attention of `ntok` consecutive tokens, in chunks of `C` positions, `TQ` tokens per
+# workgroup: workgroup (kvh, c, b) takes the `G` query heads of key/value head `kvh` for
+# tokens `b * TQ .+ (0:TQ-1)` (`TQ * G` query rows, in `qs`) over positions `c0 = base + c * C`
+# to `c1` (`base` the first position the block's first token attends, `c1` at most the last
+# its last token attends), so each cached key and value is read once for all of them, as in
+# `attention_chunk_kernel!`. Positions a row's token does not attend get weight zero; each
+# row's `(acc, m, z)` go to its token's partials in `part` for `attention_combine_kernel!`
+# (`m = -Inf`, `z = 0` for a chunk the token does not reach). Every lane runs the same score
+# iterations, because `tree_reduce!` may synchronize the group.
+@kernel function attention_tokens_kernel!(
+        part, q, kcache, vcache, lastp, window, nchunks, ntok, qstride,
+        ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{C}, ::Val{WG}, ::Val{W}, ::Val{NV}, ::Val{TQ}, backend
+    ) where {HD, NH, NKV, NS, C, WG, W, NV, TQ}
+    li = @index(Local, Linear)
+    gk, gc, gb = @index(Group, NTuple)
+    kvh = gk - 1
+    c = gc - 1
+    G = NH ÷ NKV
+    R = TQ * G
+    NW = WG ÷ W
+    wave, lane = divrem(li - 1, W)
+    # `@localmem` sizes from the type parameters alone: KernelAbstractions places the
+    # allocations before the kernel body.
+    qs = @localmem Float32 (TQ * (NH ÷ NKV) * HD,)
+    sc = @localmem Float32 (TQ * (NH ÷ NKV) * C,)
+    mz = @localmem Float32 (2 * TQ * (NH ÷ NKV),)
+    red = @localmem Float32 (WG,)
+    t0 = (gb - 1) * TQ
+    c0 = first_position(last_position(lastp, t0), window) + c * C
+    c1 = min(c0 + C - 1, last_position(lastp, min(t0 + TQ, ntok) - 1))
+    for i in li:WG:(R * HD)
+        tq, gd = divrem(i - 1, G * HD)
+        qs[i] = q[min(t0 + tq, ntok - 1) * qstride + kvh * G * HD + gd + 1]
+    end
+    @synchronize
+    for ub in 0:NW:(c1 - c0)
+        u = c0 + ub + wave
+        kv = strided_load(kcache, ((min(u, c1) % NS) * NKV + kvh) * HD + lane + 1, W, Val(NV))
+        for r in 0:(R - 1)
+            s = 0.0f0
+            for i in 1:NV
+                s = muladd(qs[r * HD + lane + (i - 1) * W + 1], kv[i], s)
+            end
+            s = tree_reduce!(red, li, lane, W, s, backend)
+            if iszero(lane) && u <= c1
+                last = last_position(lastp, min(t0 + r ÷ G, ntok - 1))
+                sc[r * C + ub + wave + 1] = first_position(last, window) <= u <= last ? s : -Inf32
+            end
+        end
+    end
+    @synchronize
+    r = li - 1
+    while r < R
+        m = -Inf32
+        for u in 0:(c1 - c0)
+            m = max(m, sc[r * C + u + 1])
+        end
+        z = 0.0f0
+        for u in 0:(c1 - c0)
+            p = m == -Inf32 ? 0.0f0 : exp(sc[r * C + u + 1] - m)
+            sc[r * C + u + 1] = p
+            z += p
+        end
+        mz[2r + 1] = m
+        mz[2r + 2] = z
+        r += WG
+    end
+    @synchronize
+    for d in li:WG:HD
+        acc = value_sums(sc, vcache, c0, c1, NKV, NS, kvh, HD, d, C, Val(R))
+        for r in 0:(R - 1)
+            t = t0 + r ÷ G
+            if t < ntok
+                part[t * nchunks * NH * (HD + 2) + (c * NH + kvh * G + r % G) * HD + d] = acc[r + 1]
+            end
+        end
+    end
+    r = li - 1
+    while r < R
+        t = t0 + r ÷ G
+        if t < ntok
+            moff = t * nchunks * NH * (HD + 2) + nchunks * NH * HD
+            part[moff + 2 * (c * NH + kvh * G + r % G) + 1] = mz[2r + 1]
+            part[moff + 2 * (c * NH + kvh * G + r % G) + 2] = mz[2r + 2]
+        end
+        r += WG
+    end
+end
+
+# Whether `attention!` attends several tokens with `attention_tokens_kernel!` where it has no
+# mma path, rather than one token per launch.
+batched_attention(::KernelAbstractions.Backend) = false
+
+# `attention!` of `tokens` consecutive tokens, the last at position `last`, with
+# `attention_tokens_kernel!` and `attention_combine_kernel!`: as many tokens per workgroup as
+# keep its queries within 4096 values.
+function attention_tokens!(out, q, kcache, vcache, scratch, last_from, last, hd, nh, nkv, ns, window, tokens, qstride, backend)
+    W = default_reduction_width(backend)
+    wg = 256
+    TQ = max(1, 4096 ÷ (hd * (nh ÷ nkv)))
+    nchunks = cld(last - first_position(last - tokens + 1, window) + 1, ATTN_CHUNK)
+    attention_tokens_kernel!(backend, (wg, 1, 1))(
+        scratch, q, kcache, vcache, last_from, Int(window), nchunks, Int(tokens), Int(qstride),
+        Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(W), Val(Int(hd) ÷ W), Val(TQ), backend;
+        ndrange = (wg * nkv, nchunks, cld(tokens, TQ)),
+    )
+    DP = combine_values(Int(hd))
+    attention_combine_kernel!(backend, wg)(out, scratch, nchunks, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * tokens * (Int(hd) ÷ DP))
+    return out
+end
+
+
 # Multiply-accumulate of 16×16 tiles across one 32-lane wavefront: `D = A * B + C`, A and B
 # in `Float16`, C and D in `Float32`. Lane `l` (0-based) holds 8 values of each: of A, row
 # `l % 16` and columns `8 * (l ÷ 16) .+ (0:7)`; of B, C and D, column `l % 16` and rows
@@ -1681,7 +1793,8 @@ the mma path the tokens share one launch, and a workgroup takes the query heads 
 of them (`mma_tokens`) as the rows of its tile multiplies, so it reads each cache chunk once
 for all of them; unless `groups` is given, the launch has as many workgroups as can be
 resident at once. `scratch` needs `attention_scratch_length(ns, nh, hd; tokens)` values.
-Otherwise the tokens are attended one after another.
+Otherwise the tokens are attended one after another, or on a backend with
+`batched_attention` together, several tokens to a workgroup.
 """
 function attention!(
         out::DenseVector{Float32}, q::DenseVector{Float32}, kcache::DenseVector{<:AbstractFloat}, vcache::DenseVector{<:AbstractFloat},
@@ -1704,6 +1817,8 @@ function attention!(
     if tokens > 1
         (last_from isa AbstractVector && length(last_from) >= tokens) ||
             throw(ArgumentError(lazy"$tokens tokens need last_from, a device array of their last positions"))
+        batched_attention(backend) && !mma_attention(backend, W, G, (q, kcache, vcache)) &&
+            return attention_tokens!(out, q, kcache, vcache, scratch, last_from, last, hd, nh, nkv, ns, window, tokens, qstride, backend)
         if isone(nchunks) || !iszero(qstride % 8) || !mma_attention(backend, W, G, (q, kcache, vcache))
             nq = hd * nh
             for t in 0:(tokens - 1)
