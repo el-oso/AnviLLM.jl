@@ -1,7 +1,9 @@
 # One-slot matvec (`mv_id!`) of a model weight on Metal with explicit lanes per row
 # (`Lphys`), rows per segment (`R`), segments per row (`SK`) and workgroup size: time per
 # product (median of 5 batches of 100 launches, after a warm-up) and its weight bandwidth,
-# each result checked against the first shape's.
+# each result checked against the first shape's. The weight stays in the system cache from one
+# launch to the next, so the bandwidths are above what a decode step, which reads each weight
+# once, gets from memory; compare shapes by decoding (metal_kernel_times.jl).
 #
 #   julia --project=<env with AnviLLM, Metal> bench/remeasure/metal_mv_shapes.jl MODEL.gguf NAME "L:R:SK:WG,..."
 using AnviLLM, GGUFForge, Metal, Statistics, Printf
