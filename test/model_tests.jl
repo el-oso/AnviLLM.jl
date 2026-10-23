@@ -181,7 +181,8 @@ end
     @test calls[] == 1
 end
 
-@testitem "tune_attention! measures once, persists the choice and clear_tuning! removes it" setup = [Dev] begin
+# Attention tuning exists only in the AMDGPU extension (`tuning_identity`).
+@testitem "tune_attention! measures once, persists the choice and clear_tuning! removes it" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
     using AnviLLM, AMDGPU, Random
     using AnviLLM: tune_attention!, tuning_file, TUNED_GROUPS, multiprocessor_count
 
@@ -247,7 +248,8 @@ end
     end
 end
 
-@testitem "cache arrays start 256 bytes past a multiple of 512 and free their allocation" setup = [Dev] begin
+# The cache layout is the AMDGPU extension's (`cache_array`).
+@testitem "cache arrays start 256 bytes past a multiple of 512 and free their allocation" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
     using AnviLLM
 
     for T in (Float16, Float32), len in (1, 1000, 4096), _ in 1:4
