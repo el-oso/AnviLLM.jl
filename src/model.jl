@@ -215,7 +215,8 @@ it holds buffers for a chunk, and each sliding window's cache holds `window + ch
 positions. The chunk's matrix products take `prefill_parts` `Float16` parts of each value
 (1 or 2, see `matmul!`). Models with blocks that have no chunk path throw `ArgumentError`, as
 does a `chunk` above `COLS_MAX` on a backend without `has_chunk_matmul` (products of a
-whole chunk). Without `mma_tile`, such a chunk attends one position at a time.
+whole chunk). Without `mma_tile`, such a chunk attends up to `COLS_MAX` positions per launch
+of `attention!`.
 
 One part rounds each weight and activation to 11 significant bits; two keep about 22, and a
 prompt takes 1.7–2.4 times as long (gemma-4-31B, gemma-4-26B-A4B, Qwen3.8-27B; DESIGN.md,
