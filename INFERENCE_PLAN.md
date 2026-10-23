@@ -199,7 +199,12 @@ AnviLLM already loads a GGUF file from any path with no import step):
   separately at given lengths, repeated, after warm-up, reporting mean and spread (as
   `llama-bench` does), in place of the separate scripts in `bench/remeasure`.
 - **Expert weights in host memory.** Keeping some layers' expert weights in system RAM
-  (llama.cpp's `--n-cpu-moe`), for MoE models larger than the GPU's memory.
+  (llama.cpp's `--n-cpu-moe`), for MoE models larger than the GPU's memory. Today
+  `load_model` uploads every weight and `check_fits` refuses a file that does not fit.
+  Needs: a `serve` option for the number of such layers, a CPU path for those layers'
+  expert products (decode and prefill), activations copied between device and host at
+  each of them, and `check_fits` and the router's context sizing counting only the
+  weights on the device. On galen the service's `MemoryMax=20G` bounds the host share.
 - **Several sequences.** More than one chat slot sharing the model's weights, each with
   its own caches, and choosing how many to give the GPU's memory to.
 - **A coding exam for models.** A Julia harness rating models on Julia coding tasks
