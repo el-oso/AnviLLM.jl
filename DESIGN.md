@@ -1523,6 +1523,36 @@ A 512-token chunk with 1 part took 531 ms: 384 ms of products (71 TFLOP/s), 72 m
 (since folded into the products), 21 ms of the delta nets' other operations, 18 ms of
 attention (16 layers).
 
+### 3.19 Decode kernels against llama.cpp's ops
+
+`bench/remeasure/kernel_times.jl` times every kernel of a decode step with HIP events around
+its launch (the step launched directly, behind a 30 ms kernel so the launches are queued
+first). The events add 4.5–6 µs to each launch; that cost, taken from the step time of
+recorded steps, is subtracted ("net"). llama.cpp's side is `GGML_VK_PERF_LOGGER=1
+llama-bench -p 0 -n 32` summarized by `bench/remeasure/vk_perflog_ops.sh`, its logger's cost
+(0.6–0.8 µs per dispatch, from `llama-bench` without it) subtracted the same way. µs per
+token, R9700, llama.cpp f280b26:
+
+| | AnviLLM | llama.cpp Vulkan |
+|:--|--:|--:|
+| Ornith-1.5-35B-A3B, whole step | 7044 (626 launches) | 7634 (1483 dispatches) |
+| experts' gate+up (Q4_K) | 835 | 839 |
+| experts' down with routing weights and the sum over experts | 683 | 848 (with MULTI_ADD) |
+| output (Q6_K, 248320 rows) | 694 | 686 |
+| Muse Glimmer 30B, whole step | 30486 | 29499 |
+| gate+up (Q4_K, 6656 → 2 × 19968) | 13520 | 12475 |
+| down (Q6_K, 26 layers) | 5092 | 4754 |
+| norms, residuals, attention (sums of their kernels) | about 2090 | about 3060 |
+| Qwen3.8-27B-pi, whole step | 30435 | 31240 |
+| gate+up (Q4_K, 5120 → 2 × 17408) | 10991 | 11064 |
+
+Ornith is ahead through fewer launches: llama.cpp spends about 2 ms per token on separate
+elementwise dispatches (MUL, SIGMOID, GET_ROWS, MULTI_ADD, GLU, ADD, CPY, CONCAT) that
+AnviLLM's junctions fold into their neighbors. Muse was behind in its dense gate+up pair,
+read at 575 GB/s against llama.cpp's 623 with 32 lanes per row; 16 lanes per row with two
+rows of each matrix per lane (`mv2_lanes`) takes it to 12769 µs and the model to 33.99–34.05
+tokens/s (from 32.62–32.85; llama.cpp 33.90).
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,

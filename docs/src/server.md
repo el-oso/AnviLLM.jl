@@ -20,7 +20,9 @@ required as a bearer token or `x-api-key` header) or `--api-key-file` (the key r
 file, without its trailing newline; not together with `--api-key`), and `--ssl-cert` and
 `--ssl-key` (PEM certificate chain and private key; give both or neither) to serve HTTPS,
 and `--watchdog` (see [below](#requests-clients-that-leave-and-the-watchdog)).
-`~/.julia/bin` must be on `PATH`.
+`~/.julia/bin` must be on `PATH`. A `--ctx` whose states, with the margin of the
+[router's contexts](#router-mode), do not fit in the device memory left after the weights
+stops the load with an error.
 
 ## Requests, clients that leave, and the watchdog
 
@@ -135,23 +137,30 @@ loaded. The state's size is computed from the file's metadata: per position, the
 values of every full-attention layer (`Float16`, the model's and the draft head's) and the
 attention scores scratch; fixed, the sliding-window rings (`window + chunk - 1` positions),
 the recurrent states times the copies the engine keeps (the state, 4 snapshots, a trail of
-proposals + 1 with a draft head), the prompt-chunk buffers and the logits. 0.75 GiB are kept
-free beyond that. The weights are loaded for a context estimated before loading, from the
-files' tensor bytes plus 1 GiB (they took 0.4–1.0 GiB more on the device than in the files).
-Measured on the R9700 (31.65 GiB free before loading), against the computed contexts:
+proposals + 1 with a draft head), the prompt-chunk buffers and the logits. 3 GiB are kept
+free beyond that: 1 GiB for what a served model takes beyond its computed states (workspace
+and pool overhead, measured at 0.12–0.81 GiB) and 2 GiB left unused, so that a model's peak
+stays 2 GiB below the device's memory. The weights are loaded for a context estimated before
+loading, from the files' tensor bytes plus 1 GiB (they took 0.1–0.6 GiB more on the device
+than in the files). A draft head in the model's own file shares the model's embedding and
+output matrices. Measured on the R9700 (31.86 GiB; 31.51 GiB free before loading, needle
+requests of 32K and 105K–189K tokens, `bench/remeasure/fit_probe.jl`):
 
-| Model | Drafting | Context | Free after the weights | States, computed | States, largest measured |
-|:--|:--|--:|--:|--:|--:|
-| Qwen3.8-27B-pi | 3, `mtp-` file | 147456 | 12.92 GiB | 12.16 GiB | 12.20 GiB (0.72 GiB left free) |
-| Ornith-1.5-35B-A3B | 1, own block | 262144 (trained) | 10.48 GiB | 7.07 GiB | 7.23 GiB |
-| Muse Glimmer 30B | none | 131072 (trained) | 15.64 GiB | 2.62 GiB | 2.43 GiB |
+| Model | Drafting | Context chosen | Free after the weights | Measured at | States, computed | States and workspace, measured | Peak in use |
+|:--|:--|--:|--:|--:|--:|--:|--:|
+| Qwen3.8-27B fine-tunes (FCFusion, Brilliance) | 3, own block | 131072 | 14.18 GiB | 131072 | 11.00 GiB | 11.81 GiB | 29.49 GiB |
+| Qwen3.8-27B-pi | 3, `mtp-` file | 114688 | 13.05 GiB | 131072 | 11.00 GiB | 11.38 GiB | 30.19 GiB |
+| Ornith-1.5-35B-A3B | 1, own block | 262144 (trained) | 10.72 GiB | 262144 | 7.07 GiB | 7.19 GiB | 28.33 GiB |
+| Muse Glimmer 30B | none | 131072 (trained) | 15.61 GiB | 131072 | 2.62 GiB | 2.93 GiB | 19.18 GiB |
 
-"Largest measured" is the most device memory in use beyond the weights over three requests of
-6.7k–25.7k tokens, from a fresh process. After a model is freed, 0.3–0.8 GiB stays in use by the
+"Peak in use" is the device's at the measured context, the 0.35 GiB other processes held
+included. Device memory that is over-subscribed does not fail an allocation: buffers are
+evicted to host memory and every step slows to a crawl, which is why the margin is kept.
+After a model is freed, 0.3–0.8 GiB stays in use by the
 process (0.35 GiB after Qwen3.5-4B and Ornith-1.5-9B; 0.65–0.8 GiB after Qwen3.8-27B-pi,
 Ornith-1.5-35B-A3B and Muse Glimmer 30B in turn). It did not grow over further switches, but
-the next model does not get it: Qwen3.8-27B-pi loaded after the other two got 139264
-positions instead of 147456.
+the next model does not get it: its context is computed from the memory left (Qwen3.8-27B-pi
+loaded after the other two got one 8192 positions smaller than in a fresh process).
 
 Switching through `/v1/chat/completions` over `ornith15/models` (R9700, files read from disk):
 the first request to Qwen3.8-27B-pi took 105 s (66 s loading), then Ornith-1.5-35B-A3B 108 s
