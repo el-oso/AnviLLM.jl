@@ -99,3 +99,67 @@
     @test_throws "outside the vocabulary" sample!(out, xd, s, [V])
     @test_throws "no logits" sample!(out, devzeros(Float32, 0), s)
 end
+
+@testitem "mass_target_integer is the Float64 mass target, bit for bit" begin
+    using AnviLLM, Random
+    using AnviLLM: mass_target, mass_target_integer
+    using AnviLLM.KernelAbstractions: CPU
+
+    rng = MersenneTwister(5)
+    target(p, t) = mass_target(p, t, CPU())
+    ps = Float32[0, -0.0f0, nextfloat(0.0f0), floatmin(Float32), 1.0f-30, 0.25f0, 0.5f0, 0.9f0, 0.95f0, prevfloat(1.0f0)]
+    ts = UInt64[0, 1, 2, 3, 1000, 2^24, 2^52 - 1, 2^52, 2^53 - 1, 2^53, 2^53 + 1, 2^53 + 2, 2^53 + 3, 2^54 + 1, 2^54 + 2, 2^54 + 3]
+    append!(ts, [typemax(UInt64) - i for i in 0:2100])
+    @test all(mass_target_integer(p, t) == target(p, t) for p in ps, t in ts)
+    bad = count(1:2_000_000) do _
+        # Any non-negative Float32 below 1 (subnormals included) and totals of every bit length.
+        p = rand(rng, Bool) ? rand(rng, Float32) : reinterpret(Float32, rand(rng, 0x00000000:0x3f7fffff))
+        nb = rand(rng, 0:64)
+        t = iszero(nb) ? UInt64(0) : (rand(rng, UInt64) >> (64 - nb)) | (UInt64(1) << (nb - 1))
+        mass_target_integer(p, t) != target(p, t)
+    end
+    @test iszero(bad)
+end
+
+@testitem "add_mass! and mass_target on the device equal the host's" setup = [Dev] begin
+    using AnviLLM, Random
+    using AnviLLM: add_mass!, mass_target
+    using AnviLLM.KernelAbstractions: @kernel, @index, @localmem, @synchronize, CPU
+
+    # Every lane adds its share of `xs` into four local-memory sums, atomically.
+    @kernel function mass_sums!(out, xs, ::Val{WG}, backend) where {WG}
+        li = @index(Local, Linear)
+        w = @localmem UInt64 (4,)
+        if li <= 4
+            w[li] = UInt64(0)
+        end
+        @synchronize
+        i = li
+        while i <= length(xs)
+            add_mass!(w, i % 4 + 1, xs[i], backend)
+            i += WG
+        end
+        @synchronize
+        if li <= 4
+            out[li] = w[li]
+        end
+    end
+    @kernel function targets!(out, ps, ts, backend)
+        i = @index(Global, Linear)
+        out[i] = mass_target(ps[i], ts[i], backend)
+    end
+
+    rng = MersenneTwister(6)
+    # Values up to 2^62, so the sums carry between the low and high words and wrap.
+    xs = rand(rng, UInt64(0):(UInt64(1) << 62), 100_000)
+    out = devzeros(UInt64, 4)
+    mass_sums!(DEV_BACKEND, 256)(out, DevArray(xs), Val(256), DEV_BACKEND; ndrange = 256)
+    @test Array(out) == [sum(xs[i] for i in eachindex(xs) if i % 4 + 1 == j; init = UInt64(0)) for j in 1:4]
+
+    n = 100_000
+    ps = rand(rng, Float32, n)
+    ts = [(rand(rng, UInt64) >> rand(rng, 0:63)) for _ in 1:n]
+    got = devzeros(UInt64, n)
+    targets!(DEV_BACKEND, 256)(got, DevArray(ps), DevArray(ts), DEV_BACKEND; ndrange = n)
+    @test Array(got) == mass_target.(ps, ts, Ref(CPU()))
+end

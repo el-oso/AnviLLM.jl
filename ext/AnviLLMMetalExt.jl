@@ -73,6 +73,22 @@ end
 
 @inline AnviLLM.lane_xor(v::Float32, mask, ::MetalBackend) = Metal.simd_shuffle_xor(v, mask)
 
+# Metal has no 64-bit atomic addition: the low word is added first, and an addition that
+# wraps it carries one into the high word, so once every lane has added, the pair holds the
+# 64-bit sum (modulo 2^64, as a 64-bit atomic would), whatever the order. Apple GPUs are
+# little-endian: the low word comes first.
+@inline function AnviLLM.add_mass!(w, d, x::UInt64, ::MetalBackend)
+    p = reinterpret(Core.LLVMPtr{UInt32, Metal.AS.ThreadGroup}, pointer(w, d))
+    lo = x % UInt32
+    old = Metal.atomic_fetch_add_explicit(p, lo)
+    hi = (x >> 32) % UInt32 + UInt32(old + lo < old)
+    iszero(hi) || Metal.atomic_fetch_add_explicit(p + 4, hi)
+    return nothing
+end
+
+# Metal has no `Float64`.
+@inline AnviLLM.mass_target(p, total, ::MetalBackend) = AnviLLM.mass_target_integer(p, total)
+
 # The GPU shares system memory with the CPU and with every other process, so what this
 # process can allocate is bounded both by Metal's working-set budget for the device (less
 # what this process holds) and by the memory the system can hand out without paging:

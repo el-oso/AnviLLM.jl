@@ -70,6 +70,60 @@ end
 
 @inline sample_mass(m, l) = unsafe_trunc(UInt64, exp(l - m) * SAMPLE_MASS_SCALE)
 
+# `w[d] += x` atomically, for the `UInt64` masses in a kernel's local memory. A backend
+# without 64-bit atomic addition defines it from narrower atomics.
+@inline add_mass!(w, d, x, ::KernelAbstractions.Backend) = (KernelAbstractions.@atomic w[d] += x; nothing)
+
+# The mass the cut must reach: the fraction `p` of `total`, rounded up, and at least 1. A
+# backend without `Float64` arithmetic computes it with `mass_target_integer`.
+@inline mass_target(p, total, ::KernelAbstractions.Backend) = max(UInt64(1), unsafe_trunc(UInt64, ceil(Float64(p) * Float64(total))))
+
+"""
+    mass_target_integer(p::Float32, total::UInt64) -> UInt64
+
+`max(1, unsafe_trunc(UInt64, ceil(Float64(p) * Float64(total))))`, bit for bit, for
+`0 <= p < 1` (1 for any `p` that is not positive), in integer arithmetic only: `total`'s
+conversion and the product are rounded to 53 significant bits, to nearest and ties to even,
+as `Float64` rounds them.
+"""
+@inline function mass_target_integer(p::Float32, total::UInt64)
+    (p > 0 && !iszero(total)) || return UInt64(1)
+    mt, et = round53(UInt64(0), total)              # Float64(total) == mt * 2^et
+    bits = reinterpret(UInt32, p)
+    E = Int((bits >> 23) & 0xff)
+    mp = UInt64(bits & 0x007fffff)                  # p == mp * 2^ep
+    ep = iszero(E) ? -149 : (mp |= UInt64(0x00800000); E - 150)
+    # The exact product mp * mt (below 2^77) as hi * 2^64 + lo.
+    a = mp * (mt & 0xffffffff)
+    b = mp * (mt >> 32)
+    lo = a + (b << 32)
+    hi = (b >> 32) + UInt64(lo < a)
+    m, s = round53(hi, lo)                          # Float64(p) * Float64(total) == m * 2^e
+    e = ep + et + s
+    q = if e >= 0
+        m << e
+    elseif -e >= 53                                 # 0 < m * 2^e < 1
+        UInt64(1)
+    else
+        (m >> -e) + UInt64(!iszero(m & ((UInt64(1) << -e) - UInt64(1))))
+    end
+    return max(UInt64(1), q)
+end
+
+# `hi * 2^64 + lo` (below 2^117) rounded to 53 significant bits, to nearest and ties to even:
+# `(m, s)` with the rounded value `m * 2^s`.
+@inline function round53(hi::UInt64, lo::UInt64)
+    n = iszero(hi) ? 64 - leading_zeros(lo) : 128 - leading_zeros(hi)
+    n <= 53 && return lo, 0
+    s = n - 53
+    m = (lo >> s) | (hi << (64 - s))
+    rest = lo & ((UInt64(1) << s) - UInt64(1))
+    half = UInt64(1) << (s - 1)
+    m += UInt64(rest > half || (rest == half && isodd(m)))
+    m == UInt64(1) << 53 && return UInt64(1) << 52, s + 1
+    return m, s
+end
+
 # `first`, `first + step`, ... up to `last`, in kernels: a step range `first:step:last`
 # with a runtime `last` compiles to an out-of-line overflow check there.
 struct Strided
@@ -119,7 +173,7 @@ end
 # Per workgroup, at level `level` (skipped once a level fits): the count and mass of the
 # keys with each digit value, among the keys in the range so far. At level 1 the farthest
 # keys (`typemax`) count in a register, since most of the vocabulary has them.
-@kernel function sample_digits_kernel!(ghc, ghm, logits, maxi, plan, prefix, ::Val{WG}, level) where {WG}
+@kernel function sample_digits_kernel!(ghc, ghm, logits, maxi, plan, prefix, ::Val{WG}, level, backend) where {WG}
     li = @index(Local, Linear)
     g = @index(Group, Linear)
     gl = @index(Global, Linear)
@@ -144,7 +198,7 @@ end
             elseif isone(level) || (key >> (s + nbits)) == pre
                 d = ((key >> s) & mask) % Int + 1
                 KernelAbstractions.@atomic c[d] += UInt32(1)
-                KernelAbstractions.@atomic w[d] += sample_mass(m, l)
+                add_mass!(w, d, sample_mass(m, l), backend)
             end
         end
         if !iszero(far)
@@ -163,7 +217,7 @@ end
 # where the cumulative count reaches `k` (with `topk`) or the cumulative mass reaches `p`
 # of the total. The level fits when the range then holds at most `cap` logits, counting
 # those above it with `topk`. Level 1 also starts the state.
-@kernel function sample_plan_kernel!(plan, prefix, above, ghc, ghm, ::Val{G}, level, topk, k, p, cap) where {G}
+@kernel function sample_plan_kernel!(plan, prefix, above, ghc, ghm, ::Val{G}, level, topk, k, p, cap, backend) where {G}
     li = @index(Local, Linear)
     sc = @localmem UInt32 (SAMPLE_DIGITS,)
     sw = @localmem UInt64 (SAMPLE_DIGITS,)
@@ -199,7 +253,7 @@ end
             need = UInt64(k) - ca
             hit = sc[li] >= need && prevc < need
         else
-            target = max(UInt64(1), unsafe_trunc(UInt64, ceil(Float64(p) * Float64(total))))
+            target = mass_target(p, total, backend)
             need = target - wa
             hit = sw[li] >= need && prevw < need
         end
@@ -242,6 +296,24 @@ end
     end
 end
 
+
+# One step of `sample_cut_kernel!`'s prefix sum, `cum[j] + cum[j - o]` (or `cum[j]` for
+# `j <= o`) for each of the lane's positions `li, li + WG, ...` up to `P`, kept in registers
+# until every lane has read: no second local array is needed, so the kernel's local memory
+# stays within Metal's 32 KiB.
+@inline scan_step(cum, li, o, P, ::Val{WG}, ::Val{R}) where {WG, R} =
+    ntuple(r -> scan_value(cum, li + (r - 1) * WG, o, P), Val(R))
+@inline scan_value(cum, j, o, P) = j <= P ? (j > o ? cum[j] + cum[j - o] : cum[j]) : 0.0f0
+@inline function put_scan!(cum, vs, li, P, ::Val{WG}) where {WG}
+    for r in eachindex(vs)
+        j = li + (r - 1) * WG
+        if j <= P
+            cum[j] = vs[r]
+        end
+    end
+    return nothing
+end
+
 # One workgroup of `WG`: sorts the gathered logits and writes the last kept one to
 # `cutl[1]`, `cuti[1]`: with `topk`, the gathered logits are all those above the cut's
 # range too, top-k keeps the first `k`, and top-p (`p`) the fewest of those with at least
@@ -255,7 +327,6 @@ end
     vl = @localmem Float32 (CAP,)
     vi = @localmem Int32 (CAP,)
     cum = @localmem Float32 (CAP,)
-    tmp = @localmem Float32 (CAP,)
     sel = @localmem Int32 (1,)
     n = Int(plan[2])
     if n <= CAP && !iszero(plan[1])
@@ -305,13 +376,9 @@ end
             @synchronize
             o = 1
             while o < P
-                for j in Strided(li, WG, P)
-                    tmp[j] = j > o ? cum[j] + cum[j - o] : cum[j]
-                end
+                vs = scan_step(cum, li, o, P, Val(WG), Val(cld(CAP, WG)))
                 @synchronize
-                for j in Strided(li, WG, P)
-                    cum[j] = tmp[j]
-                end
+                put_scan!(cum, vs, li, P, Val(WG))
                 @synchronize
                 o *= 2
             end
@@ -466,9 +533,9 @@ function sample_filter!(s::Sampler, logits::DenseVector{Float32}, history)
     wg = 256
     if use_cut
         for level in eachindex(SAMPLE_LEVELS)
-            sample_digits_kernel!(backend, wg)(s.ghc, s.ghm, logits, s.maxi, s.plan, s.prefix, Val(wg), level; ndrange = wg * GREEDY_GROUPS)
+            sample_digits_kernel!(backend, wg)(s.ghc, s.ghm, logits, s.maxi, s.plan, s.prefix, Val(wg), level, backend; ndrange = wg * GREEDY_GROUPS)
             sample_plan_kernel!(backend, SAMPLE_DIGITS)(
-                s.plan, s.prefix, s.above, s.ghc, s.ghm, Val(GREEDY_GROUPS), level, topk, k, p.top_p, SAMPLE_CAP;
+                s.plan, s.prefix, s.above, s.ghc, s.ghm, Val(GREEDY_GROUPS), level, topk, k, p.top_p, SAMPLE_CAP, backend;
                 ndrange = SAMPLE_DIGITS,
             )
         end
