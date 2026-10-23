@@ -8,12 +8,14 @@
 # steps (`has_graphs`) and no persistent kernels (`has_grid_sync`): Metal does not guarantee
 # that the threadgroups of one dispatch run concurrently, which a grid-wide wait needs.
 #
-# Metal.jl 1.12.0-DEV (main at e40ff729) miscompiles kernels that use, after a
-# `@synchronize`, a value computed before it: KernelAbstractions' bounds-checked segments
-# leave LLVM phi nodes with an `undef` incoming value, and the compiled kernel behaves as if
-# every thread took it: each workgroup of `greedy!`'s first kernel writes slot 1. The tests
-# "residual_norm!, attn_heads! and greedy! equal plain CPU versions" fail that way. Metal.jl
-# needs to replace such incoming values (with zero, a valid refinement) in `finish_ir!`.
+# Kernels that use, after a `@synchronize`, a value computed before it are miscompiled on
+# Metal with Metal.jl 1.12.0-DEV (main at e40ff729), Apple M6, macOS 27.0.1:
+# KernelAbstractions' bounds-checked segments leave LLVM phi nodes with an `undef` incoming
+# value, and the compiled kernel behaves as if every thread took it: each workgroup of
+# `greedy!`'s first kernel writes slot 1. The AIR Metal.jl passes on still holds those phis
+# intact (as far as LLVM reads it back), which points to Metal's own compiler. Replacing the
+# `undef` incoming values with zero in Metal.jl's `finish_ir!` (a valid refinement) avoids it;
+# `__init__` checks for it.
 module AnviLLMMetalExt
 
 using AnviLLM: AnviLLM
