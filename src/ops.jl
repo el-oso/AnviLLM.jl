@@ -1753,8 +1753,10 @@ end
 # --- Attention of a chunk of positions ------------------------------------------------------
 
 # `v` from the lane whose index differs from this one's in the bits of `mask`, within a
-# wavefront: a backend with `mma_tile` defines it.
+# wavefront: a backend with `mma_tile` defines it, and one with `has_lane_xor` does.
 function lane_xor end
+# Whether `backend` defines `lane_xor` for kernels that need no `mma_tile`.
+has_lane_xor(backend) = has_mma_tile(backend)
 # The same with the mask known when compiling, which a backend may exchange faster.
 @inline lane_xor(v, ::Val{M}, backend) where {M} = lane_xor(v, M, backend)
 
@@ -2303,8 +2305,8 @@ receives the state after the first `j` positions, for each of its first `min(T, 
 Position `t` reads its queries and keys from
 `qk[t * 2nk * dk .+ (1:2nk * dk)]` (queries first), its values from `v[t * nv * dv .+ (1:nv * dv)]`,
 and its per-head `alpha` and `beta` from `y[t * ldy + ao .+ (1:nv)]` and `y[t * ldy + bo .+ (1:nv)]`;
-its output goes to `o[t * nv * dv .+ (1:nv * dv)]`. On a backend without `mma_tile` (and the
-lane exchanges that come with it) it runs `delta_step!` once per position.
+its output goes to `o[t * nv * dv .+ (1:nv * dv)]`. On a backend without lane exchanges
+(`has_lane_xor`) it runs `delta_step!` once per position.
 """
 function delta_chunk!(
         o::DenseVector{Float32}, state::DenseVector{Float32}, qk::DenseVector{Float32}, v::DenseVector{Float32}, y::DenseVector{Float32},
@@ -2323,7 +2325,7 @@ function delta_chunk!(
     # Lanes per column: 16 rows of state each, as many as a wavefront holds; up to 256 lanes.
     ic = min(W, nextpow(2, cld(dk, 16)))
     jb = gcd(dv, 256 ÷ ic)
-    if !has_mma_tile(backend) || !iszero(dk % ic) || !iszero(jb * ic % W)
+    if !has_lane_xor(backend) || !iszero(dk % ic) || !iszero(jb * ic % W)
         nq, nvd = nk * dk, nv * dv
         for t in 0:(T - 1)
             t < nsave && copyto!(trail, t * length(state) + 1, state, 1, length(state))

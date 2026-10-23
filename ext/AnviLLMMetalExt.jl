@@ -75,6 +75,8 @@ AnviLLM.default_reduction_width(::MetalBackend) = 32
 end
 
 @inline AnviLLM.lane_xor(v::Float32, mask, ::MetalBackend) = Metal.simd_shuffle_xor(v, mask)
+@inline AnviLLM.lane_xor(v::Float32, ::Val{M}, b::MetalBackend) where {M} = AnviLLM.lane_xor(v, M, b)
+AnviLLM.has_lane_xor(::MetalBackend) = true
 
 # Metal has no 64-bit atomic addition: the low word is added first, and an addition that
 # wraps it carries one into the high word, so once every lane has added, the pair holds the
