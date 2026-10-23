@@ -596,6 +596,16 @@ end
             end
         end
     end
+    # One slot, which a backend may run with a kernel of its own.
+    one!(ids) = AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), devzeros(Float32, M4), w4, x4, ids, K4, M4, 0)
+    one!(DevArray(Int32[255]))
+    devsync()
+    for bad in (Int32[256], Int32[-1], Int32[1_000_000])
+        @test_throws DEV_TRAP begin
+            one!(DevArray(bad))
+            devsync()
+        end
+    end
 end
 
 @testitem "matmul!: every format, partial tiles, against ggml and a Float64 product (real GGUF)" setup = [GGMLRef, Dev] begin

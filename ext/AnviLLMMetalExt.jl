@@ -108,6 +108,108 @@ AnviLLM.mv_lanes(fmt::AnviLLM.Q6KFormat, nu, ::MetalBackend) = isone(nu) ? 16 : 
 AnviLLM.rows_per_segment(fmt::AnviLLM.Q4KFormat, K, M, nu, ::MetalBackend) =
     isone(nu) ? 1 : AnviLLM.rows_per_segment(fmt, K, M, nu)
 
+# --- One-slot Q4_K matvec in the structure of llama.cpp's kernel_mul_mv_q4_K_f32 -----------
+
+# A SIMD-group takes `MV4_ROWS` rows; its lanes split into 4 groups of 8, group `ix` taking
+# blocks `ix, ix + 4, ...`, and lane `it` of a group 32 of the block's activations (16 of
+# each half: 8 at `64iq + 8ir` and 8 at `+32`, `iq, ir = divrem(it, 4)`) together with the
+# matching quants of every row, read as 16-bit words, so each activation is read once for
+# all the rows. A threadgroup holds `MV4_SG` SIMD-groups. The sums use ggml's arrangement:
+# the low and high nibbles of a 16-bit word scaled apart (`1/256`, `1/16`), and the minima
+# as `dmin * min * sum(x)`.
+const MV4_ROWS = 2
+const MV4_SG = 2
+
+@inline function q4k_scales(w16, u, iq)
+    s0 = unsafe_load(w16, u + 2 + iq + 1)
+    s2 = unsafe_load(w16, u + 2 + iq + 3)
+    s4 = unsafe_load(w16, u + 2 + iq + 5)
+    a = s0 & 0x3f3f
+    b = s2 & 0x3f3f
+    c = ((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)
+    d = ((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)
+    lo(v) = Float32(v & 0x00ff)
+    hi(v) = Float32(v >> 8)
+    return (lo(a), hi(a), lo(b), hi(b), lo(c), hi(c), lo(d), hi(d))
+end
+
+function q4k_mv_kernel!(y, w, x, ids, ::Val{K}, ::Val{M}) where {K, M}
+    lane = Int(Metal.thread_index_in_simdgroup()) - 1
+    sg = Int(Metal.simdgroup_index_in_threadgroup()) - 1
+    tg = Int(threadgroup_position_in_grid().x) - 1
+    nb = K ÷ 256
+    ix, it = divrem(lane, 8)
+    iq, ir = divrem(it, 4)
+    first_row = (tg * MV4_SG + sg) * MV4_ROWS
+    e = Int(ids[1])
+    w16 = reinterpret(Core.LLVMPtr{UInt16, Metal.AS.Device}, pointer(w))
+    # The rows' first and last words, behind ordinary bounds checks: an expert id past the
+    # weights traps here instead of reading past them below.
+    for j in 0:(MV4_ROWS - 1)
+        row = min(first_row + j, M - 1)
+        checkbounds(w, (e * M + row) * nb * 36 + 1)
+        checkbounds(w, (e * M + row + 1) * nb * 36)
+    end
+    acc = ntuple(_ -> 0.0f0, Val(MV4_ROWS))
+    ib = ix
+    while ib < nb
+        y0 = ib * 256 + 64 * iq + 8 * ir
+        yl = ntuple(i -> x[y0 + (i <= 8 ? i : i + 24)], Val(16))
+        yh = ntuple(i -> x[y0 + 128 + (i <= 8 ? i : i + 24)], Val(16))
+        s1 = sum(ntuple(i -> yl[i], Val(8)))
+        s2 = sum(ntuple(i -> yl[8 + i], Val(8)))
+        s3 = sum(ntuple(i -> yh[i], Val(8)))
+        s4 = sum(ntuple(i -> yh[8 + i], Val(8)))
+        acc = let acc = acc, yl = yl, yh = yh, s1 = s1, s2 = s2, s3 = s3, s4 = s4, ib = ib
+            ntuple(Val(MV4_ROWS)) do j
+                row = min(first_row + j - 1, M - 1)
+                u = ((e * M + row) * nb + ib) * 72   # 16-bit words of the block (144 bytes)
+                d = Float32(reinterpret(Float16, unsafe_load(w16, u + 1)))
+                dmin = Float32(reinterpret(Float16, unsafe_load(w16, u + 2)))
+                sc = q4k_scales(w16, u, iq)
+                q1 = u + 8 + 16 * iq + 4 * ir
+                a1 = (0.0f0, 0.0f0, 0.0f0, 0.0f0)
+                a2 = (0.0f0, 0.0f0, 0.0f0, 0.0f0)
+                for i in 0:3
+                    v1 = unsafe_load(w16, q1 + i + 1)
+                    v2 = unsafe_load(w16, q1 + 32 + i + 1)
+                    a1 = (
+                        muladd(yl[2i + 1], Float32(v1 & 0x000f), a1[1]), muladd(yl[2i + 2], Float32(v1 & 0x0f00), a1[2]),
+                        muladd(yl[2i + 9], Float32(v1 & 0x00f0), a1[3]), muladd(yl[2i + 10], Float32(v1 & 0xf000), a1[4]),
+                    )
+                    a2 = (
+                        muladd(yh[2i + 1], Float32(v2 & 0x000f), a2[1]), muladd(yh[2i + 2], Float32(v2 & 0x0f00), a2[2]),
+                        muladd(yh[2i + 9], Float32(v2 & 0x00f0), a2[3]), muladd(yh[2i + 10], Float32(v2 & 0xf000), a2[4]),
+                    )
+                end
+                acc[j] + d * (
+                    (a1[1] + a1[2] / 256.0f0) * sc[1] + (a1[3] + a1[4] / 256.0f0) * sc[2] / 16.0f0 +
+                        (a2[1] + a2[2] / 256.0f0) * sc[5] + (a2[3] + a2[4] / 256.0f0) * sc[6] / 16.0f0
+                ) -
+                    dmin * (s1 * sc[3] + s2 * sc[4] + s3 * sc[7] + s4 * sc[8])
+            end
+        end
+        ib += 4
+    end
+    for j in 1:MV4_ROWS
+        s = acc[j]
+        o = 16
+        while o >= 1
+            s += Metal.simd_shuffle_xor(s, o)
+            o ÷= 2
+        end
+        row = first_row + j - 1
+        iszero(lane) && row < M && (y[row + 1] = s)
+    end
+    return nothing
+end
+
+function AnviLLM.single_matvec!(::AnviLLM.Q4KFormat, y, w, x, ids, K, M, ::MetalBackend)
+    isone(length(ids)) || return false
+    @metal threads = 32 * MV4_SG groups = cld(M, MV4_SG * MV4_ROWS) q4k_mv_kernel!(y, w, x, ids, Val(K), Val(M))
+    return true
+end
+
 # --- Matrix products of a prompt chunk: Metal 4 tensor operations --------------------------
 
 # On a device with Metal 4 tensor operations, `matmul!` multiplies the activations it packed

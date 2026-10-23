@@ -7,7 +7,7 @@
 # kernel's time is its command buffer's GPU start-to-end span, so the GPU idling while the
 # host launches is not counted. The unprofiled step time (launches batched into command
 # buffers as usual, median of 3 runs of 32 steps) is printed beside the summed spans. The
-# state is made with `chunk = COLS_MAX`, as backends without `mma_tile` need. The depth's
+# state takes chunks of 512 positions where `has_chunk_matmul` holds, else `COLS_MAX`. The depth's
 # positions and the prompt are the first tokens of TEXT. Per kernel (name and threadgroup
 # grid), the median over the profiled steps of its summed time per step is printed, slowest
 # first; the prefill is profiled once.
@@ -22,8 +22,9 @@ f = read_gguf(path)
 tok = GGUFTokenizer(f)
 ids = tokenize(tok, read(textfile, String))
 length(ids) >= max(depth, nprompt) || error("TEXT has $(length(ids)) tokens, fewer than $(max(depth, nprompt))")
-m = load_model(f, MtlArray; nctx = 2048)
-st = ModelState(m, MtlArray; nctx = 2048, chunk = AnviLLM.COLS_MAX)
+nctx = max(2048, depth + 256)
+m = load_model(f, MtlArray; nctx)
+st = ModelState(m, MtlArray; nctx, chunk = AnviLLM.has_chunk_matmul(MetalBackend()) ? 512 : AnviLLM.COLS_MAX)
 
 # Per (name, grid): summed GPU span in µs and launch count, from one profile.
 function spans(res)

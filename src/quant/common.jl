@@ -188,11 +188,17 @@ end
 # The launch wrappers take `DenseVector`s: the kernels read `w` and `x` through raw
 # `pointer` arithmetic that assumes contiguous, 1-based storage, which is what `DenseArray`
 # promises (`ROCArray`, `CuArray`, `Array`) and what a view or offset-axes wrapper does not.
+# single_matvec!(fmt, y, w, x, ids, K, M, backend) -> Bool: a backend's own kernel for
+# `launch_mv_id!` with one slot (`ids` of length 1, the slot's expert `ids[1]`), or `false`
+# where it has none for these arguments.
+single_matvec!(fmt, y, w, x, ids, K, M, backend) = false
+
 function launch_mv_id!(fmt, y::DenseVector{Float32}, w::DenseVector, x::DenseVector{Float32}, ids::DenseVector{<:Integer}, K, M, xstride)
     nu = length(ids)
     check_matvec_args(K, M, xstride, nu, length(w) * sizeof(eltype(w)), block_bytes(fmt), block_elems(fmt), length(x), length(y))
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
     backend = KernelAbstractions.get_backend(w)
+    single_matvec!(fmt, y, w, x, ids, K, M, backend) && return nothing
     width, _ = tiling(L, backend)
     Lphys = min(mv_lanes(fmt, nu, backend), width)
     WG = workgroup(fmt)
