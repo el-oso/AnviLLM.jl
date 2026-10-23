@@ -1,15 +1,15 @@
 @testmodule DraftRef begin
     export host_weight, host_draft_hidden
-    using AnviLLM, GGUFForge, AMDGPU
+    using AnviLLM, GGUFForge, KernelAbstractions
     include(joinpath(pkgdir(AnviLLM), "test", "draft_ref.jl"))
 end
 
-@testitem "qwen35 draft head: hidden state and logits equal a Float64 host computation (real GGUF)" setup = [DraftRef] begin
-    using AnviLLM, GGUFForge, AMDGPU, Random
+@testitem "qwen35 draft head: hidden state and logits equal a Float64 host computation (real GGUF)" setup = [DraftRef, Dev] begin
+    using AnviLLM, GGUFForge, Random
 
-    path = "/home/el_oso/Documents/claude/ornith15/models/mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf"
+    path = joinpath(MODELS, "mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf")
     f = read_gguf(path)
-    head = load_draft_head(f, ROCArray)
+    head = load_draft_head(f, DevArray)
     n = head.model.nembd
     rng = MersenneTwister(11)
     tokens = [107, 9001, 54321]
@@ -17,9 +17,9 @@ end
     ref = host_draft_hidden(f, head, tokens, Float64.(hin))
 
     # One token at a time, with a Float32 cache: the matvec path.
-    ds = DraftState(head, ROCArray; nctx = 64, kv_eltype = Float32, chunk = 8)
+    ds = DraftState(head, DevArray; nctx = 64, kv_eltype = Float32, chunk = 8)
     for t in 1:3
-        draft_step!(ds, head, ROCArray(hin[:, t]), t - 1; token = tokens[t])
+        draft_step!(ds, head, DevArray(hin[:, t]), t - 1; token = tokens[t])
     end
     hidden = Array(view(ds.st.h, 1:n))
     @test maximum(abs, hidden .- ref) <= 1.0e-5 * maximum(abs, ref)
@@ -28,32 +28,32 @@ end
     @test logits[rows] ≈ host_weight(head.model.output.w, rows .- 1)' * ref rtol = 1.0e-5
 
     # The three rows at once: the matrix-product path rounds to Float16.
-    draft_rows!(ds, head, tokens, ROCArray(hin), 0)
+    draft_rows!(ds, head, tokens, DevArray(hin), 0)
     @test maximum(abs, Array(AnviLLM.last_hidden(ds, head, 3)) .- ref) <= 1.0e-2 * maximum(abs, ref)
     @test argmax(Array(ds.st.logits)) == argmax(logits)
 
-    @test_throws "outside the vocabulary" draft_step!(ds, head, ROCArray(hin[:, 1]), 5; token = head.model.embed.M + 5)
-    @test_throws "nextn_predict_layers = 0" load_draft_head(read_gguf("/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"), ROCArray)
+    @test_throws "outside the vocabulary" draft_step!(ds, head, DevArray(hin[:, 1]), 5; token = head.model.embed.M + 5)
+    @test_throws "nextn_predict_layers = 0" load_draft_head(read_gguf(joinpath(MODELS, "Qwen3.8-27B-pi-Q4_K_M.gguf")), DevArray)
     release!(ds)
     release!(head)
 end
 
-@testitem "qwen35 speculative decoding equals decoding without drafts (real GGUF)" begin
-    using AnviLLM, GGUFForge, AMDGPU
+@testitem "qwen35 speculative decoding equals decoding without drafts (real GGUF)" setup = [Dev] begin
+    using AnviLLM, GGUFForge
 
-    models = "/home/el_oso/Documents/claude/ornith15/models"
+    models = MODELS
     fm = read_gguf(joinpath(models, "Qwen3.8-27B-pi-Q4_K_M.gguf"))
-    m = load_model(fm, ROCArray; nctx = 2048)
-    head = load_draft_head(read_gguf(joinpath(models, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")), ROCArray, m)
+    m = load_model(fm, DevArray; nctx = 2048)
+    head = load_draft_head(read_gguf(joinpath(models, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")), DevArray, m)
     tok = GGUFTokenizer(fm)
     chat(u) = "<|im_start|>user\n$u<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     prompts = [
         "Write a Julia function that computes the n-th Fibonacci number iteratively, and explain how it works.",
         "List the planets of the solar system in order from the sun, with one fact about each.",
     ]
-    st = ModelState(m, ROCArray; nctx = 2048, chunk = 64)
-    ds = DraftState(head, ROCArray; nctx = 2048, chunk = 64)
-    ref_st = ModelState(m, ROCArray; nctx = 2048, chunk = 64)
+    st = ModelState(m, DevArray; nctx = 2048, chunk = 64)
+    ds = DraftState(head, DevArray; nctx = 2048, chunk = 64)
+    ref_st = ModelState(m, DevArray; nctx = 2048, chunk = 64)
 
     function plain(prompt, n)
         reset!(ref_st)
@@ -71,7 +71,7 @@ end
     # A few positions' logits at once: the last block is also `st.logits`, and each position's
     # logits choose the token that a prefill ending there chooses.
     let toks = tokenize(tok, chat(first(prompts)); parse_special = true)[1:3], V = m.output.w.M
-        logits = AMDGPU.zeros(Float32, 3V)
+        logits = devzeros(Float32, 3V)
         reset!(st)
         prefill!(st, m, toks, 0; logits)
         host = Array(logits)
@@ -104,14 +104,14 @@ end
     release!(m)
 end
 
-@testitem "qwen35moe speculative decoding with the model's own block equals decoding without drafts (real GGUF)" begin
-    using AnviLLM, GGUFForge, AMDGPU
+@testitem "qwen35moe speculative decoding with the model's own block equals decoding without drafts (real GGUF)" setup = [Dev] begin
+    using AnviLLM, GGUFForge
 
-    f = read_gguf("/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf")
-    m = load_model(f, ROCArray; nctx = 2048)
-    @test_throws "shared = true needs the target model" load_draft_head(f, ROCArray; shared = true)
+    f = read_gguf(joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf"))
+    m = load_model(f, DevArray; nctx = 2048)
+    @test_throws "shared = true needs the target model" load_draft_head(f, DevArray; shared = true)
     # The file is the model's own: the head takes its embedding and output from the model.
-    head = load_draft_head(f, ROCArray, m; shared = true)
+    head = load_draft_head(f, DevArray, m; shared = true)
     @test head.model.embed === m.embed && head.model.output.w === m.output.w
     @test head.model.kinds[1][1][2].block isa Parallel
     tok = GGUFTokenizer(f)
@@ -120,9 +120,9 @@ end
         "Write a Julia function that computes the n-th Fibonacci number iteratively, and explain how it works.",
         "List the planets of the solar system in order from the sun, with one fact about each.",
     ]
-    st = ModelState(m, ROCArray; nctx = 2048, chunk = 64)
-    ds = DraftState(head, ROCArray; nctx = 2048, chunk = 64)
-    ref_st = ModelState(m, ROCArray; nctx = 2048, chunk = 64)
+    st = ModelState(m, DevArray; nctx = 2048, chunk = 64)
+    ds = DraftState(head, DevArray; nctx = 2048, chunk = 64)
+    ref_st = ModelState(m, DevArray; nctx = 2048, chunk = 64)
     function plain(prompt, n)
         reset!(ref_st)
         prefill!(ref_st, m, prompt, 0)
@@ -152,8 +152,8 @@ end
     release!(m)
 end
 
-@testitem "matvec_cols! gives each column the product matvec! gives it (float rounding), every format" begin
-    using AnviLLM, AMDGPU, Random
+@testitem "matvec_cols! gives each column the product matvec! gives it (float rounding), every format" setup = [Dev] begin
+    using AnviLLM, Random
 
     # Offsets of each format's f16 scale fields within a block, overwritten with finite values.
     f16_fields = Dict(:Q4_K => (0, 2), :Q5_K => (0, 2), :Q6_K => (208,), :Q4_0 => (0,), :Q8_0 => (0,))
@@ -179,22 +179,22 @@ end
                 raw[b * bb + off + 2] = (h >> 8) % UInt8
             end
         end
-        w = QWeight(ROCArray(collect(reinterpret(AnviLLM.weight_eltype(fmt), raw))), fmt, K, M)
-        ids = ROCArray(Int32[0])
+        w = QWeight(DevArray(collect(reinterpret(AnviLLM.weight_eltype(fmt), raw))), fmt, K, M)
+        ids = DevArray(Int32[0])
         for T in 1:AnviLLM.COLS_MAX
-            x = ROCArray(randn(rng, Float32, T * K))
+            x = DevArray(randn(rng, Float32, T * K))
             ldy, yoff = M + 5, 3
-            y = AMDGPU.zeros(Float32, (T - 1) * ldy + yoff + M)
+            y = devzeros(Float32, (T - 1) * ldy + yoff + M)
             matvec_cols!(y, w, x, T; ldy, yoff)
             for t in 1:T
-                one = AMDGPU.zeros(Float32, M)
+                one = devzeros(Float32, M)
                 AnviLLM.matvec!(one, w, view(x, ((t - 1) * K + 1):(t * K)), ids)
                 got, ref = Array(view(y, ((t - 1) * ldy + yoff + 1):((t - 1) * ldy + yoff + M))), Array(one)
                 @test maximum(abs, got .- ref) <= 2.0e-6 * maximum(abs, ref)
             end
         end
     end
-    w = QWeight(AMDGPU.zeros(UInt8, 144), Q4KFormat(), 256, 1)
-    @test_throws "columns are not in" matvec_cols!(AMDGPU.zeros(Float32, 40), w, AMDGPU.zeros(Float32, 256 * 9), 9)
-    @test_throws "y has" matvec_cols!(AMDGPU.zeros(Float32, 1), w, AMDGPU.zeros(Float32, 512), 2)
+    w = QWeight(devzeros(UInt8, 144), Q4KFormat(), 256, 1)
+    @test_throws "columns are not in" matvec_cols!(devzeros(Float32, 40), w, devzeros(Float32, 256 * 9), 9)
+    @test_throws "y has" matvec_cols!(devzeros(Float32, 1), w, devzeros(Float32, 512), 2)
 end

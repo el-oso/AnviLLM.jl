@@ -3,8 +3,10 @@
 
 # The `M × K` weight `w` (rows `rows`, 0-based) dequantized on the device, one row per column.
 function host_weight(w::QWeight, rows = 0:(w.M - 1))
-    out = ROCArray(zeros(Float32, w.K * length(rows)))
-    dequant_rows!(w.fmt, out, w.data, ROCArray(Int32.(rows)), w.K)
+    backend = KernelAbstractions.get_backend(w.data)
+    out = KernelAbstractions.zeros(backend, Float32, w.K * length(rows))
+    ids = copyto!(KernelAbstractions.allocate(backend, Int32, length(rows)), Int32.(rows))
+    dequant_rows!(w.fmt, out, w.data, ids, w.K)
     return Float64.(reshape(Array(out), w.K, length(rows)))
 end
 
@@ -24,7 +26,8 @@ function host_draft_hidden(f, head, tokens, hin)
     attn, ffn = hm.kinds[1][1][1].block, hm.kinds[1][1][2].block
     hd, nh, nkv, rot = 256, 24, 4, 64
     # attn_q holds, per head, the query then the gate.
-    Wq, Wk, Wv = (host_weight(QWeight(f, p * s * ".weight", ROCArray)) for s in ("attn_q", "attn_k", "attn_v"))
+    to_device(x) = copyto!(KernelAbstractions.allocate(KernelAbstractions.get_backend(head.eh.data), eltype(x), size(x)), x)
+    Wq, Wk, Wv = (host_weight(QWeight(f, p * s * ".weight", to_device)) for s in ("attn_q", "attn_k", "attn_v"))
     Wo = host_weight(attn.wo)
     function rope!(v, pos)
         for h in 0:(length(v) ÷ hd - 1), i in 0:(rot ÷ 2 - 1)

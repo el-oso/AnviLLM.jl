@@ -685,15 +685,19 @@ end
     @test Array(y1) == Array(y2)
     @test_throws "packed has 10 values but needs" AnviLLM.matmul!(y2, w, xs, Q8_0Format(), K, M; packed = devzeros(Float16, 10))
 
-    # A strided output: each column at `t * ldy + yoff`, the rest of `y` untouched.
-    ys = DevArray(fill(-1.0f0, 50 * 37))
-    AnviLLM.matmul!(ys, w, xs, Q8_0Format(), K, M; ldy = 50, yoff = 5)
-    ysh = reshape(Array(ys), 50, 37)
-    @test vec(ysh[6:42, :]) == Array(y1)
-    @test all(==(-1.0f0), ysh[[1:5; 43:50], :])
+    # A strided output: each column at `t * ldy + yoff`, the rest of `y` untouched (it takes
+    # mma_tile, which not every backend has).
+    if AnviLLM.has_mma_tile(DEV_BACKEND)
+        ys = DevArray(fill(-1.0f0, 50 * 37))
+        AnviLLM.matmul!(ys, w, xs, Q8_0Format(), K, M; ldy = 50, yoff = 5)
+        ysh = reshape(Array(ys), 50, 37)
+        @test vec(ysh[6:42, :]) == Array(y1)
+        @test all(==(-1.0f0), ysh[[1:5; 43:50], :])
+    end
 end
 
-@testitem "matmul_experts!: equals matmul! per expert, gathered and in slot order (real GGUF)" setup = [Dev] begin
+# matmul_experts! takes mma_tile, which the Metal backend does not have.
+@testitem "matmul_experts!: equals matmul! per expert, gathered and in slot order (real GGUF)" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "metal" begin
     using AnviLLM, GGUFForge, Random
     using AnviLLM: ExpertSlots, expert_slots!, route_topk!, matmul!, matmul_experts!, matmul_scratch_length, load_expert_weights, quant_format, block_elems, block_bytes
 
