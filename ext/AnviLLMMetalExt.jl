@@ -114,15 +114,16 @@ AnviLLM.rows_per_segment(fmt::AnviLLM.Q4KFormat, K, M, nu, ::MetalBackend) =
 
 # On a device with Metal 4 tensor operations, `matmul!` multiplies the activations it packed
 # (`Float16` parts in pass order, see src/quant/matmul.jl) by the weights with MSL's
-# `tensor_ops::matmul2d` in full precision. A threadgroup of `MMT_THREADS` takes `MMT_TM`
-# weight rows by `MMT_TN` columns; per `MMT_BK` values of K it dequantizes its rows' chunks
-# into threadgroup memory as `P` `Float16` parts, in pass order (`chunk_values!`), and the
-# operation adds their products with the parts of the columns' packed activations, read from
-# device memory, to `Float32` sums held in the threads' registers (a cooperative destination
-# tensor, as llama.cpp's kernel_mul_mm keeps them), stored to `y` at the end. With two parts
-# it adds the products of the parts `mma_parts_sum` takes (both first parts, and each first
-# part with the other's second). Partial tiles (rows past M, columns past T) are zero weights
-# and columns the operation does not read; neither is stored.
+# `tensor_ops::matmul2d` in full precision. A threadgroup (`mmt_shape`: at most `MMT_THREADS`
+# threads) takes `MMT_TM` weight rows by up to `MMT_TN` columns; per `MMT_BK` values of K it
+# dequantizes its rows' chunks into threadgroup memory as `P` `Float16` parts, in pass order
+# (`chunk_values!`), and the operation adds their products with the parts of the columns'
+# packed activations, read from device memory, to `Float32` sums held in the threads'
+# registers (a cooperative destination tensor, as llama.cpp's kernel_mul_mm keeps them),
+# stored to `y` at the end. With two parts it adds the products of the parts `mma_parts_sum`
+# takes (both first parts, and each first part with the other's second). Partial tiles (rows
+# past M, columns past T) are zero weights and columns the operation does not read; neither
+# is stored.
 const MMT_TM = 64
 const MMT_TN = 256
 const MMT_BK = 64
@@ -137,9 +138,16 @@ const MMT_THREADS = 256
 # sums in the same time (metal_matmul_relaxed.jl); metal_matmul_split.jl times the products
 # and the dequantization apart.
 
+# The columns and threads of a threadgroup for a product of `T` columns: a tile costs about
+# as much however few of its columns are used, so the tile is as narrow as `T` allows, down to
+# 32 columns. Measured as above: ffn_gate and ffn_down at 16 columns take 0.56 and 1.12 ms
+# with 32 columns per tile against 1.87 and 2.42 with 256; at 64, 0.64 and 1.46 with 64
+# against 1.87 and 2.43; at 128, 1.03 and 1.43 with 128 against 1.88 and 2.43.
+mmt_shape(T) = T <= 32 ? (32, 128) : T <= 64 ? (64, 128) : T <= 128 ? (128, 256) : (MMT_TN, MMT_THREADS)
+
 # The bytes of cooperative-destination storage each thread holds: the operation's tile of
-# sums spread over the threads. `mmt_storage_bytes()` checks it against what the device asks.
-const MMT_STORE = 4 * MMT_TM * MMT_TN ÷ MMT_THREADS
+# sums spread over the threads. `check_storage` checks it against what the device asks.
+mmt_store(TN, NT) = 4 * MMT_TM * TN ÷ NT
 
 # The cooperative-destination functions of MetalPerformancePrimitives (macOS 26.2 and later),
 # in the form Apple's Metal frontend emits for them (as the AIR of the MPSNDArray framework's
@@ -182,19 +190,22 @@ apple(d) = matmul2d_descriptor(d.n, d.m, d.k, d.transpose_right, d.transpose_lef
 
 mmt_descriptor(TM, TN, BK) = apple(matmul2d_descriptor(TM, TN, BK; transpose_left = true, mode = matmul2d_multiply_accumulate))
 
-function coop_bytes_kernel!(out)
-    out[1] = coop_bytes(mmt_descriptor(MMT_TM, MMT_TN, MMT_BK), Int32(MMT_THREADS))
+function coop_bytes_kernel!(out, ::Val{TN}, ::Val{NT}) where {TN, NT}
+    out[1] = coop_bytes(mmt_descriptor(MMT_TM, TN, MMT_BK), Int32(NT))
     return nothing
 end
 
-const MMT_CHECKED = Ref(false)
-# Throws unless the device asks for at most `MMT_STORE` bytes of storage per thread.
-function mmt_storage_bytes()
+# The tile shapes whose storage `check_storage` has checked.
+const MMT_CHECKED = Set{Tuple{Int, Int}}()
+# Throws unless the device asks for at most `mmt_store(TN, NT)` bytes of storage per thread.
+function check_storage(TN, NT)
+    (TN, NT) in MMT_CHECKED && return nothing
     out = Metal.zeros(Int64, 1)
-    @metal threads = 1 coop_bytes_kernel!(out)
+    @metal threads = 1 coop_bytes_kernel!(out, Val(TN), Val(NT))
     n = only(Array(out))
-    n <= MMT_STORE || error(lazy"the tensor operation's sums take $n bytes per thread, more than the $MMT_STORE the kernel holds")
-    return n
+    n <= mmt_store(TN, NT) || error(lazy"the tensor operation's sums take $n bytes per thread, more than the $(mmt_store(TN, NT)) the kernel holds")
+    push!(MMT_CHECKED, (TN, NT))
+    return nothing
 end
 
 AnviLLM.has_chunk_matmul(::MetalBackend) = Metal.tensor_matmul_capable() && Metal.macos_version() >= v"26.2"
@@ -258,9 +269,10 @@ function packed_mm_kernel!(y, w, xp, fmt, T, ldy, yoff, KT, ::Val{K}, ::Val{M}, 
 end
 
 function AnviLLM.packed_matmul!(y, w, xp, fmt, K, M, T, KT, parts, ldy, yoff, ::MetalBackend)
-    MMT_CHECKED[] || (mmt_storage_bytes(); MMT_CHECKED[] = true)
-    @metal threads = MMT_THREADS groups = (cld(M, MMT_TM), cld(T, MMT_TN)) packed_mm_kernel!(
-        y, w, xp, fmt, T, ldy, yoff, KT, Val(K), Val(M), Val(parts), Val(MMT_TM), Val(MMT_TN), Val(MMT_BK), Val(MMT_THREADS)
+    TN, NT = mmt_shape(T)
+    check_storage(TN, NT)
+    @metal threads = NT groups = (cld(M, MMT_TM), cld(T, TN)) packed_mm_kernel!(
+        y, w, xp, fmt, T, ldy, yoff, KT, Val(K), Val(M), Val(parts), Val(MMT_TM), Val(TN), Val(MMT_BK), Val(NT)
     )
     return y
 end

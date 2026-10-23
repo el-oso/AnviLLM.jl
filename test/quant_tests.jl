@@ -629,7 +629,7 @@ end
         wh, dt, K, M = load_expert_weights(f, name)
         fmt = quant_format(dt)
         w = DevArray(wh[1:(M * K ÷ block_elems(fmt) * block_bytes(fmt) ÷ sizeof(eltype(wh)))])   # the first expert
-        for T in (1, 37, 130)
+        for T in (1, 37, 100, 130)
             @test relerr(fmt, w, K, M, T, 2) < 1.0e-5
             @test relerr(fmt, w, K, M, T, 1) < 1.0e-3
         end
