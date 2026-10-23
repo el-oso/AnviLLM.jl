@@ -256,6 +256,32 @@ end
     @test cut.calls[1].name == "get_weather" && startswith(cut.calls[1].arguments, "{\"city\":\"Par")
 end
 
+@testitem "requests: the model file's sampling defaults" begin
+    using AnviLLMServer, JSON
+    const S = AnviLLMServer
+
+    # As a GGUF stores them: Float32 and Int32 values, next to keys without a request field.
+    md = Dict{String, Any}(
+        "general.sampling.temp" => 1.0f0, "general.sampling.top_k" => Int32(20), "general.sampling.top_p" => 0.95f0,
+        "general.sampling.penalty_last_n" => Int32(128), "general.sampling.xtc_probability" => 0.5f0,
+        "general.architecture" => "qwen35",
+    )
+    g = S.gguf_sampling(md)
+    @test g == Dict("temperature" => 1.0f0, "top_k" => 20, "top_p" => 0.95f0)
+    @test isempty(S.gguf_sampling(Dict{String, Any}("general.architecture" => "qwen35")))
+
+    # The request wins over an override file's setting, which wins over the file's.
+    defaults = merge(g, Dict{String, Any}("top_k" => 30))
+    @test S.sampling_params(defaults) == S.SamplingParams(temperature = 1.0, top_k = 30, top_p = 0.95)
+    spec = S.gen_spec(merge(defaults, JSON.parse("""{"temperature":0.6}""")))
+    @test spec.sampling == S.SamplingParams(temperature = 0.6, top_k = 30, top_p = 0.95)
+
+    # /props reports the model's defaults.
+    info = (; alias = "m", path = "/m.gguf", nctx = 4096, template = "", bos = "", eos = "", speculative = false, sampling = S.sampling_params(defaults))
+    p = JSON.parse(JSON.json(S.props_json(info, false)))["default_generation_settings"]["params"]
+    @test p["temperature"] ≈ 1.0 && p["top_k"] == 30 && p["top_p"] ≈ 0.95 && p["min_p"] ≈ 0.05
+end
+
 @testitem "requests: settings and the Anthropic mapping" begin
     using AnviLLMServer, JSON
     const S = AnviLLMServer
@@ -491,7 +517,7 @@ end
     gunzip(b) = String(read(pipeline(IOBuffer(b), `gzip -dc`)))
 
     struct FakeEngine end
-    S.model_info(::FakeEngine) = (; alias = "m", path = "/models/m.gguf", nctx = 4096, template = "{{ messages }}", bos = "<s>", eos = "</s>", speculative = true)
+    S.model_info(::FakeEngine) = (; alias = "m", path = "/models/m.gguf", nctx = 4096, template = "{{ messages }}", bos = "<s>", eos = "</s>", speculative = true, sampling = S.SamplingParams())
 
     p = JSON.parse(JSON.json(S.props_json(S.model_info(FakeEngine()), true)))
     @test p["role"] == "model" && p["model_alias"] == "m" && p["model_path"] == "/models/m.gguf"
@@ -786,7 +812,7 @@ end
     end
     FakeEngine(id, nctx) = FakeEngine(id, nctx, String[])
     Base.close(e::FakeEngine) = push!(e.log, "close $(e.id)")
-    S.model_info(e::FakeEngine) = (; alias = e.id, path = "/m/$(e.id).gguf", nctx = e.nctx, template = "{{ m }}", bos = "", eos = "", speculative = false)
+    S.model_info(e::FakeEngine) = (; alias = e.id, path = "/m/$(e.id).gguf", nctx = e.nctx, template = "{{ m }}", bos = "", eos = "", speculative = false, sampling = S.SamplingParams())
     S.chat_completions(e::FakeEngine, r, body) = S.send_json!(r, 200, Dict("model" => e.id, "temperature" => get(body, "temperature", nothing)))
     S.messages(e::FakeEngine, r, body) = S.send_json!(r, 200, Dict("type" => "message", "model" => e.id))
 

@@ -107,7 +107,7 @@ end
 "The model facts `/props` and `/v1/models` report, read from the engine."
 model_info(e::Engine) = (;
     alias = e.alias, path = e.path, nctx = e.nctx, template = e.template.source, bos = e.bos, eos = e.eos,
-    speculative = !isnothing(e.draft),
+    speculative = !isnothing(e.draft), sampling = sampling_params(e.defaults),
 )
 
 build_info() = "anvillm " * string(pkgversion(@__MODULE__))
@@ -117,11 +117,12 @@ build_info() = "anvillm " * string(pkgversion(@__MODULE__))
 
 The body of `GET /props` as llama-server sends it in single-model mode, which the llama.cpp web
 UI reads at startup. `info` is [`model_info`](@ref); `ui` says whether the UI is served.
-Sampling settings are this server's defaults; those it has no sampler for (dynamic
-temperature, XTC, typical-p, DRY) are reported at llama-server's disabled values.
+Sampling settings are the model's defaults (`info.sampling`); those this server has no
+sampler for (dynamic temperature, XTC, typical-p, DRY) are reported at llama-server's
+disabled values.
 """
 function props_json(info, ui::Bool)
-    d = SamplingParams()
+    d = info.sampling
     params = obj(
         "n_predict" => -1, "max_tokens" => -1, "seed" => -1, "stop" => Any[],
         "temperature" => d.temperature, "top_k" => d.top_k, "top_p" => d.top_p, "min_p" => d.min_p,

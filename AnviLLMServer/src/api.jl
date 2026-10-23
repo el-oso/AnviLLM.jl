@@ -43,14 +43,13 @@ function number_field(body, key, default)
 end
 
 """
-    gen_spec(body) -> GenSpec
+    sampling_params(body) -> SamplingParams
 
-Read the generation settings of an OpenAI chat-completions request body. Absent sampling
-settings take llama-server's defaults; a request without `seed` gets a random one.
+The sampling settings of a request body; absent ones take llama-server's built-in defaults.
 """
-function gen_spec(body::AbstractDict)
+function sampling_params(body::AbstractDict)
     d = SamplingParams()
-    sampling = SamplingParams(;
+    return SamplingParams(;
         temperature = number_field(body, "temperature", d.temperature),
         top_k = round(Int, number_field(body, "top_k", d.top_k)),
         top_p = number_field(body, "top_p", d.top_p),
@@ -59,6 +58,17 @@ function gen_spec(body::AbstractDict)
         frequency_penalty = number_field(body, "frequency_penalty", d.frequency_penalty),
         presence_penalty = number_field(body, "presence_penalty", d.presence_penalty),
     )
+end
+
+"""
+    gen_spec(body) -> GenSpec
+
+Read the generation settings of an OpenAI chat-completions request body. Absent sampling
+settings take llama-server's built-in defaults ([`sampling_params`](@ref)); a request
+without `seed` gets a random one.
+"""
+function gen_spec(body::AbstractDict)
+    sampling = sampling_params(body)
     seed = number_field(body, "seed", -1)
     seed = seed < 0 ? rand(UInt64) : UInt64(seed)
     max_tokens = round(Int, number_field(body, "max_completion_tokens", number_field(body, "max_tokens", -1)))

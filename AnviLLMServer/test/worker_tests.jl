@@ -20,7 +20,7 @@
     SlowEngine(id; chunks = 0, delay = 0.002, piece = "word ", stuck = false) =
         SlowEngine(id, Dict{String, Any}(), ReentrantLock(), chunks, delay, piece, stuck, 0, nothing, false)
 
-    S.model_info(e::SlowEngine) = (; alias = e.alias, path = "/m/$(e.alias).gguf", nctx = 4096, template = "", bos = "", eos = "", speculative = false)
+    S.model_info(e::SlowEngine) = (; alias = e.alias, path = "/m/$(e.alias).gguf", nctx = 4096, template = "", bos = "", eos = "", speculative = false, sampling = S.SamplingParams())
     Base.close(e::SlowEngine) = (@atomic e.closed = true; nothing)
 
     function S.complete(e::SlowEngine, body, spec; on_start = identity, on_reply = identity)

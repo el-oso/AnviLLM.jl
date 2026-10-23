@@ -20,6 +20,22 @@ struct Drafting
     nmax::Int
 end
 
+const GGUF_SAMPLING = (
+    "general.sampling.temp" => "temperature", "general.sampling.top_k" => "top_k",
+    "general.sampling.top_p" => "top_p", "general.sampling.min_p" => "min_p",
+    "general.sampling.penalty_repeat" => "repeat_penalty",
+)
+
+"""
+    gguf_sampling(metadata) -> Dict{String, Any}
+
+The sampling settings a GGUF file's `metadata` recommends (its `general.sampling.*` keys),
+as request fields. llama.cpp uses them in place of its built-in defaults. Of the keys llama.cpp
+reads, those without a request field here (`penalty_last_n`) or a sampler (XTC, mirostat,
+the sampler sequence) are left out.
+"""
+gguf_sampling(md) = Dict{String, Any}(field => md[key] for (key, field) in GGUF_SAMPLING if haskey(md, key))
+
 """
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2,
            defaults = Dict(), fit_ctx = nothing)
@@ -34,7 +50,8 @@ file. [`complete`](@ref) runs requests one at a time. `close(engine)` frees the 
 the weights.
 
 `defaults` holds request fields (sampling settings) that apply when a request leaves them
-out. With `fit_ctx`, a function of no arguments, the context is `fit_ctx()`, called once the
+out; the file's own sampling settings ([`gguf_sampling`](@ref)) fill in those `defaults`
+leaves out, as in llama.cpp. With `fit_ctx`, a function of no arguments, the context is `fit_ctx()`, called once the
 weights and the draft head are on the device; `ctx` is then the context the weights are
 loaded for (`load_model`'s `nctx`). Without it, `ctx` is checked against the free device
 memory before the states are allocated ([`check_state_fits`](@ref)), so a context that does
@@ -113,7 +130,7 @@ function Engine(
             model, state, GGUFTokenizer(f), ChatTemplate(template_source), reply_format(template_source), ctx,
             something(alias, first(splitext(basename(path)))), String(path),
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
-            Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, Dict{String, Any}(defaults),
+            Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, merge(gguf_sampling(md), defaults),
         )
     catch
         # Freed now: the next model loaded does not fit beside them.
