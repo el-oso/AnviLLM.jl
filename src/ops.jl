@@ -1096,6 +1096,15 @@ batched_attention(::KernelAbstractions.Backend) = false
 # arguments.
 attention_partials!(part, q, kcache, vcache, last_from, window, nchunks, tokens, qstride, hd, nh, nkv, ns, backend) = false
 
+# direct_attention(backend, kcache, window, hd, nh, nkv) -> Bool: whether `backend`
+# attends more than `COLS_MAX` consecutive tokens at once with `attention_direct!`, which
+# writes `out` without scratch or partial sums; `attention!` then takes any number of them,
+# and `prefill!` gives it a whole chunk.
+direct_attention(backend, kcache, window, hd, nh, nkv) = false
+# attention_direct!(out, q, kcache, vcache, last_from, hd, nh, nkv, ns, tokens, qstride, backend) -> out:
+# `attention!` of `tokens` consecutive tokens on a backend with `direct_attention`.
+function attention_direct! end
+
 # `attention!` of `tokens` consecutive tokens, the last at position `last`, with
 # `attention_tokens_kernel!` and `attention_combine_kernel!`: as many tokens per workgroup as
 # keep its queries within 4096 values.
@@ -1802,7 +1811,8 @@ of them (`mma_tokens`) as the rows of its tile multiplies, so it reads each cach
 for all of them; unless `groups` is given, the launch has as many workgroups as can be
 resident at once. `scratch` needs `attention_scratch_length(ns, nh, hd; tokens)` values.
 Otherwise the tokens are attended one after another, or on a backend with
-`batched_attention` together, several tokens to a workgroup.
+`batched_attention` together, several tokens to a workgroup. More than `COLS_MAX` tokens on a
+backend with `direct_attention` go to its `attention_direct!`, which needs no `scratch`.
 """
 function attention!(
         out::DenseVector{Float32}, q::DenseVector{Float32}, kcache::DenseVector{<:AbstractFloat}, vcache::DenseVector{<:AbstractFloat},
@@ -1814,7 +1824,8 @@ function attention!(
     length(out) == hd * nh * tokens && length(q) >= (tokens - 1) * qstride + hd * nh ||
         throw(DimensionMismatch(lazy"out needs hd * nh * tokens = $(hd * nh * tokens) values and q $((tokens - 1) * qstride + hd * nh)"))
     length(kcache) == length(vcache) == hd * nkv * ns || throw(DimensionMismatch(lazy"caches need hd * nkv * ns = $(hd * nkv * ns) values"))
-    length(scratch) >= attention_scratch_length(ns, nh, hd; tokens) ||
+    direct = tokens > COLS_MAX && direct_attention(get_backend(q), kcache, window, hd, nh, nkv)
+    direct || length(scratch) >= attention_scratch_length(ns, nh, hd; tokens) ||
         throw(DimensionMismatch(lazy"scratch needs attention_scratch_length(ns, nh, hd; tokens) = $(attention_scratch_length(ns, nh, hd; tokens)) values"))
     backend = get_backend(q)
     W = default_reduction_width(backend)
@@ -1825,6 +1836,7 @@ function attention!(
     if tokens > 1
         (last_from isa AbstractVector && length(last_from) >= tokens) ||
             throw(ArgumentError(lazy"$tokens tokens need last_from, a device array of their last positions"))
+        direct && return attention_direct!(out, q, kcache, vcache, last_from, hd, nh, nkv, ns, tokens, qstride, backend)
         batched_attention(backend) && !mma_attention(backend, W, G, (q, kcache, vcache)) &&
             return attention_tokens!(out, q, kcache, vcache, scratch, last_from, last, hd, nh, nkv, ns, window, tokens, qstride, backend)
         if isone(nchunks) || !iszero(qstride % 8) || !mma_attention(backend, W, G, (q, kcache, vcache))

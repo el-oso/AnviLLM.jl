@@ -266,11 +266,13 @@ function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
     if T > COLS_MAX && mma_products(get_backend(att))
         chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window, pre.parts)
     else
-        # Up to `COLS_MAX` positions per launch of `attention!` (its scratch holds that many):
-        # the chunk kernel's grid follows the number of positions, which for a few of them
-        # leaves most of the device idle, and it needs `mma_tile`.
-        for t0 in 0:COLS_MAX:(T - 1)
-            n = min(COLS_MAX, T - t0)
+        # Up to `COLS_MAX` positions per launch of `attention!` (its scratch holds that many),
+        # or all of them where the backend attends them directly: the chunk kernel's grid
+        # follows the number of positions, which for a few of them leaves most of the device
+        # idle, and it needs `mma_tile`.
+        group = T > COLS_MAX && direct_attention(get_backend(att), c.k, s.window, s.hd, s.nh, s.nkv) ? T : COLS_MAX
+        for t0 in 0:group:(T - 1)
+            n = min(group, T - t0)
             last = p + t0 + n - 1
             attention!(
                 view(att, (t0 * nq + 1):((t0 + n) * nq)), view(y, (t0 * R + 1):(R * T)), c.k, c.v, st.buf.scores,

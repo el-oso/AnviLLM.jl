@@ -435,6 +435,138 @@ function AnviLLM.attention_partials!(
     return true
 end
 
+# The query rows' two `Float16` parts into `qs`: rows `1:R` the rounding, `R+1:2R` the rounded
+# remainder, each row's `HD` values contiguous; rows past the block's tokens are zero.
+@inline function stage_queries!(qs, q, t0, ntok, qstride, kvh, G, TQ, li, ::Val{HD}, ::Val{R}, ::Val{NT}) where {HD, R, NT}
+    for i in li:NT:(HD * R)
+        r, d = divrem(i - 1, HD)
+        t = t0 + r ÷ G
+        v = r < TQ * G && t < ntok ? q[t * qstride + (kvh * G + r % G) * HD + d + 1] : 0.0f0
+        hi = Float16(v)
+        qs[d + 1, r + 1] = hi
+        qs[d + 1, R + r + 1] = Float16(v - hi)
+    end
+    return nothing
+end
+
+# Attention of many tokens straight to `out` (no partial sums), under the same conditions as
+# `attention_tensor_kernel!`: a threadgroup of `NT` threads takes key/value head `kvh` and
+# `R` query rows (the heads of `R ÷ G` tokens), their two `Float16` parts held in
+# threadgroup memory throughout, over every chunk of `C` positions up to the last its tokens
+# attend. It keeps each row's running largest score `m` and total weight `z` in the
+# registers of the SIMD-group that owns the row (rows `wave .+ (0:NS:R-1)`) and the row's
+# sums of weighted values in threadgroup memory. Per chunk it multiplies the queries' parts
+# with the chunk's keys, raises `m`, rescales the sums and `z` by `exp(m_old - m)`, and adds
+# the weights' two parts times the chunk's values; at the end it writes `sums / z`.
+#
+# Measured on an Apple M6 (Ornith-1.5-9B, prefill of 8192 tokens in chunks of 512, attention
+# alone): 8 rows, 128 positions, 128 threads 1.7 s; 64 positions 2.1 s; 256 positions 2.5 s;
+# 256 threads 1.7 s; 4 rows 3.4 s. 16 rows with the queries staged anew for each part and
+# chunk (to fit in threadgroup memory) took 3.9 s, and `attention_tensor_kernel!`'s partial
+# sums for 8 tokens at a time 4.5 s.
+const FLASH_ROWS = 8
+const FLASH_C = 128
+const FLASH_THREADS = 128
+
+function attention_flash_kernel!(out, q, kcache, vcache, lastp, ntok, qstride, ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{R}, ::Val{C}, ::Val{NT}) where {HD, NH, NKV, R, C, NT}
+    li = Int(thread_position_in_threadgroup().x)
+    kvh = Int(threadgroup_position_in_grid().x) - 1
+    G = NH ÷ NKV
+    TQ = R ÷ G
+    t0 = (Int(threadgroup_position_in_grid().y) - 1) * TQ
+    wave, lane = divrem(li - 1, 32)
+    NS = NT ÷ 32
+    RW = R ÷ NS
+    qs = MtlThreadGroupArray(Float16, (HD, 2R))
+    os = MtlThreadGroupArray(Float32, (R, HD))
+    sc = MtlThreadGroupArray(Float32, (R, C))
+    ps = MtlThreadGroupArray(Float16, (R, 2 * C))
+    for i in li:NT:(R * HD)
+        os[i] = 0.0f0
+    end
+    tq_ = MtlInlineTensor(qs)
+    stage_queries!(qs, q, t0, ntok, qstride, kvh, G, TQ, li, Val(HD), Val(R), Val(NT))
+    qh = view(tq_, (1, 1), (HD, R))
+    ql = view(tq_, (1, R + 1), (HD, R))
+    to = MtlInlineTensor(os)
+    tp = MtlInlineTensor(ps)
+    kall = MtlInlineTensor(kcache, (NKV * HD, length(kcache) ÷ (NKV * HD)))
+    vall = MtlInlineTensor(vcache, (NKV * HD, length(vcache) ÷ (NKV * HD)))
+    tlast = AnviLLM.last_position(lastp, min(t0 + TQ, ntok) - 1)
+    # This SIMD-group's rows' last positions, running maxima and total weights.
+    lasts = ntuple(j -> AnviLLM.last_position(lastp, min(t0 + (wave + (j - 1) * NS) ÷ G, ntok - 1)), Val(RW))
+    ms = ntuple(_ -> -Inf32, Val(RW))
+    zs = ntuple(_ -> 0.0f0, Val(RW))
+    c0 = 0
+    while c0 <= tlast
+        nc = min(C, tlast - c0 + 1)
+        tk = view(kall, (kvh * HD + 1, c0 + 1), (HD, nc))
+        ts = view(MtlInlineTensor(sc), (1, 1), (R, nc))
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        TensorOpsMatmul2D(matmul2d_descriptor(R, C, HD; transpose_left = true), Val(NS))(qh, tk, ts)
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        TensorOpsMatmul2D(matmul2d_descriptor(R, C, HD; transpose_left = true, mode = matmul2d_multiply_accumulate), Val(NS))(ql, tk, ts)
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        ms, zs = let ms = ms, zs = zs, c0 = c0, nc = nc
+            new = ntuple(Val(RW)) do j
+                r = wave + (j - 1) * NS
+                live = r < TQ * G
+                last = lasts[j]
+                mc = -Inf32
+                for k in 0:(C ÷ 32 - 1)
+                    u = lane + 32k
+                    live && u < nc && c0 + u <= last && (mc = max(mc, sc[r + 1, u + 1]))
+                end
+                mc = AnviLLM.wave_reduce(max, mc, MetalBackend())
+                m = max(ms[j], mc)
+                scale = m == -Inf32 ? 1.0f0 : exp(ms[j] - m)
+                z = 0.0f0
+                for k in 0:(C ÷ 32 - 1)
+                    u = lane + 32k
+                    p = live && u < nc && c0 + u <= last ? exp(sc[r + 1, u + 1] - m) : 0.0f0
+                    hi = Float16(p)
+                    ps[r + 1, u + 1] = hi
+                    ps[r + 1, C + u + 1] = Float16(p - hi)
+                    z += p
+                end
+                z = AnviLLM.wave_reduce(+, z, MetalBackend())
+                for d in (lane + 1):32:HD
+                    os[r + 1, d] *= scale
+                end
+                (m, muladd(zs[j], scale, z))
+            end
+            (map(first, new), map(last, new))
+        end
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        tv = view(vall, (kvh * HD + 1, c0 + 1), (HD, nc))
+        value = TensorOpsMatmul2D(matmul2d_descriptor(R, HD, -1; transpose_right = true, mode = matmul2d_multiply_accumulate), Val(NS))
+        value(view(tp, (1, 1), (R, nc)), tv, to)
+        value(view(tp, (1, C + 1), (R, nc)), tv, to)
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        c0 += C
+    end
+    for j in 1:RW
+        r = wave + (j - 1) * NS
+        t = t0 + r ÷ G
+        if r < TQ * G && t < ntok
+            for d in (lane + 1):32:HD
+                out[(t * NH + kvh * G + r % G) * HD + d] = os[r + 1, d] / zs[j]
+            end
+        end
+    end
+    return nothing
+end
+
+AnviLLM.direct_attention(::MetalBackend, kcache::Metal.MtlVector{Float16}, window, hd, nh, nkv) =
+    iszero(window) && hd <= 256 && iszero(hd % 16) && nh ÷ nkv <= FLASH_ROWS && AnviLLM.has_chunk_matmul(MetalBackend())
+
+function AnviLLM.attention_direct!(out, q, kcache, vcache, last_from, hd, nh, nkv, ns, tokens, qstride, ::MetalBackend)
+    @metal threads = FLASH_THREADS groups = (nkv, cld(tokens, FLASH_ROWS ÷ (nh ÷ nkv))) attention_flash_kernel!(
+        out, q, kcache, vcache, last_from, tokens, qstride, Val(hd), Val(nh), Val(nkv), Val(FLASH_ROWS), Val(FLASH_C), Val(FLASH_THREADS)
+    )
+    return out
+end
+
 # Metal has no `Float64`.
 @inline AnviLLM.mass_target(p, total, ::MetalBackend) = AnviLLM.mass_target_integer(p, total)
 

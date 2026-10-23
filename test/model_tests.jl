@@ -127,12 +127,15 @@ end
 
     rng = MersenneTwister(9)
     # One chunk (head kernel), many chunks (mma path), a window, a window wrapping the
-    # cache's slots, and a query stride wider than the queries.
+    # cache's slots, a query stride wider than the queries, and more than COLS_MAX tokens.
     for (hd, nh, nkv, ns, window, last, extra) in (
                 (256, 24, 4, 512, 0, 40, 0), (256, 24, 4, 4096, 0, 3000, 0), (256, 24, 4, 4096, 0, 3000, 24), (512, 32, 4, 400, 100, 380, 0),
                 (256, 32, 16, 200, 0, 190, 8), (256, 24, 4, 16384, 0, 12000, 0), (256, 32, 16, 128, 100, 300, 0),
             ),
-            T in (2, 3, 4, 7)
+            T in (2, 3, 4, 7, 37)
+        # The cache holds a window's positions for every one of the tokens (as `prefill!` sizes
+        # it: `window + chunk - 1`).
+        iszero(window) || window + T - 1 <= ns || continue
         qstride = hd * nh + extra
         q = DevArray(randn(rng, Float32, qstride * T))
         kc, vc = (DevArray(Float16.(randn(rng, Float32, hd * nkv * ns))) for _ in 1:2)
