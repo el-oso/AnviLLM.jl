@@ -213,7 +213,8 @@ positions, by its size.
 With `chunk > 0`, the state can also run prompts `chunk` positions at a time ([`prefill!`](@ref)):
 it holds buffers for a chunk, and each sliding window's cache holds `window + chunk - 1`
 positions. The chunk's matrix products take `prefill_parts` `Float16` parts of each value
-(1 or 2, see `matmul!`). Models with blocks that have no chunk path throw `ArgumentError`.
+(1 or 2, see `matmul!`). Models with blocks that have no chunk path throw `ArgumentError`, as
+does a `chunk` above `COLS_MAX` on a backend without `mma_tile` (chunk attention needs it).
 
 One part rounds each weight and activation to 11 significant bits; two keep about 22, and a
 prompt takes 1.7–2.4 times as long (gemma-4-31B, gemma-4-26B-A4B, Qwen3.8-27B; DESIGN.md,
@@ -289,6 +290,8 @@ function ModelState(
     nctx > 0 || throw(ArgumentError(lazy"nctx = $nctx must be positive"))
     chunk >= 0 || throw(ArgumentError(lazy"chunk = $chunk must not be negative"))
     prefill_parts in (1, 2) || throw(ArgumentError(lazy"prefill_parts must be 1 or 2, got $prefill_parts"))
+    chunk <= COLS_MAX || mma_products(get_backend(m.ids0)) ||
+        throw(ArgumentError(lazy"chunk = $chunk needs mma_tile, which $(get_backend(m.ids0)) does not provide; without it a chunk holds at most $COLS_MAX positions"))
     persistent && !has_grid_sync(get_backend(m.ids0)) &&
         throw(ArgumentError(lazy"persistent = true needs device-scope atomics, which $(get_backend(m.ids0)) does not provide"))
     graphs && persistent &&

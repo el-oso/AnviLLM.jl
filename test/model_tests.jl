@@ -1388,3 +1388,11 @@ end
     AnviLLM.free_device_memory(::SmallDevice) = 432
     @test isnothing(AnviLLM.check_fits(f, SmallDevice()))
 end
+
+@testitem "ModelState refuses a chunk above COLS_MAX on a backend without mma_tile" begin
+    using AnviLLM
+
+    m = load_model(first(AnviLLM.synthetic_ggufs(Val(:qwen35))), Array; warm = false)
+    @test_throws "chunk = 64 needs mma_tile" ModelState(m, Array; nctx = 128, chunk = 64)
+    @test ModelState(m, Array; nctx = 128, chunk = AnviLLM.COLS_MAX).pre.chunk == AnviLLM.COLS_MAX
+end
