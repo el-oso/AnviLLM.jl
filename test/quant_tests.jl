@@ -1,21 +1,21 @@
-@testitem "Q4_K correctness (Ornith, real GGUF)" setup = [RefCPU] begin
-    using GGUFForge, AMDGPU, Random
+@testitem "Q4_K correctness (Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+    using GGUFForge, Random
 
-    const ORNITH = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf"
+    const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
 
     f = read_gguf(ORNITH)
     words, dtype, K, M = load_expert_weights(f, "blk.5.ffn_down_exps.weight")
     @test dtype === :Q4_K
     @test (K, M) == (512, 2048)
-    w = ROCArray(words)
+    w = DevArray(words)
 
     rng = MersenneTwister(21)
     idsh = Int32[3, 40, 130, 250]
-    x = ROCArray(randn(rng, Float32, K))
-    ids = ROCArray(idsh)
-    y = AMDGPU.zeros(Float32, M * length(idsh))
+    x = DevArray(randn(rng, Float32, K))
+    ids = DevArray(idsh)
+    y = devzeros(Float32, M * length(idsh))
     AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, x, ids, K, M, 0)
-    AMDGPU.synchronize()
+    devsync()
     yh = Array(y)
     xh = Array(x)
 
@@ -28,24 +28,24 @@
     @test maxrel < 1.0e-4
 end
 
-@testitem "Q6_K correctness (Ornith, real GGUF)" setup = [RefCPU] begin
-    using GGUFForge, AMDGPU, Random
+@testitem "Q6_K correctness (Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+    using GGUFForge, Random
 
-    const ORNITH = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf"
+    const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
 
     f = read_gguf(ORNITH)
     words, dtype, K, M = load_expert_weights(f, "blk.0.ffn_down_exps.weight")
     @test dtype === :Q6_K
     @test (K, M) == (512, 2048)
-    w = ROCArray(words)
+    w = DevArray(words)
 
     rng = MersenneTwister(22)
     idsh = Int32[5, 60, 140, 230]
-    x = ROCArray(randn(rng, Float32, K))
-    ids = ROCArray(idsh)
-    y = AMDGPU.zeros(Float32, M * length(idsh))
+    x = DevArray(randn(rng, Float32, K))
+    ids = DevArray(idsh)
+    y = devzeros(Float32, M * length(idsh))
     AnviLLM.matvec_gather!(AnviLLM.Q6KFormat(), y, w, x, ids, K, M, 0)
-    AMDGPU.synchronize()
+    devsync()
     yh = Array(y)
     xh = Array(x)
 
@@ -58,10 +58,9 @@ end
     @test maxrel < 1.0e-4
 end
 
-@testitem "Q4_0, Q8_0, Q5_K and F32 correctness (gemma-4, ThinkingCap, Ornith, real GGUF)" setup = [RefCPU] begin
-    using GGUFForge, AMDGPU, Random
+@testitem "Q4_0, Q8_0, Q5_K and F32 correctness (gemma-4, ThinkingCap, Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+    using GGUFForge, Random
 
-    const MODELS = "/home/el_oso/Documents/claude/ornith15/models"
     const GEMMA = joinpath(MODELS, "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf")
     const TCAP = joinpath(MODELS, "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf")
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
@@ -82,12 +81,12 @@ end
         wh, dt, K, M = load_expert_weights(f, name)
         @test dt === dtype
         fmt = quant_format(dt)
-        w = ROCArray(wh)
-        x = ROCArray(randn(rng, Float32, K))
-        ids = ROCArray(idsh)
-        y = AMDGPU.zeros(Float32, M * length(idsh))
+        w = DevArray(wh)
+        x = DevArray(randn(rng, Float32, K))
+        ids = DevArray(idsh)
+        y = devzeros(Float32, M * length(idsh))
         matvec_gather!(fmt, y, w, x, ids, K, M, 0)
-        AMDGPU.synchronize()
+        devsync()
         yh = Array(y)
         xh = Array(x)
         maxrel = maximum(
@@ -100,19 +99,18 @@ end
 
         # Routed variant: each slot scaled by its routing weight and summed into `yout`.
         rw = Float32.(eachindex(idsh)) ./ length(idsh)
-        ystage = AMDGPU.zeros(Float32, M * length(idsh))
-        yout = AMDGPU.zeros(Float32, M)
-        matvec_gather_routed!(fmt, ystage, yout, w, x, ids, ROCArray(rw), K, M, 0)
-        AMDGPU.synchronize()
+        ystage = devzeros(Float32, M * length(idsh))
+        yout = devzeros(Float32, M)
+        matvec_gather_routed!(fmt, ystage, yout, w, x, ids, DevArray(rw), K, M, 0)
+        devsync()
         expect = sum(rw[i] .* yh[((i - 1) * M + 1):(i * M)] for i in eachindex(idsh))
         @test maximum(abs.(Array(yout) .- expect)) <= 1.0e-5 * maximum(abs.(expect))
     end
 end
 
-@testitem "every format agrees with ggml's C dequantizers (real GGUF)" setup = [GGMLRef] begin
-    using GGUFForge, AMDGPU, Random
+@testitem "every format agrees with ggml's C dequantizers (real GGUF)" setup = [GGMLRef, Dev] begin
+    using GGUFForge, Random
 
-    const MODELS = "/home/el_oso/Documents/claude/ornith15/models"
     rng = MersenneTwister(41)
     for (file, name, idsh) in (
             ("Ornith-1.5-35B-Q4_K_M.gguf", "blk.5.ffn_down_exps.weight", Int32[3, 200]),
@@ -129,8 +127,8 @@ end
         rowbytes = (K ÷ block_elems(fmt)) * block_bytes(fmt)
         raw = GGUFForge.raw_tensor_bytes(f, name)
         x = randn(rng, Float32, K)
-        y = AMDGPU.zeros(Float32, M * length(idsh))
-        matvec_gather!(fmt, y, ROCArray(wh), ROCArray(x), ROCArray(idsh), K, M, 0)
+        y = devzeros(Float32, M * length(idsh))
+        matvec_gather!(fmt, y, DevArray(wh), DevArray(x), DevArray(idsh), K, M, 0)
         yh = Array(y)
         rows = ((i, e, r) for (i, e) in enumerate(idsh) for r in (0, 1, M ÷ 2, M - 1))
         ref = [ggml_row_dot(raw, dt, Int(e) * M + r, K, rowbytes, x) for (i, e, r) in rows]
@@ -139,8 +137,8 @@ end
     end
 end
 
-@testitem "fuzz: random shapes and weights, every format, against ggml" setup = [GGMLRef] begin
-    using AMDGPU, Random
+@testitem "fuzz: random shapes and weights, every format, against ggml" setup = [GGMLRef, Dev] begin
+    using Random
 
     # Byte offsets of each format's f16 scale fields within a block; random bytes there
     # could be Inf or NaN, so they are overwritten with finite values in [0.5, 1).
@@ -168,13 +166,13 @@ end
             end
         end
         T = AnviLLM.weight_eltype(fmt)
-        w = ROCArray(collect(reinterpret(T, raw)))
+        w = DevArray(collect(reinterpret(T, raw)))
         nu = rand(rng, 1:3)
         idsh = Int32.(rand(rng, 0:(ne - 1), nu))
         xstride = rand(rng, Bool) ? 0 : K
         x = randn(rng, Float32, iszero(xstride) ? K : nu * K)
-        y = AMDGPU.zeros(Float32, M * nu)
-        matvec_gather!(fmt, y, w, ROCArray(x), ROCArray(idsh), K, M, xstride)
+        y = devzeros(Float32, M * nu)
+        matvec_gather!(fmt, y, w, DevArray(x), DevArray(idsh), K, M, xstride)
         yh = Array(y)
         rowbytes = (K ÷ be) * bb
         ref = [ggml_row_dot(raw, dtype, Int(e) * M + r, K, rowbytes, view(x, ((i - 1) * xstride + 1):((i - 1) * xstride + K))) for (i, e) in enumerate(idsh) for r in 0:(M - 1)]
@@ -184,8 +182,8 @@ end
     end
 end
 
-@testitem "Q4_K at large K (two rows per pass) and few rows (split K), against ggml" setup = [GGMLRef] begin
-    using AMDGPU, Random
+@testitem "Q4_K at large K (two rows per pass) and few rows (split K), against ggml" setup = [GGMLRef, Dev] begin
+    using Random
 
     rng = MersenneTwister(2027)
     fmt = quant_format(:Q4_K)
@@ -201,17 +199,17 @@ end
             raw[b * bb + off + 2] = (h >> 8) % UInt8
         end
         x = randn(rng, Float32, K)
-        y = AMDGPU.zeros(Float32, M)
-        matvec_gather!(fmt, y, ROCArray(collect(reinterpret(AnviLLM.weight_eltype(fmt), raw))), ROCArray(x), ROCArray(Int32[0]), K, M, 0)
+        y = devzeros(Float32, M)
+        matvec_gather!(fmt, y, DevArray(collect(reinterpret(AnviLLM.weight_eltype(fmt), raw))), DevArray(x), DevArray(Int32[0]), K, M, 0)
         ref = [ggml_row_dot(raw, :Q4_K, r, K, (K ÷ be) * bb, x) for r in 0:(M - 1)]
         @test maximum(abs.(Float64.(Array(y)) .- ref)) / maximum(abs.(ref)) <= 1.0e-5
     end
 end
 
-@testitem "Q6_K gate+up fusion (Ornith, real GGUF)" setup = [RefCPU] begin
-    using GGUFForge, AMDGPU, Random
+@testitem "Q6_K gate+up fusion (Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+    using GGUFForge, Random
 
-    const ORNITH = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf"
+    const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
 
     # Ornith pairs no two Q6_K tensors, so this fuses two different layers' down tensors.
     f = read_gguf(ORNITH)
@@ -219,18 +217,18 @@ end
     wb, db, Kb, Mb = load_expert_weights(f, "blk.1.ffn_down_exps.weight")
     @test da === :Q6_K && db === :Q6_K
     @test (Kb, Mb) == (K, M)
-    w1 = ROCArray(wa)
-    w2 = ROCArray(wb)
+    w1 = DevArray(wa)
+    w2 = DevArray(wb)
 
     rng = MersenneTwister(25)
     idsh = Int32[7, 64, 129, 255]
     nu = length(idsh)
-    x = ROCArray(randn(rng, Float32, K))
-    ids = ROCArray(idsh)
-    y1 = AMDGPU.zeros(Float32, M * nu)
-    y2 = AMDGPU.zeros(Float32, M * nu)
+    x = DevArray(randn(rng, Float32, K))
+    ids = DevArray(idsh)
+    y1 = devzeros(Float32, M * nu)
+    y2 = devzeros(Float32, M * nu)
     matvec_gather2!(Q6KFormat(), y1, y2, w1, w2, x, ids, K, M, 0)
-    AMDGPU.synchronize()
+    devsync()
     y1h = Array(y1)
     y2h = Array(y2)
     xh = Array(x)
@@ -243,36 +241,35 @@ end
     )
     @test maxrel < 1.0e-4
 
-    s1 = AMDGPU.zeros(Float32, M * nu)
-    s2 = AMDGPU.zeros(Float32, M * nu)
+    s1 = devzeros(Float32, M * nu)
+    s2 = devzeros(Float32, M * nu)
     matvec_gather!(Q6KFormat(), s1, w1, x, ids, K, M, 0)
     matvec_gather!(Q6KFormat(), s2, w2, x, ids, K, M, 0)
-    AMDGPU.synchronize()
+    devsync()
     @test y1h == Array(s1)
     @test y2h == Array(s2)
 end
 
-@testitem "load-time fusion of tensors sharing an input (gemma-4, Ornith, real GGUF)" begin
-    using AnviLLM, GGUFForge, AMDGPU, Random
+@testitem "load-time fusion of tensors sharing an input (gemma-4, Ornith, real GGUF)" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random
 
-    const MODELS = "/home/el_oso/Documents/claude/ornith15/models"
     rng = MersenneTwister(31)
     # Each fused matvec must reproduce every tensor's own matvec exactly, slot by slot.
     function check_fused(f, names, idsh, nu)
         w, dt, K, Ms = load_fused_weights(f, names)
         fmt = quant_format(dt)
         Mt = sum(Ms)
-        x = ROCArray(randn(rng, Float32, K))
-        ids = ROCArray(idsh)
-        y = AMDGPU.zeros(Float32, Mt * nu)
-        matvec_gather!(fmt, y, ROCArray(w), x, ids, K, Mt, 0)
+        x = DevArray(randn(rng, Float32, K))
+        ids = DevArray(idsh)
+        y = devzeros(Float32, Mt * nu)
+        matvec_gather!(fmt, y, DevArray(w), x, ids, K, Mt, 0)
         yh = Array(y)
         off = 0
         for (n, M) in zip(names, Ms)
             wj, dj, Kj, Mj = load_expert_weights(f, n)
             @test (dj, Kj, Mj) == (dt, K, M)
-            yj = AMDGPU.zeros(Float32, M * nu)
-            matvec_gather!(fmt, yj, ROCArray(wj), x, ids, K, M, 0)
+            yj = devzeros(Float32, M * nu)
+            matvec_gather!(fmt, yj, DevArray(wj), x, ids, K, M, 0)
             yjh = Array(yj)
             @test all(yh[s * Mt + off .+ (1:M)] == yjh[s * M .+ (1:M)] for s in 0:(nu - 1))
             off += M
@@ -291,10 +288,10 @@ end
     @test_throws "no tensors to fuse" load_fused_weights(gemma, String[])
 end
 
-@testitem "wavefront generalization, non-power-of-two K (QwenPi, real GGUF)" setup = [RefCPU] begin
-    using GGUFForge, AMDGPU, Random
+@testitem "wavefront generalization, non-power-of-two K (QwenPi, real GGUF)" setup = [RefCPU, Dev] begin
+    using GGUFForge, Random
 
-    const QWENPI = "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"
+    const QWENPI = joinpath(MODELS, "Qwen3.8-27B-pi-Q4_K_M.gguf")
 
     # blk.0.ffn_gate.weight is a dense tensor (no expert axis): NE=1, one `ids` entry.
     # K=5120 is not a power-of-two multiple of 256 (5120 = 256*20); without the tiling
@@ -304,14 +301,14 @@ end
     words, dtype, K, M = load_expert_weights(f, "blk.0.ffn_gate.weight")
     @test dtype === :Q4_K
     @test (K, M) == (5120, 17408)
-    w = ROCArray(words)
+    w = DevArray(words)
 
     rng = MersenneTwister(23)
-    x = ROCArray(randn(rng, Float32, K))
-    ids = ROCArray(Int32[0])
-    y = AMDGPU.zeros(Float32, M)
+    x = DevArray(randn(rng, Float32, K))
+    ids = DevArray(Int32[0])
+    y = devzeros(Float32, M)
     AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, x, ids, K, M, 0)
-    AMDGPU.synchronize()
+    devsync()
     yh = Array(y)
     xh = Array(x)
 
@@ -325,28 +322,28 @@ end
     @test maxrel < 1.0e-4
 end
 
-@testitem "Q4_K gate+up fusion (Ornith, real GGUF)" setup = [RefCPU] begin
-    using GGUFForge, AMDGPU, Random
+@testitem "Q4_K gate+up fusion (Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+    using GGUFForge, Random
 
-    const ORNITH = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf"
+    const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
 
     f = read_gguf(ORNITH)
     wg, dg, K, M = load_expert_weights(f, "blk.5.ffn_gate_exps.weight")
     wu, du, Ku, Mu = load_expert_weights(f, "blk.5.ffn_up_exps.weight")
     @test dg === :Q4_K && du === :Q4_K
     @test (K, M) == (2048, 512) && (Ku, Mu) == (K, M)
-    w1 = ROCArray(wg)
-    w2 = ROCArray(wu)
+    w1 = DevArray(wg)
+    w2 = DevArray(wu)
 
     rng = MersenneTwister(24)
     idsh = Int32[7, 64, 129, 255]
     nu = length(idsh)
-    x = ROCArray(randn(rng, Float32, K))
-    ids = ROCArray(idsh)
-    y1 = AMDGPU.zeros(Float32, M * nu)
-    y2 = AMDGPU.zeros(Float32, M * nu)
+    x = DevArray(randn(rng, Float32, K))
+    ids = DevArray(idsh)
+    y1 = devzeros(Float32, M * nu)
+    y2 = devzeros(Float32, M * nu)
     AnviLLM.matvec_gather2!(AnviLLM.Q4KFormat(), y1, y2, w1, w2, x, ids, K, M, 0)
-    AMDGPU.synchronize()
+    devsync()
     y1h = Array(y1)
     y2h = Array(y2)
     xh = Array(x)
@@ -362,44 +359,44 @@ end
 
     # Against the unfused kernel: the same lane tiling, loads and reduction order, so
     # the fused results are identical, not merely close.
-    s1 = AMDGPU.zeros(Float32, M * nu)
-    s2 = AMDGPU.zeros(Float32, M * nu)
+    s1 = devzeros(Float32, M * nu)
+    s2 = devzeros(Float32, M * nu)
     AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), s1, w1, x, ids, K, M, 0)
     AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), s2, w2, x, ids, K, M, 0)
-    AMDGPU.synchronize()
+    devsync()
     @test y1h == Array(s1)
     @test y2h == Array(s2)
 end
 
-@testitem "routing-weight-fused matvec, slot count varies at runtime (Ornith, real GGUF)" setup = [RefCPU] begin
-    using GGUFForge, AMDGPU, Random
+@testitem "routing-weight-fused matvec, slot count varies at runtime (Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+    using GGUFForge, Random
 
-    const ORNITH = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf"
+    const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
 
     f = read_gguf(ORNITH)
     w4h, _, K4, M4 = load_expert_weights(f, "blk.5.ffn_down_exps.weight")
     w6h, _, K6, M6 = load_expert_weights(f, "blk.0.ffn_down_exps.weight")
-    w4 = ROCArray(w4h)
-    w6 = ROCArray(w6h)
+    w4 = DevArray(w4h)
+    w6 = DevArray(w6h)
     rng = MersenneTwister(25)
 
     # Two slot counts in one process: the combine kernel takes the slot count as a plain
     # argument, so the second count must give correct results on the same compiled kernel.
     for (nu, idsh) in ((4, Int32[3, 40, 130, 250]), (6, Int32[0, 9, 77, 128, 200, 255]))
-        ids = ROCArray(idsh)
+        ids = DevArray(idsh)
         rwh = rand(rng, Float32, nu)
-        rw = ROCArray(rwh)
+        rw = DevArray(rwh)
         for (wh, w, K, M, ref_row) in ((w4h, w4, K4, M4, ref_row_q4k), (w6h, w6, K6, M6, ref_row_q6k))
             xh = randn(rng, Float32, K)
-            x = ROCArray(xh)
-            ystage = AMDGPU.zeros(Float32, M * nu)
-            yout = AMDGPU.zeros(Float32, M)
+            x = DevArray(xh)
+            ystage = devzeros(Float32, M * nu)
+            yout = devzeros(Float32, M)
             if wh isa Vector{UInt32}
                 AnviLLM.matvec_gather_routed!(AnviLLM.Q4KFormat(), ystage, yout, w, x, ids, rw, K, M, 0)
             else
                 AnviLLM.matvec_gather_routed!(AnviLLM.Q6KFormat(), ystage, yout, w, x, ids, rw, K, M, 0)
             end
-            AMDGPU.synchronize()
+            devsync()
             youth = Array(yout)
             maxrel = maximum(
                 let ref = sum(Float64(rwh[i]) * ref_row(wh, Int(e), r, K, M, xh) for (i, e) in enumerate(idsh)),
@@ -413,10 +410,10 @@ end
     end
 end
 
-@testitem "format selection from ggml type (Swift UD, real GGUF)" begin
+@testitem "format selection from ggml type (Swift UD, real GGUF)" setup = [Dev] begin
     using GGUFForge
 
-    const SWIFT_UD = "/home/el_oso/Documents/claude/ornith15/models/Swift-1.5-Qwen3.8-27B-Uncensored-Dynamic-MTP-UD-Q4_K_XL.gguf"
+    const SWIFT_UD = joinpath(MODELS, "Swift-1.5-Qwen3.8-27B-Uncensored-Dynamic-MTP-UD-Q4_K_XL.gguf")
 
     for (t, fmt) in ((:Q4_K, Q4KFormat()), (:Q5_K, Q5KFormat()), (:Q6_K, Q6KFormat()), (:Q4_0, Q4_0Format()), (:Q8_0, Q8_0Format()), (:Float32, F32Format()), (Symbol("Core.BFloat16"), BF16Format()))
         @test quant_format(t) === fmt
@@ -439,10 +436,10 @@ end
     @test pg(8, 256) == 8
 end
 
-@testitem "launch argument validation" begin
-    using GGUFForge, AMDGPU, OffsetArrays
+@testitem "launch argument validation" setup = [Dev] begin
+    using GGUFForge, OffsetArrays
 
-    const ORNITH = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf"
+    const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
 
     f = read_gguf(ORNITH)
     wh, _, K, M = load_expert_weights(f, "blk.5.ffn_down_exps.weight")
@@ -453,30 +450,30 @@ end
     w6h, _, K6, M6 = load_expert_weights(f, "blk.0.ffn_down_exps.weight")
     @test n_experts(Q6KFormat(), w6h, K6, M6) == 256
 
-    w = ROCArray(wh)
-    x = AMDGPU.zeros(Float32, K)
-    ids = ROCArray(Int32[3, 40])
-    y = AMDGPU.zeros(Float32, 2M)
+    w = DevArray(wh)
+    x = devzeros(Float32, K)
+    ids = DevArray(Int32[3, 40])
+    y = devzeros(Float32, 2M)
 
     # Shape arguments are checked on the host before anything is dispatched.
     @test_throws "multiple of 256" AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, x, ids, K + 1, M, 0)
     @test_throws "multiple of 4" AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, x, ids, K, M, 2)
     @test_throws "not a whole number" AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, x, ids, K, M + 1, 0)
     @test_throws "x has" AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, x, ids, K, M, K)
-    @test_throws "y has" AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, x, ROCArray(Int32[1, 2, 3]), K, M, 0)
-    @test_throws "at least one" AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, x, ROCArray(Int32[]), K, M, 0)
-    @test_throws "rw has" AnviLLM.matvec_gather_routed!(AnviLLM.Q4KFormat(), y, AMDGPU.zeros(Float32, M), w, x, ids, ROCArray(Float32[1]), K, M, 0)
-    @test_throws "yout has" AnviLLM.matvec_gather_routed!(AnviLLM.Q4KFormat(), y, AMDGPU.zeros(Float32, M - 1), w, x, ids, ROCArray(Float32[1, 1]), K, M, 0)
-    @test_throws "same experts" AnviLLM.matvec_gather2!(AnviLLM.Q4KFormat(), y, y, w, ROCArray(wh[1:(end - 36)]), x, ids, K, M, 0)
+    @test_throws "y has" AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, x, DevArray(Int32[1, 2, 3]), K, M, 0)
+    @test_throws "at least one" AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, x, DevArray(Int32[]), K, M, 0)
+    @test_throws "rw has" AnviLLM.matvec_gather_routed!(AnviLLM.Q4KFormat(), y, devzeros(Float32, M), w, x, ids, DevArray(Float32[1]), K, M, 0)
+    @test_throws "yout has" AnviLLM.matvec_gather_routed!(AnviLLM.Q4KFormat(), y, devzeros(Float32, M - 1), w, x, ids, DevArray(Float32[1, 1]), K, M, 0)
+    @test_throws "same experts" AnviLLM.matvec_gather2!(AnviLLM.Q4KFormat(), y, y, w, DevArray(wh[1:(end - 36)]), x, ids, K, M, 0)
     # A buffer of the wrong element type has the right byte count but the wrong indexing.
-    w8 = ROCArray(Vector{UInt8}(reinterpret(UInt8, wh)))
+    w8 = DevArray(Vector{UInt8}(reinterpret(UInt8, wh)))
     @test_throws "Q4KFormat weights must be a buffer of UInt32, got UInt8" AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w8, x, ids, K, M, 0)
     @test_throws "Q6KFormat weights must be a buffer of UInt8, got UInt32" AnviLLM.matvec_gather!(AnviLLM.Q6KFormat(), y, w, x, ids, K, M, 0)
     @test_throws "buffer of UInt32" AnviLLM.matvec_gather2!(AnviLLM.Q4KFormat(), y, y, w, w8, x, ids, K, M, 0)
 
     # Expert ids: in range is silent, out of range names the offending entry.
     @test isnothing(check_expert_ids(ids, 256))
-    @test_throws "ids[2] = 256" check_expert_ids(ROCArray(Int32[3, 256]), 256)
+    @test_throws "ids[2] = 256" check_expert_ids(DevArray(Int32[3, 256]), 256)
     @test_throws "ids[1] = -1" check_expert_ids(Int32[-1], 256)
 
     # Non-dense storage is refused at dispatch: the kernels' pointer arithmetic assumes
@@ -496,30 +493,30 @@ end
     end
 end
 
-@testitem "AbstractQuantFormat contract: interface + StrictMode (Ornith, real GGUF)" begin
-    using GGUFForge, AMDGPU, Random, StrictMode
+@testitem "AbstractQuantFormat contract: interface + StrictMode (Ornith, real GGUF)" setup = [Dev] begin
+    using GGUFForge, Random, StrictMode
 
-    const ORNITH = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf"
+    const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
 
     f = read_gguf(ORNITH)
     wq4h, _, K4, M4 = load_expert_weights(f, "blk.5.ffn_down_exps.weight")
     wq6h, _, K6, M6 = load_expert_weights(f, "blk.0.ffn_down_exps.weight")
-    wq4 = ROCArray(wq4h)
-    wq6 = ROCArray(wq6h)
+    wq4 = DevArray(wq4h)
+    wq6 = DevArray(wq6h)
 
     rng = MersenneTwister(31)
     idsh = Int32[3, 40, 130, 250]
     nu = length(idsh)
-    ids = ROCArray(idsh)
-    x4 = ROCArray(randn(rng, Float32, K4))
-    x6 = ROCArray(randn(rng, Float32, K6))
-    y4 = AMDGPU.zeros(Float32, M4 * nu)
-    y6 = AMDGPU.zeros(Float32, M6 * nu)
-    rw = ROCArray(rand(rng, Float32, nu))
-    ystage4 = AMDGPU.zeros(Float32, M4 * nu)
-    yout4 = AMDGPU.zeros(Float32, M4)
-    ystage6 = AMDGPU.zeros(Float32, M6 * nu)
-    yout6 = AMDGPU.zeros(Float32, M6)
+    ids = DevArray(idsh)
+    x4 = DevArray(randn(rng, Float32, K4))
+    x6 = DevArray(randn(rng, Float32, K6))
+    y4 = devzeros(Float32, M4 * nu)
+    y6 = devzeros(Float32, M6 * nu)
+    rw = DevArray(rand(rng, Float32, nu))
+    ystage4 = devzeros(Float32, M4 * nu)
+    yout4 = devzeros(Float32, M4)
+    ystage6 = devzeros(Float32, M6 * nu)
+    yout6 = devzeros(Float32, M6)
 
     # With checks disabled every StrictMode guarantee macro expands to the bare call, and such
     # a run is indistinguishable from a clean one, so the gate first proves it is armed.
@@ -545,8 +542,8 @@ end
     @test true   # @verify_strict throws on a type-stability violation; reaching here is the pass
 end
 
-@testitem "host dispatch code: inlining of small @inline helpers" begin
-    using StrictMode, AMDGPU, KernelAbstractions
+@testitem "host dispatch code: inlining of small @inline helpers" setup = [Dev] begin
+    using StrictMode, KernelAbstractions
 
     # `tiling` and `default_reduction_width` (src/quant/common.jl) are marked `@inline`
     # and called from every kernel launch's host setup path; this confirms the compiler
@@ -556,7 +553,7 @@ end
     # plus one kernel dispatch, not a SIMD loop, so those checks don't apply to this code
     # shape.
     @test StrictMode.assert_enabled()   # a disabled run would expand the asserts to bare calls
-    backend = AMDGPU.ROCBackend()
+    backend = DEV_BACKEND
     @assert_inlined AnviLLM.default_reduction_width(backend)
     @assert_inlined AnviLLM.tiling(80, backend)
     @test true   # @assert_inlined throws on failure; reaching here is the pass
@@ -567,58 +564,57 @@ end
 # leaves a leaked `SharedSignalPool` signal behind on this toolchain (observed independently
 # of this test, in ordinary correctness runs too) — isolating it to the end of the run keeps
 # that leak from landing in front of an unrelated test item on a reused worker process.
-@testitem "matvec launches trap on out-of-range expert ids (no host check)" tags = [:gpu_trap] begin
-    using GGUFForge, AMDGPU
+@testitem "matvec launches trap on out-of-range expert ids (no host check)" tags = [:gpu_trap] setup = [Dev] begin
+    using GGUFForge
 
-    const ORNITH = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf"
+    const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
 
     f = read_gguf(ORNITH)
     w4h, _, K4, M4 = load_expert_weights(f, "blk.5.ffn_down_exps.weight")
     w6h, _, K6, M6 = load_expert_weights(f, "blk.0.ffn_down_exps.weight")
-    w4 = ROCArray(w4h)
-    w6 = ROCArray(w6h)
-    x4 = AMDGPU.ones(Float32, K4)
-    x6 = AMDGPU.ones(Float32, K6)
-    rw = AMDGPU.ones(Float32, 2)
+    w4 = DevArray(w4h)
+    w6 = DevArray(w6h)
+    x4 = devones(Float32, K4)
+    x6 = devones(Float32, K6)
+    rw = devones(Float32, 2)
 
     # `check_expert_ids` is deliberately NOT called here: this proves the kernels'
     # own device-side bounds-checked superblock-header loads are a real, independent
     # second line of defense, not just documentation.
     for (run!, zy, zout) in (
-            (ids -> AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), AMDGPU.zeros(Float32, 2M4), w4, x4, ids, K4, M4, 0), nothing, nothing),
-            (ids -> AnviLLM.matvec_gather_routed!(AnviLLM.Q4KFormat(), AMDGPU.zeros(Float32, 2M4), AMDGPU.zeros(Float32, M4), w4, x4, ids, rw, K4, M4, 0), nothing, nothing),
-            (ids -> AnviLLM.matvec_gather!(AnviLLM.Q6KFormat(), AMDGPU.zeros(Float32, 2M6), w6, x6, ids, K6, M6, 0), nothing, nothing),
-            (ids -> AnviLLM.matvec_gather_routed!(AnviLLM.Q6KFormat(), AMDGPU.zeros(Float32, 2M6), AMDGPU.zeros(Float32, M6), w6, x6, ids, rw, K6, M6, 0), nothing, nothing),
+            (ids -> AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), devzeros(Float32, 2M4), w4, x4, ids, K4, M4, 0), nothing, nothing),
+            (ids -> AnviLLM.matvec_gather_routed!(AnviLLM.Q4KFormat(), devzeros(Float32, 2M4), devzeros(Float32, M4), w4, x4, ids, rw, K4, M4, 0), nothing, nothing),
+            (ids -> AnviLLM.matvec_gather!(AnviLLM.Q6KFormat(), devzeros(Float32, 2M6), w6, x6, ids, K6, M6, 0), nothing, nothing),
+            (ids -> AnviLLM.matvec_gather_routed!(AnviLLM.Q6KFormat(), devzeros(Float32, 2M6), devzeros(Float32, M6), w6, x6, ids, rw, K6, M6, 0), nothing, nothing),
         )
-        run!(ROCArray(Int32[3, 255]))
-        AMDGPU.synchronize()   # in-range ids must complete without error
+        run!(DevArray(Int32[3, 255]))
+        devsync()   # in-range ids must complete without error
         for bad in (Int32[3, 256], Int32[-1, 3], Int32[3, 1_000_000])
-            @test_throws ErrorException begin
-                run!(ROCArray(bad))
-                AMDGPU.synchronize()
+            @test_throws DEV_TRAP begin
+                run!(DevArray(bad))
+                devsync()
             end
         end
     end
 end
 
-@testitem "matmul!: every format, partial tiles, against ggml and a Float64 product (real GGUF)" setup = [GGMLRef] begin
-    using GGUFForge, AMDGPU, Random
+@testitem "matmul!: every format, partial tiles, against ggml and a Float64 product (real GGUF)" setup = [GGMLRef, Dev] begin
+    using GGUFForge, Random
 
-    const MODELS = "/home/el_oso/Documents/claude/ornith15/models"
     rng = MersenneTwister(17)
     # Relative error of `matmul!` against the Float64 product of the same dequantized rows.
     # Each check frees the previous one's reference rows (up to 356 MB, through the garbage
     # collector); without `settle_frees!` the small uploads that follow can read back as
     # zeros (DESIGN.md, "Freed memory and zeroed uploads"): 4 of 4 runs failed.
     function relerr(fmt, w, K, M, T, parts)
-        AnviLLM.settle_frees!(AMDGPU.ROCBackend())
-        Wd = AMDGPU.zeros(Float32, M * K)
-        dequant_rows!(fmt, Wd, w, ROCArray(Int32.(0:(M - 1))), K)
+        AnviLLM.settle_frees!(DEV_BACKEND)
+        Wd = devzeros(Float32, M * K)
+        dequant_rows!(fmt, Wd, w, DevArray(Int32.(0:(M - 1))), K)
         W = permutedims(reshape(Float64.(Array(Wd)), K, M))
         x = randn(rng, Float32, K * T)
         ref = W * reshape(Float64.(x), K, T)
-        y = AMDGPU.zeros(Float32, M * T)
-        AnviLLM.matmul!(y, w, ROCArray(x), fmt, K, M; parts)
+        y = devzeros(Float32, M * T)
+        AnviLLM.matmul!(y, w, DevArray(x), fmt, K, M; parts)
         return maximum(abs.(reshape(Array(y), M, T) .- ref)) / maximum(abs.(ref))
     end
     # Measured with T = 37: 2.2e-7–2.3e-6 with two parts, 2.1e-4–4.4e-4 with one.
@@ -632,19 +628,19 @@ end
         f = read_gguf(joinpath(MODELS, file))
         wh, dt, K, M = load_expert_weights(f, name)
         fmt = quant_format(dt)
-        w = ROCArray(wh[1:(M * K ÷ block_elems(fmt) * block_bytes(fmt) ÷ sizeof(eltype(wh)))])   # the first expert
+        w = DevArray(wh[1:(M * K ÷ block_elems(fmt) * block_bytes(fmt) ÷ sizeof(eltype(wh)))])   # the first expert
         for T in (1, 37, 130)
             @test relerr(fmt, w, K, M, T, 2) < 1.0e-5
             @test relerr(fmt, w, K, M, T, 1) < 1.0e-3
         end
         # Rows and tokens against ggml's own row dot products, as the matvec tests do.
-        AnviLLM.settle_frees!(AMDGPU.ROCBackend())
+        AnviLLM.settle_frees!(DEV_BACKEND)
         raw = GGUFForge.raw_tensor_bytes(f, name)
         rowbytes = K ÷ block_elems(fmt) * block_bytes(fmt)
         T = 37
         x = randn(rng, Float32, K * T)
-        y = AMDGPU.zeros(Float32, M * T)
-        AnviLLM.matmul!(y, w, ROCArray(x), fmt, K, M)
+        y = devzeros(Float32, M * T)
+        AnviLLM.matmul!(y, w, DevArray(x), fmt, K, M)
         yh = Array(y)
         picks = [(r, t) for r in (0, 1, M ÷ 2, M - 1) for t in (0, 18, 36)]
         ref = [ggml_row_dot(raw, dt, r, K, rowbytes, x[(t * K + 1):((t + 1) * K)]) for (r, t) in picks]
@@ -659,79 +655,79 @@ end
     for _ in 1:(M * K ÷ 32)
         push!(blocks, [reinterpret(UInt8, [Float16(1 / 64)]); rand(rng, UInt8, 32)])
     end
-    w = ROCArray(reduce(vcat, blocks))
+    w = DevArray(reduce(vcat, blocks))
     for T in (1, 37)
         @test relerr(Q8_0Format(), w, K, M, T, 2) < 1.0e-5
         @test relerr(Q8_0Format(), w, K, M, T, 1) < 1.0e-3
     end
 
     # BF16 with the same shape: the top halves of normal Float32 values.
-    wb = ROCArray(collect(reinterpret(UInt32, map(v -> UInt16(reinterpret(UInt32, v) >> 16), randn(rng, Float32, M * K)))))
+    wb = DevArray(collect(reinterpret(UInt32, map(v -> UInt16(reinterpret(UInt32, v) >> 16), randn(rng, Float32, M * K)))))
     for T in (1, 37)
         @test relerr(BF16Format(), wb, K, M, T, 2) < 1.0e-5
         @test relerr(BF16Format(), wb, K, M, T, 1) < 1.0e-3
     end
 
-    x, y = AMDGPU.zeros(Float32, 2K), AMDGPU.zeros(Float32, 2M)
+    x, y = devzeros(Float32, 2K), devzeros(Float32, 2M)
     @test_throws "K = 100 is not a positive multiple of 32" AnviLLM.matmul!(y, w, x, Q8_0Format(), 100, M)
-    @test_throws "not a whole number of columns of K = 96" AnviLLM.matmul!(y, w, AMDGPU.zeros(Float32, K + 1), Q8_0Format(), K, M)
-    @test_throws "y has 70 values but 2 columns of M = 36 need 72" AnviLLM.matmul!(AMDGPU.zeros(Float32, 70), w, x, Q8_0Format(), K, 36)
+    @test_throws "not a whole number of columns of K = 96" AnviLLM.matmul!(y, w, devzeros(Float32, K + 1), Q8_0Format(), K, M)
+    @test_throws "y has 70 values but 2 columns of M = 36 need 72" AnviLLM.matmul!(devzeros(Float32, 70), w, x, Q8_0Format(), K, 36)
     @test_throws "ldy = 30 must be at least M = 37" AnviLLM.matmul!(y, w, x, Q8_0Format(), K, M; ldy = 30)
     @test_throws "parts must be 1 or 2, got 3" AnviLLM.matmul!(y, w, x, Q8_0Format(), K, M; parts = 3)
-    @test_throws "but 38 rows need" AnviLLM.matmul!(AMDGPU.zeros(Float32, 76), w, x, Q8_0Format(), K, 38)
+    @test_throws "but 38 rows need" AnviLLM.matmul!(devzeros(Float32, 76), w, x, Q8_0Format(), K, 38)
 
     # A caller's packed buffer gives the same product; a short one is refused.
-    xs = ROCArray(randn(rng, Float32, K * 37))
-    y1, y2 = AMDGPU.zeros(Float32, M * 37), AMDGPU.zeros(Float32, M * 37)
+    xs = DevArray(randn(rng, Float32, K * 37))
+    y1, y2 = devzeros(Float32, M * 37), devzeros(Float32, M * 37)
     AnviLLM.matmul!(y1, w, xs, Q8_0Format(), K, M)
-    packed = AMDGPU.zeros(Float16, AnviLLM.matmul_scratch_length(Q8_0Format(), K, 37))
+    packed = devzeros(Float16, AnviLLM.matmul_scratch_length(Q8_0Format(), K, 37))
     AnviLLM.matmul!(y2, w, xs, Q8_0Format(), K, M; packed)
     @test Array(y1) == Array(y2)
-    @test_throws "packed has 10 values but needs" AnviLLM.matmul!(y2, w, xs, Q8_0Format(), K, M; packed = AMDGPU.zeros(Float16, 10))
+    @test_throws "packed has 10 values but needs" AnviLLM.matmul!(y2, w, xs, Q8_0Format(), K, M; packed = devzeros(Float16, 10))
 
     # A strided output: each column at `t * ldy + yoff`, the rest of `y` untouched.
-    ys = ROCArray(fill(-1.0f0, 50 * 37))
+    ys = DevArray(fill(-1.0f0, 50 * 37))
     AnviLLM.matmul!(ys, w, xs, Q8_0Format(), K, M; ldy = 50, yoff = 5)
     ysh = reshape(Array(ys), 50, 37)
     @test vec(ysh[6:42, :]) == Array(y1)
     @test all(==(-1.0f0), ysh[[1:5; 43:50], :])
 end
 
-@testitem "matmul_experts!: equals matmul! per expert, gathered and in slot order (real GGUF)" begin
-    using AnviLLM, GGUFForge, AMDGPU, Random
+@testitem "matmul_experts!: equals matmul! per expert, gathered and in slot order (real GGUF)" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random
     using AnviLLM: ExpertSlots, expert_slots!, route_topk!, matmul!, matmul_experts!, matmul_scratch_length, load_expert_weights, quant_format, block_elems, block_bytes
 
     rng = MersenneTwister(23)
-    f = read_gguf("/home/el_oso/Documents/claude/ornith15/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf")
+    f = read_gguf(joinpath(MODELS, "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf"))
     wh, dt, K, M = load_expert_weights(f, "blk.0.ffn_gate_up_exps.weight")
     fmt = quant_format(dt)
     E, k, T = 16, 4, 90
     eb = M * K ÷ block_elems(fmt) * block_bytes(fmt)
-    w = ROCArray(reinterpret(UInt8, wh)[1:(E * eb)])
+    w = DevArray(reinterpret(UInt8, wh)[1:(E * eb)])
     # Expert 3 takes every token: its 90 slots span two tiles.
     logits = randn(rng, Float32, E * T)
     logits[(0:(T - 1)) .* E .+ 4] .+= 10
-    ids, rw = AMDGPU.zeros(Int32, k * T), AMDGPU.zeros(Float32, k * T)
-    route_topk!(ids, rw, ROCArray(logits), nothing; n = E)
-    s = expert_slots!(ExpertSlots(ROCArray, E, k, T), ids, E, k, T)
+    ids, rw = devzeros(Int32, k * T), devzeros(Float32, k * T)
+    route_topk!(ids, rw, DevArray(logits), nothing; n = E)
+    s = expert_slots!(ExpertSlots(DevArray, E, k, T), ids, E, k, T)
     idh, slot = Array(ids), Array(s.slot)
-    packed = AMDGPU.zeros(Float16, matmul_scratch_length(fmt, K, k * T; parts = 2))
+    packed = devzeros(Float16, matmul_scratch_length(fmt, K, k * T; parts = 2))
     for parts in (1, 2), gather in (true, false)
         x = randn(rng, Float32, K * (gather ? T : k * T))
-        y = AMDGPU.zeros(Float32, M * k * T)
-        matmul_experts!(y, w, ROCArray(x), fmt, K, M, s; gather, parts, packed)
+        y = devzeros(Float32, M * k * T)
+        matmul_experts!(y, w, DevArray(x), fmt, K, M, s; gather, parts, packed)
         yh = Array(y)
         same = map(0:(k * T - 1)) do a
             e, sl = idh[a + 1], slot[a + 1]
             c = gather ? a ÷ k : sl
-            ye = AMDGPU.zeros(Float32, M)
-            matmul!(ye, w[(e * eb + 1):((e + 1) * eb)], ROCArray(x[(c * K + 1):((c + 1) * K)]), fmt, K, M; parts)
+            ye = devzeros(Float32, M)
+            matmul!(ye, w[(e * eb + 1):((e + 1) * eb)], DevArray(x[(c * K + 1):((c + 1) * K)]), fmt, K, M; parts)
             yh[(sl * M + 1):((sl + 1) * M)] == Array(ye)
         end
         @test all(same)
     end
-    @test_throws "packed has 10 values" matmul_experts!(AMDGPU.zeros(Float32, M * k * T), w, AMDGPU.zeros(Float32, K * T), fmt, K, M, s; gather = true, packed = AMDGPU.zeros(Float16, 10))
-    @test_throws "x has" matmul_experts!(AMDGPU.zeros(Float32, M * k * T), w, AMDGPU.zeros(Float32, K * T), fmt, K, M, s; packed)
+    @test_throws "packed has 10 values" matmul_experts!(devzeros(Float32, M * k * T), w, devzeros(Float32, K * T), fmt, K, M, s; gather = true, packed = devzeros(Float16, 10))
+    @test_throws "x has" matmul_experts!(devzeros(Float32, M * k * T), w, devzeros(Float32, K * T), fmt, K, M, s; packed)
 end
 
 @testitem "dense Q4_K gate+up fusion, few lanes per row (Muse Glimmer 30B, real GGUF)" setup = [GGMLRef] begin

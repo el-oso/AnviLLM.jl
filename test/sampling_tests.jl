@@ -1,5 +1,5 @@
-@testitem "sample! draws from llama.cpp's filtered distribution" begin
-    using AnviLLM, AMDGPU, Random
+@testitem "sample! draws from llama.cpp's filtered distribution" setup = [Dev] begin
+    using AnviLLM, Random
 
     # llama.cpp's sampler chain on the host: penalties, top-k, top-p, min-p, temperature.
     function probabilities(logits, p::SamplingParams, history)
@@ -30,7 +30,7 @@
     end
 
     function draws(x, p, n; history = Int[], seed = 7)
-        xd, out = ROCArray(x), AMDGPU.zeros(Int32, 1)
+        xd, out = DevArray(x), devzeros(Int32, 1)
         s = Sampler(p, xd; seed)
         counts = zeros(Int, length(x))
         for _ in 1:n
@@ -88,7 +88,7 @@
     @test iszero(sum(counts[iszero.(pr)]))
     @test agrees(pr, counts; groups = 20)
 
-    xd, out = ROCArray(x), AMDGPU.zeros(Int32, 1)
+    xd, out = DevArray(x), devzeros(Int32, 1)
     seq(seed) = (s = Sampler(SamplingParams(), xd; seed); [(copyto!(xd, x); Array(sample!(out, xd, s))[1]) for _ in 1:30])
     @test seq(5) == seq(5)
     @test seq(5) != seq(6)
@@ -97,5 +97,5 @@
     @test_throws "top_k = 3000 exceeds" Sampler(SamplingParams(top_k = 3000), xd; seed = 1)
     s = Sampler(SamplingParams(repeat_penalty = 1.1), xd; seed = 1)
     @test_throws "outside the vocabulary" sample!(out, xd, s, [V])
-    @test_throws "no logits" sample!(out, AMDGPU.zeros(Float32, 0), s)
+    @test_throws "no logits" sample!(out, devzeros(Float32, 0), s)
 end

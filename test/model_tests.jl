@@ -1,7 +1,6 @@
-@testitem "dequant_rows! equals ggml's dequantizer (every format, real GGUF)" setup = [GGMLRef] begin
-    using AnviLLM, GGUFForge, AMDGPU
+@testitem "dequant_rows! equals ggml's dequantizer (every format, real GGUF)" setup = [GGMLRef, Dev] begin
+    using AnviLLM, GGUFForge
 
-    const MODELS = "/home/el_oso/Documents/claude/ornith15/models"
     const GEMMA = joinpath(MODELS, "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf")
     const TCAP = joinpath(MODELS, "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf")
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
@@ -21,8 +20,8 @@
         raw = GGUFForge.raw_tensor_bytes(f, name)
         nrows = sizeof(wh) ÷ (K ÷ block_elems(fmt) * block_bytes(fmt))
         rows = Int32[0, 1, nrows ÷ 2, nrows - 1]
-        out = AMDGPU.zeros(Float32, K * length(rows))
-        dequant_rows!(fmt, out, ROCArray(wh), ROCArray(rows), K)
+        out = devzeros(Float32, K * length(rows))
+        dequant_rows!(fmt, out, DevArray(wh), DevArray(rows), K)
         got = reshape(Array(out), K, length(rows))
         rowbytes = K ÷ block_elems(fmt) * block_bytes(fmt)
         for (i, r) in enumerate(rows)
@@ -32,11 +31,11 @@
             @test maximum(abs.(got[:, i] .- ref)) <= 4 * eps(Float32) * maximum(abs, ref)
         end
     end
-    @test_throws "row indices must be in" dequant_rows!(Q4_0Format(), AMDGPU.zeros(Float32, 32), ROCArray(zeros(UInt8, 18)), ROCArray(Int32[1]), 32)
+    @test_throws "row indices must be in" dequant_rows!(Q4_0Format(), devzeros(Float32, 32), DevArray(zeros(UInt8, 18)), DevArray(Int32[1]), 32)
 end
 
-@testitem "rmsnorm!, rope_neox! and attention! equal plain CPU versions" begin
-    using AnviLLM, AMDGPU, Random, LinearAlgebra
+@testitem "rmsnorm!, rope_neox! and attention! equal plain CPU versions" setup = [Dev] begin
+    using AnviLLM, Random, LinearAlgebra
 
     rng = MersenneTwister(5)
     cpu_rms(x, w, eps, n) = vcat(
@@ -49,18 +48,18 @@ end
     for (n, groups, weighted) in ((5376, 3, true), (256, 32, true), (512, 4, false))
         x = randn(rng, Float32, n * groups)
         w = randn(rng, Float32, n)
-        y = AMDGPU.zeros(Float32, length(x))
-        rmsnorm!(y, ROCArray(x), weighted ? ROCArray(w) : nothing, 1.0f-6, n)
+        y = devzeros(Float32, length(x))
+        rmsnorm!(y, DevArray(x), weighted ? DevArray(w) : nothing, 1.0f-6, n)
         @test Array(y) ≈ cpu_rms(Float64.(x), weighted ? Float64.(w) : ones(n), 1.0e-6, n) rtol = 1.0e-5
     end
-    @test_throws "is not a multiple of n" rmsnorm!(AMDGPU.zeros(Float32, 10), AMDGPU.zeros(Float32, 10), nothing, 1.0f-6, 3)
+    @test_throws "is not a multiple of n" rmsnorm!(devzeros(Float32, 10), devzeros(Float32, 10), nothing, 1.0f-6, 3)
 
     for (hd, nh, base, withf) in ((256, 16, 1.0e4, false), (512, 4, 1.0e6, true))
         T = 5
         x = randn(rng, Float32, hd * nh * T)
         fac = 1.0f0 .+ rand(rng, Float32, hd ÷ 2)
-        xd = ROCArray(x)
-        rope_neox!(xd, ROCArray(Int32.(0:(T - 1))), base, withf ? ROCArray(fac) : nothing, hd, nh)
+        xd = DevArray(x)
+        rope_neox!(xd, DevArray(Int32.(0:(T - 1))), base, withf ? DevArray(fac) : nothing, hd, nh)
         ref = copy(Float64.(x))
         for t in 0:(T - 1), h in 0:(nh - 1), i in 0:(hd ÷ 2 - 1)
             θ = t * base^(-2i / hd) / (withf ? fac[i + 1] : 1)
@@ -90,8 +89,8 @@ end
         q = randn(rng, Float32, hd * nh)
         kc = T.(randn(rng, Float32, hd * nkv * ns))
         vc = T.(randn(rng, Float32, hd * nkv * ns))
-        out = AMDGPU.zeros(Float32, hd * nh)
-        attention!(out, ROCArray(q), ROCArray(kc), ROCArray(vc), AMDGPU.zeros(Float32, attention_scratch_length(ns, nh, hd)), first, last, hd, nh, nkv, ns)
+        out = devzeros(Float32, hd * nh)
+        attention!(out, DevArray(q), DevArray(kc), DevArray(vc), devzeros(Float32, attention_scratch_length(ns, nh, hd)), first, last, hd, nh, nkv, ns)
         ref = zeros(hd * nh)
         for h in 0:(nh - 1)
             kv = h ÷ (nh ÷ nkv)
@@ -107,24 +106,24 @@ end
     # grid of one span, they attend another with the same number of chunks, exactly as a
     # launch for that span (every position, and windows of 100 and 16 positions).
     for (hd, nh, nkv, ns, window, grid_last, last) in ((256, 32, 16, 256, 0, 130, 150), (512, 32, 4, 200, 100, 150, 170), (256, 32, 16, 16, 16, 35, 40))
-        q, kc, vc = (ROCArray(randn(rng, Float32, n)) for n in (hd * nh, hd * nkv * ns, hd * nkv * ns))
-        scratch = AMDGPU.zeros(Float32, attention_scratch_length(ns, nh, hd))
+        q, kc, vc = (DevArray(randn(rng, Float32, n)) for n in (hd * nh, hd * nkv * ns, hd * nkv * ns))
+        scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd))
         first_of(l) = iszero(window) ? 0 : max(0, l - window + 1)
-        out, ref = AMDGPU.zeros(Float32, hd * nh), AMDGPU.zeros(Float32, hd * nh)
-        attention!(out, q, kc, vc, scratch, first_of(grid_last), grid_last, hd, nh, nkv, ns; last_from = ROCArray(Int32[last]), window)
+        out, ref = devzeros(Float32, hd * nh), devzeros(Float32, hd * nh)
+        attention!(out, q, kc, vc, scratch, first_of(grid_last), grid_last, hd, nh, nkv, ns; last_from = DevArray(Int32[last]), window)
         attention!(ref, q, kc, vc, scratch, first_of(last), last, hd, nh, nkv, ns)
         @test Array(out) == Array(ref)
     end
     @test_throws "are not the window of 16 positions ending at 35" attention!(
-        AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 64 * 32), AMDGPU.zeros(Float32, 64 * 32),
-        AMDGPU.zeros(Float32, attention_scratch_length(64, 1, 32)), 0, 35, 32, 1, 1, 64; last_from = AMDGPU.zeros(Int32, 1), window = 16
+        devzeros(Float32, 32), devzeros(Float32, 32), devzeros(Float32, 64 * 32), devzeros(Float32, 64 * 32),
+        devzeros(Float32, attention_scratch_length(64, 1, 32)), 0, 35, 32, 1, 1, 64; last_from = devzeros(Int32, 1), window = 16
     )
-    @test_throws "do not fit a cache of 2 slots" attention!(AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 64), 5, 7, 32, 1, 1, 2)
-    @test_throws "scratch needs" attention!(AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 32), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 8), 0, 1, 32, 1, 1, 2)
+    @test_throws "do not fit a cache of 2 slots" attention!(devzeros(Float32, 32), devzeros(Float32, 32), devzeros(Float32, 64), devzeros(Float32, 64), devzeros(Float32, 64), 5, 7, 32, 1, 1, 2)
+    @test_throws "scratch needs" attention!(devzeros(Float32, 32), devzeros(Float32, 32), devzeros(Float32, 64), devzeros(Float32, 64), devzeros(Float32, 8), 0, 1, 32, 1, 1, 2)
 end
 
-@testitem "attention! of several tokens equals one launch per token" begin
-    using AnviLLM, AMDGPU, Random
+@testitem "attention! of several tokens equals one launch per token" setup = [Dev] begin
+    using AnviLLM, Random
 
     rng = MersenneTwister(9)
     # One chunk (head kernel), many chunks (mma path), a window, a window wrapping the
@@ -135,14 +134,14 @@ end
             ),
             T in (2, 3, 4)
         qstride = hd * nh + extra
-        q = ROCArray(randn(rng, Float32, qstride * T))
-        kc, vc = (ROCArray(Float16.(randn(rng, Float32, hd * nkv * ns))) for _ in 1:2)
-        scratch = AMDGPU.zeros(Float32, attention_scratch_length(ns, nh, hd; tokens = T))
+        q = DevArray(randn(rng, Float32, qstride * T))
+        kc, vc = (DevArray(Float16.(randn(rng, Float32, hd * nkv * ns))) for _ in 1:2)
+        scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd; tokens = T))
         first_of(l) = iszero(window) ? 0 : max(0, l - window + 1)
         lasts = Int32[last - T + 1 + t for t in 0:(T - 1)]
-        out = AMDGPU.zeros(Float32, hd * nh * T)
-        attention!(out, q, kc, vc, scratch, first_of(last), last, hd, nh, nkv, ns; last_from = ROCArray(lasts), window, tokens = T, qstride)
-        ref = AMDGPU.zeros(Float32, hd * nh * T)
+        out = devzeros(Float32, hd * nh * T)
+        attention!(out, q, kc, vc, scratch, first_of(last), last, hd, nh, nkv, ns; last_from = DevArray(lasts), window, tokens = T, qstride)
+        ref = devzeros(Float32, hd * nh * T)
         for t in 0:(T - 1)
             l = Int(lasts[t + 1])
             attention!(
@@ -153,8 +152,8 @@ end
         @test Array(out) ≈ Array(ref) rtol = 1.0e-4
     end
     @test_throws "tokens need last_from" attention!(
-        AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Float32, 64 * 32), AMDGPU.zeros(Float32, 64 * 32),
-        AMDGPU.zeros(Float32, attention_scratch_length(64, 1, 32; tokens = 2)), 0, 35, 32, 1, 1, 64; tokens = 2
+        devzeros(Float32, 64), devzeros(Float32, 64), devzeros(Float32, 64 * 32), devzeros(Float32, 64 * 32),
+        devzeros(Float32, attention_scratch_length(64, 1, 32; tokens = 2)), 0, 35, 32, 1, 1, 64; tokens = 2
     )
 end
 
@@ -182,7 +181,7 @@ end
     @test calls[] == 1
 end
 
-@testitem "tune_attention! measures once, persists the choice and clear_tuning! removes it" begin
+@testitem "tune_attention! measures once, persists the choice and clear_tuning! removes it" setup = [Dev] begin
     using AnviLLM, AMDGPU, Random
     using AnviLLM: tune_attention!, tuning_file, TUNED_GROUPS, multiprocessor_count
 
@@ -193,8 +192,8 @@ end
         clear_tuning!()
         hd, nh, nkv, ns = 256, 8, 2, 4096
         rng = MersenneTwister(3)
-        kc, vc = (ROCArray(Float16.(randn(rng, Float32, hd * nkv * ns))) for _ in 1:2)
-        mps = multiprocessor_count(AMDGPU.ROCBackend())
+        kc, vc = (DevArray(Float16.(randn(rng, Float32, hd * nkv * ns))) for _ in 1:2)
+        mps = multiprocessor_count(DEV_BACKEND)
         @test !isfile(tuning_file())
         groups = tune_attention!(kc, vc, hd, nh, nkv, ns, 0)
         @test groups in 1:(16 * mps)
@@ -205,9 +204,9 @@ end
         @test occursin("hd=256 nh=8 nkv=2 ns=4096 window=0", only(keys(table)))
 
         # attention! uses the recorded count.
-        q = ROCArray(randn(rng, Float32, hd * nh))
-        scratch = AMDGPU.zeros(Float32, attention_scratch_length(ns, nh, hd))
-        out, ref = AMDGPU.zeros(Float32, hd * nh), AMDGPU.zeros(Float32, hd * nh)
+        q = DevArray(randn(rng, Float32, hd * nh))
+        scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd))
+        out, ref = devzeros(Float32, hd * nh), devzeros(Float32, hd * nh)
         attention!(out, q, kc, vc, scratch, 0, ns - 1, hd, nh, nkv, ns)
         attention!(ref, q, kc, vc, scratch, 0, ns - 1, hd, nh, nkv, ns; groups)
         @test Array(out) == Array(ref)
@@ -248,11 +247,11 @@ end
     end
 end
 
-@testitem "cache arrays start 256 bytes past a multiple of 512 and free their allocation" begin
-    using AnviLLM, AMDGPU
+@testitem "cache arrays start 256 bytes past a multiple of 512 and free their allocation" setup = [Dev] begin
+    using AnviLLM
 
     for T in (Float16, Float32), len in (1, 1000, 4096), _ in 1:4
-        a = AnviLLM.kv_array(ROCArray, T, len)
+        a = AnviLLM.kv_array(DevArray, T, len)
         @test length(a) == len
         @test UInt(pointer(a)) % 512 == 256
         @test all(iszero, Array(a))
@@ -260,10 +259,10 @@ end
     end
 end
 
-@testitem "gemma-4-31B forward pass matches llama.cpp (real GGUF)" begin
-    using AnviLLM, GGUFForge, AMDGPU, Random
+@testitem "gemma-4-31B forward pass matches llama.cpp (real GGUF)" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random
 
-    const GEMMA = "/home/el_oso/Documents/claude/ornith15/models/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"
+    const GEMMA = joinpath(MODELS, "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf")
     # llama.cpp's prompt ids, greedy continuation and per-position top-5 logits
     # (test/data/gemma4_31b_ref.txt, from bench/remeasure/dump_layer_outputs.cpp).
     lines = filter(l -> !startswith(l, "#"), readlines(joinpath(@__DIR__, "data", "gemma4_31b_ref.txt")))
@@ -282,7 +281,7 @@ end
     ref_ids = [parse(Int32, s[2]) for s in steps]
     ref_top = [parse(Float32, s[3]) for s in steps]
 
-    m = load_model(f, ROCArray)
+    m = load_model(f, DevArray)
     # The 31B alternates five sliding-window layers with one global layer: two layer kinds.
     @test length(m.kinds) == 2
     @test length(m.order) == 60
@@ -293,7 +292,7 @@ end
     # separate launches. One function call per state, so the previous state is unreachable
     # (and its device memory reclaimable) before the next is built.
     function check(kv_eltype, tol, persistent)
-        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, persistent)
+        st = ModelState(m, DevArray; nctx = 64, kv_eltype, persistent)
         @test isnothing(st.sync) == !persistent
         worst = 0.0f0
         for (t, id) in enumerate(prompt_ids)
@@ -334,7 +333,7 @@ end
         w = s1.block.wo
         a0 = Float32.(sin.(1:w.K))
         x0 = 20 .* Float32.(cos.(1:w.M))
-        sts = [ModelState(m, ROCArray; nctx = 64, persistent) for persistent in (true, false)]
+        sts = [ModelState(m, DevArray; nctx = 64, persistent) for persistent in (true, false)]
         for st in sts
             copyto!(view(st.buf.att, 1:w.K), a0)
             copyto!(st.x, x0)
@@ -362,11 +361,11 @@ end
     # the same tokens, then the greedy continuation against the Float64 reference. Chunks of
     # 4 and 16 split the prompt differently; the measured differences were the same for both.
     function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
-        st1 = ModelState(m, ROCArray; nctx = 64, kv_eltype)
+        st1 = ModelState(m, DevArray; nctx = 64, kv_eltype)
         for (t, id) in enumerate(prompt_ids)
             forward!(st1, m, id, t - 1)
         end
-        st2 = ModelState(m, ROCArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+        st2 = ModelState(m, DevArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
         lg = Array(prefill!(st2, m, prompt_ids))
         @test maximum(abs.(lg .- Array(st1.logits))) < tol_fwd
         gen = Int32[]
@@ -391,17 +390,17 @@ end
     # A prompt longer than the sliding window (1024): chunks of 512 attend through the wider
     # rings. Measured for 1300 tokens: 1.4e-2 (largest logit 22), the same top token.
     toks = Int32.(rand(MersenneTwister(5), 1000:200000, 1100))
-    st1 = ModelState(m, ROCArray; nctx = 1200, kv_eltype = Float32)
+    st1 = ModelState(m, DevArray; nctx = 1200, kv_eltype = Float32)
     for (t, id) in enumerate(toks)
         forward!(st1, m, id, t - 1)
     end
-    st2 = ModelState(m, ROCArray; nctx = 1200, kv_eltype = Float32, chunk = 512, prefill_parts = 2)
+    st2 = ModelState(m, DevArray; nctx = 1200, kv_eltype = Float32, chunk = 512, prefill_parts = 2)
     lg = Array(prefill!(st2, m, toks))
     @test maximum(abs.(lg .- Array(st1.logits))) < 5.0e-2
     @test argmax(lg) == argmax(Array(st1.logits))
     release!(st1)
     release!(st2)
-    st_plain, st_chunk = ModelState(m, ROCArray; nctx = 64), ModelState(m, ROCArray; nctx = 64, chunk = 4)
+    st_plain, st_chunk = ModelState(m, DevArray; nctx = 64), ModelState(m, DevArray; nctx = 64, chunk = 4)
     @test_throws "no chunk buffers" prefill!(st_plain, m, prompt_ids)
     @test_throws "outside the state's 0:63" prefill!(st_chunk, m, prompt_ids, 60)
     release!(st_plain)
@@ -410,8 +409,8 @@ end
     release!(m)
 end
 
-@testitem "residual_norm!, attn_heads! and greedy! equal plain CPU versions" begin
-    using AnviLLM, AMDGPU, Random
+@testitem "residual_norm!, attn_heads! and greedy! equal plain CPU versions" setup = [Dev] begin
+    using AnviLLM, Random
 
     rng = MersenneTwister(9)
     rms(v, eps) = v ./ sqrt(sum(abs2, v) / length(v) + eps)
@@ -419,22 +418,22 @@ end
     for (n, weighted, scale) in ((5376, true, 0.7), (300, false, 1.0))
         x, o = randn(rng, Float32, n), randn(rng, Float32, n)
         w1, w2 = randn(rng, Float32, n), randn(rng, Float32, n)
-        xd, hd = ROCArray(x), AMDGPU.zeros(Float32, n)
-        residual_norm!(xd, hd, ROCArray(o), weighted ? ROCArray(w1) : nothing, weighted ? ROCArray(w2) : nothing, scale, 1.0f-6)
+        xd, hd = DevArray(x), devzeros(Float32, n)
+        residual_norm!(xd, hd, DevArray(o), weighted ? DevArray(w1) : nothing, weighted ? DevArray(w2) : nothing, scale, 1.0f-6)
         xr = (Float64.(x) .+ rms(Float64.(o), 1.0e-6) .* (weighted ? w1 : 1)) .* scale
         @test Array(xd) ≈ xr rtol = 1.0e-5
         @test Array(hd) ≈ rms(xr, 1.0e-6) .* (weighted ? w2 : 1) rtol = 1.0e-5
     end
-    @test_throws "equal lengths" residual_norm!(AMDGPU.zeros(Float32, 4), AMDGPU.zeros(Float32, 4), AMDGPU.zeros(Float32, 5), nothing, nothing, 1, 1.0f-6)
+    @test_throws "equal lengths" residual_norm!(devzeros(Float32, 4), devzeros(Float32, 4), devzeros(Float32, 5), nothing, nothing, 1, 1.0f-6)
 
     hd, nh, nkv, nctx, base = 256, 4, 2, 8, 1.0e4
     for (shared_v, withf, pos) in ((false, false, 3), (true, true, 13))
         q, k, v = randn(rng, Float32, hd * nh), randn(rng, Float32, hd * nkv), randn(rng, Float32, hd * nkv)
         qw, kw, fac = randn(rng, Float32, hd), randn(rng, Float32, hd), 1.0f0 .+ rand(rng, Float32, hd ÷ 2)
-        qd, kd = ROCArray(q), ROCArray(k)
-        vd = shared_v ? kd : ROCArray(v)
-        kc, vc = AMDGPU.zeros(Float32, hd * nkv * nctx), AMDGPU.zeros(Float32, hd * nkv * nctx)
-        attn_heads!(qd, kd, vd, kc, vc, ROCArray(qw), ROCArray(kw), withf ? ROCArray(fac) : nothing, ROCArray(Int32[pos]), base, 1.0f-6, hd, nh, nkv)
+        qd, kd = DevArray(q), DevArray(k)
+        vd = shared_v ? kd : DevArray(v)
+        kc, vc = devzeros(Float32, hd * nkv * nctx), devzeros(Float32, hd * nkv * nctx)
+        attn_heads!(qd, kd, vd, kc, vc, DevArray(qw), DevArray(kw), withf ? DevArray(fac) : nothing, DevArray(Int32[pos]), base, 1.0f-6, hd, nh, nkv)
         function rope(x)
             y = copy(x)
             for i in 0:(hd ÷ 2 - 1)
@@ -454,22 +453,22 @@ end
         @test Array(kd) == k
     end
 
-    bestv, besti = AMDGPU.zeros(Float32, 64), AMDGPU.zeros(Int32, 64)
-    out = AMDGPU.zeros(Int32, 1)
+    bestv, besti = devzeros(Float32, 64), devzeros(Int32, 64)
+    out = devzeros(Int32, 1)
     for n in (262144, 1000, 1)
         x = randn(rng, Float32, n)
-        greedy!(out, ROCArray(x), bestv, besti)
+        greedy!(out, DevArray(x), bestv, besti)
         @test Array(out)[1] == argmax(x) - 1
     end
     x = randn(rng, Float32, 5000)
     x[4321] = x[77] = 10.0f0
-    greedy!(out, ROCArray(x), bestv, besti)
+    greedy!(out, DevArray(x), bestv, besti)
     @test Array(out)[1] == 76
-    @test_throws "no logits" greedy!(out, AMDGPU.zeros(Float32, 0), bestv, besti)
+    @test_throws "no logits" greedy!(out, devzeros(Float32, 0), bestv, besti)
 end
 
-@testitem "residual_norm! with several weights, norm_add!, route_topk!, glu_split!, expert_slots! and moe_combine! equal plain CPU versions" begin
-    using AnviLLM, AMDGPU, Random
+@testitem "residual_norm! with several weights, norm_add!, route_topk!, glu_split!, expert_slots! and moe_combine! equal plain CPU versions" setup = [Dev] begin
+    using AnviLLM, Random
     using AnviLLM: norm_add!, route_topk!, glu_split!, gelu_glu, ExpertSlots, expert_slots!, moe_combine!, MM_TN_E
 
     rng = MersenneTwister(11)
@@ -478,57 +477,57 @@ end
     n = 2816
     x, o = randn(rng, Float32, n), randn(rng, Float32, n)
     w1, wa, wb, wc = (randn(rng, Float32, n) for _ in 1:4)
-    xd, hd = ROCArray(x), AMDGPU.zeros(Float32, 3n)
-    residual_norm!(xd, hd, ROCArray(o), ROCArray(w1), (ROCArray(wa), nothing, ROCArray(wc)), 0.5, 1.0f-6)
+    xd, hd = DevArray(x), devzeros(Float32, 3n)
+    residual_norm!(xd, hd, DevArray(o), DevArray(w1), (DevArray(wa), nothing, DevArray(wc)), 0.5, 1.0f-6)
     xr = (Float64.(x) .+ rms(Float64.(o), 1.0e-6) .* w1) .* 0.5
     @test Array(xd) ≈ xr rtol = 1.0e-5
     @test Array(hd) ≈ vcat(rms(xr, 1.0e-6) .* wa, rms(xr, 1.0e-6), rms(xr, 1.0e-6) .* wc) rtol = 1.0e-5
-    @test_throws "normalized copies" residual_norm!(xd, AMDGPU.zeros(Float32, 2n), ROCArray(o), nothing, (nothing, nothing, nothing), 1, 1.0f-6)
+    @test_throws "normalized copies" residual_norm!(xd, devzeros(Float32, 2n), DevArray(o), nothing, (nothing, nothing, nothing), 1, 1.0f-6)
 
     a, b = randn(rng, Float32, n), 3 .* randn(rng, Float32, n)
-    od = AMDGPU.zeros(Float32, n)
-    norm_add!(od, ROCArray(a), ROCArray(wa), ROCArray(b), nothing, 1.0f-6)
+    od = devzeros(Float32, n)
+    norm_add!(od, DevArray(a), DevArray(wa), DevArray(b), nothing, 1.0f-6)
     @test Array(od) ≈ rms(Float64.(a), 1.0e-6) .* wa .+ rms(Float64.(b), 1.0e-6) rtol = 1.0e-5
     # Over 5 columns, each normalized on its own.
     A, B = randn(rng, Float32, n, 5), randn(rng, Float32, n, 5)
-    od = AMDGPU.zeros(Float32, 5n)
-    norm_add!(od, ROCArray(vec(A)), ROCArray(wa), ROCArray(vec(B)), ROCArray(wb), 1.0f-6; n)
+    od = devzeros(Float32, 5n)
+    norm_add!(od, DevArray(vec(A)), DevArray(wa), DevArray(vec(B)), DevArray(wb), 1.0f-6; n)
     @test reshape(Array(od), n, 5) ≈ reduce(hcat, [rms(Float64.(A[:, t]), 1.0e-6) .* wa .+ rms(Float64.(B[:, t]), 1.0e-6) .* wb for t in 1:5]) rtol = 1.0e-5
     # Branches without norms, the first scaled by sigmoid of its column's gate logit; the
     # residual step forms the same sum.
     sig(z) = 1 / (1 + exp(-z))
     g = randn(rng, Float32, 5)
-    norm_add!(od, ROCArray(vec(A)), NoNorm(), ROCArray(vec(B)), NoNorm(), 1.0f-6; n, gate = ROCArray(g))
+    norm_add!(od, DevArray(vec(A)), NoNorm(), DevArray(vec(B)), NoNorm(), 1.0f-6; n, gate = DevArray(g))
     gated = reduce(hcat, [Float64.(A[:, t]) .* sig(g[t]) .+ B[:, t] for t in 1:5])
     @test reshape(Array(od), n, 5) ≈ gated rtol = 1.0e-6
     X = randn(rng, Float32, n, 5)
-    xd, hd = ROCArray(vec(X)), AMDGPU.zeros(Float32, 5n)
-    AnviLLM.residual_norm_add!(xd, hd, ROCArray(vec(A)), NoNorm(), ROCArray(vec(B)), NoNorm(), NoNorm(), ROCArray(wa), 1, 1.0f-6; n, gate = ROCArray(g))
+    xd, hd = DevArray(vec(X)), devzeros(Float32, 5n)
+    AnviLLM.residual_norm_add!(xd, hd, DevArray(vec(A)), NoNorm(), DevArray(vec(B)), NoNorm(), NoNorm(), DevArray(wa), 1, 1.0f-6; n, gate = DevArray(g))
     @test reshape(Array(xd), n, 5) ≈ X .+ gated rtol = 1.0e-6
     @test reshape(Array(hd), n, 5) ≈ reduce(hcat, [rms(X[:, t] .+ gated[:, t], 1.0e-6) .* wa for t in 1:5]) rtol = 1.0e-5
-    @test_throws "gate has 4 values for 5 columns" norm_add!(od, ROCArray(vec(A)), NoNorm(), ROCArray(vec(B)), NoNorm(), 1.0f-6; n, gate = AMDGPU.zeros(Float32, 4))
+    @test_throws "gate has 4 values for 5 columns" norm_add!(od, DevArray(vec(A)), NoNorm(), DevArray(vec(B)), NoNorm(), 1.0f-6; n, gate = devzeros(Float32, 4))
 
     for (E, k) in ((128, 8), (100, 3), (16, 16))
         logits = randn(rng, Float32, E)
         escale = 1.0f0 .+ rand(rng, Float32, E)
-        ids, rw = AMDGPU.zeros(Int32, k), AMDGPU.zeros(Float32, k)
-        route_topk!(ids, rw, ROCArray(logits), ROCArray(escale))
+        ids, rw = devzeros(Int32, k), devzeros(Float32, k)
+        route_topk!(ids, rw, DevArray(logits), DevArray(escale))
         sel = partialsortperm(logits, 1:k; rev = true)
         @test Array(ids) == sel .- 1
         p = exp.(Float64.(logits) .- maximum(logits))
         @test Array(rw) ≈ p[sel] ./ sum(p[sel]) .* escale[sel] rtol = 1.0e-5
     end
-    @test_throws "cannot select" route_topk!(AMDGPU.zeros(Int32, 9), AMDGPU.zeros(Float32, 9), AMDGPU.zeros(Float32, 8), nothing)
+    @test_throws "cannot select" route_topk!(devzeros(Int32, 9), devzeros(Float32, 9), devzeros(Float32, 8), nothing)
     # A chunk's tokens: routed column by column, then grouped by expert. Every token picks
     # expert 5, whose 300 slots need several tiles.
     E, k, T = 128, 8, 300
     logits = randn(rng, Float32, E * T)
     logits[(0:(T - 1)) .* E .+ 6] .+= 10
-    ids, rw = AMDGPU.zeros(Int32, k * T), AMDGPU.zeros(Float32, k * T)
-    route_topk!(ids, rw, ROCArray(logits), nothing; n = E)
+    ids, rw = devzeros(Int32, k * T), devzeros(Float32, k * T)
+    route_topk!(ids, rw, DevArray(logits), nothing; n = E)
     idh = reshape(Array(ids), k, T)
     @test all(t -> idh[:, t + 1] == partialsortperm(logits[t * E .+ (1:E)], 1:k; rev = true) .- 1, 0:(T - 1))
-    s = expert_slots!(ExpertSlots(ROCArray, E, k, 512), ids, E, k, T)
+    s = expert_slots!(ExpertSlots(DevArray, E, k, 512), ids, E, k, T)
     @test s.n == k * T
     tok, slot, tiles = Array(s.tok)[1:(k * T)], Array(s.slot)[1:(k * T)], Array(s.tiles)
     src = invperm(slot .+ 1) .- 1      # the assignment in each slot
@@ -541,22 +540,22 @@ end
     @test_throws "do not fit" expert_slots!(s, ids, E, k, 513)
     N = 40
     ys = randn(rng, Float32, N * k * T)
-    out = AMDGPU.zeros(Float32, N * T)
-    moe_combine!(out, ROCArray(ys), rw, s, N)
+    out = devzeros(Float32, N * T)
+    moe_combine!(out, DevArray(ys), rw, s, N)
     rwh = Array(rw)
     @test Array(out) ≈ reduce(vcat, [sum(rwh[a + 1] .* ys[slot[a + 1] * N .+ (1:N)] for a in (t * k):(t * k + k - 1)) for t in 0:(T - 1)]) rtol = 1.0e-5
 
     F, slots = 704, 8
     gu = randn(rng, Float32, 2F * slots)
-    out = AMDGPU.zeros(Float32, F * slots)
-    glu_split!(out, ROCArray(gu), F, gelu_glu)
+    out = devzeros(Float32, F * slots)
+    glu_split!(out, DevArray(gu), F, gelu_glu)
     @test Array(out) ≈ reduce(vcat, [gelu_glu.(gu[2F * s .+ (1:F)], gu[2F * s .+ ((F + 1):2F)]) for s in 0:(slots - 1)]) rtol = 1.0e-6
 end
 
-@testitem "gemma-4-26B-A4B forward pass matches the Float64 reference (real GGUF)" begin
-    using AnviLLM, GGUFForge, AMDGPU
+@testitem "gemma-4-26B-A4B forward pass matches the Float64 reference (real GGUF)" setup = [Dev] begin
+    using AnviLLM, GGUFForge
 
-    const GEMMA = "/home/el_oso/Documents/claude/ornith15/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf"
+    const GEMMA = joinpath(MODELS, "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf")
     # llama.cpp's prompt ids and per-position top-5 logits (test/data/gemma4_26b_ref.txt).
     lines = filter(l -> !startswith(l, "#"), readlines(joinpath(@__DIR__, "data", "gemma4_26b_ref.txt")))
     prompt_ids = parse.(Int32, split(lines[1], ','))
@@ -570,7 +569,7 @@ end
 
     f = read_gguf(GEMMA)
     @test tokenize(GGUFTokenizer(f), read(joinpath(pkgdir(AnviLLM), "bench", "remeasure", "layer_prompt.txt"), String)) == prompt_ids
-    m = load_model(f, ROCArray)
+    m = load_model(f, DevArray)
     # Five sliding-window layers to one global layer, every feed-forward sublayer the dense
     # block and the experts side by side.
     @test length(m.kinds) == 2
@@ -578,7 +577,7 @@ end
     @test all(k -> all(l -> l[2].block isa Parallel, k), m.kinds)
 
     function check(kv_eltype, tol, persistent)
-        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, persistent)
+        st = ModelState(m, DevArray; nctx = 64, kv_eltype, persistent)
         worst = 0.0f0
         for (t, id) in enumerate(prompt_ids)
             lg = Array(forward!(st, m, id, t - 1))
@@ -609,14 +608,14 @@ end
     # The prompt in chunks (`prefill!`, the experts grouped by expert): the last position's
     # logits against `forward!`, then the greedy continuation against the Float64 reference.
     # With one part the dense products' rounding changes some tokens' choice of experts.
-    st1 = ModelState(m, ROCArray; nctx = 64, kv_eltype = Float32)
+    st1 = ModelState(m, DevArray; nctx = 64, kv_eltype = Float32)
     for (t, id) in enumerate(prompt_ids)
         forward!(st1, m, id, t - 1)
     end
     lf = Array(st1.logits)
     release!(st1)
     function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
-        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+        st = ModelState(m, DevArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
         lg = Array(prefill!(st, m, prompt_ids))
         @test maximum(abs.(lg .- lf)) < tol_fwd
         gen = Int32[]
@@ -640,7 +639,7 @@ end
     # Recorded steps against direct launches, the same logits at every position through
     # attention's first three 64-position chunks: one chunk, then two (other kernels, so
     # a new graph), then three (the same graph updated).
-    sg, sd = (ModelState(m, ROCArray; nctx = 256, graphs) for graphs in (true, false))
+    sg, sd = (ModelState(m, DevArray; nctx = 256, graphs) for graphs in (true, false))
     @test !isnothing(sg.graphs) && isnothing(sd.graphs)
     differ = 0
     for p in 0:199
@@ -656,15 +655,15 @@ end
         global differ += Array(sg.logits) != Array(sd.logits)
     end
     @test iszero(differ)
-    @test_throws "graphs = true needs persistent = false" ModelState(m, ROCArray; nctx = 64, persistent = true, graphs = true)
+    @test_throws "graphs = true needs persistent = false" ModelState(m, DevArray; nctx = 64, persistent = true, graphs = true)
     release!(sg)
     release!(sd)
     # The model's device memory must be free for the next test item in this worker.
     release!(m)
 end
 
-@testitem "conv_step!, l2norm!, delta_step!, gated rmsnorm!, partial rotation and NoNorm equal plain CPU versions" begin
-    using AnviLLM, AMDGPU, Random
+@testitem "conv_step!, l2norm!, delta_step!, gated rmsnorm!, partial rotation and NoNorm equal plain CPU versions" setup = [Dev] begin
+    using AnviLLM, Random
     using AnviLLM: conv_step!, l2norm!, delta_step!, silu, NoNorm
 
     rng = MersenneTwister(13)
@@ -675,10 +674,10 @@ end
     C, kw = 300, 4
     w = randn(rng, Float32, kw * C)
     xs = [randn(rng, Float32, C) for _ in 1:3]
-    state, y = AMDGPU.zeros(Float32, (kw - 1) * C), AMDGPU.zeros(Float32, C)
+    state, y = devzeros(Float32, (kw - 1) * C), devzeros(Float32, C)
     hist = [zeros(C) for _ in 1:(kw - 1)]
     for x in xs
-        conv_step!(y, ROCArray(x), state, ROCArray(w), kw, silu)
+        conv_step!(y, DevArray(x), state, DevArray(w), kw, silu)
         inputs = [hist; [Float64.(x)]]
         ref = [sum(w[(c - 1) * kw + j] * inputs[j][c] for j in 1:kw) for c in 1:C]
         @test Array(y) ≈ ref .* sig.(ref) rtol = 1.0e-5
@@ -688,21 +687,21 @@ end
     @test Array(state) ≈ reduce(vcat, hist) rtol = 1.0e-6
 
     v = randn(rng, Float32, 4 * 128)
-    vd = ROCArray(v)
+    vd = DevArray(v)
     l2norm!(vd, vd, 1.0f-6, 128)
     @test Array(vd) ≈ reduce(vcat, [v[g] ./ sqrt(sum(abs2, v[g])) for g in ((i - 1) * 128 .+ (1:128) for i in 1:4)]) rtol = 1.0e-5
 
     # Two steps of the gated delta rule with 2 key heads shared by 6 value heads.
     nk, nv, dk, dv = 2, 6, 64, 32
     S = randn(rng, Float32, nv * dk * dv) .* 0.1f0
-    Sd = ROCArray(S)
+    Sd = DevArray(S)
     Sref = [Float64.(permutedims(reshape(S[h * dk * dv .+ (1:(dk * dv))], dv, dk))) for h in 0:(nv - 1)]   # Sref[h][i, j]
     for _ in 1:2
         q, k = randn(rng, Float32, nk * dk), randn(rng, Float32, nk * dk)
         vv = randn(rng, Float32, nv * dv)
         al, be, dt, a = randn(rng, Float32, nv), randn(rng, Float32, nv), randn(rng, Float32, nv), -rand(rng, Float32, nv)
-        o = AMDGPU.zeros(Float32, nv * dv)
-        delta_step!(o, Sd, ROCArray(q), ROCArray(k), ROCArray(vv), ROCArray(al), ROCArray(be), ROCArray(dt), ROCArray(a), nk, nv, dk, dv)
+        o = devzeros(Float32, nv * dv)
+        delta_step!(o, Sd, DevArray(q), DevArray(k), DevArray(vv), DevArray(al), DevArray(be), DevArray(dt), DevArray(a), nk, nv, dk, dv)
         oref = Float64[]
         for h in 0:(nv - 1)
             kh, qh = k[(h % nk) * dk .+ (1:dk)], q[(h % nk) * dk .+ (1:dk)]
@@ -714,31 +713,31 @@ end
         @test Array(o) ≈ oref rtol = 1.0e-5
     end
     @test Array(Sd) ≈ reduce(vcat, [vec(permutedims(M)) for M in Sref]) rtol = 1.0e-5
-    @test_throws "do not share" delta_step!(AMDGPU.zeros(Float32, 5 * 32), Sd, AMDGPU.zeros(Float32, 2 * 64), AMDGPU.zeros(Float32, 2 * 64), AMDGPU.zeros(Float32, 5 * 32), (AMDGPU.zeros(Float32, 5) for _ in 1:4)..., 2, 5, 64, 32)
+    @test_throws "do not share" delta_step!(devzeros(Float32, 5 * 32), Sd, devzeros(Float32, 2 * 64), devzeros(Float32, 2 * 64), devzeros(Float32, 5 * 32), (devzeros(Float32, 5) for _ in 1:4)..., 2, 5, 64, 32)
 
     # Per-head RMS norm times a weight, times silu of a gate.
     x, g, wn = randn(rng, Float32, 3 * 128), randn(rng, Float32, 3 * 128), randn(rng, Float32, 128)
-    yd = AMDGPU.zeros(Float32, 3 * 128)
-    rmsnorm!(yd, ROCArray(x), ROCArray(wn), 1.0f-6, 128; gate = ROCArray(g), act = silu)
+    yd = devzeros(Float32, 3 * 128)
+    rmsnorm!(yd, DevArray(x), DevArray(wn), 1.0f-6, 128; gate = DevArray(g), act = silu)
     rms(u) = u ./ sqrt(sum(abs2, u) / length(u) + 1.0e-6)
     @test Array(yd) ≈ reduce(vcat, [rms(Float64.(x[r])) .* wn .* (g[r] .* sig.(g[r])) for r in ((i - 1) * 128 .+ (1:128) for i in 1:3)]) rtol = 1.0e-5
     # The gate read from columns of 400 values, 3 groups per column from value 7 on: the
     # same as the contiguous gate holding those values.
     x6, zc = randn(rng, Float32, 6 * 128), randn(rng, Float32, 2 * 400)
     gcont = reduce(vcat, [zc[(g ÷ 3) * 400 + 7 + (g % 3) * 128 .+ (1:128)] for g in 0:5])
-    y1, y2 = AMDGPU.zeros(Float32, 6 * 128), AMDGPU.zeros(Float32, 6 * 128)
-    rmsnorm!(y1, ROCArray(x6), ROCArray(wn), 1.0f-6, 128; gate = ROCArray(gcont), act = silu)
-    rmsnorm!(y2, ROCArray(x6), ROCArray(wn), 1.0f-6, 128; gate = ROCArray(zc), act = silu, gate_cols = (400, 7, 3))
+    y1, y2 = devzeros(Float32, 6 * 128), devzeros(Float32, 6 * 128)
+    rmsnorm!(y1, DevArray(x6), DevArray(wn), 1.0f-6, 128; gate = DevArray(gcont), act = silu)
+    rmsnorm!(y2, DevArray(x6), DevArray(wn), 1.0f-6, 128; gate = DevArray(zc), act = silu, gate_cols = (400, 7, 3))
     @test Array(y1) == Array(y2)
-    @test_throws "does not fit" rmsnorm!(y2, ROCArray(x6), nothing, 1.0f-6, 128; gate = ROCArray(zc), gate_cols = (400, 7, 4))
+    @test_throws "does not fit" rmsnorm!(y2, DevArray(x6), nothing, 1.0f-6, 128; gate = DevArray(zc), gate_cols = (400, 7, 4))
 
     # Rotation of the first 64 of 256 values, unnormalized values, a query scale.
     hd, nh, nkv, rot, base, pos = 256, 2, 1, 64, 1.0e7, 9
     q, k, vv = randn(rng, Float32, hd * nh), randn(rng, Float32, hd * nkv), randn(rng, Float32, hd * nkv)
     qw, kwt = randn(rng, Float32, hd), randn(rng, Float32, hd)
-    qd = ROCArray(q)
-    kc, vc = AMDGPU.zeros(Float32, hd * nkv * 16), AMDGPU.zeros(Float32, hd * nkv * 16)
-    attn_heads!(qd, ROCArray(k), ROCArray(vv), kc, vc, ROCArray(qw), ROCArray(kwt), nothing, ROCArray(Int32[pos]), base, 1.0f-6, hd, nh, nkv; rot, vnorm = false, qscale = 0.0625)
+    qd = DevArray(q)
+    kc, vc = devzeros(Float32, hd * nkv * 16), devzeros(Float32, hd * nkv * 16)
+    attn_heads!(qd, DevArray(k), DevArray(vv), kc, vc, DevArray(qw), DevArray(kwt), nothing, DevArray(Int32[pos]), base, 1.0f-6, hd, nh, nkv; rot, vnorm = false, qscale = 0.0625)
     function rope(u)
         z = copy(u)
         for i in 0:(rot ÷ 2 - 1)
@@ -756,27 +755,27 @@ end
     # The residual step without a norm on the sublayer output.
     n = 5120
     xr, o, w2 = randn(rng, Float32, n), randn(rng, Float32, n), randn(rng, Float32, n)
-    xd, hdv = ROCArray(xr), AMDGPU.zeros(Float32, n)
-    residual_norm!(xd, hdv, ROCArray(o), NoNorm(), ROCArray(w2), 1, 1.0f-6)
+    xd, hdv = DevArray(xr), devzeros(Float32, n)
+    residual_norm!(xd, hdv, DevArray(o), NoNorm(), DevArray(w2), 1, 1.0f-6)
     @test Array(xd) ≈ xr .+ o rtol = 1.0e-6
     @test Array(hdv) ≈ rms(Float64.(xr .+ o)) .* w2 rtol = 1.0e-5
 end
 
-@testitem "conv_chunk! and delta_chunk! equal conv_step! and delta_step! position by position" begin
-    using AnviLLM, AMDGPU, Random
+@testitem "conv_chunk! and delta_chunk! equal conv_step! and delta_step! position by position" setup = [Dev] begin
+    using AnviLLM, Random
     using AnviLLM: conv_step!, conv_chunk!, delta_step!, delta_chunk!, silu
 
     rng = MersenneTwister(29)
     # Positions in columns of `ld` values (the projections' layout): `C` convolution
     # channels, then per value head an alpha and a beta.
     C, kw, nqk, ld = 300, 4, 100, 320
-    w = ROCArray(randn(rng, Float32, kw * C))
+    w = DevArray(randn(rng, Float32, kw * C))
     s0 = randn(rng, Float32, (kw - 1) * C)
     for T in (2, 37)
-        x = ROCArray(randn(rng, Float32, ld * T))
-        sa, qa, va = ROCArray(s0), AMDGPU.zeros(Float32, nqk * T), AMDGPU.zeros(Float32, (C - nqk) * T)
+        x = DevArray(randn(rng, Float32, ld * T))
+        sa, qa, va = DevArray(s0), devzeros(Float32, nqk * T), devzeros(Float32, (C - nqk) * T)
         conv_chunk!(qa, va, x, sa, w, kw, silu, T; ldx = ld, nqk)
-        sb, out = ROCArray(s0), AMDGPU.zeros(Float32, C)
+        sb, out = DevArray(s0), devzeros(Float32, C)
         ref = Float32[]
         for t in 0:(T - 1)
             conv_step!(out, view(x, (t * ld + 1):(t * ld + C)), sb, w, kw, silu)
@@ -791,14 +790,14 @@ end
     # A trail's slot `j` holds the state after the first `j` positions; slots past the
     # chunk are left alone.
     for T in (2, 37)
-        x = ROCArray(randn(rng, Float32, ld * T))
+        x = DevArray(randn(rng, Float32, ld * T))
         nslots = 4
-        trail = AMDGPU.fill(7.0f0, nslots * length(s0))
-        conv_chunk!(AMDGPU.zeros(Float32, nqk * T), AMDGPU.zeros(Float32, (C - nqk) * T), x, ROCArray(s0), w, kw, silu, T; ldx = ld, nqk, trail)
+        trail = devfill(7.0f0, nslots * length(s0))
+        conv_chunk!(devzeros(Float32, nqk * T), devzeros(Float32, (C - nqk) * T), x, DevArray(s0), w, kw, silu, T; ldx = ld, nqk, trail)
         host = Array(trail)
         for j in 0:(nslots - 1)
-            sj = ROCArray(s0)
-            0 < j < T && conv_chunk!(AMDGPU.zeros(Float32, nqk * j), AMDGPU.zeros(Float32, (C - nqk) * j), x, sj, w, kw, silu, j; ldx = ld, nqk)
+            sj = DevArray(s0)
+            0 < j < T && conv_chunk!(devzeros(Float32, nqk * j), devzeros(Float32, (C - nqk) * j), x, sj, w, kw, silu, j; ldx = ld, nqk)
             slot = host[(j * length(s0) + 1):((j + 1) * length(s0))]
             @test slot == (j < T ? Array(sj) : fill(7.0f0, length(s0)))
         end
@@ -812,38 +811,38 @@ end
     v = randn(rng, Float32, nvd * T)
     ldy, ao, bo = 20, 3, 10
     y = randn(rng, Float32, ldy * T)
-    dt, a = ROCArray(randn(rng, Float32, nv)), ROCArray(-rand(rng, Float32, nv))
-    sa, oa = ROCArray(st0), AMDGPU.zeros(Float32, nvd * T)
-    delta_chunk!(oa, sa, ROCArray(qk), ROCArray(v), ROCArray(y), T, ldy, ao, bo, dt, a, nk, nv, dk, dv)
-    sb, ob = ROCArray(st0), AMDGPU.zeros(Float32, nvd)
+    dt, a = DevArray(randn(rng, Float32, nv)), DevArray(-rand(rng, Float32, nv))
+    sa, oa = DevArray(st0), devzeros(Float32, nvd * T)
+    delta_chunk!(oa, sa, DevArray(qk), DevArray(v), DevArray(y), T, ldy, ao, bo, dt, a, nk, nv, dk, dv)
+    sb, ob = DevArray(st0), devzeros(Float32, nvd)
     ref = Float32[]
     for t in 0:(T - 1)
-        yt(off) = ROCArray(y[(t * ldy + off + 1):(t * ldy + off + nv)])
+        yt(off) = DevArray(y[(t * ldy + off + 1):(t * ldy + off + nv)])
         delta_step!(
-            ob, sb, ROCArray(qk[(2t * nq + 1):((2t + 1) * nq)]), ROCArray(qk[((2t + 1) * nq + 1):((2t + 2) * nq)]),
-            ROCArray(v[(t * nvd + 1):((t + 1) * nvd)]), yt(ao), yt(bo), dt, a, nk, nv, dk, dv,
+            ob, sb, DevArray(qk[(2t * nq + 1):((2t + 1) * nq)]), DevArray(qk[((2t + 1) * nq + 1):((2t + 2) * nq)]),
+            DevArray(v[(t * nvd + 1):((t + 1) * nvd)]), yt(ao), yt(bo), dt, a, nk, nv, dk, dv,
         )
         append!(ref, Array(ob))
     end
     @test Array(oa) ≈ ref rtol = 1.0e-5
     @test Array(sa) ≈ Array(sb) rtol = 1.0e-5
     nslots = 4
-    trail = AMDGPU.fill(7.0f0, nslots * length(st0))
-    delta_chunk!(AMDGPU.zeros(Float32, nvd * T), ROCArray(st0), ROCArray(qk), ROCArray(v), ROCArray(y), T, ldy, ao, bo, dt, a, nk, nv, dk, dv; trail)
+    trail = devfill(7.0f0, nslots * length(st0))
+    delta_chunk!(devzeros(Float32, nvd * T), DevArray(st0), DevArray(qk), DevArray(v), DevArray(y), T, ldy, ao, bo, dt, a, nk, nv, dk, dv; trail)
     host = Array(trail)
     for j in 0:(nslots - 1)
-        sj = ROCArray(st0)
+        sj = DevArray(st0)
         j > 0 && delta_chunk!(
-            AMDGPU.zeros(Float32, nvd * j), sj, ROCArray(qk[1:(2nq * j)]), ROCArray(v[1:(nvd * j)]), ROCArray(y[1:(ldy * j)]), j, ldy, ao, bo, dt, a, nk, nv, dk, dv
+            devzeros(Float32, nvd * j), sj, DevArray(qk[1:(2nq * j)]), DevArray(v[1:(nvd * j)]), DevArray(y[1:(ldy * j)]), j, ldy, ao, bo, dt, a, nk, nv, dk, dv
         )
         @test host[(j * length(st0) + 1):((j + 1) * length(st0))] == Array(sj)
     end
-    @test_throws "too short" delta_chunk!(oa, sa, ROCArray(qk), ROCArray(v), ROCArray(y), T + 1, ldy, ao, bo, dt, a, nk, nv, dk, dv)
+    @test_throws "too short" delta_chunk!(oa, sa, DevArray(qk), DevArray(v), DevArray(y), T + 1, ldy, ao, bo, dt, a, nk, nv, dk, dv)
 end
-@testitem "qwen35 (Qwen3.8-27B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" begin
-    using AnviLLM, GGUFForge, AMDGPU
+@testitem "qwen35 (Qwen3.8-27B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" setup = [Dev] begin
+    using AnviLLM, GGUFForge
 
-    const QWEN = "/home/el_oso/Documents/claude/ornith15/models/ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf"
+    const QWEN = joinpath(MODELS, "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf")
     # llama.cpp's prompt ids, greedy continuation and per-position top-5 logits
     # (test/data/qwen35_27b_ref.txt).
     lines = filter(l -> !startswith(l, "#"), readlines(joinpath(@__DIR__, "data", "qwen35_27b_ref.txt")))
@@ -859,7 +858,7 @@ end
 
     f = read_gguf(QWEN)
     @test tokenize(GGUFTokenizer(f), read(joinpath(pkgdir(AnviLLM), "bench", "remeasure", "layer_prompt.txt"), String)) == prompt_ids
-    m = load_model(f, ROCArray)
+    m = load_model(f, DevArray)
     # 64 layers (the next-token-prediction block is not part of the pass): every fourth
     # full attention, the others gated delta nets.
     @test length(m.order) == 64
@@ -868,7 +867,7 @@ end
     @test count(b -> b isa GatedDeltaNet, blocks) == 48
 
     function check(kv_eltype, tol, persistent)
-        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, persistent)
+        st = ModelState(m, DevArray; nctx = 64, kv_eltype, persistent)
         worst = 0.0f0
         for (t, id) in enumerate(prompt_ids)
             lg = Array(forward!(st, m, id, t - 1))
@@ -901,14 +900,14 @@ end
     # The prompt in chunks (`prefill!`, the delta nets token by token within a chunk): the
     # last position's logits against `forward!`, then the greedy continuation against the
     # Float64 reference. Chunks of 4 and 16 split the prompt differently.
-    st1 = ModelState(m, ROCArray; nctx = 64, kv_eltype = Float32)
+    st1 = ModelState(m, DevArray; nctx = 64, kv_eltype = Float32)
     for (t, id) in enumerate(prompt_ids)
         forward!(st1, m, id, t - 1)
     end
     lf = Array(st1.logits)
     release!(st1)
     function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
-        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+        st = ModelState(m, DevArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
         lg = Array(prefill!(st, m, prompt_ids))
         dfwd = maximum(abs.(lg .- lf))
         @test dfwd < tol_fwd
@@ -931,7 +930,7 @@ end
     check_chunks(Float16, 2, 16, 1.0e-2, 1.0e-2)      # measured 6.7e-4 and 6.3e-4
     check_chunks(Float16, 1, 16, 5.0e-2, 5.0e-2)      # measured 4.1e-3 and 1.4e-3
     # A state reused after `reset!` gives a fresh state's logits.
-    st = ModelState(m, ROCArray; nctx = 64, kv_eltype = Float32)
+    st = ModelState(m, DevArray; nctx = 64, kv_eltype = Float32)
     other = Int32[9, 2001, 377, 12, 4096]
     for (t, id) in enumerate(other)
         forward!(st, m, id, t - 1)
@@ -946,10 +945,10 @@ end
     release!(m)
 end
 
-@testitem "qwen35moe (Ornith-1.5-35B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" begin
-    using AnviLLM, GGUFForge, AMDGPU
+@testitem "qwen35moe (Ornith-1.5-35B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" setup = [Dev] begin
+    using AnviLLM, GGUFForge
 
-    const ORNITH = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf"
+    const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
     # llama.cpp's (Vulkan) prompt ids, greedy continuation and per-position top-5 logits
     # (test/data/qwen35moe_35b_ref.txt).
     lines = filter(l -> !startswith(l, "#"), readlines(joinpath(@__DIR__, "data", "qwen35moe_35b_ref.txt")))
@@ -965,7 +964,7 @@ end
 
     f = read_gguf(ORNITH)
     @test tokenize(GGUFTokenizer(f), read(joinpath(pkgdir(AnviLLM), "bench", "remeasure", "layer_prompt.txt"), String)) == prompt_ids
-    m = load_model(f, ROCArray)
+    m = load_model(f, DevArray)
     # 40 layers (the next-token-prediction block is not part of the pass): every fourth full
     # attention, the others gated delta nets; every feed-forward sublayer the experts beside
     # the gated shared expert.
@@ -975,7 +974,7 @@ end
     @test all(l -> l[2].block isa Parallel && l[2].block.b isa MoE && !isnothing(l[2].block.gate), layers)
 
     function check(kv_eltype, tol, persistent)
-        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, persistent)
+        st = ModelState(m, DevArray; nctx = 64, kv_eltype, persistent)
         worst = 0.0f0
         for (t, id) in enumerate(prompt_ids)
             lg = Array(forward!(st, m, id, t - 1))
@@ -1005,14 +1004,14 @@ end
     @test maximum(worst) < 1.5f0     # measured 1.12
     # The prompt in chunks: the last position's logits against `forward!`, then the greedy
     # continuation against the Float64 reference.
-    st1 = ModelState(m, ROCArray; nctx = 64, kv_eltype = Float32)
+    st1 = ModelState(m, DevArray; nctx = 64, kv_eltype = Float32)
     for (t, id) in enumerate(prompt_ids)
         forward!(st1, m, id, t - 1)
     end
     lf = Array(st1.logits)
     release!(st1)
     function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
-        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+        st = ModelState(m, DevArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
         lg = Array(prefill!(st, m, prompt_ids))
         @test maximum(abs.(lg .- lf)) < tol_fwd
         gen = Int32[]
@@ -1037,10 +1036,10 @@ end
     release!(m)
 end
 
-@testitem "muse-glimmer (Muse-Glimmer-30B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" begin
-    using AnviLLM, GGUFForge, AMDGPU
+@testitem "muse-glimmer (Muse-Glimmer-30B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" setup = [Dev] begin
+    using AnviLLM, GGUFForge
 
-    const MUSE = "/home/el_oso/Documents/claude/ornith15/models/muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
+    const MUSE = joinpath(MODELS, "muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf")
     # llama.cpp's (CPU) prompt ids, greedy continuation and per-position top-5 logits
     # (test/data/muse_glimmer_ref.txt). AnviLLM has no tokenizer for this file's `llama4`
     # pre-tokenizer, so the prompt is given as llama.cpp's ids.
@@ -1055,7 +1054,7 @@ end
     ref_top = [parse(Float32, s[3]) for s in steps]
 
     f = read_gguf(MUSE)
-    m = load_model(f, ROCArray)
+    m = load_model(f, DevArray)
     # 52 layers: three sliding-window layers (rotated) then one full-attention layer (not
     # rotated), each attention gated; post-norms with eps 1e-8; the embedding normalized.
     @test length(m.order) == 52
@@ -1067,7 +1066,7 @@ end
     @test m.embed_norm
 
     function check(kv_eltype, tol, persistent)
-        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, persistent)
+        st = ModelState(m, DevArray; nctx = 64, kv_eltype, persistent)
         worst = 0.0f0
         for (t, id) in enumerate(prompt_ids)
             lg = Array(forward!(st, m, id, t - 1))
@@ -1098,14 +1097,14 @@ end
     @test maximum(worst) < 0.6f0     # measured 0.561
     # The prompt in chunks (`prefill!`): the last position's logits against `forward!`, then
     # the greedy continuation against the Float64 reference.
-    st1 = ModelState(m, ROCArray; nctx = 64, kv_eltype = Float32)
+    st1 = ModelState(m, DevArray; nctx = 64, kv_eltype = Float32)
     for (t, id) in enumerate(prompt_ids)
         forward!(st1, m, id, t - 1)
     end
     lf = Array(st1.logits)
     release!(st1)
     function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
-        st = ModelState(m, ROCArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+        st = ModelState(m, DevArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
         lg = Array(prefill!(st, m, prompt_ids))
         @test maximum(abs.(lg .- lf)) < tol_fwd
         gen = Int32[]
@@ -1129,14 +1128,14 @@ end
     # The model's device memory must be free for the next test item in this worker.
     release!(m)
 end
-@testitem "synthetic GGUF files: every recipe has them, and they load and run" begin
-    using AnviLLM, GGUFForge, AMDGPU
+@testitem "synthetic GGUF files: every recipe has them, and they load and run" setup = [Dev] begin
+    using AnviLLM, GGUFForge
 
     f = AnviLLM.synthetic_gguf(
         Dict{String, Any}("general.architecture" => "none"),
         [("a", :Q4_K, [256, 3]), ("b", :Float32, [5]), ("c", :Q8_0, [64, 2, 4])],
     )
-    @test f isa typeof(read_gguf("/home/el_oso/Documents/claude/ornith15/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf"))
+    @test f isa typeof(read_gguf(joinpath(MODELS, "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf")))
     @test GGUFForge.tensor_meta(f, "a") == (dims = [3, 256], dtype = :Q4_K)
     @test length(GGUFForge.raw_tensor_bytes(f, "a")) == 3 * 144
     @test all(iszero, GGUFForge.raw_tensor_bytes(f, "c"))
@@ -1150,8 +1149,8 @@ end
         files = AnviLLM.synthetic_ggufs(Val(arch))
         @test !isempty(files)
         for f in files
-            m = load_model(f, ROCArray)
-            st = ModelState(m, ROCArray; nctx = 128)
+            m = load_model(f, DevArray)
+            st = ModelState(m, DevArray; nctx = 128)
             for p in 0:65
                 forward!(st, m, Int32(1), p)
                 greedy!(st)
@@ -1163,8 +1162,8 @@ end
     GC.gc(true)
 end
 
-@testitem "weights uploaded in chunks, load_model with and without its warm step, release!" begin
-    using AnviLLM, GGUFForge, AMDGPU
+@testitem "weights uploaded in chunks, load_model with and without its warm step, release!" setup = [Dev] begin
+    using AnviLLM, GGUFForge
 
     f = AnviLLM.synthetic_gguf(
         Dict{String, Any}(), [("a", :Q4_K, [256, 7]), ("b", :Q8_0, [64, 5]), ("c", :Float32, [3, 11])],
@@ -1178,16 +1177,16 @@ end
     want = AnviLLM.host_weights(UInt8, pieces)
     @test want == [raw("a")[(4 * 144 + 1):end]; raw("a")[1:(4 * 144)]; raw("b")]
     for staging in (8, 40, AnviLLM.STAGING_BYTES)
-        l = AnviLLM.WeightLoader(ROCArray; staging)
+        l = AnviLLM.WeightLoader(DevArray; staging)
         @test Array(AnviLLM.upload(l, UInt8, pieces)) == want
     end
-    @test Array(AnviLLM.upload(ROCArray, Float32, [raw("c")])) == ones(Float32, 33)
-    l = AnviLLM.WeightLoader(ROCArray; deferred = true, staging = 40)
+    @test Array(AnviLLM.upload(DevArray, Float32, [raw("c")])) == ones(Float32, 33)
+    l = AnviLLM.WeightLoader(DevArray; deferred = true, staging = 40)
     d = AnviLLM.upload(l, UInt8, pieces)
     @test length(l.copies) == 1
     AnviLLM.copy_weights!(l)
     @test Array(d) == want && isempty(l.copies)
-    @test_throws "a piece of 3 bytes is not a whole number of UInt32" AnviLLM.upload(ROCArray, UInt32, [view(raw("b"), 1:3), view(raw("b"), 1:1)])
+    @test_throws "a piece of 3 bytes is not a whole number of UInt32" AnviLLM.upload(DevArray, UInt32, [view(raw("b"), 1:3), view(raw("b"), 1:1)])
 
     # A model loaded with and without the warm step has the same weights (random bytes,
     # read back from the device) and computes the same logits (NaN where the random scales
@@ -1195,15 +1194,15 @@ end
     for g in AnviLLM.synthetic_ggufs(Val(:gemma4))
         copy!(g.data, rand(UInt8, length(g.data)))
         results = map((false, true)) do warm
-            m = load_model(g, ROCArray; warm, nctx = 128)
-            st = ModelState(m, ROCArray; nctx = 128)
+            m = load_model(g, DevArray; warm, nctx = 128)
+            st = ModelState(m, DevArray; nctx = 128)
             for p in 0:2
                 forward!(st, m, Int32(p), p)
             end
             out = (Array(m.embed.data), Array(m.output.w.data), Array(st.logits))
             release!(st)
-            a = Array(forward!(ModelState(m, ROCArray; nctx = 128), m, Int32(0), 0))
-            b = Array(forward!(ModelState(m, ROCArray; nctx = 128), m, Int32(0), 0))
+            a = Array(forward!(ModelState(m, DevArray; nctx = 128), m, Int32(0), 0))
+            b = Array(forward!(ModelState(m, DevArray; nctx = 128), m, Int32(0), 0))
             @test isequal(a, b)
             out
         end
@@ -1214,26 +1213,26 @@ end
     GC.gc(true)
 end
 
-@testitem "small uploads after a large free keep their data (settle_frees!)" begin
-    using AnviLLM, AMDGPU
+@testitem "small uploads after a large free keep their data (settle_frees!)" setup = [Dev] begin
+    using AnviLLM
 
     # 1 GiB written and freed, then small uploads: without `settle_frees!` the first ~112 KB
     # of them read back as zeros on gfx1201 (ROCm 7.1–7.14) in most runs
     # (bench/remeasure/rocm_free_repro.cpp).
-    big = [AMDGPU.fill(1.5f0, 256 << 20) for _ in 1:4]
-    AMDGPU.synchronize()
-    foreach(AMDGPU.unsafe_free!, big)
-    AMDGPU.synchronize()
-    AnviLLM.settle_frees!(ROCBackend())
-    AMDGPU.zeros(Float32, 1)
+    big = [devfill(1.5f0, 256 << 20) for _ in 1:4]
+    devsync()
+    foreach(AnviLLM.KernelAbstractions.unsafe_free!, big)
+    devsync()
+    AnviLLM.settle_frees!(DEV_BACKEND)
+    devzeros(Float32, 1)
     hosts = [fill(Float32(k) + 0.5f0, 300k) for k in 1:20]
-    up = [ROCArray(h) for h in hosts]
-    AMDGPU.synchronize()
+    up = [DevArray(h) for h in hosts]
+    devsync()
     @test all(k -> Array(up[k]) == hosts[k], 1:20)
 end
 
-@testitem "chunk operations: residual_norm! over columns, attn_heads! over positions, chunk_attention!" begin
-    using AnviLLM, AMDGPU, Random
+@testitem "chunk operations: residual_norm! over columns, attn_heads! over positions, chunk_attention!" setup = [Dev] begin
+    using AnviLLM, Random
     using AnviLLM: chunk_attention!
 
     rng = MersenneTwister(3)
@@ -1241,15 +1240,15 @@ end
     n, T = 5376, 37
     for nc in (1, 3)
         xh, oh = randn(rng, Float32, n * T), randn(rng, Float32, n * T)
-        w1 = ROCArray(randn(rng, Float32, n))
-        w2 = ntuple(_ -> ROCArray(randn(rng, Float32, n)), nc)
+        w1 = DevArray(randn(rng, Float32, n))
+        w2 = ntuple(_ -> DevArray(randn(rng, Float32, n)), nc)
         w2a = nc == 1 ? only(w2) : w2
-        x, o, h = ROCArray(xh), ROCArray(oh), AMDGPU.zeros(Float32, n * T * nc)
+        x, o, h = DevArray(xh), DevArray(oh), devzeros(Float32, n * T * nc)
         residual_norm!(x, h, o, w1, w2a, 0.5, 1.0e-6; n)
         xr, hr = similar(xh), zeros(Float32, n * T * nc)
         for t in 0:(T - 1)
             cols = (t * n + 1):((t + 1) * n)
-            xc, oc, hc = ROCArray(xh[cols]), ROCArray(oh[cols]), AMDGPU.zeros(Float32, n * nc)
+            xc, oc, hc = DevArray(xh[cols]), DevArray(oh[cols]), devzeros(Float32, n * nc)
             residual_norm!(xc, hc, oc, w1, w2a, 0.5, 1.0e-6)
             xr[cols] = Array(xc)
             hch = Array(hc)
@@ -1269,16 +1268,16 @@ end
         qo, ko = 0, nq + 17
         vo = vak ? ko : ko + nk
         yh = randn(rng, Float32, R * T)
-        qw, kw = ROCArray(randn(rng, Float32, hd)), ROCArray(randn(rng, Float32, hd))
+        qw, kw = DevArray(randn(rng, Float32, hd)), DevArray(randn(rng, Float32, hd))
         pos = Int32.(p0:(p0 + T - 1))
-        y, kc, vc = ROCArray(yh), AMDGPU.zeros(KT, nk * ns), AMDGPU.zeros(KT, nk * ns)
-        attn_heads!(y, R, qo, ko, vo, kc, vc, qw, kw, nothing, ROCArray(pos), 10000.0, 1.0e-6, hd, nh, nkv; rot, qscale = 0.25)
-        kr, vr, qr = AMDGPU.zeros(KT, nk * ns), AMDGPU.zeros(KT, nk * ns), similar(yh, nq * T)
+        y, kc, vc = DevArray(yh), devzeros(KT, nk * ns), devzeros(KT, nk * ns)
+        attn_heads!(y, R, qo, ko, vo, kc, vc, qw, kw, nothing, DevArray(pos), 10000.0, 1.0e-6, hd, nh, nkv; rot, qscale = 0.25)
+        kr, vr, qr = devzeros(KT, nk * ns), devzeros(KT, nk * ns), similar(yh, nq * T)
         for t in 0:(T - 1)
             col = yh[(t * R + 1):((t + 1) * R)]
-            q, k = ROCArray(col[(qo + 1):(qo + nq)]), ROCArray(col[(ko + 1):(ko + nk)])
-            v = vak ? k : ROCArray(col[(vo + 1):(vo + nk)])
-            attn_heads!(q, k, v, kr, vr, qw, kw, nothing, ROCArray(Int32[pos[t + 1]]), 10000.0, 1.0e-6, hd, nh, nkv; rot, qscale = 0.25)
+            q, k = DevArray(col[(qo + 1):(qo + nq)]), DevArray(col[(ko + 1):(ko + nk)])
+            v = vak ? k : DevArray(col[(vo + 1):(vo + nk)])
+            attn_heads!(q, k, v, kr, vr, qw, kw, nothing, DevArray(Int32[pos[t + 1]]), 10000.0, 1.0e-6, hd, nh, nkv; rot, qscale = 0.25)
             qr[(t * nq + 1):((t + 1) * nq)] = Array(q)
         end
         @test vec(reshape(Array(y), R, T)[(qo + 1):(qo + nq), :]) == qr
@@ -1286,45 +1285,48 @@ end
         @test Array(vc) == Array(vr)
     end
 
-    # Chunk attention against the one-position kernel for each position: 2, 4 and 6 query
-    # heads per key/value head, head sizes 128–512, a sliding window, a chunk from position 0,
-    # queries at offsets that allow 16-byte loads (`al`) and that do not.
-    # Measured: 3.0e-6–3.6e-6, and 1.1e-5 for hd = 512 (8.7e-6 for the one-position kernel
-    # against Float64 there, 1.4e-5 for the chunk kernel).
-    for (hd, nh, nkv, window, p0, T, ns, KT, al) in (
-            (256, 8, 4, 0, 100, 37, 256, Float16, false), (512, 8, 2, 0, 0, 130, 200, Float32, true),
-            (256, 6, 1, 64, 300, 37, 100, Float16, true), (128, 24, 4, 0, 1000, 64, 2048, Float16, false),
-        )
-        nq = hd * nh
-        R, qo = al ? (nq + 48, 8) : (nq + 40, 7)
-        yh = randn(rng, Float32, R * T) .* 0.3f0
-        kc, vc = ROCArray(KT.(randn(rng, Float32, hd * nkv * ns))), ROCArray(KT.(randn(rng, Float32, hd * nkv * ns)))
-        out = AMDGPU.zeros(Float32, nq * T)
-        chunk_attention!(out, ROCArray(yh), R, qo, kc, vc, p0, hd, nh, nkv; window)
-        got = reshape(Array(out), nq, T)
-        scratch = AMDGPU.zeros(Float32, attention_scratch_length(ns, nh, hd))
-        worst = 0.0
-        for t in 0:(T - 1)
-            p = p0 + t
-            o = AMDGPU.zeros(Float32, nq)
-            attention!(o, ROCArray(yh[(t * R + qo + 1):(t * R + qo + nq)]), kc, vc, scratch, iszero(window) ? 0 : max(0, p - window + 1), p, hd, nh, nkv, ns; window)
-            oh = Array(o)
-            worst = max(worst, maximum(abs.(got[:, t + 1] .- oh)) / maximum(abs.(oh)))
+    # chunk_attention! takes mma_tile, which not every backend has.
+    if AnviLLM.has_mma_tile(DEV_BACKEND)
+        # Chunk attention against the one-position kernel for each position: 2, 4 and 6 query
+        # heads per key/value head, head sizes 128–512, a sliding window, a chunk from position 0,
+        # queries at offsets that allow 16-byte loads (`al`) and that do not.
+        # Measured: 3.0e-6–3.6e-6, and 1.1e-5 for hd = 512 (8.7e-6 for the one-position kernel
+        # against Float64 there, 1.4e-5 for the chunk kernel).
+        for (hd, nh, nkv, window, p0, T, ns, KT, al) in (
+                (256, 8, 4, 0, 100, 37, 256, Float16, false), (512, 8, 2, 0, 0, 130, 200, Float32, true),
+                (256, 6, 1, 64, 300, 37, 100, Float16, true), (128, 24, 4, 0, 1000, 64, 2048, Float16, false),
+            )
+            nq = hd * nh
+            R, qo = al ? (nq + 48, 8) : (nq + 40, 7)
+            yh = randn(rng, Float32, R * T) .* 0.3f0
+            kc, vc = DevArray(KT.(randn(rng, Float32, hd * nkv * ns))), DevArray(KT.(randn(rng, Float32, hd * nkv * ns)))
+            out = devzeros(Float32, nq * T)
+            chunk_attention!(out, DevArray(yh), R, qo, kc, vc, p0, hd, nh, nkv; window)
+            got = reshape(Array(out), nq, T)
+            scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd))
+            worst = 0.0
+            for t in 0:(T - 1)
+                p = p0 + t
+                o = devzeros(Float32, nq)
+                attention!(o, DevArray(yh[(t * R + qo + 1):(t * R + qo + nq)]), kc, vc, scratch, iszero(window) ? 0 : max(0, p - window + 1), p, hd, nh, nkv, ns; window)
+                oh = Array(o)
+                worst = max(worst, maximum(abs.(got[:, t + 1] .- oh)) / maximum(abs.(oh)))
+            end
+            @test worst < 3.0e-5
         end
-        @test worst < 3.0e-5
+        kc = devzeros(Float16, 256 * 4 * 64)
+        @test_throws "a ring of 64 slots cannot hold" chunk_attention!(devzeros(Float32, 256 * 8 * 37), devzeros(Float32, 256 * 8 * 37), 256 * 8, 0, kc, kc, 30, 256, 8, 4; window = 32)
     end
-    kc = AMDGPU.zeros(Float16, 256 * 4 * 64)
-    @test_throws "a ring of 64 slots cannot hold" chunk_attention!(AMDGPU.zeros(Float32, 256 * 8 * 37), AMDGPU.zeros(Float32, 256 * 8 * 37), 256 * 8, 0, kc, kc, 30, 256, 8, 4; window = 32)
 end
 
-@testitem "snapshot and restore!: continuing from a snapshot gives a fresh prefill's logits (qwen35, gemma4, real GGUF)" begin
-    using AnviLLM, GGUFForge, AMDGPU
+@testitem "snapshot and restore!: continuing from a snapshot gives a fresh prefill's logits (qwen35, gemma4, real GGUF)" setup = [Dev] begin
+    using AnviLLM, GGUFForge
 
     models = [
         # Recurrent states, and a full attention every fourth layer.
-        "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf",
+        joinpath(MODELS, "Qwen3.8-27B-pi-Q4_K_M.gguf"),
         # Sliding-window rings of 1024 positions beside global attention.
-        "/home/el_oso/Documents/claude/ornith15/models/gemma4-v2-Q6_K.gguf",
+        joinpath(MODELS, "gemma4-v2-Q6_K.gguf"),
     ]
     text = join(("Line $i: the quick brown fox jumps over the lazy dog $(i * i). " for i in 1:300))
     n = 2600
@@ -1338,8 +1340,8 @@ end
         f = read_gguf(path)
         tokens = Int32.(tokenize(GGUFTokenizer(f), text))
         @test length(tokens) > n + 300
-        m = load_model(f, ROCArray; nctx = 4096)
-        st = ModelState(m, ROCArray; nctx = 4096, chunk = 512)
+        m = load_model(f, DevArray; nctx = 4096)
+        st = ModelState(m, DevArray; nctx = 4096, chunk = 512)
         reset!(st)
         fresh = Array(prefill!(st, m, tokens[1:n], 0))
         forward!(st, m, tokens[n + 1], n)
@@ -1363,7 +1365,7 @@ end
 
         # A prompt split into other chunks gives the same logits: prefill! does not depend on
         # where the chunks start.
-        st2 = ModelState(m, ROCArray; nctx = 4096, chunk = 500)
+        st2 = ModelState(m, DevArray; nctx = 4096, chunk = 500)
         @test Array(prefill!(st2, m, tokens[1:n], 0)) == fresh
         release!(st2)
 

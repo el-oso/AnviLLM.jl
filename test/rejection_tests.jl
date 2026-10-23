@@ -1,5 +1,5 @@
-@testitem "speculative sampling: sample_probs! is sample!'s distribution, and verified tokens are draws from the target's" begin
-    using AnviLLM, AMDGPU, Random
+@testitem "speculative sampling: sample_probs! is sample!'s distribution, and verified tokens are draws from the target's" setup = [Dev] begin
+    using AnviLLM, Random
 
     # llama.cpp's sampler chain on the host: penalties, top-k, top-p, min-p, temperature.
     function probabilities(logits, p::SamplingParams, history)
@@ -56,9 +56,9 @@
             SamplingParams(temperature = 0.8, top_k = 40, top_p = 0.9, min_p = 0.02),
             SamplingParams(temperature = 1, top_k = 0, top_p = 1, min_p = 0, repeat_penalty = 1.3, presence_penalty = 0.3),
         )
-        dev(x) = ROCArray(x)
+        dev(x) = DevArray(x)
         tl = dev(vcat(target...))
-        probs = AMDGPU.zeros(Float32, V)
+        probs = devzeros(Float32, V)
         s = Sampler(params, tl; seed = 1)
         for (i, t) in enumerate(target)
             sample_probs!(probs, dev(t), s, history)
@@ -66,7 +66,7 @@
         end
 
         r = Rejection(params, probs, 2; seed = 5)
-        out = AMDGPU.zeros(Int32, 1)
+        out = devzeros(Int32, 1)
         dl = [dev(d) for d in draft]
         n = 30_000
         first_token, second_token, third_token = zeros(Int, V), zeros(Int, V), zeros(Int, V)
@@ -106,7 +106,7 @@
             @test agrees(pr3, third_token; groups = 20)
         end
         # The first proposal is kept with probability sum(min(p, q)).
-        q1 = AMDGPU.zeros(Float32, V)
+        q1 = devzeros(Float32, V)
         s2 = Sampler(params, tl; seed = 2)
         sample_probs!(q1, copy(dl[1]), s2, history)
         expected = sum(min.(pr1, Float64.(Array(q1))))
@@ -115,10 +115,10 @@
     end
 
     # At temperature zero the distribution is the largest logit's; sampling is not offered.
-    x = ROCArray(randn(rng, Float32, V))
-    probs = AMDGPU.zeros(Float32, V)
+    x = DevArray(randn(rng, Float32, V))
+    probs = devzeros(Float32, V)
     sample_probs!(probs, x, Sampler(SamplingParams(temperature = 0), x; seed = 1))
     @test Array(probs) == Float32.(1:V .== argmax(Array(x)))
     @test_throws "temperature above zero" Rejection(SamplingParams(temperature = 0), x, 2; seed = 1)
-    @test_throws "proposals but" verify!(AMDGPU.zeros(Int32, 1), Rejection(SamplingParams(), x, 1; seed = 1), x, [1, 2], Int[])
+    @test_throws "proposals but" verify!(devzeros(Int32, 1), Rejection(SamplingParams(), x, 1; seed = 1), x, [1, 2], Int[])
 end
