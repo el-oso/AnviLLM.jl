@@ -86,14 +86,14 @@ function Engine(
     tokens = md["tokenizer.ggml.tokens"]
     token_text(key) = haskey(md, key) ? String(tokens[Int(md[key]) + 1]) : ""
     template_source = String(md["tokenizer.chat_template"])
-    model = load_model(f, ROCArray; nctx = ctx)
+    model = load_model(f, DEVICE[]; nctx = ctx)
     progress!(false)
     head = state = ds = nothing
     # A file that holds its own block shares its embedding and output with the model.
     own = !isnothing(draft) && samefile(draft, path)
     try
         if !isnothing(draft)
-            head = AnviLLM.load_draft_head(own ? f : read_gguf(draft), ROCArray, model; shared = own)
+            head = AnviLLM.load_draft_head(own ? f : read_gguf(draft), DEVICE[], model; shared = own)
             progress!(false)
         end
         if isnothing(fit_ctx)
@@ -102,11 +102,11 @@ function Engine(
         else
             ctx = Int(fit_ctx())
         end
-        state = ModelState(model, ROCArray; nctx = ctx, chunk)
+        state = ModelState(model, DEVICE[]; nctx = ctx, chunk)
         progress!(false)
         drafting = nothing
         if !isnothing(head)
-            ds = AnviLLM.DraftState(head, ROCArray; nctx = ctx, chunk)
+            ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk)
             drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = draft_max), draft_max)
         end
         return Engine(

@@ -9,7 +9,6 @@ over the models in a directory) does so from the shell.
 module AnviLLMServer
 
 using AMDGPU: ROCArray
-import AMDGPU
 using AnviLLM: Model, ModelState, GGUFTokenizer, SamplingParams, Sampler, Snapshot, forward!, prefill!, reset!, sample!, snapshot, snapshot!, restore!,
     detokenize!, is_eog, release!, load_model
 import AnviLLM
@@ -34,9 +33,25 @@ include("router.jl")
 export ChatTemplate, ChatTemplateError, render, template_context
 export serve, serve_models, ModelServer, Engine, Router, complete
 
-# The `anvillm` command (the package's Pkg app).
+# The array type engines load models into: `ROCArray`, or `MtlArray` when the environment
+# variable ANVILLM_DEVICE is "metal" and Metal is loaded (AnviLLMServerMetalExt).
+const DEVICE = Ref{Any}(ROCArray)
+
+const METAL = Base.PkgId(Base.UUID("dde4c033-4e86-420c-a63e-0dd931031962"), "Metal")
+
+# Loads the GPU package ANVILLM_DEVICE names ("amdgpu", the default, or "metal").
+function load_device_package()
+    name = get(ENV, "ANVILLM_DEVICE", "amdgpu")
+    name in ("amdgpu", "metal") || throw(ArgumentError(lazy"ANVILLM_DEVICE is $(repr(name)), not \"amdgpu\" or \"metal\""))
+    name == "metal" && Base.require(METAL)
+    return nothing
+end
+
+# The `anvillm` command (the package's Pkg app). The command runs in the world where the
+# GPU package is loaded.
 function (@main)(args)
-    status = run_cli(String.(args))
+    load_device_package()
+    status = Base.invokelatest(run_cli, String.(args))
     iszero(status) || exit(status)
     return nothing
 end

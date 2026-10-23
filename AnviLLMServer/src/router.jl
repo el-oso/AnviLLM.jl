@@ -618,9 +618,10 @@ given back what it keeps for reuse (a released state stays in the pool until the
 """
 function device_free()
     GC.gc(true)
-    AMDGPU.reclaim()
-    AnviLLM.settle_frees!(AMDGPU.ROCBackend())
-    return Int(AMDGPU.free())
+    backend = AnviLLM.KernelAbstractions.get_backend(DEVICE[](UInt8[]))
+    AnviLLM.reclaim_device_memory!(backend)
+    AnviLLM.settle_frees!(backend)
+    return Int(AnviLLM.free_device_memory(backend))
 end
 
 """
