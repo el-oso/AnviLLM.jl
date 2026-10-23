@@ -29,7 +29,8 @@ mkpath(outdir)
 fm = read_gguf(joinpath(MODELS, FILES[key]))
 nctx = depth + 512 + ntokens + 64
 m = load_model(fm, ROCArray; nctx)
-head = load_draft_head(key != "qwen27b" ? fm : read_gguf(joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")), ROCArray, m)
+own = key != "qwen27b"
+head = load_draft_head(own ? fm : read_gguf(joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")), ROCArray, m; shared = own)
 tok = GGUFTokenizer(fm)
 st = ModelState(m, ROCArray; nctx, chunk = 512)
 ds = DraftState(head, ROCArray; nctx, chunk = 512)

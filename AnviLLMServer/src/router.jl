@@ -156,6 +156,21 @@ end
 
 gib(b) = round(b / 2^30; digits = 2)
 
+"""
+    check_state_fits(layout, ctx, free; margin) -> ctx
+
+`ctx`, when the states for `ctx` positions ([`state_bytes`](@ref)) and `margin` fit in `free`
+bytes of device memory beside the loaded weights; else throws `ArgumentError`. Device memory
+over-subscribed this way is not refused by the driver: buffers are evicted to host memory
+and every step slows to a crawl.
+"""
+function check_state_fits(l::MemoryLayout, ctx::Integer, free::Integer; margin::Integer)
+    need = state_bytes(l, ctx) + margin
+    need <= free ||
+        throw(ArgumentError("ctx $ctx needs $(gib(need)) GiB of device memory beside the weights, with $(gib(margin)) GiB kept free; $(gib(free)) GiB are free"))
+    return Int(ctx)
+end
+
 # Device memory kept free beyond the computed states, for what `memory_layout` leaves out and
 # for the desktop. Measured on the R9700 against the layout (three 6.7k–25.7k-token requests
 # after loading): Qwen3.8-27B-pi with 3 drafts at 147456 positions used 0.04 GiB beyond it and
@@ -616,11 +631,7 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
         fit = () -> fit_context(free(), e.layout; margin, trained = e.trained, loaded = true)
     else
         ctx = e.ctx
-        fit = function ()
-            need = state_bytes(e.layout, ctx) + margin
-            need <= free() || throw(ArgumentError("ctx $ctx needs $(gib(need)) GiB of device memory beside the weights, with $(gib(margin)) GiB kept free; $(gib(free())) GiB are free"))
-            return ctx
-        end
+        fit = () -> check_state_fits(e.layout, ctx, free(); margin)
     end
     return Engine(e.path; ctx, chunk, alias = e.id, draft = e.draft, draft_max = max(e.draft_max, 1), defaults = e.sampling, fit_ctx = fit)
 end

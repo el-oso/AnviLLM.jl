@@ -94,21 +94,22 @@ end
 recipe(::Val{:qwen35moe}, f::GGUFForge.GGUFFile, to_device) = recipe(Val(:qwen35), f, to_device)
 
 # The next-token-prediction block of file `f` (its tensors `blk.<block_count - 1>.*`;
-# `token_embd.weight` and `output.weight` when the file has them, else `target`'s): llama.cpp's
+# `token_embd.weight` and `output.weight` when the file has them and they are not `shared` with
+# `target`, else `target`'s): llama.cpp's
 # `graph_mtp` in `src/models/qwen35.cpp` and `src/models/qwen35moe.cpp`.
-function draft_recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device, target)
+function draft_recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device, target, shared)
     (; key, v32, q, layer, eps) = qwen35_parts(f, to_device)
     nextn = Int(qwen35_key(f.metadata, "nextn_predict_layers", 0))
     nextn == 1 || throw(ArgumentError(lazy"the file has nextn_predict_layers = $nextn; the draft head needs exactly 1"))
     L = Int(key("block_count")) - 1
     p = "blk.$L.nextn."
-    embd = haskey(f.index, "token_embd.weight") ? q("token_embd.weight") : from_target(target, :embed)
-    out = haskey(f.index, "output.weight") ? q("output.weight") : from_target(target, :output).w
+    embd = !shared && haskey(f.index, "token_embd.weight") ? q("token_embd.weight") : from_target(target, :embed)
+    out = !shared && haskey(f.index, "output.weight") ? q("output.weight") : from_target(target, :output).w
     norm = haskey(f.index, p * "shared_head_norm.weight") ? v32(p * "shared_head_norm.weight") : from_target(target, :output).pre
     head = Model([layer(L)]; embed = embd, embed_scale = 1, output = OutputHead(out, norm, 0.0f0), eps, ids0 = to_device(Int32[0]))
     return DraftHead(head, v32(p * "enorm.weight"), v32(p * "hnorm.weight"), q(p * "eh_proj.weight"))
 end
-draft_recipe(::Val{:qwen35moe}, f::GGUFForge.GGUFFile, to_device, target) = draft_recipe(Val(:qwen35), f, to_device, target)
+draft_recipe(::Val{:qwen35moe}, f::GGUFForge.GGUFFile, to_device, target, shared) = draft_recipe(Val(:qwen35), f, to_device, target, shared)
 
 # Three delta-net layers then one attention layer, twice, each layer's weights in the next
 # quantization format; for qwen35moe the feed-forward blocks are experts and a shared block,

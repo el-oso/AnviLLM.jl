@@ -147,7 +147,7 @@ if plain
     foreach(_ -> step!(), 1:64)
     runs = profile(step!)
 else
-    head = load_draft_head(read_gguf(joinpath(DIR, draftfile)), ROCArray, m)
+    head = draftfile == file ? load_draft_head(fm, ROCArray, m; shared = true) : load_draft_head(read_gguf(joinpath(DIR, draftfile)), ROCArray, m)
     ds = DraftState(head, ROCArray; nctx, chunk = 512)
     sp = Speculator(m, head, st, ds; nmax)
     AnviLLM.start!(sp, prompt)

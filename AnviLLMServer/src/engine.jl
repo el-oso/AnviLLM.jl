@@ -36,7 +36,10 @@ the weights.
 `defaults` holds request fields (sampling settings) that apply when a request leaves them
 out. With `fit_ctx`, a function of no arguments, the context is `fit_ctx()`, called once the
 weights and the draft head are on the device; `ctx` is then the context the weights are
-loaded for (`load_model`'s `nctx`). A load that fails frees what it had allocated.
+loaded for (`load_model`'s `nctx`). Without it, `ctx` is checked against the free device
+memory before the states are allocated ([`check_state_fits`](@ref)), so a context that does
+not fit throws instead of over-subscribing the device. A load that fails frees what it had
+allocated.
 
 The engine remembers the tokens its state holds, and a request whose tokens start with
 some of them continues from there instead of running them again. The caches that hold every
@@ -86,9 +89,19 @@ function Engine(
     model = load_model(f, ROCArray; nctx = ctx)
     progress!(false)
     head = state = ds = nothing
+    # A file that holds its own block shares its embedding and output with the model.
+    own = !isnothing(draft) && samefile(draft, path)
     try
-        isnothing(draft) || (head = AnviLLM.load_draft_head(read_gguf(draft), ROCArray, model); progress!(false))
-        isnothing(fit_ctx) || (ctx = Int(fit_ctx()))
+        if !isnothing(draft)
+            head = AnviLLM.load_draft_head(own ? f : read_gguf(draft), ROCArray, model; shared = own)
+            progress!(false)
+        end
+        if isnothing(fit_ctx)
+            layout = memory_layout(f; chunk, snapshots, draft = own || isnothing(draft) ? nothing : read_gguf(draft), draft_max = isnothing(draft) ? 0 : draft_max)
+            check_state_fits(layout, ctx, device_free(); margin = MARGIN)
+        else
+            ctx = Int(fit_ctx())
+        end
         state = ModelState(model, ROCArray; nctx = ctx, chunk)
         progress!(false)
         drafting = nothing

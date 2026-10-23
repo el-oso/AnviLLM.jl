@@ -764,6 +764,10 @@ end
     @test_throws "the model does not fit: 13.0 GiB of device memory are free; its weights take 10.0 GiB" S.fit_context(13GiB, l; margin = GiB, trained = 1 << 20)
     @test S.fit_context(GiB + 64 * 1024 * 2100 + GiB, l; margin = GiB, trained = 2048, loaded = true) == 2048 # a trained context below 4096
     @test S.state_bytes(l, 100) == GiB + 100 * 64 * 1024
+    # check_state_fits: the states for ctx and the margin must fit in the free memory beside the
+    # loaded weights, which are not counted again.
+    @test S.check_state_fits(l, 16384, 2GiB + 16384 * 64 * 1024; margin = GiB) == 16384
+    @test_throws "ctx 16385 needs 3.0 GiB of device memory beside the weights, with 1.0 GiB kept free; 3.0 GiB are free" S.check_state_fits(l, 16385, 3GiB; margin = GiB)
 end
 
 @testmodule FakeRouter begin

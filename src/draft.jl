@@ -20,22 +20,24 @@ struct DraftHead{M <: Model, V, E <: QWeight}
 end
 
 """
-    load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing) -> DraftHead
+    load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; shared = false) -> DraftHead
 
 The next-token-prediction block in `f` (for qwen35, a separate file holding block
 `block_count - 1`), its weights on the device. The embedding and output weights come from `f`
-when it has them, else from the `Model` `target`. Throws `ArgumentError` for an architecture
-without a `draft_recipe`, a file without such a block, or a file without the weights `target`
-should supply when none is given.
+when it has them, else from the `Model` `target`; with `shared` (`f` is the file `target` was
+loaded from), always from `target`, so they are on the device once. Throws `ArgumentError`
+for an architecture without a `draft_recipe`, a file without such a block, or a file without
+the weights `target` should supply when none is given.
 """
-function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing)
+function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; shared::Bool = false)
+    shared && isnothing(target) && throw(ArgumentError("shared = true needs the target model"))
     arch = get(f.metadata, "general.architecture", nothing)
     arch isa AbstractString || throw(ArgumentError(lazy"the GGUF has no general.architecture: $(repr(arch))"))
     settle_frees!(get_backend(to_device(UInt8[])))
-    return draft_recipe(Val(Symbol(arch)), f, to_device, target)
+    return draft_recipe(Val(Symbol(arch)), f, to_device, target, shared)
 end
 
-draft_recipe(::Val{A}, f, to_device, target) where {A} = throw(ArgumentError(lazy"no draft head recipe for architecture $A"))
+draft_recipe(::Val{A}, f, to_device, target, shared) where {A} = throw(ArgumentError(lazy"no draft head recipe for architecture $A"))
 
 from_target(::Nothing, field::Symbol) = throw(ArgumentError(lazy"the file has no $field of its own and no target model was given"))
 from_target(target::Model, field::Symbol) = getfield(target, field)

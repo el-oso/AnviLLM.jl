@@ -109,7 +109,10 @@ end
 
     f = read_gguf("/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf")
     m = load_model(f, ROCArray; nctx = 2048)
-    head = load_draft_head(f, ROCArray, m)
+    @test_throws "shared = true needs the target model" load_draft_head(f, ROCArray; shared = true)
+    # The file is the model's own: the head takes its embedding and output from the model.
+    head = load_draft_head(f, ROCArray, m; shared = true)
+    @test head.model.embed === m.embed && head.model.output.w === m.output.w
     @test head.model.kinds[1][1][2].block isa Parallel
     tok = GGUFTokenizer(f)
     chat(u) = "<|im_start|>user\n$u<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
