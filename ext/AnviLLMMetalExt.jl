@@ -128,7 +128,11 @@ const MMT_BK = 64
 const MMT_THREADS = 128
 # Measured on an Apple M6 (Ornith-1.5-9B, 512 columns, one part, best of 3 rounds): 32 × 128
 # takes ffn_gate in 4.6 ms, ffn_down 5.6 ms and attn_qkv 3.8 ms; 64 × 64 5.5, 9.1 and 5.8;
-# 16 × 256 5.9, 6.5 and 4.2; 32 × 192 5.6, 6.0 and 4.2; a step of 128 values of K, no faster.
+# 16 × 256 5.9, 6.5 and 4.2; 32 × 192 5.6, 6.0 and 4.2. A step of 128 values of K, and
+# loading the next step's weights before this step's products (`mm_loads`), were no faster
+# (bench/remeasure/metal_matmul_tiles.jl, metal_matmul_prefetch.jl). With `Float16` operands
+# the operation's relaxed precision gives the same sums in the same time
+# (metal_matmul_relaxed.jl).
 
 AnviLLM.has_chunk_matmul(::MetalBackend) = Metal.tensor_matmul_capable()
 

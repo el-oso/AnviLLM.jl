@@ -15,9 +15,11 @@ names = length(ARGS) > 3 ? ARGS[4:end] : ["blk.0.ffn_gate.weight", "blk.0.ffn_do
 f = read_gguf(path)
 function timed(g)
     g(); Metal.synchronize()
-    return median(map(1:5) do _
-        t0 = time_ns(); g(); Metal.synchronize(); (time_ns() - t0) / 1.0e3
-    end)
+    return median(
+        map(1:5) do _
+            t0 = time_ns(); g(); Metal.synchronize(); (time_ns() - t0) / 1.0e3
+        end
+    )
 end
 for name in names
     wq = AnviLLM.QWeight(f, name, MtlArray)
@@ -36,8 +38,10 @@ for name in names
     @printf("%s K=%d M=%d T=%d, packing %.0f µs\n", name, K, M, T, tp)
     for (i, (TM, TN, BK)) in enumerate(shapes)
         t = [ts[k][i] for k in 1:3]
-        @printf("  %3d x %3d, BK %3d: %s µs (best %5.2f TFLOP/s)  max diff %.1e\n", TM, TN, BK, join((@sprintf("%6.0f", v) for v in t), " "),
-            2.0 * M * K * T / minimum(t) / 1.0e6, maximum(abs.(Array(ys[i]) .- ref)) / maximum(abs.(ref)))
+        @printf(
+            "  %3d x %3d, BK %3d: %s µs (best %5.2f TFLOP/s)  max diff %.1e\n", TM, TN, BK, join((@sprintf("%6.0f", v) for v in t), " "),
+            2.0 * M * K * T / minimum(t) / 1.0e6, maximum(abs.(Array(ys[i]) .- ref)) / maximum(abs.(ref))
+        )
     end
     flush(stdout)
 end
