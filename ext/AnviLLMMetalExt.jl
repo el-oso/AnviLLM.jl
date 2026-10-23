@@ -109,18 +109,20 @@ AnviLLM.rows_per_segment(fmt::AnviLLM.Q4KFormat, K, M, nu, ::MetalBackend) =
 # On a device with Metal 4 tensor operations, `matmul!` multiplies the activations it packed
 # (`Float16` parts in pass order, see src/quant/matmul.jl) by the weights with MSL's
 # `tensor_ops::matmul2d` in full precision. A threadgroup of `MMT_THREADS` takes `MMT_TM`
-# weight rows by `mmt_tn(P)` columns; per `MMT_BK` values of K it dequantizes its rows'
+# weight rows by `MMT_TN` columns; per `MMT_BK` values of K it dequantizes its rows'
 # chunks into threadgroup memory as `P` `Float16` parts, in pass order (`chunk_values!`), and
 # the operation adds their products with the parts of the columns' packed activations, read
 # from device memory, to a `Float32` tile in threadgroup memory: with two parts, the products
 # of the parts `mma_parts_sum` takes (both first parts, and each first part with the other's
 # second). Partial tiles (rows past M, columns past T) are zero weights and columns the
 # operation does not read; neither is stored.
-const MMT_TM = 64
+const MMT_TM = 32
+const MMT_TN = 128
 const MMT_BK = 64
 const MMT_THREADS = 128
-# Two parts take a second weight plane; 64 columns would then need all 32 KiB of threadgroup memory.
-mmt_tn(P) = P == 1 ? 64 : 32
+# Measured on an Apple M6 (Ornith-1.5-9B, 512 columns, one part, best of 3 rounds): 32 × 128
+# takes ffn_gate in 4.6 ms, ffn_down 5.6 ms and attn_qkv 3.8 ms; 64 × 64 5.5, 9.1 and 5.8;
+# 16 × 256 5.9, 6.5 and 4.2; 32 × 192 5.6, 6.0 and 4.2; a step of 128 values of K, no faster.
 
 AnviLLM.has_chunk_matmul(::MetalBackend) = Metal.tensor_matmul_capable()
 
@@ -185,9 +187,8 @@ function packed_mm_kernel!(y, w, xp, fmt, T, ldy, yoff, KT, ::Val{K}, ::Val{M}, 
 end
 
 function AnviLLM.packed_matmul!(y, w, xp, fmt, K, M, T, KT, parts, ldy, yoff, ::MetalBackend)
-    TN = mmt_tn(parts)
-    @metal threads = MMT_THREADS groups = (cld(M, MMT_TM), cld(T, TN)) packed_mm_kernel!(
-        y, w, xp, fmt, T, ldy, yoff, KT, Val(K), Val(M), Val(parts), Val(MMT_TM), Val(TN), Val(MMT_BK)
+    @metal threads = MMT_THREADS groups = (cld(M, MMT_TM), cld(T, MMT_TN)) packed_mm_kernel!(
+        y, w, xp, fmt, T, ldy, yoff, KT, Val(K), Val(M), Val(parts), Val(MMT_TM), Val(MMT_TN), Val(MMT_BK)
     )
     return y
 end
