@@ -743,19 +743,19 @@ end
     @test_throws "x has" matmul_experts!(devzeros(Float32, M * k * T), w, devzeros(Float32, K * T), fmt, K, M, s; packed)
 end
 
-@testitem "dense Q4_K gate+up fusion, few lanes per row (Muse Glimmer 30B, real GGUF)" setup = [GGMLRef] begin
-    using GGUFForge, AMDGPU, Random
+@testitem "dense Q4_K gate+up fusion, few lanes per row (Muse Glimmer 30B, real GGUF)" setup = [GGMLRef, Dev] begin
+    using GGUFForge, Random
 
-    const MUSE = "/home/el_oso/Documents/claude/ornith15/models/muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
+    const MUSE = joinpath(MODELS, "muse", "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf")
     f = read_gguf(MUSE)
     wg, dg, K, M = load_expert_weights(f, "blk.0.ffn_gate.weight")
     wu, du, _, _ = load_expert_weights(f, "blk.0.ffn_up.weight")
     @test dg === du === :Q4_K && (K, M) == (6656, 19968)
-    w1, w2 = ROCArray(wg), ROCArray(wu)
+    w1, w2 = DevArray(wg), DevArray(wu)
     xh = randn(MersenneTwister(5), Float32, K)
-    x = ROCArray(xh)
-    ids = ROCArray(Int32[0])
-    y1, y2, s1, s2 = (AMDGPU.zeros(Float32, M) for _ in 1:4)
+    x = DevArray(xh)
+    ids = DevArray(Int32[0])
+    y1, y2, s1, s2 = (devzeros(Float32, M) for _ in 1:4)
     AnviLLM.matvec_gather2!(Q4KFormat(), y1, y2, w1, w2, x, ids, K, M, 0)
     # A single dense slot runs `mv2_lanes` lanes per row and two rows per lane; the unfused
     # kernel runs 8 lanes, so the sums agree up to their order.
@@ -774,7 +774,7 @@ end
         @test maximum(abs.(got .- ref)) <= 1.0e-5 * maximum(abs.(ref))
     end
     # The gated form writes `act(gate, up)` of the same sums.
-    g = AMDGPU.zeros(Float32, M)
+    g = devzeros(Float32, M)
     AnviLLM.launch_mv_id2!(Q4KFormat(), g, g, w1, w2, x, ids, K, M, 0, (a, b) -> a * b)
     @test Array(g) == Array(y1) .* Array(y2)
 end
