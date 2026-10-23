@@ -686,8 +686,8 @@ end
     @test_throws "packed has 10 values but needs" AnviLLM.matmul!(y2, w, xs, Q8_0Format(), K, M; packed = devzeros(Float16, 10))
 
     # A strided output: each column at `t * ldy + yoff`, the rest of `y` untouched (it takes
-    # mma_tile, which not every backend has).
-    if AnviLLM.has_mma_tile(DEV_BACKEND)
+    # has_chunk_matmul, which not every backend has).
+    if AnviLLM.has_chunk_matmul(DEV_BACKEND)
         ys = DevArray(fill(-1.0f0, 50 * 37))
         AnviLLM.matmul!(ys, w, xs, Q8_0Format(), K, M; ldy = 50, yoff = 5)
         ysh = reshape(Array(ys), 50, 37)

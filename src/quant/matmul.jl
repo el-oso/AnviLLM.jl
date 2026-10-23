@@ -214,6 +214,21 @@ end
 end
 
 """
+    has_chunk_matmul(backend) -> Bool
+
+Whether `matmul!` on `backend` multiplies all of its columns together, through `mma_tile`
+or through the backend's own `packed_matmul!`, rather than one matvec per column. Prompt
+chunks of more than `COLS_MAX` positions need it.
+"""
+has_chunk_matmul(backend) = mma_products(backend)
+
+# packed_matmul!(y, w, xp, fmt, K, M, T, KT, parts, ldy, yoff, backend): `matmul!`'s product
+# on a backend with `has_chunk_matmul` and without `mma_tile`, from the activations
+# `mm_pack_kernel!` wrote to `xp` (`parts` planes of `T` columns of `KT` values each, in pass
+# order); column `t` goes to `y[t * ldy + yoff .+ (1:M)]`.
+function packed_matmul! end
+
+"""
     matmul_scratch_length(fmt, K, T; parts = 2) -> Int
 
 Length of the `Float16` vector `matmul!` needs as `packed` for `T` columns of `K`
@@ -229,8 +244,10 @@ matmul_scratch_length(fmt::AbstractQuantFormat, K::Integer, T::Integer; parts::I
 holds `T = length(x) ÷ K` columns of `K` activations, and `y[t * ldy + yoff .+ (1:M)]` gets
 column `t` of the product.
 Weights and activations enter the tile multiplies as `parts` `Float16` values each (1 or 2;
-2 keeps about 22 significant bits); sums are `Float32`. On a backend without `mma_tile` it
-runs the matvec once per column instead. Throws `ArgumentError` for mismatched sizes.
+2 keeps about 22 significant bits); sums are `Float32`. On a backend without `mma_tile` but
+with `has_chunk_matmul`, the backend's `packed_matmul!` multiplies the converted
+activations; on any other backend it runs the matvec once per column instead. Throws
+`ArgumentError` for mismatched sizes.
 With `pair = (u, f)` the activations are `f.(x, u)` (`u` of `x`'s length), formed as they are
 converted, as for a gated feed-forward block's last product.
 
@@ -256,21 +273,26 @@ function matmul!(
     isnothing(packed) || length(packed) >= need || throw(ArgumentError(lazy"packed has $(length(packed)) values but needs $need"))
     iszero(T) && return y
     backend = get_backend(y)
-    if has_mma_tile(backend) && default_reduction_width(backend) == 32
+    mma = has_mma_tile(backend) && default_reduction_width(backend) == 32
+    if mma || has_chunk_matmul(backend)
         KT = mm_packed_length(fmt, K, parts)
         xp = isnothing(packed) ? similar(x, Float16, need) : packed
         mm_pack_kernel!(backend, 256)(xp, x, pair, nothing, Int(T), fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
-        WG = mm_workgroup(MM_TM, MM_TN, MM_NTW)
-        mm_kernel!(backend, (WG, 1))(
-            y, w, xp, nothing, fmt, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN), Val(MM_NTW), backend;
-            ndrange = (cld(M, MM_TM) * WG, cld(T, MM_TN)),
-        )
+        if mma
+            WG = mm_workgroup(MM_TM, MM_TN, MM_NTW)
+            mm_kernel!(backend, (WG, 1))(
+                y, w, xp, nothing, fmt, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN), Val(MM_NTW), backend;
+                ndrange = (cld(M, MM_TM) * WG, cld(T, MM_TN)),
+            )
+        else
+            packed_matmul!(y, w, xp, fmt, Int(K), Int(M), Int(T), KT, Int(parts), Int(ldy), Int(yoff), backend)
+        end
         if isnothing(packed)
             KernelAbstractions.unsafe_free!(xp)
             settle_frees!(backend)
         end
     else
-        ldy == M && iszero(yoff) || throw(ArgumentError(lazy"a strided y (ldy, yoff) needs mma_tile, which $backend does not provide"))
+        ldy == M && iszero(yoff) || throw(ArgumentError(lazy"a strided y (ldy, yoff) needs has_chunk_matmul, which $backend does not provide"))
         ids = KernelAbstractions.zeros(backend, Int32, T)
         xa = isnothing(pair) ? x : last(pair).(x, first(pair))
         launch_mv_id!(fmt, y, w, xa, ids, K, M, K)

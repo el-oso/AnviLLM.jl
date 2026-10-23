@@ -263,16 +263,21 @@ function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
         rot = s.rot, vnorm = s.vnorm, qscale = s.scale,
     )
     att = view(pre.att, 1:(nq * T))
-    if T <= COLS_MAX
-        # A few positions in one launch of `attention!`: the chunk kernel's grid follows the
-        # number of positions, which leaves most of the device idle.
-        last = p + T - 1
-        attention!(
-            att, y, c.k, c.v, st.buf.scores, iszero(s.window) ? 0 : max(0, last - s.window + 1), last,
-            s.hd, s.nh, s.nkv, c.nslots; last_from = view(pre.pos, 1:T), s.window, tokens = T, qstride = R,
-        )
-    else
+    if T > COLS_MAX && mma_products(get_backend(att))
         chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window, pre.parts)
+    else
+        # Up to `COLS_MAX` positions per launch of `attention!` (its scratch holds that many):
+        # the chunk kernel's grid follows the number of positions, which for a few of them
+        # leaves most of the device idle, and it needs `mma_tile`.
+        for t0 in 0:COLS_MAX:(T - 1)
+            n = min(COLS_MAX, T - t0)
+            last = p + t0 + n - 1
+            attention!(
+                view(att, (t0 * nq + 1):((t0 + n) * nq)), view(y, (t0 * R + 1):(R * T)), c.k, c.v, st.buf.scores,
+                iszero(s.window) ? 0 : max(0, last - s.window + 1), last, s.hd, s.nh, s.nkv, c.nslots;
+                last_from = view(pre.pos, (t0 + 1):(t0 + n)), s.window, tokens = n, qstride = R,
+            )
+        end
     end
     if s.gated
         ar = reshape(att, nq, T)
