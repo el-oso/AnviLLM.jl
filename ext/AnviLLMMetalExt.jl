@@ -240,6 +240,80 @@ function AnviLLM.pair_matvec!(::AnviLLM.Q4KFormat, y1, y2, w1, w2, x, ids, K, M,
     return true
 end
 
+# One-slot Q6_K in the structure of llama.cpp's kernel_mul_mv_q6_K_f32: a SIMD-group takes
+# two rows, its lanes in pairs taking blocks `ix, ix + 2, ...` (`ix` the lane's parity), lane
+# pair `tid` 16 of a block's activations (4 from each quarter, at `128ip + 4il`) with the
+# matching 6-bit quants of both rows, read as bytes.
+function q6k_mv_kernel!(y, w, x, ids, ::Val{K}, ::Val{M}) where {K, M}
+    lane = Int(Metal.thread_index_in_simdgroup()) - 1
+    sg = Int(Metal.simdgroup_index_in_threadgroup()) - 1
+    gs = (Int(threadgroup_position_in_grid().x) - 1) * MV4_SG + sg
+    nb = K ÷ 256
+    tid, ix = divrem(lane, 2)
+    ip, il = divrem(tid, 8)
+    l0 = 4il
+    is = 8ip + l0 ÷ 16
+    e = Int(ids[1])
+    rows = (min(2gs, M - 1), min(2gs + 1, M - 1))
+    # The rows' first and last bytes, behind ordinary bounds checks: an expert id past the
+    # weights traps here instead of reading past them below.
+    for row in rows
+        checkbounds(w, (e * M + row) * nb * 210 + 1)
+        checkbounds(w, (e * M + row + 1) * nb * 210)
+    end
+    p = reinterpret(Core.LLVMPtr{UInt8, Metal.AS.Device}, pointer(w))
+    acc = (0.0f0, 0.0f0)
+    i = ix
+    while i < nb
+        y0 = i * 256 + 128ip + l0
+        yl = ntuple(k -> x[y0 + 32 * ((k - 1) % 4) + (k - 1) ÷ 4 + 1], Val(16))
+        acc = let acc = acc, yl = yl, i = i
+            ntuple(Val(2)) do j
+                b = ((e * M + min(2gs + j - 1, M - 1)) * nb + i) * 210
+                q1 = b + 64ip + l0
+                qh = b + 128 + 32ip + l0
+                sc = b + 192 + is
+                d = Float32(reinterpret(Float16, UInt16(unsafe_load(p, b + 209)) | (UInt16(unsafe_load(p, b + 210)) << 8)))
+                s = (0.0f0, 0.0f0, 0.0f0, 0.0f0)
+                for l in 0:3
+                    a = unsafe_load(p, q1 + l + 1)
+                    c = unsafe_load(p, q1 + 32 + l + 1)
+                    h = unsafe_load(p, qh + l + 1)
+                    v(q) = Float32(reinterpret(Int8, q)) - 32.0f0
+                    s = (
+                        muladd(yl[4l + 1], v((a & 0x0f) | ((h & 0x03) << 4)), s[1]),
+                        muladd(yl[4l + 2], v((c & 0x0f) | ((h & 0x0c) << 2)), s[2]),
+                        muladd(yl[4l + 3], v((a >> 4) | (h & 0x30)), s[3]),
+                        muladd(yl[4l + 4], v((c >> 4) | ((h & 0xc0) >> 2)), s[4]),
+                    )
+                end
+                scale(k) = Float32(reinterpret(Int8, unsafe_load(p, sc + k + 1)))
+                acc[j] + d * (s[1] * scale(0) + s[2] * scale(2) + s[3] * scale(4) + s[4] * scale(6))
+            end
+        end
+        i += 2
+    end
+    sums = map(acc) do s
+        o = 16
+        while o >= 1
+            s += Metal.simd_shuffle_xor(s, o)
+            o ÷= 2
+        end
+        s
+    end
+    if iszero(lane)
+        2gs < M && (y[2gs + 1] = sums[1])
+        2gs + 1 < M && (y[2gs + 2] = sums[2])
+    end
+    return nothing
+end
+
+function AnviLLM.single_matvec!(::AnviLLM.Q6KFormat, y, w, x, ids, K, M, ::MetalBackend)
+    isone(length(ids)) || return false
+    @metal threads = 32 * MV4_SG groups = cld(M, 2MV4_SG) q6k_mv_kernel!(y, w, x, ids, Val(K), Val(M))
+    return true
+end
+
 # --- Matrix products of a prompt chunk: Metal 4 tensor operations --------------------------
 
 # On a device with Metal 4 tensor operations, `matmul!` multiplies the activations it packed
