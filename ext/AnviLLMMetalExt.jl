@@ -1,0 +1,60 @@
+# Metal extension (Apple GPUs): the SIMD-group width, cross-lane reductions and lane
+# exchanges by SIMD-group shuffles, and the device memory left to allocate.
+#
+# The other backend hooks keep their generic fallbacks. `mma_tile` is not provided: Metal's
+# SIMD-group matrices are 8 × 8 values whose distribution over the lanes is opaque (they are
+# only loaded from and stored to memory), not `mma_tile`'s 16 × 16 tile held as 8 values per
+# lane, so the kernels take their paths without matrix instructions. There are no recorded
+# steps (`has_graphs`) and no persistent kernels (`has_grid_sync`): Metal does not guarantee
+# that the threadgroups of one dispatch run concurrently, which a grid-wide wait needs.
+#
+# Metal.jl 1.12.0-DEV (main at e40ff729) miscompiles kernels that use, after a
+# `@synchronize`, a value computed before it: KernelAbstractions' bounds-checked segments
+# leave LLVM phi nodes with an `undef` incoming value, and the compiled kernel behaves as if
+# every thread took it: each workgroup of `greedy!`'s first kernel writes slot 1. The tests
+# "residual_norm!, attn_heads! and greedy! equal plain CPU versions" fail that way. Metal.jl
+# needs to replace such incoming values (with zero, a valid refinement) in `finish_ir!`.
+module AnviLLMMetalExt
+
+using AnviLLM: AnviLLM
+using Metal: Metal, MetalBackend
+
+# Every Apple GPU runs SIMD-groups of 32 threads.
+AnviLLM.default_reduction_width(::MetalBackend) = 32
+
+# Butterfly shuffle reduction of `acc` across the lane's `Lphys`-wide segment, as in the
+# AMDGPU extension: segments never straddle a SIMD-group (`Lphys` is capped at the width),
+# so XOR masks below `Lphys` pair lanes within one segment. Every lane ends with the
+# segment's sum; no threadgroup memory or barrier is used.
+@inline function AnviLLM.tree_reduce!(buf, li, plane, Lphys, acc, ::MetalBackend)
+    o = Lphys ÷ 2
+    while o >= 1
+        acc += Metal.simd_shuffle_xor(acc, o)
+        o ÷= 2
+    end
+    return acc
+end
+
+@inline AnviLLM.lane_xor(v::Float32, mask, ::MetalBackend) = Metal.simd_shuffle_xor(v, mask)
+
+# The GPU shares system memory with the CPU and with every other process, so what this
+# process can allocate is bounded both by Metal's working-set budget for the device (less
+# what this process holds) and by the memory the system can hand out without paging:
+# `available_system_memory`.
+AnviLLM.free_device_memory(::MetalBackend) = min(Metal.free_memory(), available_system_memory())
+
+# Free, inactive, speculative and purgeable pages (Mach `host_statistics64`, `vm_stat`'s
+# counters), in bytes. `Sys.free_memory()` counts only the free pages, a small part of what
+# macOS reclaims on demand: the inactive pages are the bulk of it.
+function available_system_memory()
+    info = zeros(UInt32, 38)  # HOST_VM_INFO64_COUNT: sizeof(vm_statistics64) ÷ 4
+    count = Ref{UInt32}(length(info))
+    host = ccall(:mach_host_self, UInt32, ())
+    kr = ccall(:host_statistics64, Cint, (UInt32, Cint, Ptr{UInt32}, Ref{UInt32}), host, 4, info, count)  # HOST_VM_INFO64
+    iszero(kr) || error(lazy"host_statistics64 failed: kern_return_t $kr")
+    # natural_t fields: free_count 1, inactive_count 3, purgeable_count 23, speculative_count 24
+    pages = Int(info[1]) + Int(info[3]) + Int(info[23]) + Int(info[24])
+    return pages * Int(ccall(:getpagesize, Cint, ()))
+end
+
+end # module AnviLLMMetalExt

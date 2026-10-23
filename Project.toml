@@ -15,17 +15,20 @@ TypeContracts = "c7a3f1e2-84b5-4d69-9e0a-1f2b3c4d5e6f"
 
 [weakdeps]
 AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
+Metal = "dde4c033-4e86-420c-a63e-0dd931031962"
 
 [sources]
 GGUFForge = {path = "../GGUFForge.jl"}
 
 [extensions]
 AnviLLMAMDGPUExt = "AMDGPU"
+AnviLLMMetalExt = "Metal"
 
 [compat]
 GGUFForge = "0.1"
 KernelAbstractions = "0.10.1"
 Libdl = "1"
+Metal = "1.12"
 Mmap = "1"
 PrecompileTools = "1.2"
 StrictMode = "0.5"
