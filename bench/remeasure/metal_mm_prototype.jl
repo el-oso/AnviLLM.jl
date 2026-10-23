@@ -1,14 +1,16 @@
-# Prototype, not used by AnviLLM: a Q4_K × Float32 matrix product for prompt chunks on Metal
-# with SIMD-group matrices (8 × 8, Float32), checked against `matmul!` (which on Metal runs
-# one matvec per column) and timed beside it and beside the chunks of `COLS_MAX` columns that
-# `prefill!` runs on backends without `mma_tile` (`matvec_cols!`).
+# Prototypes, not used by AnviLLM: Q4_K × Float32 matrix products for prompt chunks on Metal,
+# with SIMD-group matrices (8 × 8) and with Metal 4 tensor operations, each checked against
+# `matmul!` (which on Metal runs one matvec per column) and timed beside it and beside the
+# chunks of `COLS_MAX` columns that `prefill!` runs on backends without `mma_tile`
+# (`matvec_cols!`).
 #
 #   julia --project=<env with AnviLLM, Metal> bench/remeasure/metal_mm_prototype.jl MODEL.gguf [tensor] [T]
 #
-# Each threadgroup of 128 threads (4 SIMD-groups) computes a 32-row × 32-column tile of
-# Y = W X: per 32 values of K it dequantizes the tile's 32 × 32 weights and copies the 32 × 32
-# activations into threadgroup memory, and each SIMD-group accumulates a 16 × 16 quarter of
-# the tile as 2 × 2 8 × 8 matrices. M and T must be multiples of 32.
+# Every kernel runs threadgroups of 128 threads (4 SIMD-groups) and needs M and T to be
+# multiples of its tile. `q4k_mm!`: a 32-row × 32-column tile of Y = W X per threadgroup; per
+# 32 values of K it dequantizes the tile's 32 × 32 weights and copies the 32 × 32 activations
+# into threadgroup memory, and each SIMD-group accumulates a 16 × 16 quarter of the tile as
+# 2 × 2 8 × 8 matrices.
 using AnviLLM, GGUFForge, Metal, Statistics, Printf
 
 const BM = 32
@@ -163,6 +165,95 @@ function q4k_mm_tiled!(y, w, x, K, M, ::Val{TM}, ::Val{TN}, ::Type{E}, ::Type{A}
     end
     return
 end
+
+# The product with Metal 4 tensor operations (`Metal.TensorOpsMatmul2D`, MSL's
+# `tensor_ops::matmul2d`), as llama.cpp's `kernel_mul_mm` does when the device has them: per
+# 32 values of K the threadgroup dequantizes its `TM` × 32 weights into threadgroup memory as
+# Float16, and the operation multiplies them by the activations read from device memory as
+# Float32, adding into a `TM` × `TN` Float32 tile in threadgroup memory (llama.cpp keeps that
+# tile in registers as a cooperative tensor, which Metal.jl does not provide).
+function q4k_mm_tensor!(y, w, x, K, M, T, ::Val{TM}, ::Val{TN}, ::Val{RELAXED}) where {TM, TN, RELAXED}
+    tid = Int(thread_position_in_threadgroup().x) - 1
+    m0 = (Int(threadgroup_position_in_grid().x) - 1) * TM
+    t0 = (Int(threadgroup_position_in_grid().y) - 1) * TN
+    Wt = MtlThreadGroupArray(Float16, (TM, BK))
+    Ct = MtlThreadGroupArray(Float32, (TM, TN))
+    for e in (tid + 1):128:(TM * TN)
+        Ct[e] = 0.0f0
+    end
+    tW = Metal.MtlInlineTensor(Wt)
+    tC = Metal.MtlInlineTensor(Ct)
+    tX = Metal.MtlInlineTensor(x, (K, T))
+    op = Metal.TensorOpsMatmul2D(Metal.matmul2d_descriptor(TM, TN, BK; relaxed_precision = RELAXED, mode = Metal.matmul2d_multiply_accumulate), Val(4))
+    nsb = K ÷ 256
+    VW = TM * BK ÷ 128
+    rw, lw = divrem(tid * VW, BK)
+    threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+    k0 = 0
+    while k0 < K
+        sb, within = divrem(k0, 256)
+        j = within ÷ 32
+        sb0 = ((m0 + rw) * nsb + sb) * 144
+        d = Float32(reinterpret(Float16, UInt16(w[sb0 + 1]) | (UInt16(w[sb0 + 2]) << 8)))
+        dmin = Float32(reinterpret(Float16, UInt16(w[sb0 + 3]) | (UInt16(w[sb0 + 4]) << 8)))
+        s, mn = scale_min(w, sb0, j)
+        a = d * Float32(s)
+        b = dmin * Float32(mn)
+        qb = sb0 + 16 + 32 * (j ÷ 2) + lw
+        for i in 1:VW
+            byte = w[qb + i]
+            q = iseven(j) ? byte & 0x0f : byte >> 4
+            Wt[rw + 1, lw + i] = Float16(a * Float32(q) - b)
+        end
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        op(tW, view(tX, (k0 + 1, t0 + 1), (BK, TN)), tC)
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        k0 += BK
+    end
+    for e in (tid + 1):128:(TM * TN)
+        rr, cc = divrem(e - 1, TM)
+        y[(t0 + rr) * M + m0 + cc + 1] = Ct[cc + 1, rr + 1]
+    end
+    return
+end
+
+# The same with the Float32 tile in `y` itself (device memory, zeroed beforehand), so that
+# tiles larger than threadgroup memory holds can be tried.
+function q4k_mm_tensor_dev!(y, w, x, K, M, T, ::Val{TM}, ::Val{TN}, ::Val{RELAXED}) where {TM, TN, RELAXED}
+    tid = Int(thread_position_in_threadgroup().x) - 1
+    m0 = (Int(threadgroup_position_in_grid().x) - 1) * TM
+    t0 = (Int(threadgroup_position_in_grid().y) - 1) * TN
+    Wt = MtlThreadGroupArray(Float16, (TM, BK))
+    tW = Metal.MtlInlineTensor(Wt)
+    tC = view(Metal.MtlInlineTensor(y, (M, T)), (m0 + 1, t0 + 1), (TM, TN))
+    tX = Metal.MtlInlineTensor(x, (K, T))
+    op = Metal.TensorOpsMatmul2D(Metal.matmul2d_descriptor(TM, TN, BK; relaxed_precision = RELAXED, mode = Metal.matmul2d_multiply_accumulate), Val(4))
+    nsb = K ÷ 256
+    VW = TM * BK ÷ 128
+    rw, lw = divrem(tid * VW, BK)
+    k0 = 0
+    while k0 < K
+        sb, within = divrem(k0, 256)
+        j = within ÷ 32
+        sb0 = ((m0 + rw) * nsb + sb) * 144
+        d = Float32(reinterpret(Float16, UInt16(w[sb0 + 1]) | (UInt16(w[sb0 + 2]) << 8)))
+        dmin = Float32(reinterpret(Float16, UInt16(w[sb0 + 3]) | (UInt16(w[sb0 + 4]) << 8)))
+        s, mn = scale_min(w, sb0, j)
+        a = d * Float32(s)
+        b = dmin * Float32(mn)
+        qb = sb0 + 16 + 32 * (j ÷ 2) + lw
+        for i in 1:VW
+            byte = w[qb + i]
+            q = iseven(j) ? byte & 0x0f : byte >> 4
+            Wt[rw + 1, lw + i] = Float16(a * Float32(q) - b)
+        end
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        op(tW, view(tX, (k0 + 1, t0 + 1), (BK, TN)), tC)
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup | Metal.MemoryFlagDevice)
+        k0 += BK
+    end
+    return
+end
 path = ARGS[1]
 name = get(ARGS, 2, "blk.0.ffn_gate.weight")
 T = parse(Int, get(ARGS, 3, "512"))
@@ -204,4 +295,16 @@ for (TM, TN, E, A) in ((64, 32, Float32, Float32), (64, 64, Float32, Float32), (
     run!() = @metal threads = 128 groups = (M ÷ TM, T ÷ TN) q4k_mm_tiled!(y2, wbytes, x, K, M, Val(TM), Val(TN), E, A)
     tt = timed(run!)
     @printf("tiled %2d x %2d, %-7s tiles, %-7s sums: %9.0f µs  %6.2f TFLOP/s  max rel. diff %.2e\n", TM, TN, E, A, tt, flops / tt / 1.0e6, relerr(Array(y2)))
+end
+for (TM, TN, RELAXED) in ((64, 32, false), (64, 64, false), (32, 64, false), (64, 64, true))
+    y3 = Metal.zeros(Float32, M * T)
+    run!() = @metal threads = 128 groups = (M ÷ TM, T ÷ TN) q4k_mm_tensor!(y3, wbytes, x, K, M, T, Val(TM), Val(TN), Val(RELAXED))
+    tt = timed(run!)
+    @printf("tensor ops %2d x %2d%s:  %9.0f µs  %6.2f TFLOP/s  max rel. diff %.2e\n", TM, TN, RELAXED ? ", relaxed" : "", tt, flops / tt / 1.0e6, relerr(Array(y3)))
+end
+for (TM, TN, RELAXED) in ((64, 64, true), (64, 128, true), (128, 64, true), (128, 128, true), (64, 128, false))
+    y4 = Metal.zeros(Float32, M * T)
+    run!() = (fill!(y4, 0.0f0); @metal threads = 128 groups = (M ÷ TM, T ÷ TN) q4k_mm_tensor_dev!(y4, wbytes, x, K, M, T, Val(TM), Val(TN), Val(RELAXED)))
+    tt = timed(run!)
+    @printf("tensor ops %3d x %3d%s, sums in y:  %9.0f µs  %6.2f TFLOP/s  max rel. diff %.2e\n", TM, TN, RELAXED ? ", relaxed" : "", tt, flops / tt / 1.0e6, relerr(Array(y4)))
 end
