@@ -17,7 +17,41 @@
 module AnviLLMMetalExt
 
 using AnviLLM: AnviLLM
+using AnviLLM.KernelAbstractions: @kernel, @index, @localmem, @synchronize, synchronize
 using Metal: Metal, MetalBackend
+
+# Each workgroup writes, after a barrier, a value it computed before it: workgroup `g` stores
+# `g` in slot `g`. With the miscompilation above, every workgroup writes slot 1.
+@kernel function barrier_probe!(out, ::Val{WG}) where {WG}
+    li = @index(Local, Linear)
+    g = @index(Group, Linear)
+    buf = @localmem Float32 (WG,)
+    buf[li] = Float32(g)
+    @synchronize
+    if isone(li)
+        out[g] = buf[WG]
+    end
+end
+
+# The probe's failure, if it failed. Julia only logs an error thrown by an extension's
+# `__init__` and goes on loading, with this extension's methods already defined, so
+# `free_device_memory`, which `load_model` calls before it uploads anything, throws it again.
+const MISCOMPILED = Ref{Union{Nothing, ErrorException}}(nothing)
+
+function __init__()
+    Metal.functional() || return
+    out = Metal.fill(-1.0f0, 4)
+    barrier_probe!(MetalBackend(), 32)(out, Val(32); ndrange = 4 * 32)
+    synchronize(MetalBackend())
+    got = Array(out)
+    got == 1:4 && return nothing
+    MISCOMPILED[] = ErrorException(
+        "this Metal.jl miscompiles kernels that use a value across @synchronize (a phi node with an " *
+            "undef incoming value; see the header of ext/AnviLLMMetalExt.jl), so AnviLLM's kernels would " *
+            "give wrong results: four workgroups wrote $got instead of [1.0, 2.0, 3.0, 4.0]"
+    )
+    throw(MISCOMPILED[])
+end
 
 # Every Apple GPU runs SIMD-groups of 32 threads.
 AnviLLM.default_reduction_width(::MetalBackend) = 32
@@ -41,7 +75,10 @@ end
 # process can allocate is bounded both by Metal's working-set budget for the device (less
 # what this process holds) and by the memory the system can hand out without paging:
 # `available_system_memory`.
-AnviLLM.free_device_memory(::MetalBackend) = min(Metal.free_memory(), available_system_memory())
+function AnviLLM.free_device_memory(::MetalBackend)
+    isnothing(MISCOMPILED[]) || throw(MISCOMPILED[])
+    return min(Metal.free_memory(), available_system_memory())
+end
 
 # Free, inactive, speculative and purgeable pages (Mach `host_statistics64`, `vm_stat`'s
 # counters), in bytes. `Sys.free_memory()` counts only the free pages, a small part of what
