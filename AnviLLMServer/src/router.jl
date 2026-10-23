@@ -171,17 +171,24 @@ function check_state_fits(l::MemoryLayout, ctx::Integer, free::Integer; margin::
     return Int(ctx)
 end
 
-# Device memory kept free beyond the computed states, for what `memory_layout` leaves out and
-# for the desktop. Measured on the R9700 against the layout (three 6.7k–25.7k-token requests
-# after loading): Qwen3.8-27B-pi with 3 drafts at 147456 positions used 0.04 GiB beyond it and
-# left 0.72 GiB free at its lowest; Ornith-1.5-35B-A3B with 1 draft at 262144 used 0.16 GiB
-# beyond it; Muse Glimmer 30B at 131072 used 0.19 GiB less.
-const MARGIN = 3 * 2^28
+# The most device memory a served model takes beyond its layout's states once its weights are
+# on the device: workspace and pool overhead the layout leaves out. Measured on the R9700 with
+# requests of 32K and 105K–189K tokens: Qwen3.8-27B-TurboFCFusion (own block, 3 drafts, 131072
+# positions) 0.81 GiB, Qwen3.8-27B-pi (3 drafts, 131072) 0.38, Muse Glimmer 30B (131072) 0.31,
+# Ornith-1.5-35B-A3B (1 draft, 262144) 0.12.
+const STATE_SLACK = 2^30
+
+# Device memory left unused beyond `STATE_SLACK`, for the desktop and other processes: a
+# model's peak stays this far below the device's memory (29.86 of 31.86 GiB on the R9700).
+const DEVICE_RESERVE = 2^31
+
+# Device memory kept free beyond the computed states.
+const MARGIN = STATE_SLACK + DEVICE_RESERVE
 
 # What the weights take on the device beyond the files' tensor bytes, counted before they are
-# loaded (measured 0.40 GiB for Qwen3.8-27B-pi with its draft file, 0.97 GiB for
-# Ornith-1.5-35B-A3B, 0.42 GiB for Muse Glimmer 30B; 0.3–0.8 GiB stays in use by the process
-# after the model is freed).
+# loaded (measured 0.12 GiB for Qwen3.8-27B-pi with its draft file, 0.11 for
+# Qwen3.8-27B-TurboFCFusion, 0.58 for Ornith-1.5-35B-A3B, 0.31 for Muse Glimmer 30B; 0.3–0.8 GiB
+# stays in use by the process after the model is freed).
 const WEIGHTS_SLACK = 2^30
 
 # --- model discovery ------------------------------------------------------------------------

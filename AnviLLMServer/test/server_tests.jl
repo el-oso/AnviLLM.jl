@@ -767,6 +767,11 @@ end
     # check_state_fits: the states for ctx and the margin must fit in the free memory beside the
     # loaded weights, which are not counted again.
     @test S.check_state_fits(l, 16384, 2GiB + 16384 * 64 * 1024; margin = GiB) == 16384
+    # The service margin: the measured slack beyond the states plus the reserve left unused; a
+    # context fit after loading leaves at least that much free.
+    @test S.MARGIN == S.STATE_SLACK + S.DEVICE_RESERVE
+    ctx = S.fit_context(20GiB, l; margin = S.MARGIN, trained = 1 << 20, loaded = true)
+    @test 20GiB - S.state_bytes(l, ctx) >= S.MARGIN > 20GiB - S.state_bytes(l, ctx + 4096)
     @test_throws "ctx 16385 needs 3.0 GiB of device memory beside the weights, with 1.0 GiB kept free; 3.0 GiB are free" S.check_state_fits(l, 16385, 3GiB; margin = GiB)
 end
 

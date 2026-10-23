@@ -384,30 +384,35 @@ end
     end
 end
 
-@testitem "router: contexts computed for the service models match the measured fits (model files)" begin
+@testitem "router: contexts computed for the service models stay within the measured peaks (model files)" begin
     using AnviLLMServer
     const S = AnviLLMServer
 
     M = "/home/el_oso/Documents/claude/ornith15/models"
     GiB = 2^30
-    # Free device memory once the weights and the draft head were loaded (R9700, 31.65 GiB free
-    # before), the context each configuration was measured to fit at, and the most device memory
-    # its states took beyond the weights over three requests of up to 25.7k tokens.
+    # Measured on the R9700 (31.86 GiB, 31.51 free before loading, needle requests of 32K and
+    # 105K–189K tokens, bench/remeasure/fit_probe.jl): the free device memory once the weights
+    # and the draft head were loaded, the context the states were measured at, the most device
+    # memory the process took beyond its weights there, and the context fit_context chooses.
     cases = [
-        ("$M/Qwen3.8-27B-pi-Q4_K_M.gguf", "$M/mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf", 3, 12.92, 147456, 12.197),
-        ("$M/Ornith-1.5-35B-Q4_K_M.gguf", nothing, 1, 10.475, 262144, 7.225),
-        ("$M/muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf", nothing, 0, 15.64, 131072, 2.43),
+        ("$M/davidau/Qwen3.8-27B-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q4_K_M.gguf", "self", 3, 14.18, 131072, 11.81, 131072),
+        ("$M/Qwen3.8-27B-pi-Q4_K_M.gguf", "$M/mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf", 3, 13.05, 131072, 11.38, 114688),
+        ("$M/Ornith-1.5-35B-Q4_K_M.gguf", "self", 1, 10.72, 262144, 7.19, 262144),
+        ("$M/muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf", nothing, 0, 15.61, 131072, 2.93, 131072),
     ]
     if !all(c -> isfile(c[1]), cases)
         @info "skipping: the service models are not on this machine"
     else
-        for (path, draft, nd, free, ctx, used) in cases
+        for (path, draft, nd, free, measured, used, fit) in cases
             f = S.read_gguf(path)
-            l = S.memory_layout(f; draft = isnothing(draft) ? nothing : S.read_gguf(draft), draft_max = nd)
+            l = S.memory_layout(f; draft = draft in (nothing, "self") ? nothing : S.read_gguf(draft), draft_max = nd)
             trained = Int(S.arch_key(f.metadata, "context_length"))
-            @test S.fit_context(round(Int, free * GiB), l; margin = S.MARGIN, trained, loaded = true) == ctx
-            # What the states took stays within the computed layout and the margin.
-            @test used * GiB <= S.state_bytes(l, ctx) + S.MARGIN
+            # Beyond its states the process took at most STATE_SLACK.
+            @test used * GiB - S.state_bytes(l, measured) <= S.STATE_SLACK
+            ctx = S.fit_context(round(Int, free * GiB), l; margin = S.MARGIN, trained, loaded = true)
+            @test ctx == fit
+            # At the chosen context, DEVICE_RESERVE stays unused even at the measured slack.
+            @test round(Int, free * GiB) - S.state_bytes(l, ctx) - (used * GiB - S.state_bytes(l, measured)) >= S.DEVICE_RESERVE
         end
     end
 end
