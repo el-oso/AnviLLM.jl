@@ -216,10 +216,28 @@ AnviLLM already loads a GGUF file from any path with no import step):
   time and tokens, and checks the diff against the house rules. Scores per model and task
   to a file. Tasks: a folder per task (prompt, starting files, hidden tests), growing from
   what models get wrong in practice.
-- **Fine-tuning for Julia**, only if the exam shows a gap that prompts and context do not
-  close. A 35B MoE in bf16 (about 70 GB) does not fit the R9700 even for LoRA, and the
-  mature training tools are Python; a Julia path would need training (backward pass,
-  optimizer) on top of AnviLLM's forward pass.
+- **LoRA training in Julia (Lux and/or Flux).** Fine-tuning models for AnviLLM without a
+  Python stack: LoRA adapters trained in Julia on top of AnviLLM's forward pass. Needs:
+  - LoRA layers (a low-rank `B*A` added to a frozen projection) as Lux and/or Flux layers;
+  - a backward pass through AnviLLM's kernels for every operation of the supported
+    recipes, including qwen35's linear-attention layers: gradients through the frozen
+    weights to the activations, and to the adapter weights;
+  - gradient checkpointing, an optimizer (Optimisers.jl AdamW), and a training loop that
+    trains only on assistant tokens of chat-template-rendered examples;
+  - saving adapters (PEFT safetensors or GGUF LoRA) and loading them in AnviLLM, merged
+    into the weights or applied at run time.
+
+  A 35B MoE in bf16 (about 70 GB) does not fit the R9700 even for LoRA, so whether the
+  backward pass can run over quantized frozen weights decides what galen itself can
+  train. Until this exists, fine-tuning uses the Python tools (Unsloth) in a container.
+- **Every GGUF weight format.** `quant_format` covers F32, BF16, Q4_0, Q4_K, Q5_K, Q6_K
+  and Q8_0, so a file with any other tensor type does not load. Mixed-precision files mix
+  many: Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S has 866 tensors in 12 types, including
+  IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and Q2_K. Missing: F16, Q4_1,
+  Q5_0, Q5_1, Q2_K, Q3_K, the IQ family (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
+  IQ3_S, IQ4_NL, IQ4_XS; codebook grids rather than plain scales), MXFP4 and the ternary
+  TQ1_0/TQ2_0. Each needs its block layout, a dequantize for prefill and a matrix-vector
+  kernel for decode, checked against llama.cpp's reference dequantization.
 - **More architectures.** Recipes cover gemma4, qwen35, qwen35moe and muse-glimmer.
   Muse's own draft model (DFlash) and vision projector are not supported. Translating
   Hugging Face `modeling_*.py` (read as text) into recipes: feasibility study done,
@@ -425,4 +443,3 @@ Each of these is kept only if a measurement shows it helps:
 - Multimodal input.
 - Speculative decoding (done; see remaining-work item 6(g)).
 - Sampling other than greedy (now in the backlog).
-- Formats other than those in the two files.
