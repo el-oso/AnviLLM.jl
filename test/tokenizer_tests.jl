@@ -120,7 +120,7 @@ end
 @testitem "qwen35 tokenizer matches llama.cpp (Qwen3.8-27B, real GGUF)" begin
     using AnviLLM, GGUFForge
 
-    const QWEN = "/home/el_oso/Documents/claude/ornith15/models/ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf"
+    const QWEN = "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"
     const ORNITH = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf"
 
     f = read_gguf(QWEN)
@@ -188,7 +188,7 @@ end
 @testitem "AbstractTokenizer contract: StrictMode, byte-level BPE (Qwen3.8-27B, real GGUF)" begin
     using AnviLLM, GGUFForge, StrictMode
 
-    const QWEN = "/home/el_oso/Documents/claude/ornith15/models/ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf"
+    const QWEN = "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"
 
     tok = GGUFTokenizer(read_gguf(QWEN))
     text = "It is a truth universally acknowledged, that a single man in possession of a good fortune, " *
@@ -222,7 +222,7 @@ end
 @testitem "byte-level word splitter: block masks agree with the scalar splitter" begin
     using AnviLLM, GGUFForge, Random
 
-    const QWEN = "/home/el_oso/Documents/claude/ornith15/models/ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf"
+    const QWEN = "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"
 
     tok = GGUFTokenizer(read_gguf(QWEN))
     ws = AnviLLM.BPEWorkspace(tok)

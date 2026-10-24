@@ -11,5 +11,7 @@ ENV["ANVILLM_TUNING_FILE"] = joinpath(mktempdir(), "tuning.toml")
 # match it run.
 const ONLY = get(ENV, "ANVILLM_TEST_ONLY", "")
 # AnviLLMServer is a separate package with its own test environment; git worktrees under
-# .claude/ hold other checkouts of this package, whose test items are not this one's.
-@run_package_tests filter = ti -> !occursin("/AnviLLMServer/", ti.filename) && !occursin("/.claude/", ti.filename) && occursin(Regex(ONLY), ti.name)
+# .claude/ hold other checkouts of this package, whose test items are not this one's (the
+# path is taken relative to this directory, so that a checkout that is itself such a
+# worktree keeps its own items).
+@run_package_tests filter = ti -> !occursin("/AnviLLMServer/", ti.filename) && !occursin("/.claude/", relpath(ti.filename, @__DIR__)) && occursin(Regex(ONLY), ti.name)

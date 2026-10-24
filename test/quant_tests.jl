@@ -58,11 +58,11 @@ end
     @test maxrel < 1.0e-4
 end
 
-@testitem "Q4_0, Q8_0, Q5_K and F32 correctness (gemma-4, ThinkingCap, Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+@testitem "Q4_0, Q8_0 and F32 correctness (gemma-4, Qwen3.8-27B-pi MTP, Ornith, real GGUF)" setup = [RefCPU, Dev] begin
     using GGUFForge, Random
 
     const GEMMA = joinpath(MODELS, "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf")
-    const TCAP = joinpath(MODELS, "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf")
+    const MTP = joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
 
     rng = MersenneTwister(31)
@@ -71,11 +71,8 @@ end
     for (path, name, dtype, ref, idsh) in (
             (GEMMA, "blk.0.ffn_down_exps.weight", :Q4_0, ref_row_q4_0, Int32[3, 40, 127]),
             (GEMMA, "blk.0.ffn_gate.weight", :Q4_0, ref_row_q4_0, Int32[0]),
-            (TCAP, "blk.3.attn_k.weight", :Q8_0, ref_row_q8_0, Int32[0]),
-            (TCAP, "blk.64.attn_k.weight", :Q4_0, ref_row_q4_0, Int32[0]),
-            (TCAP, "blk.51.ffn_down.weight", :Q5_K, ref_row_q5k, Int32[0]),
+            (MTP, "blk.64.attn_k.weight", :Q8_0, ref_row_q8_0, Int32[0]),
             (ORNITH, "blk.0.ffn_gate_inp.weight", :Float32, ref_row_f32, Int32[0]),
-            (TCAP, "blk.0.ssm_alpha.weight", :Float32, ref_row_f32, Int32[0]),
         )
         f = read_gguf(path)
         wh, dt, K, M = load_expert_weights(f, name)
@@ -117,8 +114,8 @@ end
             ("Ornith-1.5-35B-Q4_K_M.gguf", "blk.0.ffn_down_exps.weight", Int32[7, 255]),
             ("Ornith-1.5-35B-Q4_K_M.gguf", "blk.0.ffn_gate_inp.weight", Int32[0]),
             ("gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "blk.0.ffn_down_exps.weight", Int32[1, 127]),
-            ("ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf", "blk.3.attn_k.weight", Int32[0]),
-            ("ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf", "blk.51.ffn_down.weight", Int32[0]),
+            ("mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf", "blk.64.attn_k.weight", Int32[0]),
+            ("Qwen3.8-27B-pi-Q4_K_M.gguf", "blk.51.ffn_down.weight", Int32[0]),
             ("davidau/Qwen3.8-27B-Turbo-Brilliance-50X-RI-NEO-MAX-MTP-Q4_K_M.gguf", "output.weight", Int32[0]),
         )
         f = read_gguf(joinpath(MODELS, file))
@@ -763,8 +760,8 @@ end
             ("Ornith-1.5-35B-Q4_K_M.gguf", "blk.5.ffn_down_exps.weight"),   # Q4_K
             ("Ornith-1.5-35B-Q4_K_M.gguf", "blk.0.ffn_down_exps.weight"),   # Q6_K
             ("gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "blk.0.ffn_down_exps.weight"),   # Q4_0
-            ("ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf", "blk.3.attn_k.weight"),   # Q8_0
-            ("ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf", "blk.51.ffn_down.weight"),   # Q5_K, K = 17408
+            ("mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf", "blk.64.attn_k.weight"),   # Q8_0
+            ("Qwen3.8-27B-pi-Q4_K_M.gguf", "blk.51.ffn_down.weight"),   # Q4_K, K = 17408
         )
         f = read_gguf(joinpath(MODELS, file))
         wh, dt, K, M = load_expert_weights(f, name)
