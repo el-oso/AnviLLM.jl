@@ -9,6 +9,7 @@ using PrecompileTools: @setup_workload, @compile_workload
 
 include("quant/common.jl")
 include("contracts.jl")
+include("quant/iq_grids.jl")
 include("quant/generic.jl")
 include("gguf_bridge.jl")
 include("ops.jl")
@@ -37,6 +38,8 @@ export Speculator, generate!, Rejection, propose!, verify!, sample_probs!, Draft
 export QWeight, forward!, prefill!, reset!, Snapshot, snapshot, snapshot!, restore!, SamplingParams, Sampler, sample!
 export load_hf, load_model, Model, ModelState, Sublayer, OutputHead, NoNorm, AttentionSpec, Attention, GLU, MoE, Parallel, DeltaNetSpec, GatedDeltaNet
 export AbstractQuantFormat, Q4KFormat, Q5KFormat, Q6KFormat, Q4_0Format, Q8_0Format, F32Format, BF16Format, quant_format
+export F16Format, Q4_1Format, Q5_0Format, Q5_1Format, Q2KFormat, Q3KFormat, IQ4_NLFormat, IQ4_XSFormat, MXFP4Format, TQ1_0Format, TQ2_0Format
+export IQ2_XXSFormat, IQ2_XSFormat, IQ2_SFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat, IQ1_MFormat
 export block_bytes, block_elems, matvec_cols!, matvec_gather!, matvec_gather_routed!, matvec_gather2!
 export n_experts, check_expert_ids
 export AbstractTokenizer, GGUFTokenizer, tokenize, tokenize!, detokenize, detokenize!, is_eog, release!

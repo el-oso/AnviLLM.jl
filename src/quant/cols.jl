@@ -32,13 +32,12 @@ cols_split_lanes(fmt) = SPLIT_LANES
 sums_apart(fmt) = cols_lanes(fmt) < 32
 
 @inline raw_value(::Union{AffineMin, Offset}, q) = Float32(q)
-@inline raw_value(::Signed8, q) = Float32(reinterpret(Int8, q % UInt8))
-@inline raw_value(::Plain, q) = reinterpret(Float32, q)
+@inline raw_value(rule::Union{Signed8, Plain, Table, IQ1Delta}, q) = elem_value(rule, q)
 
 # A sub-group's value is `alpha * raw + beta`.
 @inline value_affine(::AffineMin, d, dmin, sc, mn) = (d * sc, -(dmin * mn))
 @inline value_affine(::Offset{C}, d, dmin, sc, mn) where {C} = (d * sc, -(Float32(C) * (d * sc)))
-@inline value_affine(::Union{Signed8, Plain}, d, dmin, sc, mn) = (d * sc, 0.0f0)
+@inline value_affine(::Union{Signed8, Plain, Table, IQ1Delta}, d, dmin, sc, mn) = (d * sc, 0.0f0)
 
 # Sub-group `s`'s `(alpha, beta)` of a fetched chunk.
 @inline function sub_affine(rule, fetched, s)

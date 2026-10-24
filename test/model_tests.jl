@@ -1152,7 +1152,7 @@ end
     @test all(iszero, GGUFForge.raw_tensor_bytes(f, "c"))
     @test length(GGUFForge.raw_tensor_bytes(f, "c")) == 2 * 4 * 2 * 34
     @test collect(GGUFForge.tensor_data(f, "b")) == ones(Float32, 5)
-    @test_throws "AnviLLM has no kernel for ggml type Q2_K (tensor d)" AnviLLM.synthetic_gguf(Dict{String, Any}(), [("d", :Q2_K, [256])])
+    @test_throws "AnviLLM has no kernel for ggml type Q8_1 (tensor d)" AnviLLM.synthetic_gguf(Dict{String, Any}(), [("d", :Q8_1, [256])])
 
     archs = AnviLLM.recipe_archs()
     @test sort(archs) == [:gemma4, Symbol("muse-glimmer"), :qwen35, :qwen35moe]

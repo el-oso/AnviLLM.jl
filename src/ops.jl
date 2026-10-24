@@ -8,7 +8,7 @@
 # the per-element form of `combine`/`accum` in `quant/generic.jl`, evaluated in the same
 # order as ggml's `dequantize_row_*`.
 @inline dequant_value(::AffineMin, d, dmin, sc, mn, q) = (d * sc) * Float32(q) - dmin * mn
-@inline dequant_value(rule::Union{Offset, Signed8, Plain}, d, dmin, sc, mn, q) = (d * sc) * elem_value(rule, q)
+@inline dequant_value(rule::FMARule, d, dmin, sc, mn, q) = (d * sc) * elem_value(rule, q)
 
 # Writes the values of chunk `j` of the block at `base` to `out[obase + 1 + ...]`: sub-group
 # `s`'s values from `obase + s * sstride` on. The default `sstride` puts them at the

@@ -1,5 +1,6 @@
 # The device the tests run on, chosen by the environment variable ANVILLM_TEST_BACKEND:
-# "amdgpu" (the default) or "metal". The chosen GPU package must be in the test
+# "amdgpu" (the default), "metal" or "cpu" (KernelAbstractions' CPU backend, in an
+# environment without the GPU packages). The chosen GPU package must be in the test
 # environment; the other need not be. ANVILLM_TEST_MODELS is the directory of the GGUF files
 # the tests read.
 @testmodule Dev begin
@@ -25,7 +26,16 @@
         const devsync = Metal.synchronize
         const DEV_BACKEND = MetalBackend()
         const DEV_TRAP = Metal.KernelException
+    elseif NAME == "cpu"
+        using KernelAbstractions
+        const DevArray = Array
+        const devzeros = zeros
+        const devones = ones
+        const devfill = fill
+        devsync() = nothing
+        const DEV_BACKEND = CPU()
+        const DEV_TRAP = Exception
     else
-        error("ANVILLM_TEST_BACKEND is $(repr(NAME)), not \"amdgpu\" or \"metal\"")
+        error("ANVILLM_TEST_BACKEND is $(repr(NAME)), not \"amdgpu\", \"metal\" or \"cpu\"")
     end
 end

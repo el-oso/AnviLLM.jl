@@ -10,15 +10,18 @@
 # elements (one per byte) into each loaded 32-bit word, BF16 two, F32 one.
 elems_per_word(::AbstractQuantFormat) = 4
 elems_per_word(::F32Format) = 1
-elems_per_word(::BF16Format) = 2
-nsubgroups(::Union{Q4KFormat, Q5KFormat, Q4_0Format}) = 2
-nsubgroups(::Q6KFormat) = 4
-nsubgroups(::Union{Q8_0Format, F32Format, BF16Format}) = 1
-words_per_subgroup(::Union{Q4KFormat, Q5KFormat, Q8_0Format}) = 8
-words_per_subgroup(::Q6KFormat) = 1
-words_per_subgroup(::Q4_0Format) = 4
+elems_per_word(::Union{BF16Format, F16Format}) = 2
+# The formats whose chunk is a run of 16-value halves: low nibbles (or the first groups) in
+# sub-group 0, high in sub-group 1.
+const HalvesFormat = Union{Q4_0Format, Q4_1Format, Q5_0Format, Q5_1Format, IQ4_NLFormat, IQ4_XSFormat, MXFP4Format, IQ2_XSFormat, IQ2_SFormat, IQ1_MFormat}
+nsubgroups(::Union{Q4KFormat, Q5KFormat, HalvesFormat}) = 2
+nsubgroups(::Union{Q6KFormat, Q2KFormat, Q3KFormat, TQ2_0Format}) = 4
+nsubgroups(::Union{Q8_0Format, F32Format, BF16Format, F16Format, TQ1_0Format, IQ2_XXSFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat}) = 1
+words_per_subgroup(::Union{Q4KFormat, Q5KFormat, Q8_0Format, IQ2_XXSFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat}) = 8
+words_per_subgroup(::Union{Q6KFormat, Q2KFormat, Q3KFormat, TQ1_0Format, TQ2_0Format}) = 1
+words_per_subgroup(::HalvesFormat) = 4
 words_per_subgroup(::F32Format) = 32
-words_per_subgroup(::BF16Format) = 16
+words_per_subgroup(::Union{BF16Format, F16Format}) = 16
 
 # `block_bytes(fmt)` counted in `w`'s own element type.
 block_stride(fmt::AbstractQuantFormat) = block_bytes(fmt) ÷ sizeof(weight_eltype(fmt))
@@ -57,29 +60,50 @@ end
 # `AffineMin` (Q4_K and Q5_K here; also Q2_K) applies the min term over the sub-group's
 # summed activations; `Offset{C}` (Q6_K here; also Q3_K) instead folds a per-element additive
 # constant into the dot product itself via `elem_value`, so no min term is needed;
-# `Signed8` (Q8_0) reads each quant as a two's-complement byte; `Plain` (F32, BF16) reads each
-# value as the `Float32` bits `gather_byte` gives.
+# `Signed8` (Q8_0, and the IQ2/IQ3 codebook formats, whose `group_word` applies the signs)
+# reads each quant as a two's-complement byte; `Plain` (F32, BF16, F16) reads each value as
+# the `Float32` bits `gather_byte` gives; `Table` (IQ4_NL, IQ4_XS, MXFP4) looks each nibble up
+# in a 16-entry table of signed bytes, entries 0–7 in `LO` and 8–15 in `HI` (little-endian);
+# `IQ1Delta` (IQ1_S, IQ1_M) reads bits 0–1 as a value in -1, 0, 1 (3 encodes -1) and bit 2 as
+# the sign of a ±1/8 shift. Q4_1 and Q5_1 (`d * q + m`) are `AffineMin` with the minimum
+# negated into `dmin` and unit sub-group scales.
 struct AffineMin end
 struct Offset{C} end
 struct Signed8 end
 struct Plain end
-value_rule(::Union{Q4KFormat, Q5KFormat}) = AffineMin()
+struct Table{LO, HI} end
+struct IQ1Delta end
+Table(values) = Table{pack_bytes(values[1:8]), pack_bytes(values[9:16])}()
+pack_bytes(bytes) = foldr((b, acc) -> (acc << 8) | (reinterpret(UInt8, Int8(b)) % UInt64), bytes; init = UInt64(0))
+const IQ4NL_TABLE = Table((-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113))
+# E2M1 values, doubled (the E8M0 scale is halved to match).
+const FP4_TABLE = Table((0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12))
+value_rule(::Union{Q4KFormat, Q5KFormat, Q2KFormat, Q4_1Format, Q5_1Format}) = AffineMin()
 value_rule(::Q6KFormat) = Offset{32}()
 value_rule(::Q4_0Format) = Offset{8}()
-value_rule(::Q8_0Format) = Signed8()
-value_rule(::Union{F32Format, BF16Format}) = Plain()
+value_rule(::Q5_0Format) = Offset{16}()
+value_rule(::Q3KFormat) = Offset{4}()
+value_rule(::Union{TQ1_0Format, TQ2_0Format}) = Offset{1}()
+value_rule(::Union{Q8_0Format, IQ2_XXSFormat, IQ2_XSFormat, IQ2_SFormat, IQ3_XXSFormat, IQ3_SFormat}) = Signed8()
+value_rule(::Union{F32Format, BF16Format, F16Format}) = Plain()
+value_rule(::Union{IQ4_NLFormat, IQ4_XSFormat}) = IQ4NL_TABLE
+value_rule(::MXFP4Format) = FP4_TABLE
+value_rule(::Union{IQ1_SFormat, IQ1_MFormat}) = IQ1Delta()
 
 @inline elem_value(::AffineMin, q) = Float32(q)
 @inline elem_value(::Offset{C}, q) where {C} = Float32(q) - Float32(C)
 @inline elem_value(::Signed8, q) = Float32(reinterpret(Int8, q % UInt8))
 @inline elem_value(::Plain, q) = reinterpret(Float32, q)
+@inline elem_value(::Table{LO, HI}, q) where {LO, HI} = Float32(reinterpret(Int8, (ifelse(q < 8, LO, HI) >> (8 * (q & 7))) % UInt8))
+@inline elem_value(::IQ1Delta, q) = Float32(Int32((q + 1) & 3) - Int32(1)) + ifelse(iszero(q & 4), 0.125f0, -0.125f0)
 
 # `AffineMin` accumulates with plain `+`/`*`; the other rules by fused multiply-add
 # throughout. Switching either form changes the rounding of every value `row_dot` produces.
+const FMARule = Union{Offset, Signed8, Plain, Table, IQ1Delta}
 @inline accum(::AffineMin, acc, a, b) = acc + a * b
-@inline accum(::Union{Offset, Signed8, Plain}, acc, a, b) = muladd(a, b, acc)
+@inline accum(::FMARule, acc, a, b) = muladd(a, b, acc)
 @inline combine(::AffineMin, d, dmin, sc_dot, mn_xs, acc) = acc + (d * sc_dot - dmin * mn_xs)
-@inline combine(::Union{Offset, Signed8, Plain}, d, dmin, sc_dot, mn_xs, acc) = muladd(d, sc_dot, acc)
+@inline combine(::FMARule, d, dmin, sc_dot, mn_xs, acc) = muladd(d, sc_dot, acc)
 
 # This chunk's base activation index (0-based, within one block): `j` is the
 # chunk's position among its `chunks_per_block(fmt)` siblings. Q4_K's and Q5_K's chunks are
@@ -90,7 +114,7 @@ value_rule(::Union{F32Format, BF16Format}) = Plain()
     half, c = divrem(j, 8)
     return 128 * half + 4 * c
 end
-@inline chunk_xoffset(::Union{Q4_0Format, Q8_0Format, F32Format, BF16Format}, j) = 0
+@inline chunk_xoffset(::Block32Format, j) = 0
 
 # Spacing, in activation elements, between this format's sub-groups (an element's full
 # activation index is `chunk_xoffset(fmt, j) + s * subgroup_xstride(fmt) + l`). Q4_K's and
@@ -98,7 +122,7 @@ end
 # apart by construction (ggml's `e = 128n + 32g + l`); Q4_0's low nibbles are elements
 # 0–15 and its high nibbles 16–31. Q8_0 and F32 have one sub-group.
 subgroup_xstride(::AbstractQuantFormat) = 32
-subgroup_xstride(::Q4_0Format) = 16
+subgroup_xstride(::HalvesFormat) = 16
 
 # One chunk's raw weight words, loaded once per chunk and reused by every sub-group and
 # element it covers.
@@ -175,7 +199,7 @@ end
     sc = Float32(reinterpret(Int8, unsafe_load(reinterpret(Core.LLVMPtr{UInt8, 1}, pointer(w)) + (sc_base + 2 * s))))
     return sc, 0.0f0
 end
-@inline decode_sub(::Union{Q4_0Format, Q8_0Format, F32Format, BF16Format}, w, base, j, s) = (1.0f0, 0.0f0)
+@inline decode_sub(::Union{Q4_0Format, Q8_0Format, F32Format, BF16Format, F16Format}, w, base, j, s) = (1.0f0, 0.0f0)
 
 # Sub-group `s`'s word `wi` (0-based, `words_per_subgroup(fmt)` of them per sub-group),
 # packed 4 elements to a byte. Q4_K's and Q4_0's sub-group `s` is the low (`s = 0`) or high
@@ -214,10 +238,249 @@ end
 
 # Raw quant value of byte `b` (0-based) of a sub-group's word, whose bytes already hold one
 # value each (`group_word`).
-@inline gather_byte(::Union{Q4KFormat, Q5KFormat, Q6KFormat, Q4_0Format, Q8_0Format}, word, s, b) = (word >> (8 * b)) & 0xff
+@inline gather_byte(::AbstractQuantFormat, word, s, b) = (word >> (8 * b)) & 0xff
 @inline gather_byte(::F32Format, word, s, b) = word
 # BF16 value `b` of a word, widened to the bits of the `Float32` it is.
 @inline gather_byte(::BF16Format, word, s, b) = (word >> (16 * b)) << 16
+# F16 value `b` of a word, converted to the bits of the `Float32` it is.
+@inline gather_byte(::F16Format, word, s, b) = reinterpret(UInt32, f16(word >> (16 * b)))
+
+# --- The remaining formats, on byte buffers --------------------------------------------
+#
+# Each follows the same pattern as above: `superscale` makes the block's one checked read
+# and decodes the block scale(s); `decode_sub` reads sub-group `s`'s scale; `load_words` reads
+# the chunk's quant bytes; `group_word` turns them into one 32-bit word of 4 values, one per
+# byte, which the format's `value_rule` interprets. Byte offsets are those of ggml's
+# `block_*` structs. The unchecked loads declare the alignment the block size guarantees.
+
+@inline byte_ptr(w) = reinterpret(Core.LLVMPtr{UInt8, 1}, pointer(w))
+@inline load_u8(w, off) = unsafe_load(byte_ptr(w) + off)
+@inline load_u16(w, off, ::Val{A}) where {A} = unsafe_load(reinterpret(Core.LLVMPtr{UInt16, 1}, byte_ptr(w) + off), 1, Val(A))
+@inline load_u32(w, off, ::Val{A}) where {A} = unsafe_load(reinterpret(Core.LLVMPtr{UInt32, 1}, byte_ptr(w) + off), 1, Val(A))
+@inline f16(u) = Float32(reinterpret(Float16, u % UInt16))
+# The f16 at bytes `off`, `off + 1` of the block at `base`, read through the bounds check.
+@inline checked_f16(w, base, off) = f16(UInt16(w[base + off + 1]) | (UInt16(w[base + off + 2]) << 8))
+
+# F16: BF16's layout with a different conversion.
+@inline load_words(::F16Format, w, base, j) = load_words(BF16Format(), w, base, j)
+@inline group_word(::F16Format, words, s, wi) = group_word(BF16Format(), words, s, wi)
+@inline superscale(::F16Format, w, base) = superscale(BF16Format(), w, base)
+
+# Q4_1, Q5_0, Q5_1: 32-value blocks of `d` (and `m`), Q5's 32 high bits `qh`, and 16 nibble
+# bytes as 4 words; low nibbles are values 0–15, high nibbles 16–31 (as Q4_0). The high bit
+# of value `e` is bit `e` of `qh`: `(h * 0x02040810) & 0x10101010` moves the 4 bits of `h`
+# to bit 4 of each byte (the partial products do not overlap).
+@inline superscale(fmt::Union{Q4_1Format, Q5_1Format}, w, base) = (checked_f16(w, base, 0), -checked_f16(w, base, 2))
+@inline superscale(::Q5_0Format, w, base) = (checked_f16(w, base, 0), 0.0f0)
+@inline load_words(::Q4_1Format, w, base, j) = ntuple(i -> load_u32(w, base + 4i, Val(4)), Val(4))
+@inline load_words(::Q5_0Format, w, base, j) = (load_u32(w, base + 2, Val(2)), ntuple(i -> load_u32(w, base + 2 + 4i, Val(2)), Val(4))...)
+@inline load_words(::Q5_1Format, w, base, j) = (load_u32(w, base + 4, Val(4)), ntuple(i -> load_u32(w, base + 4 + 4i, Val(4)), Val(4))...)
+@inline group_word(::Q4_1Format, words, s, wi) = (words[wi + 1] >> (4 * s)) & 0x0f0f0f0f
+@inline function group_word(::Union{Q5_0Format, Q5_1Format}, words, s, wi)
+    h = (words[1] >> (4 * wi + 16 * s)) & 0x0f
+    return ((words[wi + 2] >> (4 * s)) & 0x0f0f0f0f) | ((h * 0x02040810) & 0x10101010)
+end
+@inline decode_sub(::Union{Q4_1Format, Q5_0Format, Q5_1Format}, w, base, j, s) = (1.0f0, 1.0f0)
+
+# Q2_K and Q3_K: value `e = 128n + 32s + 16h + l` is bits `2s` of quant byte `32n + 16h + l`;
+# a chunk takes 4 consecutive `l` of one `(n, h)`, so one quant word serves its 4 sub-groups
+# `s` (ggml's shift). Q3_K's third bit is bit `4n + s` of high-mask byte `16h + l`, inverted
+# (`Offset{4}` subtracts the 4 it adds). The scale of sub-group `s` is scale index
+# `8n + 2s + h`: Q2_K's a byte of nibbles (scale, min); Q3_K's 6 bits spread over 12 bytes,
+# low nibble in byte `is` (`is < 8`) or the high nibble of byte `is - 8`, high 2 bits at bits
+# `2 (is ÷ 4)` of byte `8 + is % 4`.
+@inline superscale(::Q2KFormat, w, base) = (checked_f16(w, base, 80), checked_f16(w, base, 82))
+@inline superscale(::Q3KFormat, w, base) = (checked_f16(w, base, 108), 0.0f0)
+@inline function chunk_xoffset(::Union{Q2KFormat, Q3KFormat}, j)
+    n, c = divrem(j, 8)
+    return 128 * n + 16 * (c >> 2) + 4 * (c & 3)
+end
+@inline load_words(::Q2KFormat, w, base, j) = (load_u32(w, base + 16 + 4 * j, Val(4)),)
+@inline function load_words(::Q3KFormat, w, base, j)
+    n, c = divrem(j, 8)
+    return (load_u32(w, base + 32 + 4 * j, Val(2)), load_u32(w, base + 4 * c, Val(2)), n)
+end
+@inline group_word(::Q2KFormat, words, s, wi) = (words[1] >> (2 * s)) & 0x03030303
+@inline function group_word(::Q3KFormat, words, s, wi)
+    qs, hm, n = words
+    return ((qs >> (2 * s)) & 0x03030303) | (((hm >> (4 * n + s)) & 0x01010101) << 2)
+end
+@inline function decode_sub(::Q2KFormat, w, base, j, s)
+    n, c = divrem(j, 8)
+    b = load_u8(w, base + 8 * n + 2 * s + (c >> 2))
+    return Float32(b & 0x0f), Float32(b >> 4)
+end
+@inline function decode_sub(::Q3KFormat, w, base, j, s)
+    n, c = divrem(j, 8)
+    is = 8 * n + 2 * s + (c >> 2)
+    lo = is < 8 ? load_u8(w, base + 96 + is) & 0x0f : load_u8(w, base + 96 + is - 8) >> 4
+    hi = (load_u8(w, base + 104 + (is & 3)) >> (2 * (is >> 2))) & 0x03
+    return Float32(Int32(lo | (hi << 4)) - Int32(32)), 0.0f0
+end
+
+# IQ4_NL and MXFP4: Q4_0's layout (MXFP4's scale is one byte, the E8M0 exponent of half the
+# scale: 2^(e - 128), with 2^-128 and 2^-127 as `Float32` subnormals) with table values.
+@inline superscale(::IQ4_NLFormat, w, base) = (checked_f16(w, base, 0), 0.0f0)
+@inline function superscale(::MXFP4Format, w, base)
+    e = w[base + 1]
+    return reinterpret(Float32, ifelse(e < 0x02, 0x00200000 << e, UInt32(e - 0x01) << 23)), 0.0f0
+end
+@inline load_words(::IQ4_NLFormat, w, base, j) = load_words(Q4_0Format(), w, base, j)
+@inline load_words(::MXFP4Format, w, base, j) = ntuple(i -> load_u32(w, base + 4i - 3, Val(1)), Val(4))
+@inline group_word(::Union{IQ4_NLFormat, MXFP4Format}, words, s, wi) = group_word(Q4_0Format(), words, s, wi)
+@inline decode_sub(::Union{IQ4_NLFormat, MXFP4Format}, w, base, j, s) = (1.0f0, 0.0f0)
+
+# IQ4_XS: `d`, then the 8 sub-blocks' 6-bit scales (low nibbles in `scales_l` at 4–7, high 2
+# bits at bits `2j` of the `scales_h` word at 2), then 16 nibble bytes per sub-block as Q4_0.
+@inline superscale(::IQ4_XSFormat, w, base) = (checked_f16(w, base, 0), 0.0f0)
+@inline load_words(::IQ4_XSFormat, w, base, j) = ntuple(i -> load_u32(w, base + 8 + 16 * j + 4 * (i - 1), Val(4)), Val(4))
+@inline group_word(::IQ4_XSFormat, words, s, wi) = group_word(Q4_0Format(), words, s, wi)
+@inline function decode_sub(::IQ4_XSFormat, w, base, j, s)
+    lo = (load_u8(w, base + 4 + (j >> 1)) >> (4 * (j & 1))) & 0x0f
+    hi = (load_u16(w, base + 2, Val(2)) >> (2 * j)) & 0x03
+    return Float32(Int32(lo | (hi << 4)) - Int32(32)), 0.0f0
+end
+
+# TQ2_0: value `e = 128n + 32s + m` is bits `2s` of quant byte `32n + m`; a chunk takes 4
+# consecutive `m` of one `n`, as Q2_K. TQ1_0: five values to a byte in base 3, the chunk
+# `j`'s 4 values `4j + b` from 4 consecutive bytes with the same digit position `n`: values
+# below 160 are digit `e ÷ 32` of byte `e % 32`, values 160–239 digit `(e - 160) ÷ 16` of byte
+# `32 + (e - 160) % 16`, values 240–255 digit `(e - 240) ÷ 4` of byte `48 + (e - 240) % 4`.
+# Digit `n` of byte `q` is `(q * 3^n % 256) * 3 ÷ 256`.
+@inline superscale(::TQ2_0Format, w, base) = (checked_f16(w, base, 64), 0.0f0)
+@inline superscale(::TQ1_0Format, w, base) = (checked_f16(w, base, 52), 0.0f0)
+@inline chunk_xoffset(::TQ2_0Format, j) = 128 * (j >> 3) + 4 * (j & 7)
+@inline chunk_xoffset(::TQ1_0Format, j) = 4 * j
+@inline load_words(::TQ2_0Format, w, base, j) = (load_u32(w, base + 4 * j, Val(2)),)
+@inline function load_words(::TQ1_0Format, w, base, j)
+    e = 4 * j
+    n, off = e < 160 ? divrem(e, 32) : e < 240 ? (divrem(e - 160, 16) .+ (0, 32)) : (divrem(e - 240, 4) .+ (0, 48))
+    return (load_u32(w, base + off, Val(2)), ((0x0000f3511b090301 >> (8 * n)) & 0xff) % UInt32)
+end
+@inline group_word(::TQ2_0Format, words, s, wi) = (words[1] >> (2 * s)) & 0x03030303
+@inline function group_word(::TQ1_0Format, words, s, wi)
+    q, p = words
+    digit(b) = ((((q >> (8 * b)) & 0xff) * p & 0xff) * 0x03) >> 8
+    return digit(0) | (digit(1) << 8) | (digit(2) << 16) | (digit(3) << 24)
+end
+@inline decode_sub(::Union{TQ1_0Format, TQ2_0Format}, w, base, j, s) = (1.0f0, 0.0f0)
+
+# The codebook formats: a chunk is one 32-value sub-block (ggml's `ib32`), 4 groups `l` of 8
+# values (IQ2, IQ1) or 8 groups of 4 (IQ3); word `wi` holds values `4wi`–`4wi + 3`, that is
+# half `k = wi & 1` of group `l = wi ÷ 2` of 8 (IQ3's group `wi`). A group's magnitudes come
+# from its grid entry, and `signed_bytes` negates the bytes whose sign bit is set. IQ2_XXS,
+# IQ2_XS and IQ3_XXS store 7 sign bits per group of 8 and the eighth as their parity
+# (`signs8`). The IQ1 formats' grid values are -1, 0, 1, encoded for `IQ1Delta` with the
+# group's shift sign in bit 2 of each byte.
+@inline function signed_bytes(mags::UInt32, signs4::UInt32)
+    m = ((signs4 * 0x00204081) & 0x01010101) * 0xff
+    return (mags ⊻ m) + (m & 0x01010101)
+end
+@inline signs8(s7::UInt32) = s7 | (UInt32(count_ones(s7) & 1) << 7)
+@inline grid_half(g::UInt64, k) = (g >> (32 * k)) % UInt32
+@inline delta_bytes(g::UInt32, negative) = (g & 0x03030303) | ifelse(negative, 0x04040404, 0x00000000)
+const CodebookFormat = Union{IQ2_XXSFormat, IQ2_XSFormat, IQ2_SFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat, IQ1_MFormat}
+@inline chunk_xoffset(::Union{IQ4_XSFormat, CodebookFormat}, j) = 32 * j
+@inline superscale(::Union{IQ2_XXSFormat, IQ2_XSFormat, IQ2_SFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat}, w, base) = (checked_f16(w, base, 0), 0.0f0)
+
+# IQ2_XXS: per sub-block two words at `2 + 8j`: 4 grid indices (bytes), then 4 × 7 sign bits
+# and the 4-bit scale `s` in the top bits; the scale is `(0.5 + s) / 4`.
+@inline load_words(::IQ2_XXSFormat, w, base, j) = (load_u32(w, base + 2 + 8 * j, Val(2)), load_u32(w, base + 6 + 8 * j, Val(2)))
+@inline function group_word(::IQ2_XXSFormat, words, s, wi)
+    idx, sg = words
+    l, k = divrem(wi, 2)
+    g = IQ2XXS_GRID[((idx >> (8 * l)) & 0xff) + 1]
+    return signed_bytes(grid_half(g, k), (signs8((sg >> (7 * l)) & 0x7f) >> (4 * k)) & 0x0f)
+end
+@inline decode_sub(::IQ2_XXSFormat, w, base, j, s) = ((0.5f0 + Float32(load_u32(w, base + 6 + 8 * j, Val(2)) >> 28)) * 0.25f0, 0.0f0)
+
+# IQ2_XS and IQ2_S: a scale nibble per 16 values (two groups) at byte `66 + j` (IQ2_XS) or
+# `74 + j` (IQ2_S), `(0.5 + s) / 4`. IQ2_XS packs each group's 9-bit index and 7 sign bits in
+# one 16-bit word at `2 + 8j`; IQ2_S has an index byte at `2 + 4j`, 2 high index bits at bits
+# `2l` of byte `66 + j` and 8 sign bits at byte `34 + 4j + l`.
+@inline function load_words(::IQ2_XSFormat, w, base, j)
+    return (load_u32(w, base + 2 + 8 * j, Val(2)), load_u32(w, base + 6 + 8 * j, Val(2)))
+end
+@inline function group_word(::IQ2_XSFormat, words, s, wi)
+    l = 2 * s + (wi >> 1)
+    k = wi & 1
+    q = (words[(l >> 1) + 1] >> (16 * (l & 1))) & 0xffff
+    g = IQ2XS_GRID[(q & 0x01ff) + 1]
+    return signed_bytes(grid_half(g, k), (signs8(q >> 9) >> (4 * k)) & 0x0f)
+end
+@inline function load_words(::IQ2_SFormat, w, base, j)
+    return (load_u32(w, base + 2 + 4 * j, Val(2)), load_u32(w, base + 34 + 4 * j, Val(2)), UInt32(load_u8(w, base + 66 + j)))
+end
+@inline function group_word(::IQ2_SFormat, words, s, wi)
+    idx, sg, qh = words
+    l = 2 * s + (wi >> 1)
+    k = wi & 1
+    g = IQ2S_GRID[(((idx >> (8 * l)) & 0xff) | (((qh >> (2 * l)) & 0x03) << 8)) + 1]
+    return signed_bytes(grid_half(g, k), ((sg >> (8 * l)) >> (4 * k)) & 0x0f)
+end
+@inline function decode_sub(fmt::Union{IQ2_XSFormat, IQ2_SFormat}, w, base, j, s)
+    b = load_u8(w, base + (fmt isa IQ2_XSFormat ? 66 : 74) + j)
+    return (0.5f0 + Float32((b >> (4 * s)) & 0x0f)) * 0.25f0, 0.0f0
+end
+
+# IQ3_XXS: 8 index bytes per sub-block at `2 + 8j`, and a word at `66 + 4j` of 4 × 7 sign bits
+# (per group of 8, two grid entries) and the 4-bit scale `s` on top, `(0.5 + s) / 2`. IQ3_S:
+# the same index bytes, their ninth bit at bit `wi` of byte `66 + j`, 8 sign bits per group of
+# 8 at byte `74 + 4j + l`, and a scale nibble per sub-block at byte `106 + j ÷ 2`, `1 + 2s`.
+@inline load_words(::IQ3_XXSFormat, w, base, j) = (load_u32(w, base + 2 + 8 * j, Val(2)), load_u32(w, base + 6 + 8 * j, Val(2)), load_u32(w, base + 66 + 4 * j, Val(2)))
+@inline function group_word(::IQ3_XXSFormat, words, s, wi)
+    q0, q1, sg = words
+    l, k = divrem(wi, 2)
+    g = IQ3XXS_GRID[(((wi < 4 ? q0 : q1) >> (8 * (wi & 3))) & 0xff) + 1]
+    return signed_bytes(g, (signs8((sg >> (7 * l)) & 0x7f) >> (4 * k)) & 0x0f)
+end
+@inline decode_sub(::IQ3_XXSFormat, w, base, j, s) = ((0.5f0 + Float32(load_u32(w, base + 66 + 4 * j, Val(2)) >> 28)) * 0.5f0, 0.0f0)
+@inline function load_words(::IQ3_SFormat, w, base, j)
+    return (load_u32(w, base + 2 + 8 * j, Val(2)), load_u32(w, base + 6 + 8 * j, Val(2)), UInt32(load_u8(w, base + 66 + j)), load_u32(w, base + 74 + 4 * j, Val(2)))
+end
+@inline function group_word(::IQ3_SFormat, words, s, wi)
+    q0, q1, qh, sg = words
+    l, k = divrem(wi, 2)
+    g = IQ3S_GRID[((((wi < 4 ? q0 : q1) >> (8 * (wi & 3))) & 0xff) | (((qh >> wi) & 0x01) << 8)) + 1]
+    return signed_bytes(g, ((sg >> (8 * l)) >> (4 * k)) & 0x0f)
+end
+@inline function decode_sub(::IQ3_SFormat, w, base, j, s)
+    b = load_u8(w, base + 106 + (j >> 1))
+    return Float32(1 + 2 * Int32((b >> (4 * (j & 1))) & 0x0f)), 0.0f0
+end
+
+# IQ1_S: per sub-block 4 index bytes at `2 + 4j` and a 16-bit word at `34 + 2j`: 3 high index
+# bits per group at bits `3l`, the 3-bit scale `s` at bit 12 (`2s + 1`) and the shift sign at
+# bit 15. IQ1_M: 4 index bytes at `4j`, two bytes at `32 + 2j` each holding two groups' 3 high
+# index bits and shift sign (bits 0–3, 4–7), and the four 16-bit scale words at 48: group pair
+# `s` of sub-block `j`'s 3-bit scale at bits `6 (j % 2) + 3s` of word `j ÷ 2`, and the f16
+# block scale assembled from the words' top nibbles.
+@inline load_words(::IQ1_SFormat, w, base, j) = (load_u32(w, base + 2 + 4 * j, Val(2)), UInt32(load_u16(w, base + 34 + 2 * j, Val(2))))
+@inline function group_word(::IQ1_SFormat, words, s, wi)
+    idx, qh = words
+    l, k = divrem(wi, 2)
+    g = IQ1S_GRID[(((idx >> (8 * l)) & 0xff) | (((qh >> (3 * l)) & 0x07) << 8)) + 1]
+    return delta_bytes(grid_half(g, k), !iszero(qh & 0x8000))
+end
+@inline decode_sub(::IQ1_SFormat, w, base, j, s) = (Float32(2 * ((load_u16(w, base + 34 + 2 * j, Val(2)) >> 12) & 0x07) + 1), 0.0f0)
+@inline function superscale(::IQ1_MFormat, w, base)
+    checkbounds(w, base + 56)
+    sc = ntuple(i -> load_u16(w, base + 46 + 2i, Val(2)), Val(4))
+    return f16((sc[1] >> 12) | ((sc[2] >> 8) & 0x00f0) | ((sc[3] >> 4) & 0x0f00) | (sc[4] & 0xf000)), 0.0f0
+end
+@inline load_words(::IQ1_MFormat, w, base, j) = (load_u32(w, base + 4 * j, Val(4)), UInt32(load_u16(w, base + 32 + 2 * j, Val(2))))
+@inline function group_word(::IQ1_MFormat, words, s, wi)
+    idx, qh = words
+    l = 2 * s + (wi >> 1)
+    k = wi & 1
+    h = (qh >> (8 * (l >> 1) + 4 * (l & 1))) & 0x0f
+    g = IQ1S_GRID[(((idx >> (8 * l)) & 0xff) | ((h & 0x07) << 8)) + 1]
+    return delta_bytes(grid_half(g, k), !iszero(h & 0x08))
+end
+@inline function decode_sub(::IQ1_MFormat, w, base, j, s)
+    sc = load_u16(w, base + 48 + 2 * (j >> 1), Val(2))
+    return Float32(2 * ((sc >> (6 * (j & 1) + 3 * s)) & 0x07) + 1), 0.0f0
+end
 
 # One chunk's weight data: super-scale(s), sub-group (scale, min) pairs and raw words, all
 # read from `w` before any activation, so a caller can issue the next chunk's loads before

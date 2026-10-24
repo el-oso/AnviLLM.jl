@@ -65,6 +65,156 @@ output matrix; handled in 32-value blocks of 64 bytes.
 """
 struct BF16Format <: AbstractQuantFormat end
 
+"""
+    F16Format <: AbstractQuantFormat
+
+Unquantized `Float16` values; handled in 32-value blocks of 64 bytes.
+"""
+struct F16Format <: AbstractQuantFormat end
+
+"""
+    Q4_1Format <: AbstractQuantFormat
+
+GGUF's Q4_1: Q4_0's nibbles with an f16 scale and an f16 minimum per 32 values
+(`d * q + m`); 20 bytes per block.
+"""
+struct Q4_1Format <: AbstractQuantFormat end
+
+"""
+    Q5_0Format <: AbstractQuantFormat
+
+GGUF's Q5_0: one f16 scale per 32 values, 5-bit quants (a nibble plus one bit from a
+32-bit word) offset by 16; 22 bytes per block.
+"""
+struct Q5_0Format <: AbstractQuantFormat end
+
+"""
+    Q5_1Format <: AbstractQuantFormat
+
+GGUF's Q5_1: Q5_0's quants with an f16 scale and an f16 minimum (`d * q + m`); 24 bytes
+per block.
+"""
+struct Q5_1Format <: AbstractQuantFormat end
+
+"""
+    Q2KFormat <: AbstractQuantFormat
+
+GGUF's Q2_K: affine 2-bit quantization with a 4-bit scale and 4-bit minimum per 16-value
+sub-block, 84 bytes per 256-value superblock.
+"""
+struct Q2KFormat <: AbstractQuantFormat end
+
+"""
+    Q3KFormat <: AbstractQuantFormat
+
+GGUF's Q3_K: symmetric 3-bit quantization (2 bits plus a high-bit mask) with a 6-bit scale
+per 16-value sub-block, 110 bytes per 256-value superblock.
+"""
+struct Q3KFormat <: AbstractQuantFormat end
+
+"""
+    IQ4_NLFormat <: AbstractQuantFormat
+
+GGUF's IQ4_NL: Q4_0's layout with each nibble indexing a 16-entry table of values instead
+of being the value; 18 bytes per 32-value block.
+"""
+struct IQ4_NLFormat <: AbstractQuantFormat end
+
+"""
+    IQ4_XSFormat <: AbstractQuantFormat
+
+GGUF's IQ4_XS: IQ4_NL's table values with a 6-bit scale per 32-value sub-block, 136 bytes
+per 256-value superblock.
+"""
+struct IQ4_XSFormat <: AbstractQuantFormat end
+
+"""
+    MXFP4Format <: AbstractQuantFormat
+
+GGUF's MXFP4: an 8-bit power-of-two scale and 16 bytes of 4-bit floats (E2M1) per 32
+values; 17 bytes per block.
+"""
+struct MXFP4Format <: AbstractQuantFormat end
+
+"""
+    TQ1_0Format <: AbstractQuantFormat
+
+GGUF's TQ1_0: ternary values, five to a byte in base 3, one f16 scale per 256 values; 54
+bytes per block.
+"""
+struct TQ1_0Format <: AbstractQuantFormat end
+
+"""
+    TQ2_0Format <: AbstractQuantFormat
+
+GGUF's TQ2_0: ternary values as 2-bit fields, one f16 scale per 256 values; 66 bytes per
+block.
+"""
+struct TQ2_0Format <: AbstractQuantFormat end
+
+"""
+    IQ2_XXSFormat <: AbstractQuantFormat
+
+GGUF's IQ2_XXS: groups of 8 values from a 256-entry codebook (`IQ2XXS_GRID`) with per-value
+signs and a 4-bit scale per 32 values; 66 bytes per 256-value superblock.
+"""
+struct IQ2_XXSFormat <: AbstractQuantFormat end
+
+"""
+    IQ2_XSFormat <: AbstractQuantFormat
+
+GGUF's IQ2_XS: groups of 8 values from a 512-entry codebook (`IQ2XS_GRID`) with per-value
+signs and a 4-bit scale per 16 values; 74 bytes per 256-value superblock.
+"""
+struct IQ2_XSFormat <: AbstractQuantFormat end
+
+"""
+    IQ2_SFormat <: AbstractQuantFormat
+
+GGUF's IQ2_S: groups of 8 values from a 1024-entry codebook (`IQ2S_GRID`) with per-value
+signs and a 4-bit scale per 16 values; 82 bytes per 256-value superblock.
+"""
+struct IQ2_SFormat <: AbstractQuantFormat end
+
+"""
+    IQ3_XXSFormat <: AbstractQuantFormat
+
+GGUF's IQ3_XXS: groups of 4 values from a 256-entry codebook (`IQ3XXS_GRID`) with per-value
+signs and a 4-bit scale per 32 values; 98 bytes per 256-value superblock.
+"""
+struct IQ3_XXSFormat <: AbstractQuantFormat end
+
+"""
+    IQ3_SFormat <: AbstractQuantFormat
+
+GGUF's IQ3_S: groups of 4 values from a 512-entry codebook (`IQ3S_GRID`) with per-value
+signs and a 4-bit scale per 32 values; 110 bytes per 256-value superblock.
+"""
+struct IQ3_SFormat <: AbstractQuantFormat end
+
+"""
+    IQ1_SFormat <: AbstractQuantFormat
+
+GGUF's IQ1_S: groups of 8 values in -1, 0, 1 from a 2048-entry codebook (`IQ1S_GRID`),
+shifted by ±1/8, with a 3-bit scale per 32 values; 50 bytes per 256-value superblock.
+"""
+struct IQ1_SFormat <: AbstractQuantFormat end
+
+"""
+    IQ1_MFormat <: AbstractQuantFormat
+
+GGUF's IQ1_M: IQ1_S's codebook groups with a 3-bit scale per 16 values and the superblock
+scale packed into the scale bytes; 56 bytes per 256-value superblock.
+"""
+struct IQ1_MFormat <: AbstractQuantFormat end
+
+# The formats of 256-value superblocks, and of 32-value blocks.
+const SuperblockFormat = Union{
+    Q2KFormat, Q3KFormat, Q4KFormat, Q5KFormat, Q6KFormat, IQ4_XSFormat, TQ1_0Format, TQ2_0Format,
+    IQ2_XXSFormat, IQ2_XSFormat, IQ2_SFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat, IQ1_MFormat,
+}
+const Block32Format = Union{Q4_0Format, Q4_1Format, Q5_0Format, Q5_1Format, Q8_0Format, IQ4_NLFormat, MXFP4Format, F32Format, BF16Format, F16Format}
+
 function block_bytes end
 function block_elems end
 function chunks_per_block end
@@ -88,26 +238,60 @@ quant_format(::Val{:Q5_K}) = Q5KFormat()
 quant_format(::Val{:Q4_0}) = Q4_0Format()
 quant_format(::Val{:Q8_0}) = Q8_0Format()
 quant_format(::Val{:Float32}) = F32Format()
-# GGUFForge names the bfloat16 type by its Julia type, `Core.BFloat16`.
+# GGUFForge names the float types by their Julia types.
 quant_format(::Val{Symbol("Core.BFloat16")}) = BF16Format()
+quant_format(::Val{:Float16}) = F16Format()
+quant_format(::Val{:Q4_1}) = Q4_1Format()
+quant_format(::Val{:Q5_0}) = Q5_0Format()
+quant_format(::Val{:Q5_1}) = Q5_1Format()
+quant_format(::Val{:Q2_K}) = Q2KFormat()
+quant_format(::Val{:Q3_K}) = Q3KFormat()
+quant_format(::Val{:IQ4_NL}) = IQ4_NLFormat()
+quant_format(::Val{:IQ4_XS}) = IQ4_XSFormat()
+quant_format(::Val{:MXFP4}) = MXFP4Format()
+quant_format(::Val{:TQ1_0}) = TQ1_0Format()
+quant_format(::Val{:TQ2_0}) = TQ2_0Format()
+quant_format(::Val{:IQ2_XXS}) = IQ2_XXSFormat()
+quant_format(::Val{:IQ2_XS}) = IQ2_XSFormat()
+quant_format(::Val{:IQ2_S}) = IQ2_SFormat()
+quant_format(::Val{:IQ3_XXS}) = IQ3_XXSFormat()
+quant_format(::Val{:IQ3_S}) = IQ3_SFormat()
+quant_format(::Val{:IQ1_S}) = IQ1_SFormat()
+quant_format(::Val{:IQ1_M}) = IQ1_MFormat()
 
-# Values per quantization block, and the block's size in bytes.
-block_elems(::Union{Q4KFormat, Q5KFormat, Q6KFormat}) = 256
-block_elems(::Union{Q4_0Format, Q8_0Format, F32Format, BF16Format}) = 32
+# Values per quantization block, and the block's size in bytes (ggml's `block_*` structs).
+block_elems(::SuperblockFormat) = 256
+block_elems(::Block32Format) = 32
+block_bytes(::Q2KFormat) = 84
+block_bytes(::Q3KFormat) = 110
 block_bytes(::Q4KFormat) = 144
 block_bytes(::Q5KFormat) = 176
 block_bytes(::Q6KFormat) = 210
+block_bytes(::IQ4_XSFormat) = 136
+block_bytes(::TQ1_0Format) = 54
+block_bytes(::TQ2_0Format) = 66
+block_bytes(::IQ2_XXSFormat) = 66
+block_bytes(::IQ2_XSFormat) = 74
+block_bytes(::IQ2_SFormat) = 82
+block_bytes(::IQ3_XXSFormat) = 98
+block_bytes(::IQ3_SFormat) = 110
+block_bytes(::IQ1_SFormat) = 50
+block_bytes(::IQ1_MFormat) = 56
 block_bytes(::Q4_0Format) = 18
+block_bytes(::Q4_1Format) = 20
+block_bytes(::Q5_0Format) = 22
+block_bytes(::Q5_1Format) = 24
 block_bytes(::Q8_0Format) = 34
+block_bytes(::IQ4_NLFormat) = 18
+block_bytes(::MXFP4Format) = 17
 block_bytes(::F32Format) = 128
-block_bytes(::BF16Format) = 64
+block_bytes(::Union{BF16Format, F16Format}) = 64
 
-# Element type of the device weight buffer the kernels index: Q4_K's and Q5_K's superblocks
-# (144 and 176 bytes) and BF16's 64-byte blocks are read as little-endian words; the
-# quantized formats' other block sizes are not multiples of 4, so their buffers are bytes.
-# `load_expert_weights` returns buffers of exactly this type.
-weight_eltype(::Union{Q4KFormat, Q5KFormat, BF16Format}) = UInt32
-weight_eltype(::Union{Q6KFormat, Q4_0Format, Q8_0Format}) = UInt8
+# Element type of the device weight buffer the kernels index: blocks of a multiple of 16
+# bytes (Q4_K's and Q5_K's superblocks, the 16-bit floats' 64-byte blocks) are read as
+# little-endian words in 16-byte vector loads; the other block sizes keep no such alignment,
+# so their buffers are bytes. `load_expert_weights` returns buffers of exactly this type.
+weight_eltype(fmt::AbstractQuantFormat) = iszero(block_bytes(fmt) % 16) ? UInt32 : UInt8
 weight_eltype(::F32Format) = Float32
 
 # The kernels index `w` in `weight_eltype(fmt)` units, so a buffer of any other element
@@ -123,19 +307,22 @@ end
 
 # Logical chunks per block (`L = chunks_per_block(F) * NSB`): the unit one reduction lane
 # advances by. Q4_K's and Q5_K's chunk is a 64-element sub-block pair, two per 128-value
-# half; Q6_K's is 16 elements, 4 positions across 4 output groups; Q4_0's, Q8_0's, F32's and
-# BF16's is the whole 32-value block.
+# half; Q6_K's, Q2_K's, Q3_K's and TQ2_0's is 16 elements, 4 positions across 4 groups of
+# the same quant bytes; TQ1_0's is the 4 values of one byte position; a 32-value block
+# format's is the whole block, and IQ4_XS's and the codebook formats' one 32-value sub-block.
 chunks_per_block(::Union{Q4KFormat, Q5KFormat}) = 4
-chunks_per_block(::Q6KFormat) = 16
-chunks_per_block(::Union{Q4_0Format, Q8_0Format, F32Format, BF16Format}) = 1
+chunks_per_block(::Union{Q6KFormat, Q2KFormat, Q3KFormat, TQ2_0Format}) = 16
+chunks_per_block(::TQ1_0Format) = 64
+chunks_per_block(::Union{IQ4_XSFormat, IQ2_XXSFormat, IQ2_XSFormat, IQ2_SFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat, IQ1_MFormat}) = 8
+chunks_per_block(::Block32Format) = 1
 
 # Threads per workgroup for this format's matvec launches; each workgroup covers
 # `workgroup(fmt) ÷ Lphys` rows of one expert slot, so it must be a multiple of the
 # reduction width. Q4_K's 64 was measured at Ornith's shapes by
-# `bench/remeasure/q4k_groupsize.jl`.
+# `bench/remeasure/q4k_groupsize.jl`; 256 is measured for Q6_K, Q4_0, Q8_0 and F32
+# (`bench/remeasure/format_cmp.jl`) and untested for the other formats.
 workgroup(::Union{Q4KFormat, Q5KFormat}) = 64
-workgroup(::Q6KFormat) = 256
-workgroup(::Union{Q4_0Format, Q8_0Format, F32Format, BF16Format}) = 256
+workgroup(::AbstractQuantFormat) = 256
 
 # A Q4_K or Q5_K row rereads the whole activation vector from cache, 4K bytes against
 # 0.56K (0.69K) of weights, and with 32 lanes per row each lane of a wavefront reads its 64
@@ -233,6 +420,24 @@ end
 @verify Q8_0Format
 @verify F32Format
 @verify BF16Format
+@verify F16Format
+@verify Q4_1Format
+@verify Q5_0Format
+@verify Q5_1Format
+@verify Q2KFormat
+@verify Q3KFormat
+@verify IQ4_NLFormat
+@verify IQ4_XSFormat
+@verify MXFP4Format
+@verify TQ1_0Format
+@verify TQ2_0Format
+@verify IQ2_XXSFormat
+@verify IQ2_XSFormat
+@verify IQ2_SFormat
+@verify IQ3_XXSFormat
+@verify IQ3_SFormat
+@verify IQ1_SFormat
+@verify IQ1_MFormat
 
 """
     AbstractTokenizer

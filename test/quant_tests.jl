@@ -410,19 +410,148 @@ end
     end
 end
 
-@testitem "format selection from ggml type (Swift UD, real GGUF)" setup = [Dev] begin
+# Every ggml weight type AnviLLM reads, as `GGUFForge.tensor_meta` names it, with its format.
+@testsnippet Formats begin
+    const FORMATS = (
+        :Float32 => F32Format(), Symbol("Core.BFloat16") => BF16Format(), :Float16 => F16Format(),
+        :Q4_0 => Q4_0Format(), :Q4_1 => Q4_1Format(), :Q5_0 => Q5_0Format(), :Q5_1 => Q5_1Format(), :Q8_0 => Q8_0Format(),
+        :Q2_K => Q2KFormat(), :Q3_K => Q3KFormat(), :Q4_K => Q4KFormat(), :Q5_K => Q5KFormat(), :Q6_K => Q6KFormat(),
+        :IQ4_NL => IQ4_NLFormat(), :IQ4_XS => IQ4_XSFormat(), :MXFP4 => MXFP4Format(), :TQ1_0 => TQ1_0Format(), :TQ2_0 => TQ2_0Format(),
+        :IQ2_XXS => IQ2_XXSFormat(), :IQ2_XS => IQ2_XSFormat(), :IQ2_S => IQ2_SFormat(), :IQ3_XXS => IQ3_XXSFormat(), :IQ3_S => IQ3_SFormat(),
+        :IQ1_S => IQ1_SFormat(), :IQ1_M => IQ1_MFormat(),
+    )
+    const FLOAT_TYPES = (:Float32, :Float16, Symbol("Core.BFloat16"))
+    # ggml's enum for a type name.
+    ggml_type(dtype) = getfield(GGUFForge, Symbol("GGML_TYPE_", dtype === :Float32 ? "F32" : dtype === :Float16 ? "F16" : dtype === Symbol("Core.BFloat16") ? "BF16" : dtype))
+    # A GGUF with one `M`-row tensor `name` of type `t` holding `bytes`, in memory.
+    function memory_gguf(name, t, K, M, bytes)
+        info = GGUFForge.GGUFTensorInfo(name, [K, M], t, UInt64(0))
+        return GGUFForge.GGUFFile(Dict{String, Any}(), [info], Dict(name => 1), @view(bytes[1:end]), UInt32(32))
+    end
+end
+
+@testitem "format selection from ggml type, and failing fast on a type without one" setup = [Formats] begin
     using GGUFForge
 
-    const SWIFT_UD = joinpath(MODELS, "Swift-1.5-Qwen3.8-27B-Uncensored-Dynamic-MTP-UD-Q4_K_XL.gguf")
-
-    for (t, fmt) in ((:Q4_K, Q4KFormat()), (:Q5_K, Q5KFormat()), (:Q6_K, Q6KFormat()), (:Q4_0, Q4_0Format()), (:Q8_0, Q8_0Format()), (:Float32, F32Format()), (Symbol("Core.BFloat16"), BF16Format()))
+    for (t, fmt) in FORMATS
         @test quant_format(t) === fmt
+        @test iszero(block_elems(fmt) % GGUFForge.ggml_blck_size(ggml_type(t)))
+        @test block_bytes(fmt) == GGUFForge.ggml_type_size(ggml_type(t)) * (block_elems(fmt) ÷ GGUFForge.ggml_blck_size(ggml_type(t)))
     end
-    @test isnothing(quant_format(:IQ3_S))
+    @test isnothing(quant_format(:Q8_1))
 
-    f = read_gguf(SWIFT_UD)
-    name = first(n for n in GGUFForge.tensor_names(f) if GGUFForge.tensor_meta(f, n).dtype === :IQ4_XS)
-    @test_throws "no kernel for ggml type IQ4_XS (tensor $name)" load_expert_weights(f, name)
+    f = memory_gguf("blk.0.attn_q.weight", GGUFForge.GGML_TYPE_Q8_1, 32, 2, zeros(UInt8, 72))
+    @test_throws "no kernel for ggml type Q8_1 (tensor blk.0.attn_q.weight)" load_expert_weights(f, "blk.0.attn_q.weight")
+end
+
+@testitem "every format dequantizes as ggml does, bit for bit (random blocks, ggml-quantized values)" setup = [Formats, GGMLRef, Dev] begin
+    using GGUFForge, Random
+
+    # Random bytes cover every codebook entry and scale value; a NaN or infinite scale makes
+    # ggml's and AnviLLM's values NaN alike (`isequal`). ggml's own quantization of random
+    # values gives the scales real tensors have; the types ggml cannot quantize without an
+    # importance matrix are left to the random bytes and the real tensors.
+    rng = MersenneTwister(2026)
+    needs_imatrix = (:IQ2_XXS, :IQ2_XS, :IQ1_S)
+    for (dtype, fmt) in FORMATS
+        be, bb = block_elems(fmt), block_bytes(fmt)
+        nsb = 4
+        K = be * nsb
+        M = 96
+        rowbytes = nsb * bb
+        raw = rand(rng, UInt8, M * rowbytes)
+        if dtype in FLOAT_TYPES
+            raw = AnviLLM.ggml_quantize(ggml_type(dtype), randn(rng, Float32, K, M))
+        elseif dtype === :MXFP4
+            # Exponents of 2^-28 to 2^22: the products with a value of up to 12 stay finite.
+            for b in 0:(M * nsb - 1)
+                raw[b * bb + 1] = rand(rng, 100:150)
+            end
+        end
+        sources = [("random bytes", raw)]
+        dtype in needs_imatrix || dtype in FLOAT_TYPES ||
+            push!(sources, ("ggml-quantized", AnviLLM.ggml_quantize(ggml_type(dtype), randn(rng, Float32, K, M))))
+        for (what, bytes) in sources
+            w = DevArray(collect(reinterpret(AnviLLM.weight_eltype(fmt), bytes)))
+            rows = Int32.(0:(M - 1))
+            out = devzeros(Float32, K * M)
+            dequant_rows!(fmt, out, w, DevArray(rows), K)
+            got = Array(out)
+            ref = vcat((ggml_row(bytes, dtype, r * rowbytes, K, rowbytes) for r in 0:(M - 1))...)
+            nbad = count(!isequal(a, b) for (a, b) in zip(got, ref))
+            @test iszero(nbad)
+            iszero(nbad) || @info "dequantization mismatch" dtype what nbad
+            # The matvec sums in another order, within rounding of ggml's values.
+            x = randn(rng, Float32, K)
+            y = devzeros(Float32, M)
+            matvec_gather!(fmt, y, w, DevArray(x), DevArray(Int32[0]), K, M, 0)
+            refy = [ggml_row_dot(bytes, dtype, r, K, rowbytes, x) for r in 0:(M - 1)]
+            finite = isfinite.(refy)
+            err = maximum(abs.(Float64.(Array(y))[finite] .- refy[finite])) / maximum(abs.(refy[finite]))
+            @test err <= 1.0e-5
+            err <= 1.0e-5 || @info "matvec mismatch" dtype what err
+        end
+    end
+end
+
+@testitem "IQ codebook grids match ggml-common.h" begin
+    # The header of the llama.cpp checkout whose libggml-base the tests call.
+    header = joinpath(dirname(dirname(dirname(AnviLLM.libggml_base()))), "ggml", "src", "ggml-common.h")
+    src = read(header, String)
+    tables = Dict{String, Vector{UInt64}}()
+    for m in eachmatch(r"GGML_TABLE_BEGIN\((\w+), (\w+), (\w+)\)\n(.*?)GGML_TABLE_END\(\)"s, src)
+        get!(tables, m.captures[2], [parse(UInt64, h.match) for h in eachmatch(r"0x[0-9a-fA-F]+", m.captures[4])])
+    end
+    for (grid, name) in (
+            (AnviLLM.IQ2XXS_GRID, "iq2xxs_grid"), (AnviLLM.IQ2XS_GRID, "iq2xs_grid"), (AnviLLM.IQ2S_GRID, "iq2s_grid"),
+            (AnviLLM.IQ3XXS_GRID, "iq3xxs_grid"), (AnviLLM.IQ3S_GRID, "iq3s_grid"), (AnviLLM.IQ1S_GRID, "iq1s_grid"),
+        )
+        @test collect(UInt64, grid) == tables[name]
+    end
+end
+
+# Real tensors of the formats the GGUF files in ANVILLM_TEST_FORMAT_MODELS (default
+# `MODELS/formats`) hold: small models in many quantizations, such as mradermacher's
+# Qwen3-0.6B-i1-GGUF files and Qwen's qwen2.5-0.5b-instruct-fp16.gguf.
+@testitem "every format on real tensors agrees with ggml (small GGUF files)" setup = [Formats, GGMLRef, Dev] begin
+    using GGUFForge, Random
+
+    dir = get(ENV, "ANVILLM_TEST_FORMAT_MODELS", joinpath(MODELS, "formats"))
+    files = isdir(dir) ? filter(endswith(".gguf"), readdir(dir; join = true)) : String[]
+    isempty(files) && @info "no GGUF files in $dir; set ANVILLM_TEST_FORMAT_MODELS"
+    rng = MersenneTwister(8)
+    seen = Set{Symbol}()
+    for path in files
+        f = read_gguf(path)
+        names = GGUFForge.tensor_names(f)
+        # The first three 2-D tensors of each type.
+        picks = Dict{Symbol, Vector{String}}()
+        for name in names
+            meta = GGUFForge.tensor_meta(f, name)
+            length(meta.dims) == 2 && push!(get!(picks, meta.dtype, String[]), name)
+        end
+        for (dtype, tensors) in picks, name in tensors[1:min(3, end)]
+            fmt = quant_format(dtype)
+            push!(seen, dtype)
+            wh, _, K, M = load_expert_weights(f, name)
+            raw = GGUFForge.raw_tensor_bytes(f, name)
+            rowbytes = K ÷ block_elems(fmt) * block_bytes(fmt)
+            rows = Int32.(unique([0, 1, M ÷ 2, M - 1]))
+            out = devzeros(Float32, K * length(rows))
+            dequant_rows!(fmt, out, DevArray(wh), DevArray(rows), K)
+            got = Array(out)
+            nbad = sum(count(!isequal(a, b) for (a, b) in zip(view(got, ((i - 1) * K + 1):(i * K)), ggml_row(raw, dtype, Int(r) * rowbytes, K, rowbytes))) for (i, r) in enumerate(rows))
+            @test iszero(nbad)
+            iszero(nbad) || @info "dequantization mismatch" path name dtype nbad
+            x = randn(rng, Float32, K)
+            y = devzeros(Float32, M)
+            matvec_gather!(fmt, y, DevArray(wh), DevArray(x), DevArray(Int32[0]), K, M, 0)
+            refy = [ggml_row_dot(raw, dtype, Int(r), K, rowbytes, x) for r in rows]
+            err = maximum(abs.(Float64.(Array(y))[rows .+ 1] .- refy)) / maximum(abs.(refy))
+            @test err <= 1.0e-5
+        end
+    end
+    @info "formats seen on real tensors" sort!(collect(seen))
 end
 
 @testitem "grid padding away from 65536-thread multiples" begin
