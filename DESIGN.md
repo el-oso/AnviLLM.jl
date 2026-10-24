@@ -1778,7 +1778,59 @@ further fresh processes (`q4_0_intdot_proto.log`), all instrumented to report no
 and all-zero outputs, showed neither. Whether those two runs produced all-zero outputs from
 both paths (the comparison is then 0/0) or non-finite values is not known.
 
+**Every ggml weight format.** `quant_format` covers all 25 of ggml's weight types. The
+eighteen beyond the seven above (F16, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, IQ4_NL, IQ4_XS, MXFP4,
+TQ1_0, TQ2_0, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M) are each a singleton
+with its layout as descriptor methods (`src/quant/generic.jl`), with no kernel code of their
+own. `QUANT_FORMAT_DESIGN.md` §6 scoped the codebook formats and TQ1_0 out as needing a
+second descriptor kind; they did not: a codebook format's chunk is one 32-value sub-block,
+and its `group_word` looks the group's grid entry up in a tuple constant
+(`src/quant/iq_grids.jl`, from `ggml-common.h`) and negates the bytes whose sign bit is set,
+so the word holds 4 signed bytes for the `Signed8` rule (IQ1_S and IQ1_M encode their
+-1/0/1 values and the group's ±1/8 shift for an `IQ1Delta` rule); the IQ4 and MXFP4
+nibbles index a 16-entry `Table` rule; TQ1_0's chunk is the 4 values that share a byte
+position, extracted by the base-3 multiply. Buffers are words only for blocks of a
+multiple of 16 bytes (`weight_eltype`), bytes otherwise.
 
+Correctness: `dequant_rows!` of every format matches ggml's `dequantize_row_*` bit for bit
+(`isequal`, every value) on 1216 random blocks per format, on ggml's own quantization of
+random values, and on real tensors (mradermacher's Qwen3-0.6B-i1 files, Qwen2.5-0.5B's
+fp16 file; `test/quant_tests.jl`), on the CPU backend and on gfx1201; the matvecs agree
+with ggml's values within 1e-5 relative. On gfx1201 the grid tables compile to `.rodata`
+constants addressed by `s_getpc_b64` and read with `global_load_b64`; no kernel spills
+registers (61–95 VGPRs against Q4_K's 147) or traps.
+
+Speed (`bench/remeasure/formats_synthetic_cmp.jl`, `fmt_cmp.log`; Qwen3.8-27B's
+`ffn_gate` shape K 5120, M 17408, dense; µs per launch, median of 5 × 2000; floor = bytes at
+640 GB/s). The legacy and float formats run at the floor's pace like Q4_0; every format
+decoded through a table, a sign word or a sub-byte scale is compute-bound at its default
+schedule (256-thread workgroups, 8 or 16 chunks per block, 32 lanes per row), hot as slow
+as cold:
+
+| format | cold | hot | floor | | format | cold | hot | floor |
+|---|---|---|---|---|---|---|---|---|
+| Q4_K | 86.7 | 49.4 | 78.3 | | Q2_K | 121.4 | 115.7 | 45.7 |
+| Q4_1 | 94.8 | 63.5 | 87.0 | | Q3_K | 193.7 | 183.2 | 59.8 |
+| Q5_0 | 104.0 | 68.7 | 95.7 | | IQ4_NL | 120.6 | 116.2 | 78.3 |
+| Q5_1 | 112.6 | 71.3 | 104.5 | | IQ4_XS | 129.8 | 125.2 | 74.0 |
+| F16 | 307.5 | 308.0 | 278.5 | | MXFP4 | 116.5 | 114.7 | 74.0 |
+| TQ2_0 | 74.6 | 75.5 | 35.9 | | TQ1_0 | 233.8 | 225.5 | 29.4 |
+| IQ2_XXS | 85.8 | 76.1 | 35.9 | | IQ3_XXS | 97.2 | 83.2 | 53.3 |
+| IQ2_XS | 81.1 | 73.9 | 40.3 | | IQ3_S | 94.0 | 86.1 | 59.8 |
+| IQ2_S | 83.1 | 77.2 | 44.6 | | IQ1_S | 94.6 | 88.1 | 27.2 |
+| | | | | | IQ1_M | 113.9 | 107.6 | 30.5 |
+
+The transposed shape (K 17408, M 5120) gives the same picture within 10% except IQ3_S
+(129.4 cold) and IQ3_XXS (114.1). The compute-bound formats are where the schedule record
+of `QUANT_FORMAT_DESIGN.md` §4.2 is still to be set by measurement; their chunk decode
+(`group_word` per word, `decode_sub` per sub-group) has not been profiled.
+
+A mixed-precision model, Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S (851 tensors in 11 types:
+IQ3_S, IQ4_XS, IQ3_XXS, IQ2_S, IQ2_XS, IQ2_XXS, IQ1_M, Q2_K, Q4_K, BF16, F32), loads
+through the qwen35 recipe and matches llama.cpp on the test prompt (its model test item);
+`decode.jl swift` decodes at 31.7 tokens/s at positions 12–75 and 30.8 at 1000–1031
+(Float16 cache), against llama.cpp's ROCm backend at 26.7 (`llama-bench -n 32`) and 27.0
+(`-n 128`) on the same file.
 
 ### 6.1 Format selection from GGUF metadata
 

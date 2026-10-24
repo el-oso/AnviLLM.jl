@@ -1,11 +1,13 @@
 # AnviLLM.jl — Quantization formats as data: a scoping proposal
 
-Status: §7's Phase 0 and Phase 1 are implemented, and Phase 2 for Q4_0 and Q8_0
-(`DESIGN.md` §6.0 has the outcome and the log references). Everything else below is as originally proposed
-and reflects the working tree on 2026-10-11, before Phase 0/1 landed; ggml facts were read
-from the llama.cpp checkout at `../llama.cpp` (paths below are relative to
-`../llama.cpp/ggml/src/`). Performance figures quoted from `DESIGN.md` carry their log
-names there.
+Status: §7's Phase 0, Phase 1 and Phase 2 are implemented for every ggml weight format,
+including the class D codebook formats and TQ1_0 that §6 below scoped out: they fit the
+first descriptor kind after all, by having `group_word` do the grid lookup and apply the
+signs so that each word holds 4 signed bytes (`DESIGN.md` §6.0 has the outcome and the
+log references). Everything else below is as originally proposed and reflects the working
+tree on 2026-10-11, before Phase 0/1 landed; ggml facts were read from the llama.cpp
+checkout at `../llama.cpp` (paths below are relative to `../llama.cpp/ggml/src/`).
+Performance figures quoted from `DESIGN.md` carry their log names there.
 
 ## 1. The gap
 
@@ -391,6 +393,15 @@ products), not a schedule; the ~10 µs KA launch cost (§3.1) and the per-launch
 allocation (§3.9) are independent of the format axis.
 
 ## 6. Class D (vector codebook) and class E: scoped out of the first version
+
+*Outcome: both classes are implemented within the first descriptor kind (`src/quant/
+generic.jl`). A codebook format's chunk is one 32-value sub-block; its `group_word` looks
+the group's grid entry up in a tuple constant (`src/quant/iq_grids.jl`) and negates the
+bytes whose sign bit is set, byte-parallel, so the word holds 4 signed bytes for the
+`Signed8` rule (IQ1_S and IQ1_M encode their -1/0/1 values and shift sign for an
+`IQ1Delta` rule); the per-group scale comes through `decode_sub`. TQ1_0's chunk is the 4
+values sharing a byte position, extracted by the base-3 multiply. The rest of this section
+is the analysis as it stood before.*
 
 Class D formats (`iq1_*`, `iq2_*`, `iq3_*`) need a kernel shape the descriptor in §4.1
 does not express:

@@ -230,14 +230,15 @@ AnviLLM already loads a GGUF file from any path with no import step):
   A 35B MoE in bf16 (about 70 GB) does not fit the R9700 even for LoRA, so whether the
   backward pass can run over quantized frozen weights decides what galen itself can
   train. Until this exists, fine-tuning uses the Python tools (Unsloth) in a container.
-- **Every GGUF weight format.** `quant_format` covers F32, BF16, Q4_0, Q4_K, Q5_K, Q6_K
-  and Q8_0, so a file with any other tensor type does not load. Mixed-precision files mix
-  many: Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S has 866 tensors in 12 types, including
-  IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and Q2_K. Missing: F16, Q4_1,
-  Q5_0, Q5_1, Q2_K, Q3_K, the IQ family (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
-  IQ3_S, IQ4_NL, IQ4_XS; codebook grids rather than plain scales), MXFP4 and the ternary
-  TQ1_0/TQ2_0. Each needs its block layout, a dequantize for prefill and a matrix-vector
-  kernel for decode, checked against llama.cpp's reference dequantization.
+- **Every GGUF weight format: done for correctness, open for speed.** `quant_format`
+  covers all 25 of ggml's weight types (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+  Q2_K–Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4,
+  TQ1_0, TQ2_0), each as a layout descriptor driving the generic kernels (DESIGN.md §6.0);
+  every dequantization matches ggml's bit for bit, and Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S
+  (851 tensors in 11 types) loads, matches llama.cpp and decodes at 31 tokens/s against
+  llama.cpp's 27. The codebook formats, Q2_K, Q3_K, the table formats and TQ run at
+  untuned schedules, compute-bound at 1.5–8x the streaming floor (DESIGN.md §6.0); the
+  legacy and float formats run at the floor's pace.
 - **More architectures.** Recipes cover gemma4, qwen35, qwen35moe and muse-glimmer.
   Muse's own draft model (DFlash) and vision projector are not supported. Translating
   Hugging Face `modeling_*.py` (read as text) into recipes: feasibility study done,
