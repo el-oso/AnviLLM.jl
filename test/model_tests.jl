@@ -2,15 +2,14 @@
     using AnviLLM, GGUFForge
 
     const GEMMA = joinpath(MODELS, "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf")
-    const TCAP = joinpath(MODELS, "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf")
+    const MTP = joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
 
     for (path, name, dtype) in (
             (GEMMA, "token_embd.weight", :Q4_0),
             (ORNITH, "blk.5.ffn_down_exps.weight", :Q4_K),
             (ORNITH, "blk.0.ffn_down_exps.weight", :Q6_K),
-            (TCAP, "blk.51.ffn_down.weight", :Q5_K),
-            (TCAP, "blk.3.attn_k.weight", :Q8_0),
+            (MTP, "blk.64.attn_k.weight", :Q8_0),
             (ORNITH, "blk.0.ffn_gate_inp.weight", :Float32),
         )
         f = read_gguf(path)
@@ -848,7 +847,9 @@ end
     end
     @test_throws "too short" delta_chunk!(oa, sa, DevArray(qk), DevArray(v), DevArray(y), T + 1, ldy, ao, bo, dt, a, nk, nv, dk, dv)
 end
-@testitem "qwen35 (Qwen3.8-27B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" setup = [Dev] begin
+# The reference data is for ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf; the item is skipped when that
+# file is not in ANVILLM_TEST_MODELS.
+@testitem "qwen35 (Qwen3.8-27B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" setup = [Dev] skip = !isfile(joinpath(get(ENV, "ANVILLM_TEST_MODELS", "/home/el_oso/Documents/claude/ornith15/models"), "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf")) begin
     using AnviLLM, GGUFForge
 
     const QWEN = joinpath(MODELS, "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf")
@@ -953,6 +954,54 @@ end
     @test Array(st.logits) == lf
     release!(st)
     # The model's device memory must be free for the next test item in this worker.
+    release!(m)
+end
+
+# A mixed-precision file: 851 tensors in 11 types (IQ3_S, IQ4_XS, IQ3_XXS, IQ2_S, IQ2_XS,
+# IQ2_XXS, IQ1_M, Q2_K, Q4_K, BF16, F32). The item is skipped when the file is not in
+# ANVILLM_TEST_MODELS.
+@testitem "qwen35 mixed IQ formats (Swift-1.5-Qwen3.8-27B IQ3_S) forward pass matches llama.cpp (real GGUF)" setup = [Dev] skip = !isfile(joinpath(get(ENV, "ANVILLM_TEST_MODELS", "/home/el_oso/Documents/claude/ornith15/models"), "ukisai", "Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf")) begin
+    using AnviLLM, GGUFForge
+
+    const SWIFT = joinpath(MODELS, "ukisai", "Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf")
+    # llama.cpp's prompt ids, greedy continuation and per-position top-5 logits
+    # (test/data/swift_iq3s_ref.txt).
+    lines = filter(l -> !startswith(l, "#"), readlines(joinpath(@__DIR__, "data", "swift_iq3s_ref.txt")))
+    prompt_ids = parse.(Int32, split(lines[1], ','))
+    greedy = parse.(Int32, split(lines[2], ','))
+    top5 = [[(parse(Int, a), parse(Float32, b)) for (a, b) in (split(p, ':') for p in split(l, ','))] for l in lines[3:end]]
+
+    f = read_gguf(SWIFT)
+    @test length(unique(GGUFForge.tensor_meta(f, n).dtype for n in GGUFForge.tensor_names(f))) == 11
+    @test tokenize(GGUFTokenizer(f), read(joinpath(pkgdir(AnviLLM), "bench", "remeasure", "layer_prompt.txt"), String)) == prompt_ids
+    m = load_model(f, DevArray)
+    st = ModelState(m, DevArray; nctx = 64, kv_eltype = Float32)
+    # The largest top-5 logit difference over the prompt, then the greedy continuation.
+    function run_prompt(st)
+        worst = 0.0f0
+        for (t, id) in enumerate(prompt_ids)
+            lg = Array(forward!(st, m, id, t - 1))
+            @test argmax(lg) - 1 == top5[t][1][1]
+            worst = max(worst, maximum(abs(lg[i + 1] - v) for (i, v) in top5[t]))
+        end
+        gen = Int32[]
+        lg = Array(st.logits)
+        pos = length(prompt_ids)
+        for _ in eachindex(greedy)
+            push!(gen, Int32(argmax(lg) - 1))
+            lg = Array(forward!(st, m, gen[end], pos))
+            pos += 1
+        end
+        return worst, gen
+    end
+    worst, gen = run_prompt(st)
+    println("Swift IQ3_S: largest top-5 logit difference from llama.cpp: ", worst, "; greedy tokens agreeing with llama.cpp: ", count(gen .== greedy), " of ", length(greedy))
+    # llama.cpp's int8 activations move its logits, as for the other qwen35 files (measured
+    # 0.118 there); low-bit weights do not change that.
+    @test worst < 0.3f0
+    # The greedy continuations can part where two logits are close; the first tokens agree.
+    @test gen[1:8] == greedy[1:8]
+    release!(st)
     release!(m)
 end
 

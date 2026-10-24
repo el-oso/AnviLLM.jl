@@ -23,6 +23,7 @@ const MODELS = Dict(
     "qwenpi" => ("Qwen3.8-27B-pi-Q4_K_M.gguf", "qwen35_27b_ref.txt"),
     "35b" => ("Ornith-1.5-35B-Q4_K_M.gguf", "qwen35moe_35b_ref.txt"),
     "muse" => ("muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf", "muse_glimmer_ref.txt"),
+    "swift" => ("ukisai/Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf", "swift_iq3s_ref.txt"),
 )
 file, ref = MODELS[get(ARGS, 3, "31b")]
 kv_eltype = Dict("Float32" => Float32, "Float16" => Float16)[get(ARGS, 1, "Float16")]
