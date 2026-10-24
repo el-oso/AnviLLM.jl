@@ -485,6 +485,7 @@ function load_model(
     )
     arch = get(f.metadata, "general.architecture", nothing)
     arch isa AbstractString || throw(ArgumentError(lazy"the GGUF has no general.architecture: $(repr(arch))"))
+    check_formats(f)
     settle_frees!(get_backend(to_device(UInt8[])))
     check_fits(f, get_backend(to_device(UInt8[])))
     loader = WeightLoader(to_device; deferred = warm)

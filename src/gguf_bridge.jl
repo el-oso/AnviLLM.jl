@@ -12,6 +12,21 @@ function tensor_layout(f::GGUFForge.GGUFFile, name::AbstractString)
     return GGUFForge.raw_tensor_bytes(f, name), meta.dtype, fmt, meta.dims[end], meta.dims[end - 1]
 end
 
+"""
+    check_formats(f::GGUFForge.GGUFFile)
+
+Throws `ArgumentError` naming the first tensor of `f` whose ggml type AnviLLM has no kernel
+for, and that type; nothing when every tensor can be loaded.
+"""
+function check_formats(f::GGUFForge.GGUFFile)
+    for name in GGUFForge.tensor_names(f)
+        dtype = GGUFForge.tensor_meta(f, name).dtype
+        isnothing(quant_format(dtype)) &&
+            throw(ArgumentError(lazy"AnviLLM has no kernel for ggml type $dtype (tensor $name)"))
+    end
+    return nothing
+end
+
 # The tensors `names` as the pieces of one weight of `sum(Ms)` rows per expert: expert
 # `e`'s bytes of `names[1]`, then of `names[2]`, and so on.
 function fused_pieces(f::GGUFForge.GGUFFile, names)

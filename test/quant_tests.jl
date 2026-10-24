@@ -442,6 +442,8 @@ end
 
     f = memory_gguf("blk.0.attn_q.weight", GGUFForge.GGML_TYPE_Q8_1, 32, 2, zeros(UInt8, 72))
     @test_throws "no kernel for ggml type Q8_1 (tensor blk.0.attn_q.weight)" load_expert_weights(f, "blk.0.attn_q.weight")
+    @test_throws "no kernel for ggml type Q8_1 (tensor blk.0.attn_q.weight)" AnviLLM.check_formats(f)
+    @test isnothing(AnviLLM.check_formats(memory_gguf("w", GGUFForge.GGML_TYPE_IQ1_S, 256, 1, zeros(UInt8, 50))))
 end
 
 @testitem "every format dequantizes as ggml does, bit for bit (random blocks, ggml-quantized values)" setup = [Formats, GGMLRef, Dev] begin
