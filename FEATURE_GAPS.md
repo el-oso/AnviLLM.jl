@@ -1,0 +1,204 @@
+# Feature gaps: llama.cpp and AnviLLM
+
+This inventory compares the serving features of the llama.cpp checkout in `llama.cpp/` (options in `common/arg.cpp`, endpoints and request fields in `tools/server/README.md`) with AnviLLM as of this checkout (`anvillm serve` in `AnviLLMServer/src/server.jl`, override keys in `AnviLLMServer/src/router.jl`, engine in `AnviLLMServer/src/engine.jl` and `src/`); build-only, benchmark-only, training, TTS, diffusion and cosmetic options are left out. Status is Has, Partial or Missing, decided by reading the code. Paths in Evidence are relative to `AnviLLM.jl/`; "not read" means the request parser (`gen_spec`, `sampling_params`, `template_context`) never looks at the field, so the server ignores it without an error.
+
+## What AnviLLM accepts
+
+- Command line (`AnviLLMServer/src/server.jl:449`): `--host --port --ctx --chunk --alias --api-key --api-key-file --ssl-cert --ssl-key --draft --draft-max --ui --models-dir --watchdog`.
+- Override file `NAME.anvillm.toml` (`AnviLLMServer/src/router.jl:291`): `alias`, `ctx`, `draft`, `draft_max`, `sampling` (`temperature top_k top_p min_p repeat_penalty frequency_penalty presence_penalty`).
+- Routes (`AnviLLMServer/src/server.jl:249-282`, `router.jl:721-740`): `GET /health`, `GET /v1/models`, `GET /models`, `GET /props`, `POST /v1/chat/completions`, `POST /v1/messages`, `POST /v1/streams/lookup` (always empty), `POST /models/load`, `POST /models/unload`, `GET /models/sse`, static web UI with `--ui`. `/tools` and `/cors-proxy` answer 403.
+- Request fields read (`AnviLLMServer/src/api.jl:53-88`): `temperature top_k top_p min_p repeat_penalty frequency_penalty presence_penalty seed max_tokens max_completion_tokens stop stream stream_options.include_usage tools tool_choice(none only) model`; the chat template also reads `messages`, `chat_template_kwargs`, `reasoning_effort` (`chat_template.jl:1885-1913`).
+
+## Context and KV cache
+
+| Feature | llama.cpp flag/field | AnviLLM status | Evidence | Notes |
+|:--|:--|:--|:--|:--|
+| Context size | `-c/--ctx-size` | Has | `server.jl:449`, `router.jl:291` | `--ctx` or `ctx` key; default 32768; refused at load if it does not fit (`engine.jl:40`). Router mode picks the largest fitting multiple of 4096 (`docs/src/server.md:134`). |
+| KV type f16 | `-ctk/-ctv f16` | Has | `src/model.jl:192` | Default and only type the server uses. |
+| KV type f32 | `-ctk/-ctv f32` | Partial | `src/model.jl:192`, `test/model_tests.jl:397` | `kv_eltype` is a `ModelState` keyword used in tests; `Engine` calls `load_model(f, DEVICE[]; nctx = ctx)` without it (`engine.jl:106`), so no CLI/TOML access. |
+| KV type bf16 | `-ctk/-ctv bf16` | Partial | `src/model.jl:288` | Signature accepts any `AbstractFloat`; not exposed by the server; no test with `BFloat16` found, and the tiled attention path checks `eltype(vcache) === Float16` (`src/ops.jl:1359`). Untested, not claimed to work. |
+| KV type q8_0 | `-ctk/-ctv q8_0` | Missing | `src/blocks.jl:107-118` | Caches are plain `kv_array`s of a float type; no quantized cache or attention dequant path. |
+| KV types q4_0, q4_1, iq4_nl, q5_0, q5_1 | `-ctk/-ctv` | Missing | same | Same reason. Weight dequantization for these formats exists (`src/quant/`) but not for the cache. |
+| Separate K and V types | `-ctk` vs `-ctv` | Missing | `src/model.jl:192` | One `kv_eltype` for both. |
+| Flash attention | `-fa on/off/auto` | Has (always on, no switch) | `src/ops.jl:1244`, `src/ops.jl:1543` | Attention is a fused online-softmax kernel over the cache; there is no unfused path and no flag. |
+| Context shift | `--context-shift` | Missing | `engine.jl:224`, `engine.jl:252` | Prompt of `n >= nctx` tokens gives HTTP 400; generation stops with `finish_reason: length` when the context is full. No discard-and-continue. |
+| Keep N tokens | `--keep` | Missing | n/a | Only meaningful with context shift. |
+| SWA full cache | `--swa-full` | Missing | `src/blocks.jl:113` | Sliding-window layers always use a ring of `window + chunk - 1`; ring state is restored only from snapshots. |
+| Batch / ubatch size | `-b/-ub` | Partial | `server.jl:449` | `--chunk` sets prompt tokens per pass (default 512); no separate logical and physical sizes. |
+| KV offload to host | `-nkvo` | Missing | n/a | Everything is on the device. |
+| Unified KV / defrag | `-kvu`, `-dt` | Missing | n/a | One sequence, one contiguous cache. |
+| Memory fit check | `--fit` style autosizing | Has | `engine.jl:111-113`, `docs/src/server.md:134-162` | Refuses a context that over-subscribes the device; llama.cpp-like auto-fit in router mode. |
+
+## Parallel slots and prompt caching
+
+| Feature | llama.cpp flag/field | AnviLLM status | Evidence | Notes |
+|:--|:--|:--|:--|:--|
+| Parallel slots | `-np/--parallel` | Missing | `engine.jl:1`, `worker.jl:1`, `INFERENCE_PLAN.md:206` | One engine, one worker task, one request at a time; `/props` reports `total_slots: 1` (`server.jl:137`). Listed in the backlog as "Several sequences". |
+| Continuous batching | `-cb` | Missing | same | Requests queue on the worker. |
+| Prefix reuse (prompt cache) | `--cache-prompt`, `cache_prompt` | Has (always on) | `engine.jl:286-316` | `resume!` continues from the longest shared prefix of the held tokens, or from a snapshot. No request field to turn it off. |
+| Snapshots for recurrent and SWA state | `-ctxcp`, `--checkpoint-min-step` | Has | `engine.jl:320`, `src/blocks.jl:485-502` | Up to 4 snapshots (`snapshots` keyword, not exposed on the command line). |
+| Cache reuse by KV shifting | `--cache-reuse N` | Missing | `engine.jl:286` | Only exact prefix matches; a changed token in the middle recomputes everything after it. |
+| Host-RAM prompt cache | `-cram/--cache-ram` | Missing | n/a | Snapshots live on the device. |
+| Slot similarity / slot choice | `-sps`, `id_slot` | Missing | n/a | Single slot. |
+| Slot save, restore, erase | `--slot-save-path`, `/slots/{id}?action=` | Missing | `server.jl:249-282` | No route. |
+| Idle slot caching | `--cache-idle-slots` | Missing | n/a | Single slot. |
+| Prompt cache file | `--prompt-cache` | Missing | n/a | CLI-tool feature; no persistence across restarts. |
+| Cache-only prefill | `n_predict: 0` | Missing | `INFERENCE_PLAN.md:196` | Listed as unsupported web UI control. |
+| Sleep on idle | `--sleep-idle-seconds` | Partial | `docs/src/server.md:112`, `router.jl:729` | `POST /models/unload` frees a model on request; no idle timer. |
+
+## Sampling
+
+| Feature | llama.cpp flag/field | AnviLLM status | Evidence | Notes |
+|:--|:--|:--|:--|:--|
+| temperature | `--temp`, `temperature` | Has | `api.jl:53`, `src/sampling.jl:41` | `<= 0` is greedy. |
+| top_k | `--top-k`, `top_k` | Partial | `src/sampling.jl:61`, `src/sampling.jl:478` | Capped at `SAMPLE_CAP = 2048` (larger throws `ArgumentError`); the cut among more than 2048 tied logits also errors (`sampling.jl:496`). |
+| top_p | `--top-p`, `top_p` | Has | `src/sampling.jl:42` | Radix-search cut on the device. |
+| min_p | `--min-p`, `min_p` | Has | `src/sampling.jl:44` | |
+| typical_p | `--typical-p`, `typical_p` | Missing | `server.jl:121-133` | Reported to clients as disabled (`typ_p: 1.0`). |
+| top-n-sigma | `--top-nsigma` | Missing | `src/sampling.jl:40-49` | |
+| XTC | `--xtc-probability/-threshold` | Missing | `server.jl:131`, `engine.jl:34` | Reported as disabled. |
+| DRY | `--dry-*`, `dry_*` | Missing | `server.jl:132` | Reported as disabled. |
+| Mirostat v1/v2 | `--mirostat*` | Missing | `engine.jl:34` | |
+| Dynamic temperature | `--dynatemp-*` | Missing | `server.jl:131` | |
+| Adaptive-p | `--adaptive-target/-decay` | Missing | n/a | |
+| repeat_penalty | `--repeat-penalty` | Has | `api.jl:58`, `src/sampling.jl:45` | |
+| presence and frequency penalties | `--presence-penalty`, `--frequency-penalty` | Has | `api.jl:59-60`, `src/sampling.jl:46-47` | |
+| repeat window | `--repeat-last-n`, `repeat_last_n` | Partial | `src/sampling.jl:48`, `api.jl:53-63` | `penalty_last_n` exists (64) but no request field or override key reads it. |
+| logit_bias | `-l`, `logit_bias` | Missing | `api.jl:53-88` | Not read; silently ignored. |
+| ignore_eos | `--ignore-eos`, `ignore_eos` | Missing | `engine.jl:238` | End-of-generation tokens always stop. |
+| seed | `-s`, `seed` | Has | `api.jl:73-74` | Absent or negative gives a random seed. Gumbel-max draw reproducible per seed (`src/sampling.jl:22`). |
+| Sampler order / selection | `--samplers`, `--sampler-seq`, `samplers` | Missing | `src/sampling.jl:1` | Fixed order: penalties, top-k, top-p, min-p, temperature. |
+| Sampling defaults from GGUF | `general.sampling.*` | Partial | `engine.jl:28-36` | Reads temp, top_k, top_p, min_p, penalty_repeat; skips `penalty_last_n`, XTC, mirostat and sampler sequence. |
+| Per-model sampling defaults | `--temp` etc. at server start | Has | `router.jl:292`, `router.jl:327` | `sampling` table in the override file; no command-line equivalent (`--temp`, `--top-k`, ... are unknown options). |
+| n (multiple choices) | `n` | Missing | `api.jl:88` | Not read; one choice returned. |
+| Stop strings | `stop` | Has | `api.jl:75-77`, `text.jl:97` | Streaming-safe filter. |
+| max tokens | `-n`, `max_tokens`, `n_predict` | Partial | `api.jl:74` | `max_tokens`/`max_completion_tokens` read; `n_predict` is not. Default is until the context is full. |
+| Token-level logprobs | `logprobs`, `top_logprobs`, `n_probs` | Missing | `api.jl:53-88`, `api.jl:243-250` | Not read; no `logprobs` object in responses. Sampling runs on the device and only the chosen token id is read back (`engine.jl:235`). |
+| Post-sampling probabilities | `post_sampling_probs` | Missing | n/a | |
+| Backend sampling | `-bs` | Has (always) | `src/sampling.jl:1-30` | Sampling is on the device. |
+
+## Constrained output and tool calls
+
+| Feature | llama.cpp flag/field | AnviLLM status | Evidence | Notes |
+|:--|:--|:--|:--|:--|
+| GBNF grammar | `--grammar`, `grammar` | Missing | `api.jl:53-88` | Not read. (`muse_grammar` in `muse_reply.jl:311` is a parser for one reply format, not a sampling constraint.) |
+| JSON schema | `-j`, `json_schema` | Missing | same | Not read. |
+| response_format | `response_format` (`json_object`, `json_schema`) | Missing | same | Not read; silently ignored, so JSON mode returns unconstrained text. |
+| Tool definitions in prompt | `tools` with `--jinja` | Has | `api.jl:79-85`, `chat_template.jl:1885` | Tools go to the chat template; names and parameter schemas are kept for parsing. |
+| Tool-call parsing | server-side parsers | Partial | `reply.jl:40-41`, `reply.jl:75`, `reply.jl:174`, `muse_reply.jl:422` | Formats: Qwen, Gemma, Muse Glimmer, plain (no calls). Chosen from the template source (`reply.jl:49`); other templates give plain text. Arguments are parsed, not grammar-constrained. |
+| Streaming tool-call deltas | `stream` + `tools` | Has | `api.jl:179-225`, `api.jl:259` | |
+| tool_choice | `tool_choice` | Partial | `api.jl:79`, `api.jl:158-163` | Only `none` changes behavior (drops tools); `required` and named choices are not enforced. |
+| parallel_tool_calls | `parallel_tool_calls` | Missing | n/a | Not read. |
+| Custom chat template | `--chat-template`, `--chat-template-file`, `--jinja` | Partial | `engine.jl:98`, `chat_template.jl` (1922 lines) | Template always comes from the GGUF (required; load fails without it); a Julia Jinja implementation, always on. No override option. |
+| chat_template_kwargs | `--chat-template-kwargs`, request field | Partial | `chat_template.jl:1892` | Request field read; no server-level default. |
+| Prefill assistant | `--prefill-assistant` | Missing | n/a | No handling of a trailing assistant message. |
+| Skip chat parsing | `--skip-chat-parsing` | Missing | n/a | |
+| Apply template endpoint | `POST /apply-template` | Missing | `server.jl:249-282` | |
+
+## Reasoning
+
+| Feature | llama.cpp flag/field | AnviLLM status | Evidence | Notes |
+|:--|:--|:--|:--|:--|
+| Reasoning split into `reasoning_content` | `--reasoning-format deepseek` | Has (fixed behavior) | `api.jl:245`, `api.jl:261`, `reply.jl:78-90` | Always separated for Qwen, Gemma, Muse formats; `none` and `deepseek-legacy` modes are not available. |
+| Anthropic thinking blocks | `/v1/messages` | Has | `api.jl:125`, `api.jl:314`, `api.jl:382` | `signature` is empty. |
+| Reasoning on/off | `-rea`, `enable_thinking` via kwargs | Partial | `chat_template.jl:1865-1900` | `chat_template_kwargs.enable_thinking` and `reasoning_effort: none` set the template variable; no server flag. |
+| Reasoning effort | `--reasoning-effort`, `reasoning_effort` | Partial | `chat_template.jl:1894-1913` | Passed to the template as `reasoning_effort`/`reasoning_strength`. |
+| Reasoning budget | `--reasoning-budget`, `--reasoning-budget-message` | Missing | n/a | No token budget on thinking. |
+| Preserve reasoning across turns | `--reasoning-preserve` | Partial | `chat_template.jl:1813` | `reasoning_content` of earlier messages is passed to the template. |
+
+## Speculative decoding
+
+| Feature | llama.cpp flag/field | AnviLLM status | Evidence | Notes |
+|:--|:--|:--|:--|:--|
+| MTP (next-token-prediction head) | `--spec-type draft-mtp`, `--mtp` | Has | `src/draft.jl:32`, `src/speculate.jl:23`, `engine.jl:368`, `router.jl:222` | `--draft FILE` (own file or sidecar `mtp-*.gguf`); `--draft-max` default 2 (3 for qwen35, 1 for qwen35moe in router mode). Greedy output identical; sampled output follows the same distribution (`src/rejection.jl`). |
+| Separate draft model | `-md`, `--spec-type draft-simple` | Missing | `src/draft.jl:32` | The draft must be a next-token-prediction block of the same model; a small independent model is not supported. |
+| EAGLE3 | `--eagle3`, `draft-eagle3` | Missing | n/a | |
+| DFlash / DSpark | `--dflash`, `draft-dflash`, `draft-dspark` | Missing | `INFERENCE_PLAN.md:228` | Muse's DFlash noted as unsupported. |
+| n-gram variants | `--spec-type ngram-simple/map-k/map-k4v/mod/cache` | Missing | n/a | No draft-free lookup decoding. |
+| Lookup cache files | `-lcs`, `-lcd` | Missing | n/a | |
+| Draft min / p-min / p-split | `--draft-min`, `--spec-draft-p-min`, `--spec-draft-p-split` | Missing | `engine.jl:368` | Fixed proposal count per cycle; no confidence threshold or tree. |
+| Draft max | `--draft-max` | Has | `server.jl:449`, `router.jl:291` | |
+| Disable drafting per model | n/a | Has | `router.jl:323` | `draft = false` in the override file. |
+| Draft KV types / offload | `-ctkd`, `-ngld`, `-cmoed` | Missing | n/a | |
+
+## Positional encoding
+
+| Feature | llama.cpp flag/field | AnviLLM status | Evidence | Notes |
+|:--|:--|:--|:--|:--|
+| RoPE base from GGUF | `--rope-freq-base` | Partial | `src/recipes/qwen35.jl:49`, `src/recipes/gemma4.jl:27` | Read from GGUF metadata per recipe; no override. |
+| RoPE scaling linear / YaRN | `--rope-scaling`, `--rope-scale`, `--rope-freq-scale`, `--yarn-*` | Missing | `src/ops.jl:540-572` | `rope_neox!` takes a base and per-dimension `factors` (gemma4 `rope_freqs`); no YaRN ramp, attention factor or linear scale; no flag. Contexts beyond the trained length are not extended. |
+| Group attention (self-extend) | `-gan`, `-gaw` | Missing | n/a | |
+| Context beyond trained length | `--ctx` > `n_ctx_train` | Partial | `docs/src/server.md:134` | Router caps context at the trained length; single-model `--ctx` is limited only by memory, with no scaling applied. |
+
+## Models, LoRA, embeddings, multimodal
+
+| Feature | llama.cpp flag/field | AnviLLM status | Evidence | Notes |
+|:--|:--|:--|:--|:--|
+| LoRA adapters | `--lora`, `--lora-scaled`, `/lora-adapters` | Missing | `INFERENCE_PLAN.md:206-222` | No loader or route; the backlog covers training and loading adapters. |
+| Control vectors | `--control-vector*` | Missing | n/a | |
+| Embeddings | `--embedding`, `/embedding`, `/v1/embeddings` | Missing | `server.jl:249-282` | No route; embedding models are not loaded. |
+| Rerank | `--rerank`, `/reranking` | Missing | same | |
+| Pooling | `--pooling` | Missing | n/a | |
+| Multimodal projector | `-mm/--mmproj`, `image_url` content | Missing | `router.jl:240-248`, `server.jl:141`, `INFERENCE_PLAN.md:442` | Projector files are skipped; `/props` reports `vision: false`; out of scope in the plan. |
+| Audio / video input | `--audio`, `--video` | Missing | `server.jl:141` | |
+| Infill (FIM) | `/infill` | Missing | `server.jl:249-282` | |
+| Raw completions | `/completion`, `/v1/completions` | Missing | same | Chat endpoints only. |
+| Responses API | `/v1/responses` | Missing | same | |
+| Model alias | `-a/--alias` | Has | `server.jl:449`, `router.jl:291` | |
+| Multiple models, autoload | `--models-dir`, `--models-max`, `--models-autoload` | Partial | `server.jl:480`, `docs/src/server.md:176-190` | `--models-dir` with load on first request and unload; one model loaded at a time (`max_instances` 1). No `--models-preset`, `--models-max`, `POST/DELETE /models`. |
+| Model from URL / HF | `-hf`, `-mu` | Missing | `server.jl:449` | Local GGUF path only. |
+| Weight formats | GGUF quant types | Has | `INFERENCE_PLAN.md:229-238` | All 25 ggml weight types; `src/quant/`. |
+| Architectures | n/a | Partial | `src/recipes/` | gemma4, qwen35, qwen35moe, muse-glimmer only. |
+| GPU layers / split / devices | `-ngl`, `-sm`, `-ts`, `-dev` | Missing | `INFERENCE_PLAN.md:196` | All weights on one device; refuses a file that does not fit. |
+| CPU MoE offload | `--cpu-moe`, `--n-cpu-moe` | Missing | `INFERENCE_PLAN.md:198-206` | Listed in the backlog. |
+| mmap / mlock / direct IO | `--mmap`, `--mlock`, `-dio` | Missing | n/a | Weights are read and uploaded. |
+| Override KV metadata | `--override-kv` | Missing | n/a | |
+| Override tensor placement | `-ot` | Missing | n/a | |
+
+## Server endpoints and operations
+
+| Feature | llama.cpp flag/field | AnviLLM status | Evidence | Notes |
+|:--|:--|:--|:--|:--|
+| Health | `GET /health` | Has | `server.jl:249` | Returns `{"status":"ok"}` without auth; no loading state (503). |
+| Models list | `GET /v1/models` | Has | `server.jl:262`, `server.jl:156` | |
+| Props | `GET /props` | Partial | `server.jl:120-153` | Read-only; `POST /props` missing; generation settings for disabled samplers are constants. |
+| Chat completions | `POST /v1/chat/completions` | Partial | `server.jl:38`, `api.jl:53-88` | See the sampling and constrained-output tables for unread fields. |
+| Anthropic messages | `POST /v1/messages` | Has | `server.jl:59`, `api.jl:100-170` | |
+| Token counting | `/v1/messages/count_tokens`, `/v1/*/input_tokens` | Missing | `server.jl:249-282` | |
+| Tokenize / detokenize | `/tokenize`, `/detokenize` | Missing | same | Tokenizer exists in `src/tokenizer.jl` but has no route. |
+| Slots | `GET /slots` | Missing | `server.jl:142` | `/props` reports `endpoint_slots: false`. |
+| Metrics | `--metrics`, `GET /metrics` | Missing | `server.jl:144` | `endpoint_metrics: false`. |
+| Streaming | `stream: true` | Has | `server.jl:38-58`, `api.jl:259-290` | SSE for both APIs; `stream_options.include_usage` honored (`api.jl:86`). |
+| Timings in responses | `timings` object | Missing | `api.jl:236` | Only `usage` token counts; no `prompt_per_second`, `cache_n`. |
+| Real-time control | `/v1/chat/completions/control` | Missing | n/a | Client disconnect cancels the job (`server.jl:290`). |
+| API key | `--api-key`, `--api-key-file` | Has | `server.jl:91-95` | `x-api-key` or bearer; one key only. |
+| TLS | `--ssl-cert-file`, `--ssl-key-file` | Has | `server.jl:449` | |
+| Host / port | `--host`, `--port` | Has | `server.jl:449` | Default 127.0.0.1:8080. |
+| Web UI | `--ui`, `--path` | Partial | `server.jl:194-222`, `INFERENCE_PLAN.md:192-196` | Serves a llama.cpp UI build from a directory; stop-reasoning, `/slots` and timing displays unsupported. |
+| CORS options | `--cors-*` | Missing | `server.jl:268` | No CORS headers found in the server code. |
+| API prefix | `--api-prefix` | Missing | n/a | |
+| Request timeout | `-to` | Partial | `worker.jl:59`, `server.jl:449` | `--watchdog S` exits the process on a stall (default 300 s); it is not a per-request timeout. |
+| Threads for HTTP | `--threads-http` | Missing | n/a | Julia tasks. |
+| MCP / server tools | `--tools`, `--mcp-servers-*`, `-ag` | Missing | `server.jl:268` | `/tools` answers 403 `feature_disabled`. |
+| Verbose logging, log file | `-v`, `--log-file` | Missing | n/a | Uses Julia logging to stderr. |
+
+## Gaps ranked by impact for a single-GPU interactive/agent server
+
+1. Quantized KV cache (q8_0, q4_0, ...; `-ctk/-ctv`): context capacity. The cache is Float16 only and not even selectable from the server, so long agent contexts cost twice the memory q8_0 would; on a 32 GB card this directly limits usable context or the model size.
+2. Context shift / overflow handling: agents hit the limit. At a full context the reply stops with `length` and a prompt of `ctx` tokens or more is a 400, so a long coding session ends instead of discarding old turns.
+3. Grammar, `json_schema` and `response_format`: accuracy and API compatibility. Clients that request JSON mode or schema-constrained tool arguments get unconstrained text with no error, which makes malformed tool-call arguments possible.
+4. Parallel slots (`-np`) and continuous batching: speed under concurrency. One request at a time means an agent plus a title generator, or two clients, serialize; prefix reuse covers only one conversation at a time.
+5. `--cache-reuse` (KV shifting) and multiple cached prompts: speed. Only an exact prefix is reused (four snapshots), so an agent that edits an earlier message or alternates between two conversations re-prefills.
+6. `logprobs`/`top_logprobs`/`n_probs`: API compatibility. Evaluation harnesses and some clients need them; the sampler reads back only the chosen token id.
+7. `/tokenize`, `/detokenize`, token counting (`/v1/messages/count_tokens`, `input_tokens`): API compatibility. Clients such as pi and opencode use token counts to budget context; the tokenizer exists but is not exposed.
+8. Tool-call parser coverage and `tool_choice` (`required`, named), `parallel_tool_calls`: API compatibility. Only Qwen, Gemma and Muse formats are parsed, and forced tool use is not enforced.
+9. Sampler gaps (`logit_bias`, `typical_p`, XTC, DRY, Mirostat, `ignore_eos`, `n`, `repeat_last_n` field, sampler order, `top_k` above 2048): accuracy and API compatibility. DRY and `logit_bias` are the ones clients send most; unread fields are dropped without an error.
+10. RoPE scaling (YaRN, linear): context capacity. Contexts past the trained length cannot be used at all with quality, and there is no flag.
+11. `/metrics`, `/slots`, `timings` in responses, `POST /props`: operations. Needed for monitoring and for UI features (timing display, slot status).
+12. Separate draft model, n-gram and lookup speculative decoding, draft thresholds: speed. Only the model's own MTP head is used; models without one (gemma4, muse) cannot be accelerated, and repetitive agent output gets no draft-free speedup.
+13. `--reasoning-budget`, `--reasoning-format none/deepseek-legacy`, server-level `--chat-template`, `--chat-template-kwargs`: accuracy and API compatibility. Runaway thinking cannot be capped, and a bad GGUF template cannot be replaced.
+14. Command-line sampling defaults (`--temp`, `--top-k`, ...) and `--cors-*`, `--api-prefix`: API compatibility. Defaults can only be set per model in a TOML file, and browser clients on another origin need CORS headers.
+15. Embeddings, rerank, `/completion`, `/v1/completions`, `/infill`, `/v1/responses`: API compatibility. Editors that use FIM or OpenAI completions, and RAG pipelines, cannot use the server.
+16. LoRA adapters (`--lora`, `/lora-adapters`): flexibility. Needed to serve fine-tuned variants without a merged GGUF per adapter.
+17. Multimodal (`--mmproj`): capability. Image input is unavailable for any model.
+18. Prompt prefill without generation (`n_predict: 0`), slot save/restore, `--sleep-idle-seconds`, `--n-cpu-moe`, `-ngl`/split: operations and capacity for larger MoE models.

@@ -1,5 +1,11 @@
 # Plan: full Julia inference, gemma-4
 
+AnviLLM is a replacement for llama.cpp. It must first have every feature of llama.cpp that
+matters for serving (remaining-work item 8 and `FEATURE_GAPS.md`); a missing llama.cpp
+feature is a defect, whatever the speed. Beyond that, it uses what a static C++ engine
+cannot: kernels generated and specialized at run time by Julia's compiler, and changes that
+take effect without a rebuild.
+
 Status: steps 0–6 done for the 31B (dense; greedy decoding equals a Float64 reference for
 32 tokens). Generic architectures: migration steps 1, 2 and 2b done (the recipe-built
 model reproduces the former `Gemma4Model` bit for bit over 3000 positions at the same
@@ -185,16 +191,65 @@ split-K for small row counts).
      [28.3] against 28.4 [27.3] at 32159 tokens. Open: Muse Glimmer has no drafting (its
      DFlash draft model is not supported).
    Order: (a), (b), (c), (d) make the server usable from pi and opencode; then (e), (f), (g).
+7. **Server defects seen in use.** Each needs a reproduction, a cause and a fix:
+   - **(a) Drafting through the server slower than plain decoding.** Ornith-1.5-35B-A3B
+     through the server with its own head and `--draft-max 1`, the GGUF's sampling
+     defaults (no temperature in the request): 63.9 tokens/s for a 473-token reply, against
+     112.6 and 139.1 with `draft = false`; the library measures 171.7 with one draft
+     (item 6(g)). Qwen3.8-27B with the head of `mtp-Qwen3.8-27B-pi-Q8_0.gguf`: 38.4 against
+     30.1 plain (greedy, identical replies), where Qwen3.8-27B-pi with the same head runs
+     66–76. Single requests on the `eval_models` server. Check greedy against sampled
+     requests and the acceptance rate the server sees.
+   - **(b) A segfault in `hipGraphExecUpdate`** (`record_launches` ← `launch_chunk!` ←
+     `prefill_chunk!` ← `speculate!`), serving fcfusion-Q4_K_M with its head after hours of
+     agent requests (exit 139; log kept as `anvillm-scratch/logs/eval_server_fcf.log`).
+   - **(c) Loading Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S under `gpu_safe.sh`** made no progress
+     for 300 s (the watchdog's limit) in `load_model` → `fetch(step)`, the first step's
+     compilation; the same file loads when run directly.
+   - **(d) Server output to a file appears late:** the log of a fresh `anvillm serve`
+     stayed empty for minutes after the server answered requests. The `loaded … context`
+     lines are what tells an operator the served context.
+8. **llama.cpp feature parity.** AnviLLM is to have every feature of llama.cpp's server
+   that matters for serving, not only its speed. `FEATURE_GAPS.md` lists 128 llama.cpp
+   features against AnviLLM's code (31 present, 23 partial, 74 missing, each with its
+   evidence). Each item below is compared with llama.cpp on the same model: output, memory
+   and speed, as for the work above. In order:
+   - **(a) A quantized KV cache** (`-ctk`/`-ctv`: q8_0, q4_0, and the other types
+     llama.cpp offers). The cache holds Float16 only (`kv_eltype <: AbstractFloat`) and the
+     server never sets it. With an R9700, Qwen3.8-27B gets a context of 151552 (81920 with a
+     draft head), where llama.cpp with `-ctk q8_0 -ctv q4_0` serves 262144. Needs: block
+     formats for K and V written as tokens arrive, attention kernels that read them, a
+     `serve` option and an override key, the router's context sizing for each type.
+     Gates: perplexity and greedy output against llama.cpp at the same cache types, the
+     context gained, and decode speed at long context.
+   - **(b) Endpoints clients and evaluations use:** `/tokenize`, `/detokenize`, token
+     counting (`/v1/messages/count_tokens`, `input_tokens`); `logprobs`, `top_logprobs`
+     and `n_probs`; `timings` in replies, `/metrics` and `/slots`; the web page's
+     stop-reasoning control and prefill without generation (`n_predict: 0`).
+   - **(c) Context overflow handling** (context shift): a prompt of `ctx` tokens or more is
+     a 400 and a reply stops at a full context, so a long agent session ends instead of
+     dropping old turns.
+   - **(d) Grammar, `json_schema` and `response_format`:** read by no code today, and
+     dropped without an error.
+   - **(e) Prompt-cache reuse beyond an exact prefix** (`--cache-reuse`, several cached
+     prompts): an edited earlier message or two alternating conversations re-prefill.
+   - **(f) Tool calls:** parsers beyond the Qwen, Gemma and Muse formats; `tool_choice`
+     `required` and named tools; `parallel_tool_calls`.
+   - **(g) Several sequences:** parallel slots (`-np`) and continuous batching, each slot
+     with its own caches, the number chosen from the GPU's memory.
+   - **(h) Samplers:** `logit_bias`, `typical_p`, XTC, DRY, Mirostat, `ignore_eos`, `n`,
+     `repeat_last_n`, sampler order, `top_k` above 2048.
+   - **(i) RoPE scaling** (YaRN, linear) for contexts past the trained length.
+   - **(j) The rest of `FEATURE_GAPS.md`'s ranking:** separate draft models and n-gram
+     drafting, a reasoning budget and server-level chat-template options, command-line
+     sampling defaults and CORS, embeddings, rerank, `/completion`, `/infill`, LoRA
+     adapters, multimodal input, slot save and restore.
 
 ## Backlog (after the remaining work)
 
-Features llama.cpp has that AnviLLM lacks (from a comparison of llama.cpp with Ollama;
-AnviLLM already loads a GGUF file from any path with no import step):
+Features llama.cpp has that AnviLLM lacks, beyond item 8 (AnviLLM already loads a GGUF file
+from any path with no import step):
 
-- **The web page's missing endpoints.** `anvillm serve --ui DIR` serves llama.cpp's web UI
-  and the endpoints it needs in single-model mode; not supported are its stop-reasoning
-  control, the prompt-cache prefill setting (`n_predict: 0`), `/slots` and timing
-  statistics.
 - **A benchmark tool.** One command measuring prompt processing and generation
   separately at given lengths, repeated, after warm-up, reporting mean and spread (as
   `llama-bench` does), in place of the separate scripts in `bench/remeasure`.
@@ -205,8 +260,6 @@ AnviLLM already loads a GGUF file from any path with no import step):
   expert products (decode and prefill), activations copied between device and host at
   each of them, and `check_fits` and the router's context sizing counting only the
   weights on the device. On galen the service's `MemoryMax=20G` bounds the host share.
-- **Several sequences.** More than one chat slot sharing the model's weights, each with
-  its own caches, and choosing how many to give the GPU's memory to.
 - **A coding exam for models.** A Julia harness rating models on Julia coding tasks
   with hidden tests: tier 1 sends each task to `/v1/chat/completions`, runs the hidden
   tests on the extracted code in a sandboxed Julia process (time and memory limits),
@@ -443,4 +496,3 @@ Each of these is kept only if a measurement shows it helps:
 
 - Multimodal input.
 - Speculative decoding (done; see remaining-work item 6(g)).
-- Sampling other than greedy (now in the backlog).
