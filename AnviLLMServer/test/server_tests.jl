@@ -752,6 +752,11 @@ end
     @test pp == 2 * (2 * 2 * 128 * 2) + cld(scores, 64)
     @test fixed == 5 * 6 * recurrent[1] + scores
 
+    # Quantized caches: a row of 128 values is 4 blocks, 34 bytes each in Q8_0 and 18 in Q4_0.
+    pq, fq = S.state_layout(attention, recurrent, 512, 5; cache_k = AnviLLM.Q8_0Format(), cache_v = AnviLLM.Q4_0Format())
+    @test pq == 2 * (2 * (4 * 34 + 4 * 18)) + cld(scores, 64)
+    @test fq == fixed
+
     # With a draft head: one more full-attention layer, its scratch, and a trail of 3 + 1.
     f = (; metadata = md, tensor_infos = [])
     l0 = S.memory_layout(f; chunk = 512, snapshots = 4)

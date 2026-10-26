@@ -1,0 +1,117 @@
+# Plan: quantized KV cache
+
+Implements `INFERENCE_PLAN.md` item 8(a). The caches hold `Float16` today; llama.cpp offers
+`-ctk`/`-ctv` types f32, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0 and q5_1, with K and V chosen
+separately. The gain is context: Qwen3.8-27B on the R9700 serves 151552 positions (81920 with a
+draft head); llama.cpp with `-ctk q8_0 -ctv q4_0` serves 262144.
+
+## Gates
+
+Each type is accepted only when all hold, measured against llama.cpp at the same cache types
+on the same model:
+
+1. Perplexity within the spread of the existing `bench/remeasure/ppl.jl` comparison (0.2% on
+   Qwen at 8K–128K for `Float16`).
+2. Greedy output equal to llama.cpp's for 32 tokens on the prompts of `bench/remeasure`,
+   or the first divergence explained by a near-tie in the logits.
+3. Decode tokens/s at 8K, 32K, 64K and 128K no lower than `Float16`'s, and prompt tokens/s
+   within 5% of it. A type that loses speed is still shipped if the context gain is
+   its purpose, but the loss is recorded in `DESIGN.md`.
+4. The context `fit_context` reports equals what loads: no over-subscription (a failed
+   allocation on this stack does not raise an out-of-memory error).
+5. Prefix-reuse snapshots restore bit for bit, as for `Float16`.
+
+## What the code does today (read, not yet measured)
+
+- `state_for(::Attention, ...)` (`src/blocks.jl`) allocates `KVCache(k, v, nslots)` from two
+  `kv_array`s of one `kv_eltype <: AbstractFloat`; `tune_attention!` keys its timings on
+  `eltype(kcache)` and `eltype(vcache)`.
+- `attn_heads_kernel!` (`src/ops.jl`) norms, rotates and writes each head's key row, and
+  writes the value row, at `((pos % NS) * NKV + kvh) * HD`.
+- Cache reads are in four kernel families, each indexing `kcache`/`vcache` as arrays of
+  scalars: `attention_head_kernel!`, `attention_chunk_kernel!` and `attention_tokens_kernel!`
+  (scalar and strided loads), `attention_mma_kernel!` (`vload8` for K, `tile_load8` for V),
+  and `chunk_attention!` (`chunk_scores`, V through `tile_load8`). The transposed V load and
+  the `tr` flag require `eltype(vcache) === Float16`.
+- `ext/AnviLLMMetalExt.jl` has its own attention kernels reading the same arrays.
+- The server sizes memory with `KV_BYTES = 2` in `AnviLLMServer/src/router.jl`
+  (`state_layout`); `Engine` calls `load_model(f, DEVICE[]; nctx = ctx)` without `kv_eltype`.
+- A `Snapshot` copies sliding-window rings (`KVCache`s with `nslots < nctx`) through
+  `saved_state`/`transfer_state!`; full caches are rolled back by position.
+
+## Design decisions to settle first
+
+1. **Storage.** A quantized cache is an array of ggml blocks along the head dimension
+   (block of 32 values; `hd` is 128, 256 or 512 in the supported models, all multiples of
+   32). A position's head row is then a whole number of blocks and a write never touches a
+   neighbor's block. Check: the block layouts of `src/quant/` are the ggml ones and are
+   reusable for the cache types.
+2. **Types.** `KVCache{K, V}` already carries two array types. The new part is a cache
+   *format* object (element type or block format, values per block, bytes per block) in
+   place of `kv_eltype`, one for K and one for V, so dispatch picks the quantize and
+   dequantize code. `Float16` stays the default and its kernels must not slow down.
+3. **Write path.** Quantize inside `attn_heads_kernel!` after norm and rope, one head row per
+   workgroup, with the same rounding as ggml's `quantize_row_*`. Open: whether the
+   row's reduction width allows a block-wise max in the existing reduction.
+4. **Read path.** Each kernel family dequantizes into the registers or tiles it already
+   uses, so the arithmetic after the load is unchanged. The V tile path needs a dequantizing
+   `tile_load8`; where the transposed load cannot read blocks, the first version dequantizes
+   into a `Float16` tile in local memory.
+5. **Order of types.** q8_0 for K and V first (nearest to `Float16`, smallest accuracy risk),
+   then q4_0 (the pair llama.cpp is quoted with), then q4_1, iq4_nl, q5_0, q5_1, and
+   f32/bf16 last because they need no quantizer.
+6. **Interfaces.** Server flags `--cache-type-k` and `--cache-type-v` (llama.cpp's
+   `-ctk`/`-ctv`), keys in `NAME.anvillm.toml`, a field for the draft head's cache
+   (llama.cpp has `--cache-type-k-draft`), and `state_layout` taking bytes per position from
+   the format instead of `KV_BYTES`.
+7. **Metal.** Out of scope for the first pass: the Metal extension must reject a quantized
+   cache with a clear error, not read it as floats.
+
+## Work, in order
+
+Marked **CPU** when it needs no GPU and **GPU** when it does.
+
+1. **Reference quantizers (CPU).** Julia `quantize_row`/`dequantize_row` for each cache type,
+   compared bit for bit with ggml's C routines through `test/ggml_ref.jl`. Confirm what
+   that harness can call.
+2. **Format object and memory arithmetic (CPU).** The format type, `kv_array` for it,
+   `bytes_per_position`, and `state_layout`/`fit_context` using it; unit tests on the sizing
+   against the context numbers quoted above (151552 and 262144 on the R9700 need the real
+   free-memory figure, so that check is **GPU**).
+3. **Server plumbing (CPU).** The flags, override keys, `Engine` → `load_model` →
+   `ModelState` path, `/props` reporting the types, and the load-time error for Metal and for
+   unsupported combinations (llama.cpp requires flash attention for a quantized V cache;
+   AnviLLM always has it).
+4. **Write kernel (GPU).** Quantize in `attn_heads!`; test the stored blocks against the
+   reference quantizer on fixed inputs.
+5. **Read kernels (GPU).** One family at a time, each tested against the `Float16` kernel
+   fed the dequantized cache: decode (`attention!`), then `chunk_attention!`, then the mma
+   path and its tuning key. The result must equal attention over the dequantized values
+   to rounding.
+6. **Model-level checks (GPU).** Float64 reference with a dequantizing cache, greedy
+   tokens and perplexity against llama.cpp (gates 1 and 2), snapshot round trip (gate 5).
+7. **Speed and context (GPU).** Decode and prompt tokens/s at depth, tuning, and the context
+   gained (gates 3 and 4). Record results in `DESIGN.md`.
+8. **Draft head and speculation.** The head's cache takes its own type; check `rollback!`
+   and the per-position trail with a quantized cache.
+
+Steps 1 and 2 are done: `src/kvcache.jl` (`quantize_kv_row!`, `dequantize_kv_row!`,
+`kv_row_bytes` for Q8_0, Q4_0, Q4_1, Q5_0 and Q5_1, equal to ggml's CPU routines byte for
+byte on the rows of `test/kvcache_tests.jl`) and `cache_k`/`cache_v` in the router's
+`state_layout` and `memory_layout`. IQ4_NL is not implemented: ggml's quantizer for it
+searches a codebook and needs its own transcription.
+
+Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
+run through `gpu_safe.sh`, one model at a time.
+
+## Risks
+
+- Quantizing at write adds rounding that `Float16` does not have; attention sinks and
+  long-context retrieval (`bench/remeasure/needle.sh`) are the likely places for it to
+  show, so the needle test is part of gate 1.
+- The mma and chunk kernels are tuned around `Float16` tiles; a dequantizing load may move
+  the tuned workgroup counts, so tuning keys must include the format.
+- Head size 512 on Gemma global layers has the least register room; q4 formats there are
+  the likeliest place for the first version to be slower.
+- The cache placement rule in `cache_array` (256 bytes past a multiple of 512) was found for
+  16-bit rows and must be re-measured for block rows.

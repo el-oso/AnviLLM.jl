@@ -9,6 +9,7 @@ using PrecompileTools: @setup_workload, @compile_workload
 
 include("quant/common.jl")
 include("contracts.jl")
+include("kvcache.jl")
 include("quant/iq_grids.jl")
 include("quant/generic.jl")
 include("gguf_bridge.jl")

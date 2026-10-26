@@ -18,9 +18,6 @@ end
 
 state_bytes(l::MemoryLayout, ctx::Integer) = l.fixed + l.per_position * ctx
 
-# Cache values are Float16, the `ModelState` default the engine uses.
-const KV_BYTES = 2
-
 # An attention layer as its cache sees it: head size, query and key/value heads, sliding
 # window (0 for full attention).
 const AttentionShape = @NamedTuple{hd::Int, nh::Int, nkv::Int, window::Int}
@@ -72,11 +69,12 @@ scores_bytes(a::AttentionShape, ns) = 4 * AnviLLM.attention_scratch_length(ns, a
 # `window + chunk - 1` positions. The shared scores scratch is bounded by the sum of the
 # largest full-attention one (linear in the context, one chunk of rounding included) and
 # the largest windowed one. The recurrent states and rings are held `copies` times (the
-# state, its snapshots, a speculator's trail).
-function state_layout(attention, recurrent, chunk, copies)
+# state, its snapshots, a speculator's trail). Keys are stored in format `cache_k` and values
+# in `cache_v`, both `Float16` by default as the engine's `ModelState` holds them.
+function state_layout(attention, recurrent, chunk, copies; cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format())
     full = filter(a -> iszero(a.window), attention)
     ring = filter(a -> !iszero(a.window), attention)
-    kv(a) = 2 * KV_BYTES * a.hd * a.nkv
+    kv(a) = a.nkv * (AnviLLM.kv_row_bytes(cache_k, a.hd) + AnviLLM.kv_row_bytes(cache_v, a.hd))
     per_position = sum(kv, full; init = 0)
     rings = sum(a -> kv(a) * (a.window + chunk - 1), ring; init = 0)
     fixed = copies * (sum(recurrent; init = 0) + rings)
@@ -105,24 +103,28 @@ end
 tensor_bytes(f) = sum(t -> length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos; init = 0)
 
 """
-    memory_layout(f; chunk = 512, snapshots = 4, draft = nothing, draft_max = 0) -> MemoryLayout
+    memory_layout(f; chunk = 512, snapshots = 4, draft = nothing, draft_max = 0,
+                  cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format()) -> MemoryLayout
 
-What serving the model in GGUF file `f` takes, with prompt chunks of `chunk` positions and
-the engine's `snapshots`. With `draft_max > 0`, decoding is speculative with the draft head
-of `draft` (a GGUF file, or `nothing` for `f`'s own): its weights (if a separate file), its
-one attention layer's cache and its chunk buffers, and a trail of `draft_max + 1` copies of
-the recurrent states.
+What serving the model in GGUF file `f` takes, with prompt chunks of `chunk` positions, the
+engine's `snapshots` and key and value caches stored in formats `cache_k` and `cache_v`.
+With `draft_max > 0`, decoding is speculative with the draft head of `draft` (a GGUF file,
+or `nothing` for `f`'s own): its weights (if a separate file), its one attention layer's
+cache and its chunk buffers, and a trail of `draft_max + 1` copies of the recurrent states.
 """
-function memory_layout(f; chunk::Integer = 512, snapshots::Integer = 4, draft = nothing, draft_max::Integer = 0)
+function memory_layout(
+        f; chunk::Integer = 512, snapshots::Integer = 4, draft = nothing, draft_max::Integer = 0,
+        cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(),
+    )
     md = f.metadata
     attention, recurrent = layer_shapes(md)
     drafting = draft_max > 0
-    per_position, fixed = state_layout(attention, recurrent, chunk, 1 + snapshots + (drafting ? draft_max + 1 : 0))
+    per_position, fixed = state_layout(attention, recurrent, chunk, 1 + snapshots + (drafting ? draft_max + 1 : 0); cache_k, cache_v)
     fixed += scratch_bytes(md, chunk, drafting ? draft_max : 0)
     weights = tensor_bytes(f)
     if drafting
         # The head is one full-attention layer of the target's shape (qwen35's nextn block).
-        hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1)
+        hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v)
         per_position += hp
         fixed += hf + scratch_bytes(md, chunk, 0)
         isnothing(draft) || (weights += tensor_bytes(draft))
