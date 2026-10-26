@@ -35,6 +35,29 @@
         end
     end
 
+    # IQ4_NL: no host routine writes the GPU backends' cache blocks, so the codes are checked
+    # against a brute-force nearest search and the scale against a Float64 least-squares fit.
+    vals = AnviLLM.IQ4NL_VALUES
+    fmt = IQ4_NLFormat()
+    @testset "IQ4_NLFormat" for x in rows
+        q = quantize_kv_row!(Vector{UInt8}(undef, kv_row_bytes(fmt, hd)), fmt, x)
+        @test dequantize_kv_row!(Vector{Float32}(undef, hd), fmt, q) == ggml_dequant(:dequantize_row_iq4_nl, q, hd)
+        for b in 0:(hd ÷ 32 - 1)
+            blk, xb = q[(18b + 1):(18b + 18)], x[(32b + 1):(32b + 32)]
+            codes = [j <= 16 ? blk[2 + j] & 0x0f : blk[2 + j - 16] >> 4 for j in 1:32]
+            m = xb[argmax(abs.(xb))]
+            d0 = m / Float32(vals[1])
+            id = iszero(d0) ? 0.0f0 : 1.0f0 / d0
+            # Nearest entry, the lower on a tie.
+            @test codes == [argmin(k -> (abs(Float64(v * id) - vals[k + 1]), k), 0:15) for v in xb]
+            w = Float64.(xb) .^ 2
+            c = Float64.(collect(vals)[codes .+ 1])
+            ls = sum(w .* c .* xb) / sum(w .* c .^ 2)
+            d = Float64(reinterpret(Float16, blk[1:2])[1])
+            @test iszero(m) ? iszero(d) : abs(d - ls) <= 2 * eps(Float16(ls))
+        end
+    end
+
     @test_throws "does not fill blocks" kv_row_bytes(Q8_0Format(), 48)
     @test_throws "non-finite" quantize_kv_row!(Vector{UInt8}(undef, 34), Q8_0Format(), fill(Inf32, 32))
     @test_throws DimensionMismatch quantize_kv_row!(Vector{UInt8}(undef, 33), Q8_0Format(), zeros(Float32, 32))

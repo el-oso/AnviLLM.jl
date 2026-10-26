@@ -1,9 +1,11 @@
 # Quantized key/value cache rows: the stored bytes of one head's row of `hd` values in a
 # 32-value block format (`Q8_0Format`, `Q4_0Format`, `Q4_1Format`, `Q5_0Format`,
-# `Q5_1Format`), as ggml's `quantize_row_*_ref` writes them and `dequantize_row_*` reads them.
-# Host reference implementations, one block at a time.
+# `Q5_1Format`, `IQ4_NLFormat`), as ggml's `quantize_row_*_ref` writes them and
+# `dequantize_row_*` reads them. IQ4_NL follows the cache copy of llama.cpp's GPU backends
+# (CUDA/HIP `quantize_f32_iq4_nl_block`, Vulkan `copy_to_quant.comp`), which differs from
+# ggml's CPU quantizer for that format. Host reference implementations, one block at a time.
 
-const KVBlockFormat = Union{Q8_0Format, Q4_0Format, Q4_1Format, Q5_0Format, Q5_1Format}
+const KVBlockFormat = Union{Q8_0Format, Q4_0Format, Q4_1Format, Q5_0Format, Q5_1Format, IQ4_NLFormat}
 
 """
     kv_row_bytes(fmt, hd) -> Int
@@ -130,6 +132,38 @@ function quantize_kv_block!(y, ::Q5_1Format, x)
     return y
 end
 
+# The codebook entry nearest `x`, 0-based; the lower one when `x` is equally far from two.
+function iq4nl_index(x::Float32)
+    v = IQ4NL_VALUES
+    x <= v[1] && return 0
+    x >= v[16] && return 15
+    lo, hi = 0, 15
+    while hi - lo > 1
+        mid = (lo + hi) ÷ 2
+        x < v[mid + 1] ? (hi = mid) : (lo = mid)
+    end
+    return x - v[hi] < v[hi + 1] - x ? hi - 1 : hi
+end
+
+# Nearest codes for the scale that maps the largest-magnitude value to the codebook's first
+# entry, then the scale refitted by least squares weighted by each value's square.
+function quantize_kv_block!(y, ::IQ4_NLFormat, x)
+    d = signed_max(x) / Float32(IQ4NL_VALUES[1])
+    id = iszero(d) ? 0.0f0 : 1.0f0 / d
+    sumqx, sumq2 = 0.0f0, 0.0f0
+    for j in 1:16
+        x0, x1 = x[j], x[j + 16]
+        i0, i1 = iq4nl_index(x0 * id), iq4nl_index(x1 * id)
+        y[2 + j] = UInt8(i0) | UInt8(i1) << 4
+        v0, v1 = Float32(IQ4NL_VALUES[i0 + 1]), Float32(IQ4NL_VALUES[i1 + 1])
+        w0, w1 = x0 * x0, x1 * x1
+        sumqx += w0 * v0 * x0 + w1 * v1 * x1
+        sumq2 += w0 * v0 * v0 + w1 * v1 * v1
+    end
+    put_bytes!(y, 1, Float16(sumq2 > 0 ? sumqx / sumq2 : d))
+    return y
+end
+
 """
     dequantize_kv_row!(x, fmt, src) -> x
 
@@ -170,6 +204,15 @@ function dequantize_kv_block!(x, ::Q4_1Format, y)
     for j in 1:16
         x[j] = Float32(y[4 + j] & 0x0f) * d + m
         x[j + 16] = Float32(y[4 + j] >> 4) * d + m
+    end
+    return x
+end
+
+function dequantize_kv_block!(x, ::IQ4_NLFormat, y)
+    d = Float32(get_bytes(Float16, y, 1))
+    for j in 1:16
+        x[j] = d * Float32(IQ4NL_VALUES[(y[2 + j] & 0x0f) + 1])
+        x[j + 16] = d * Float32(IQ4NL_VALUES[(y[2 + j] >> 4) + 1])
     end
     return x
 end

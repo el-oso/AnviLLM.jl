@@ -98,8 +98,14 @@ Marked **CPU** when it needs no GPU and **GPU** when it does.
 Steps 1 and 2 are done: `src/kvcache.jl` (`quantize_kv_row!`, `dequantize_kv_row!`,
 `kv_row_bytes` for Q8_0, Q4_0, Q4_1, Q5_0 and Q5_1, equal to ggml's CPU routines byte for
 byte on the rows of `test/kvcache_tests.jl`) and `cache_k`/`cache_v` in the router's
-`state_layout` and `memory_layout`. IQ4_NL is not implemented: ggml's quantizer for it
-searches a codebook and needs its own transcription.
+`state_layout` and `memory_layout`. IQ4_NL follows llama.cpp's GPU cache copy (CUDA/HIP and
+Vulkan agree), not ggml's CPU quantizer for that format; with no host routine to compare
+against, its codes and scale are checked against a nearest search and a least-squares fit.
+
+The oracle is ggml's CPU code; llama.cpp's Vulkan cache copy (`copy_to_quant.comp`) runs the
+same algorithm, but GLSL leaves `round` ties, division precision and contraction to the
+implementation, so its blocks can differ from these at rounding boundaries. Gate 2's
+near-tie clause covers that.
 
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.

@@ -75,7 +75,8 @@ struct Table{LO, HI} end
 struct IQ1Delta end
 Table(values) = Table{pack_bytes(values[1:8]), pack_bytes(values[9:16])}()
 pack_bytes(bytes) = foldr((b, acc) -> (acc << 8) | (reinterpret(UInt8, Int8(b)) % UInt64), bytes; init = UInt64(0))
-const IQ4NL_TABLE = Table((-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113))
+const IQ4NL_VALUES = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
+const IQ4NL_TABLE = Table(IQ4NL_VALUES)
 # E2M1 values, doubled (the E8M0 scale is halved to match).
 const FP4_TABLE = Table((0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12))
 value_rule(::Union{Q4KFormat, Q5KFormat, Q2KFormat, Q4_1Format, Q5_1Format}) = AffineMin()
