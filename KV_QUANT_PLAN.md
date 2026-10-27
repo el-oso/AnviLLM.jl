@@ -129,6 +129,14 @@ not `DenseVector`s). For the `Float16` decode, 18 interleaved runs of
 33.16–33.26, but 2 after gave 29.28 and 29.4; the step-4 runs had one such run after
 (31.89) and none before. Not yet explained.
 
+`chunk_attention!` (prefill) reads `BlockRows` caches too: keys through `cache_load8`, which
+decodes 8 values of one block with its scale fields read once, and values through the
+staged tile load (`tile_load8` takes only `Float16`). It equals `attention!` over the same
+caches within 3e-5 for every format on the R9700, at head sizes 256 and 512. Its compile
+time is the open problem: the first call at head size 256 / 512 takes 18 / 51 s for Q8_0,
+63 / 130 s for Q4_1 and 117 / 199 s for Q5_1, against 2.3 / 2.9 s for a `Float32` cache
+(the first call's time, compile plus one run; no speed has been measured yet).
+
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.
 

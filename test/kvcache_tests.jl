@@ -166,3 +166,38 @@ end
     kb, _ = stored(Q8_0Format())
     @test_throws "caches need" attention!(devzeros(Float32, 64), devzeros(Float32, 64), kb, kb, devzeros(Float32, 4096), 0, 1, 64, 1, 1, 2)
 end
+
+@testitem "chunk_attention! reads block caches as attention! does" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random
+    using AnviLLM: BlockRows, chunk_attention!, quantize_kv_row!, kv_row_bytes
+
+    # chunk_attention! takes mma_tile, which not every backend has.
+    if AnviLLM.has_mma_tile(DEV_BACKEND)
+        rng = MersenneTwister(29)
+        blocks(f, hd, n) = BlockRows(f, DevArray(reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, randn(rng, Float32, hd)) for _ in 1:n])))
+        fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat())
+        # Against the one-position kernel for each position: head sizes 256 and 512 (one and two
+        # wavefronts per head), a sliding window, and Q8_0 keys with Q4_0 values.
+        for (kf, vf) in (((f, f) for f in fmts)..., (Q8_0Format(), Q4_0Format())),
+                (hd, nh, nkv, window, p0, T, ns) in ((256, 8, 4, 0, 100, 37, 256), (512, 8, 2, 64, 300, 37, 100))
+            nq, R, qo = hd * nh, hd * nh + 48, 8
+            yh = randn(rng, Float32, R * T) .* 0.3f0
+            kc, vc = blocks(kf, hd, nkv * ns), blocks(vf, hd, nkv * ns)
+            out = devzeros(Float32, nq * T)
+            chunk_attention!(out, DevArray(yh), R, qo, kc, vc, p0, hd, nh, nkv; window)
+            got = reshape(Array(out), nq, T)
+            scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd))
+            worst = 0.0
+            for t in 0:(T - 1)
+                p = p0 + t
+                o = devzeros(Float32, nq)
+                attention!(o, DevArray(yh[(t * R + qo + 1):(t * R + qo + nq)]), kc, vc, scratch, iszero(window) ? 0 : max(0, p - window + 1), p, hd, nh, nkv, ns; window)
+                oh = Array(o)
+                worst = max(worst, maximum(abs.(got[:, t + 1] .- oh)) / maximum(abs.(oh)))
+            end
+            @test worst < 3.0e-5
+        end
+        kc = BlockRows(Q8_0Format(), devzeros(UInt8, 34 * 96))
+        @test_throws "does not fill blocks" chunk_attention!(devzeros(Float32, 48 * 37), devzeros(Float32, 48 * 37), 48, 0, kc, kc, 0, 48, 1, 1)
+    end
+end

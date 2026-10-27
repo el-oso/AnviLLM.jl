@@ -266,23 +266,34 @@ function dequantize_kv_block!(x, xo, fmt, y, yo)
     return x
 end
 
-# Each `block_value(fmt, y, yo, j)` is value `j` (0-based) of the block after `y[yo]`.
+# Value `j` (0-based) of the block after `y[yo]`.
+@inline block_value(fmt, y, yo, j) = field_value(fmt, y, yo, j, block_fields(fmt, y, yo))
+# Values `j0 .+ (0:7)` of the block after `y[yo]`, its fields read once.
+@inline function block_values8(fmt, y, yo, j0)
+    p = block_fields(fmt, y, yo)
+    return ntuple(k -> field_value(fmt, y, yo, j0 + k - 1, p), Val(8))
+end
 
 # The 4-bit code of value `j` in codes that start after `y[i]`: the low nibbles hold values
 # 0–15 and the high nibbles 16–31.
-@inline nibble(y, i, j) = j < 16 ? y[i + j + 1] & 0x0f : y[i + j - 15] >> 4
+@inline nibble(y, i, j) = (y[i + j % 16 + 1] >> (4 * (j ÷ 16))) & 0x0f
 # Bit `j` of `qh` as the fifth bit of a code.
 @inline high_bit(qh, j) = UInt8((qh >> j) & 0x01) << 4
 @inline block_scale(y, yo) = Float32(get_bytes(Float16, y, yo))
 
-@inline block_value(::Q8_0Format, y, yo, j) = Float32(reinterpret(Int8, y[yo + 3 + j])) * block_scale(y, yo)
-@inline block_value(::Q4_0Format, y, yo, j) = Float32(Int(nibble(y, yo + 2, j)) - 8) * block_scale(y, yo)
-@inline block_value(::Q4_1Format, y, yo, j) = Float32(nibble(y, yo + 4, j)) * block_scale(y, yo) + block_scale(y, yo + 2)
-@inline block_value(::IQ4_NLFormat, y, yo, j) = block_scale(y, yo) * Float32(IQ4NL_VALUES[nibble(y, yo + 2, j) + 1])
-@inline block_value(::Q5_0Format, y, yo, j) =
-    Float32(Int(nibble(y, yo + 6, j) | high_bit(get_bytes(UInt32, y, yo + 2), j)) - 16) * block_scale(y, yo)
-@inline block_value(::Q5_1Format, y, yo, j) =
-    Float32(nibble(y, yo + 8, j) | high_bit(get_bytes(UInt32, y, yo + 4), j)) * block_scale(y, yo) + block_scale(y, yo + 2)
+# Each `block_fields(fmt, y, yo)` is the block's scale, and its minimum and high bits where
+# it has them; `field_value(fmt, y, yo, j, p)` is value `j` from them and its code.
+@inline block_fields(::Union{Q8_0Format, Q4_0Format, IQ4_NLFormat}, y, yo) = (block_scale(y, yo),)
+@inline block_fields(::Q4_1Format, y, yo) = (block_scale(y, yo), block_scale(y, yo + 2))
+@inline block_fields(::Q5_0Format, y, yo) = (block_scale(y, yo), get_bytes(UInt32, y, yo + 2))
+@inline block_fields(::Q5_1Format, y, yo) = (block_scale(y, yo), block_scale(y, yo + 2), get_bytes(UInt32, y, yo + 4))
+
+@inline field_value(::Q8_0Format, y, yo, j, p) = Float32(reinterpret(Int8, y[yo + 3 + j])) * p[1]
+@inline field_value(::Q4_0Format, y, yo, j, p) = Float32(Int(nibble(y, yo + 2, j)) - 8) * p[1]
+@inline field_value(::Q4_1Format, y, yo, j, p) = Float32(nibble(y, yo + 4, j)) * p[1] + p[2]
+@inline field_value(::IQ4_NLFormat, y, yo, j, p) = p[1] * Float32(IQ4NL_VALUES[nibble(y, yo + 2, j) + 1])
+@inline field_value(::Q5_0Format, y, yo, j, p) = Float32(Int(nibble(y, yo + 6, j) | high_bit(p[2], j)) - 16) * p[1]
+@inline field_value(::Q5_1Format, y, yo, j, p) = Float32(nibble(y, yo + 8, j) | high_bit(p[3], j)) * p[1] + p[2]
 
 # Value `i` (1-based) of a kernel's cache argument: the array `c` indexed directly, or the
 # values its blocks hold.
