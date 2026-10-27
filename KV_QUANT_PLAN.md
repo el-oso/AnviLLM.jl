@@ -112,7 +112,10 @@ written from the normed, rotated head in local memory, one block per thread, by 
 block functions as the host reference; a block holding a non-finite value gets a NaN scale.
 On the R9700 and on KernelAbstractions' CPU backend its bytes equal `quantize_kv_row!` of
 the values a `Float32` cache receives, for every format. The `Float16` path's decode speed
-is not yet re-measured.
+is unchanged by it: `bench/remeasure/decode.jl Float16 separate qwenpi`, three runs each
+before and after, interleaved, gave 33.25–33.27 tokens/s at positions 12–75 before and
+31.89, 33.20 and 33.25 after (the low run unexplained), and 32.98–33.05 at 1000–1031 both
+before and after.
 
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.
