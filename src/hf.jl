@@ -16,6 +16,7 @@ function libggml_base()
     isfile(path) || throw(ArgumentError(lazy"no libggml-base at $path: build llama.cpp there, or set ANVILLM_LIBGGML_BASE to its libggml-base.so"))
     return path
 end
+@strict_exempt :noalloc libggml_base reason = "builds a path"
 
 """
     HFRule(pattern, name, transform = identity)

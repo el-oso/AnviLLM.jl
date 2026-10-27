@@ -1347,6 +1347,7 @@ The file that records the tuned attention grids across processes: the environmen
 `ANVILLM_TUNING_FILE` if set, otherwise `anvillm/tuning.toml` under the first Julia depot.
 """
 tuning_file() = get(() -> joinpath(first(DEPOT_PATH), "anvillm", "tuning.toml"), ENV, "ANVILLM_TUNING_FILE")
+@strict_exempt :noalloc tuning_file reason = "builds a path"
 
 """
     clear_tuning!() -> nothing
@@ -1361,9 +1362,10 @@ function clear_tuning!()
     end
     return nothing
 end
+@strict_exempt :noalloc clear_tuning! reason = "deletes the tuning file"
 
 # The entries of the tuning file's `attention` table (empty if there is no file).
-function read_tuning()
+@strict_exempt reason = "parses the tuning file, whose TOML values are untyped" function read_tuning()
     path = tuning_file()
     isfile(path) || return Dict{String, Any}()
     return get(TOML.parsefile(path), "attention", Dict{String, Any}())

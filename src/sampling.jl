@@ -133,7 +133,8 @@ struct Strided
 end
 @inline Base.iterate(r::Strided, i = r.first) = i > r.last ? nothing : (i, i + r.step)
 Base.IteratorSize(::Type{Strided}) = Base.SizeUnknown()
-Base.eltype(::Type{Strided}) = Int
+# A constant type, which StrictMode reports as not concrete (el-oso/StrictMode.jl#36).
+@strict_exempt :typestable Base.eltype(::Type{Strided}) = Int
 
 # Whether `(l, i)` comes before `(cl, ci)` in descending logit order, ties by ascending id.
 @inline before(l, i, cl, ci) = l > cl || (l == cl && i < ci)

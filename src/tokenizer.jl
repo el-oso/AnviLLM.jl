@@ -924,7 +924,7 @@ function forget!(ws::BPEWorkspace, tok::GGUFTokenizer)
     reset_table!(ws, tok)
     ws.long = fill(LongPiece(0, 0, 0, 0, 0), LONG_SLOTS)
     ws.nlong = 0
-    for v in (ws.lbytes, ws.lids, ws.arena)
+    foreach((ws.lbytes, ws.lids, ws.arena)) do v
         empty!(v)
         sizehint!(v, 0)
     end
@@ -2613,4 +2613,13 @@ end
 # allocation is a property of the call sequence: the tokenizer tests require zero once warm.
 @strict_exempt :noalloc tokenize! reason = "grows buffers and caches on demand; no allocation once warm"
 @strict_exempt :noalloc detokenize! reason = "grows the caller's buffer on demand; no allocation once it has room"
+# The parts of a workspace that allocate: building, pooling, growing and dropping its caches.
+@strict_exempt :noalloc seed_pieces! reason = "builds the tokenizer's seed cache once"
+@strict_exempt :noalloc take_workspace! reason = "builds a workspace when the pool is empty"
+@strict_exempt :noalloc return_workspace! reason = "the pool grows to one workspace per concurrent task"
+@strict_exempt :noalloc reset_table! reason = "replaces the workspace's table"
+@strict_exempt :noalloc grow_table! reason = "doubles the workspace's table when it fills"
+@strict_exempt :noalloc forget! reason = "replaces the workspace's caches"
+@strict_exempt :noalloc release! reason = "drops the tokenizer's workspaces and runs the collector"
+@strict_exempt :noalloc heap_push! reason = "grows the workspace's merge queue when a piece queues more pairs than it holds"
 @verify GGUFTokenizer

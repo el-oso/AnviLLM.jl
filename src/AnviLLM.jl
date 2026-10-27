@@ -45,4 +45,6 @@ export block_bytes, block_elems, matvec_cols!, matvec_gather!, matvec_gather_rou
 export n_experts, check_expert_ids
 export AbstractTokenizer, GGUFTokenizer, tokenize, tokenize!, detokenize, detokenize!, is_eog, release!
 
+@strict_policy :default
+
 end # module AnviLLM

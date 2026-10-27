@@ -34,7 +34,8 @@ end
 const SYNTHETIC_FORMATS = (:Q4_0, :Q4_K, :Q5_K, :Q6_K, :Q8_0)
 
 function synthetic_ggufs end
+@strict_exempt synthetic_ggufs reason = "writes test model files"
 
 # The architectures with a recipe (the methods of `recipe` for one `Val`; the fallback for
 # any `Val{A}` is a `UnionAll`).
-recipe_archs() = [m.sig.parameters[2].parameters[1] for m in methods(recipe) if m.sig isa DataType]
+@strict_exempt reason = "reads the methods of `recipe`" recipe_archs() = [m.sig.parameters[2].parameters[1] for m in methods(recipe) if m.sig isa DataType]

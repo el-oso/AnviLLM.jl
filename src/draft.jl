@@ -39,7 +39,8 @@ end
 
 draft_recipe(::Val{A}, f, to_device, target, shared) where {A} = throw(ArgumentError(lazy"no draft head recipe for architecture $A"))
 
-from_target(::Nothing, field::Symbol) = throw(ArgumentError(lazy"the file has no $field of its own and no target model was given"))
+# Always throws (`Union{}`), which StrictMode reports as not concrete (el-oso/StrictMode.jl#36).
+@strict_exempt :typestable from_target(::Nothing, field::Symbol) = throw(ArgumentError(lazy"the file has no $field of its own and no target model was given"))
 from_target(target::Model, field::Symbol) = getfield(target, field)
 
 """

@@ -231,6 +231,7 @@ it, e.g. `:Q4_K`), or `nothing` when AnviLLM has no kernel for that type. A form
 registers itself with a `quant_format(::Val{:TYPE})` method.
 """
 quant_format(ggml_type::Symbol) = quant_format(Val(ggml_type))
+@strict_exempt quant_format types = (Symbol,) reason = "the format comes from a type name read from the file"
 quant_format(::Val) = nothing
 quant_format(::Val{:Q4_K}) = Q4KFormat()
 quant_format(::Val{:Q6_K}) = Q6KFormat()
@@ -292,7 +293,8 @@ block_bytes(::Union{BF16Format, F16Format}) = 64
 # little-endian words in 16-byte vector loads; the other block sizes keep no such alignment,
 # so their buffers are bytes. `load_expert_weights` returns buffers of exactly this type.
 weight_eltype(fmt::AbstractQuantFormat) = iszero(block_bytes(fmt) % 16) ? UInt32 : UInt8
-weight_eltype(::F32Format) = Float32
+# A constant type, which StrictMode reports as not concrete (el-oso/StrictMode.jl#36).
+@strict_exempt :typestable weight_eltype(::F32Format) = Float32
 
 # The kernels index `w` in `weight_eltype(fmt)` units, so a buffer of any other element
 # type passes the byte-size check yet reads the wrong addresses.
@@ -461,3 +463,7 @@ function is_eog end
     detokenize!(::Vector{UInt8}, ::Self, ::Vector{Int32})::Vector{UInt8} => "append the text of the token ids, as bytes"
     is_eog(::Self, ::Int32)::Bool => "whether the token ends generation"
 end
+
+# `@strict_contract` defines `TypeContracts._contract_specs` methods here, which build the
+# contract's method list when it is verified.
+@strict_exempt TypeContracts._contract_specs reason = "builds a contract's method list when it is verified"
