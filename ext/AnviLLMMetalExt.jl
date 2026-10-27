@@ -506,7 +506,7 @@ end
 # --- Attention of several tokens: Metal 4 tensor operations --------------------------------
 
 # `attention_tokens_kernel!`'s partial sums with tensor operations, for attention over every
-# earlier position (`window` 0, so no chunk wraps around the cache) from `Float16` caches. A
+# earlier position (`window` 0, so no chunk wraps around the cache) from a `MetalCache`. A
 # threadgroup takes key/value head `kvh`, chunk `c` of `ATN_C` positions and `ATN_ROWS`
 # query rows (the `G` heads of `kvh` for `ATN_ROWS ÷ G` tokens, the rest zero): the queries
 # as two `Float16` parts in threadgroup memory, their scores with the chunk's keys (read from
@@ -518,7 +518,73 @@ const ATN_ROWS = 16
 const ATN_C = AnviLLM.ATTN_CHUNK
 const ATN_THREADS = 128
 
-function attention_tensor_kernel!(part, q, kcache, vcache, lastp, nchunks, ntok, qstride, ::Val{HD}, ::Val{NH}, ::Val{NKV}) where {HD, NH, NKV}
+# The caches Metal's attention kernels read: `Float16` values, or block rows (`BlockRows`),
+# which the kernels read `KV_TILE ÷ HD` positions at a time, dequantized to `Float16` in a
+# threadgroup tile (`block_tile`) that the tensor operations then read as they read a
+# `Float16` cache. The values are rounded to `Float16` there, as a `Float16` cache rounds
+# them when written.
+const MetalCache = Union{Metal.MtlVector{Float16}, AnviLLM.BlockRows{<:AnviLLM.KVBlockFormat, <:Metal.MtlVector{UInt8}}}
+const KV_TILE = 2048
+
+# The tile for block caches of formats `kfmt` and `vfmt`: none when both are `nothing`.
+@inline block_tile(::Nothing, ::Nothing, ::Val) = nothing
+@inline block_tile(kfmt, vfmt, ::Val{HD}) where {HD} = MtlThreadGroupArray(Float16, (HD, KV_TILE ÷ HD))
+
+# Positions `u0 .+ (0:n-1)` of key/value head `kvh` of the block cache `data` as the first
+# `n` columns of `tile`, each position's `HD` values contiguous. Positions are slots: the
+# kernels attend every earlier position (no window), so none wraps around the cache.
+@inline function stage_block_rows!(tile, data, fmt, u0, n, kvh, li, ::Val{HD}, ::Val{NKV}, ::Val{NT}) where {HD, NKV, NT}
+    for i in li:NT:(HD * n)
+        u, d = divrem(i - 1, HD)
+        tile[d + 1, u + 1] = Float16(AnviLLM.cache_value(data, fmt, ((u0 + u) * NKV + kvh) * HD + d + 1))
+    end
+    return nothing
+end
+
+# The scores of the `R` query rows `qh` + `ql` (the queries' two `Float16` parts) with
+# positions `c0 .+ (0:nc-1)` of key head `kvh` of a block cache, into the first `nc` columns
+# of `ts`, `tile`'s width of positions at a time.
+@inline function block_scores!(ts, qh, ql, data, fmt, tile, c0, nc, kvh, li, ::Val{HD}, ::Val{NKV}, ::Val{R}, ::Val{NT}) where {HD, NKV, R, NT}
+    CS = KV_TILE ÷ HD
+    NS = NT ÷ 32
+    tt = MtlInlineTensor(tile)
+    s0 = 0
+    while s0 < nc
+        n = min(CS, nc - s0)
+        stage_block_rows!(tile, data, fmt, c0 + s0, n, kvh, li, Val(HD), Val(NKV), Val(NT))
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        tk = view(tt, (1, 1), (HD, n))
+        tsc = view(ts, (1, s0 + 1), (R, n))
+        TensorOpsMatmul2D(matmul2d_descriptor(R, CS, HD; transpose_left = true), Val(NS))(qh, tk, tsc)
+        TensorOpsMatmul2D(matmul2d_descriptor(R, CS, HD; transpose_left = true, mode = matmul2d_multiply_accumulate), Val(NS))(ql, tk, tsc)
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        s0 += CS
+    end
+    return nothing
+end
+
+# Adds to `to` (`R` rows of `HD` sums) the weights' two parts (columns `1:nc` and
+# `C .+ (1:nc)` of `tp`) times positions `c0 .+ (0:nc-1)` of value head `kvh` of a block
+# cache, `tile`'s width of positions at a time.
+@inline function block_values!(to, tp, data, fmt, tile, c0, nc, kvh, li, ::Val{HD}, ::Val{NKV}, ::Val{R}, ::Val{C}, ::Val{NT}) where {HD, NKV, R, C, NT}
+    CS = KV_TILE ÷ HD
+    tt = MtlInlineTensor(tile)
+    value = TensorOpsMatmul2D(matmul2d_descriptor(R, HD, -1; transpose_right = true, mode = matmul2d_multiply_accumulate), Val(NT ÷ 32))
+    s0 = 0
+    while s0 < nc
+        n = min(CS, nc - s0)
+        stage_block_rows!(tile, data, fmt, c0 + s0, n, kvh, li, Val(HD), Val(NKV), Val(NT))
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        tv = view(tt, (1, 1), (HD, n))
+        value(view(tp, (1, s0 + 1), (R, n)), tv, to)
+        value(view(tp, (1, C + s0 + 1), (R, n)), tv, to)
+        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        s0 += CS
+    end
+    return nothing
+end
+
+function attention_tensor_kernel!(part, q, kcache, vcache, kfmt, vfmt, lastp, nchunks, ntok, qstride, ::Val{HD}, ::Val{NH}, ::Val{NKV}) where {HD, NH, NKV}
     li = Int(thread_position_in_threadgroup().x)
     kvh = Int(threadgroup_position_in_grid().x) - 1
     c = Int(threadgroup_position_in_grid().y) - 1
@@ -535,6 +601,7 @@ function attention_tensor_kernel!(part, q, kcache, vcache, lastp, nchunks, ntok,
     # The weights' two parts: columns `1:ATN_C` the first, the next `ATN_C` the second.
     ps = MtlThreadGroupArray(Float16, (ATN_ROWS, 2 * ATN_C))
     mz = MtlThreadGroupArray(Float32, (2, ATN_ROWS))
+    tile = block_tile(kfmt, vfmt, Val(HD))
     c0 = c * ATN_C
     c1 = min(c0 + ATN_C - 1, AnviLLM.last_position(lastp, min(t0 + TQ, ntok) - 1))
     nc = c1 - c0 + 1
@@ -548,7 +615,7 @@ function attention_tensor_kernel!(part, q, kcache, vcache, lastp, nchunks, ntok,
     end
     threadgroup_barrier(Metal.MemoryFlagThreadGroup)
     NS = ATN_THREADS ÷ 32
-    if nc > 0
+    if nc > 0 && isnothing(kfmt)
         # Each position's keys (values) of all heads as one column of the cache.
         tk = view(MtlInlineTensor(kcache, (NKV * HD, length(kcache) ÷ (NKV * HD))), (kvh * HD + 1, c0 + 1), (HD, nc))
         tq = MtlInlineTensor(qs)
@@ -556,6 +623,12 @@ function attention_tensor_kernel!(part, q, kcache, vcache, lastp, nchunks, ntok,
         TensorOpsMatmul2D(matmul2d_descriptor(ATN_ROWS, ATN_C, HD; transpose_left = true), Val(NS))(view(tq, (1, 1), (HD, ATN_ROWS)), tk, ts)
         TensorOpsMatmul2D(matmul2d_descriptor(ATN_ROWS, ATN_C, HD; transpose_left = true, mode = matmul2d_multiply_accumulate), Val(NS))(
             view(tq, (1, ATN_ROWS + 1), (HD, ATN_ROWS)), tk, ts
+        )
+    elseif nc > 0
+        tq = MtlInlineTensor(qs)
+        block_scores!(
+            MtlInlineTensor(sc), view(tq, (1, 1), (HD, ATN_ROWS)), view(tq, (1, ATN_ROWS + 1), (HD, ATN_ROWS)), kcache, kfmt, tile, c0, nc, kvh, li,
+            Val(HD), Val(NKV), Val(ATN_ROWS), Val(ATN_THREADS)
         )
     end
     threadgroup_barrier(Metal.MemoryFlagThreadGroup)
@@ -586,7 +659,7 @@ function attention_tensor_kernel!(part, q, kcache, vcache, lastp, nchunks, ntok,
         r += NS
     end
     threadgroup_barrier(Metal.MemoryFlagThreadGroup)
-    if nc > 0
+    if nc > 0 && isnothing(vfmt)
         tv = view(MtlInlineTensor(vcache, (NKV * HD, length(vcache) ÷ (NKV * HD))), (kvh * HD + 1, c0 + 1), (HD, nc))
         tp = MtlInlineTensor(ps)
         to = MtlInlineTensor(os)
@@ -597,6 +670,12 @@ function attention_tensor_kernel!(part, q, kcache, vcache, lastp, nchunks, ntok,
     else
         for i in li:ATN_THREADS:(ATN_ROWS * HD)
             os[i] = 0.0f0
+        end
+        if nc > 0
+            threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+            block_values!(
+                MtlInlineTensor(os), MtlInlineTensor(ps), vcache, vfmt, tile, c0, nc, kvh, li, Val(HD), Val(NKV), Val(ATN_ROWS), Val(ATN_C), Val(ATN_THREADS)
+            )
         end
     end
     threadgroup_barrier(Metal.MemoryFlagThreadGroup)
@@ -620,12 +699,13 @@ function attention_tensor_kernel!(part, q, kcache, vcache, lastp, nchunks, ntok,
 end
 
 function AnviLLM.attention_partials!(
-        part, q, kcache::Metal.MtlVector{Float16}, vcache::Metal.MtlVector{Float16}, last_from, window, nchunks, tokens, qstride, hd, nh, nkv, ns, ::MetalBackend
+        part, q, kcache::MetalCache, vcache::MetalCache, last_from, window, nchunks, tokens, qstride, hd, nh, nkv, ns, ::MetalBackend
     )
     G = nh ÷ nkv
     iszero(window) && hd <= 256 && iszero(hd % 16) && G <= ATN_ROWS && AnviLLM.has_chunk_matmul(MetalBackend()) || return false
     @metal threads = ATN_THREADS groups = (nkv, nchunks, cld(tokens, ATN_ROWS ÷ G)) attention_tensor_kernel!(
-        part, q, kcache, vcache, last_from, nchunks, tokens, qstride, Val(hd), Val(nh), Val(nkv)
+        part, q, AnviLLM.cache_data(kcache), AnviLLM.cache_data(vcache), AnviLLM.cache_block_format(kcache), AnviLLM.cache_block_format(vcache),
+        last_from, nchunks, tokens, qstride, Val(hd), Val(nh), Val(nkv)
     )
     return true
 end
@@ -663,7 +743,7 @@ const FLASH_ROWS = 8
 const FLASH_C = 128
 const FLASH_THREADS = 128
 
-function attention_flash_kernel!(out, q, kcache, vcache, lastp, ntok, qstride, ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{R}, ::Val{C}, ::Val{NT}) where {HD, NH, NKV, R, C, NT}
+function attention_flash_kernel!(out, q, kcache, vcache, kfmt, vfmt, lastp, ntok, qstride, ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{R}, ::Val{C}, ::Val{NT}) where {HD, NH, NKV, R, C, NT}
     li = Int(thread_position_in_threadgroup().x)
     kvh = Int(threadgroup_position_in_grid().x) - 1
     G = NH ÷ NKV
@@ -676,6 +756,7 @@ function attention_flash_kernel!(out, q, kcache, vcache, lastp, ntok, qstride, :
     os = MtlThreadGroupArray(Float32, (R, HD))
     sc = MtlThreadGroupArray(Float32, (R, C))
     ps = MtlThreadGroupArray(Float16, (R, 2 * C))
+    tile = block_tile(kfmt, vfmt, Val(HD))
     for i in li:NT:(R * HD)
         os[i] = 0.0f0
     end
@@ -685,8 +766,8 @@ function attention_flash_kernel!(out, q, kcache, vcache, lastp, ntok, qstride, :
     ql = view(tq_, (1, R + 1), (HD, R))
     to = MtlInlineTensor(os)
     tp = MtlInlineTensor(ps)
-    kall = MtlInlineTensor(kcache, (NKV * HD, length(kcache) ÷ (NKV * HD)))
-    vall = MtlInlineTensor(vcache, (NKV * HD, length(vcache) ÷ (NKV * HD)))
+    kall = isnothing(kfmt) ? MtlInlineTensor(kcache, (NKV * HD, length(kcache) ÷ (NKV * HD))) : nothing
+    vall = isnothing(vfmt) ? MtlInlineTensor(vcache, (NKV * HD, length(vcache) ÷ (NKV * HD))) : nothing
     tlast = AnviLLM.last_position(lastp, min(t0 + TQ, ntok) - 1)
     # This SIMD-group's rows' last positions, running maxima and total weights.
     lasts = ntuple(j -> AnviLLM.last_position(lastp, min(t0 + (wave + (j - 1) * NS) ÷ G, ntok - 1)), Val(RW))
@@ -695,13 +776,17 @@ function attention_flash_kernel!(out, q, kcache, vcache, lastp, ntok, qstride, :
     c0 = 0
     while c0 <= tlast
         nc = min(C, tlast - c0 + 1)
-        tk = view(kall, (kvh * HD + 1, c0 + 1), (HD, nc))
-        ts = view(MtlInlineTensor(sc), (1, 1), (R, nc))
-        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
-        TensorOpsMatmul2D(matmul2d_descriptor(R, C, HD; transpose_left = true), Val(NS))(qh, tk, ts)
-        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
-        TensorOpsMatmul2D(matmul2d_descriptor(R, C, HD; transpose_left = true, mode = matmul2d_multiply_accumulate), Val(NS))(ql, tk, ts)
-        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        if isnothing(kfmt)
+            tk = view(kall, (kvh * HD + 1, c0 + 1), (HD, nc))
+            ts = view(MtlInlineTensor(sc), (1, 1), (R, nc))
+            threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+            TensorOpsMatmul2D(matmul2d_descriptor(R, C, HD; transpose_left = true), Val(NS))(qh, tk, ts)
+            threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+            TensorOpsMatmul2D(matmul2d_descriptor(R, C, HD; transpose_left = true, mode = matmul2d_multiply_accumulate), Val(NS))(ql, tk, ts)
+            threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        else
+            block_scores!(MtlInlineTensor(sc), qh, ql, kcache, kfmt, tile, c0, nc, kvh, li, Val(HD), Val(NKV), Val(R), Val(NT))
+        end
         ms, zs = let ms = ms, zs = zs, c0 = c0, nc = nc
             new = ntuple(Val(RW)) do j
                 r = wave + (j - 1) * NS
@@ -733,11 +818,15 @@ function attention_flash_kernel!(out, q, kcache, vcache, lastp, ntok, qstride, :
             (map(first, new), map(last, new))
         end
         threadgroup_barrier(Metal.MemoryFlagThreadGroup)
-        tv = view(vall, (kvh * HD + 1, c0 + 1), (HD, nc))
-        value = TensorOpsMatmul2D(matmul2d_descriptor(R, HD, -1; transpose_right = true, mode = matmul2d_multiply_accumulate), Val(NS))
-        value(view(tp, (1, 1), (R, nc)), tv, to)
-        value(view(tp, (1, C + 1), (R, nc)), tv, to)
-        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        if isnothing(vfmt)
+            tv = view(vall, (kvh * HD + 1, c0 + 1), (HD, nc))
+            value = TensorOpsMatmul2D(matmul2d_descriptor(R, HD, -1; transpose_right = true, mode = matmul2d_multiply_accumulate), Val(NS))
+            value(view(tp, (1, 1), (R, nc)), tv, to)
+            value(view(tp, (1, C + 1), (R, nc)), tv, to)
+            threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+        else
+            block_values!(to, tp, vcache, vfmt, tile, c0, nc, kvh, li, Val(HD), Val(NKV), Val(R), Val(C), Val(NT))
+        end
         c0 += C
     end
     for j in 1:RW
@@ -752,12 +841,13 @@ function attention_flash_kernel!(out, q, kcache, vcache, lastp, ntok, qstride, :
     return nothing
 end
 
-AnviLLM.direct_attention(::MetalBackend, kcache::Metal.MtlVector{Float16}, window, hd, nh, nkv) =
+AnviLLM.direct_attention(::MetalBackend, kcache::MetalCache, window, hd, nh, nkv) =
     iszero(window) && hd <= 256 && iszero(hd % 16) && nh ÷ nkv <= FLASH_ROWS && AnviLLM.has_chunk_matmul(MetalBackend())
 
 function AnviLLM.attention_direct!(out, q, kcache, vcache, last_from, hd, nh, nkv, ns, tokens, qstride, ::MetalBackend)
     @metal threads = FLASH_THREADS groups = (nkv, cld(tokens, FLASH_ROWS ÷ (nh ÷ nkv))) attention_flash_kernel!(
-        out, q, kcache, vcache, last_from, tokens, qstride, Val(hd), Val(nh), Val(nkv), Val(FLASH_ROWS), Val(FLASH_C), Val(FLASH_THREADS)
+        out, q, AnviLLM.cache_data(kcache), AnviLLM.cache_data(vcache), AnviLLM.cache_block_format(kcache), AnviLLM.cache_block_format(vcache),
+        last_from, tokens, qstride, Val(hd), Val(nh), Val(nkv), Val(FLASH_ROWS), Val(FLASH_C), Val(FLASH_THREADS)
     )
     return out
 end

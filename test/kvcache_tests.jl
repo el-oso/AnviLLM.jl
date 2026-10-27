@@ -158,13 +158,61 @@ end
         @test Array(out) ≈ reference(q, kv, vv, 119, 150) rtol = 1.0e-5
         out = devzeros(Float32, hd * nh * 3)
         attention!(out, DevArray(q), kb, vb, scratch, 0, 102, hd, nh, nkv, ns; last_from = DevArray(Int32[100, 101, 102]), tokens = 3)
+        # A backend's own tensor-operation kernels (Metal's) take these tokens and read the
+        # values rounded to `Float16`.
+        kt, vt = AnviLLM.has_chunk_matmul(DEV_BACKEND) && !AnviLLM.has_mma_tile(DEV_BACKEND) ? (Float32.(Float16.(kv)), Float32.(Float16.(vv))) : (kv, vv)
         for t in 0:2
-            @test Array(out)[(t * hd * nh + 1):((t + 1) * hd * nh)] ≈ reference(q[(t * hd * nh + 1):((t + 1) * hd * nh)], kv, vv, 0, 100 + t) rtol = 1.0e-5
+            @test Array(out)[(t * hd * nh + 1):((t + 1) * hd * nh)] ≈ reference(q[(t * hd * nh + 1):((t + 1) * hd * nh)], kt, vt, 0, 100 + t) rtol = 1.0e-5
         end
     end
 
     kb, _ = stored(Q8_0Format())
     @test_throws "caches need" attention!(devzeros(Float32, 64), devzeros(Float32, 64), kb, kb, devzeros(Float32, 4096), 0, 1, 64, 1, 1, 2)
+end
+
+@testitem "Metal's attention kernels read block caches as their Float16-rounded values" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "metal" begin
+    using AnviLLM, GGUFForge, Random
+    using AnviLLM: BlockRows, quantize_kv_row!, dequantize_kv_row!, kv_row_bytes
+
+    rng = MersenneTwister(31)
+    nh, nkv, ns = 4, 2, 200
+    G = nh ÷ nkv
+    # The rows of `x` in `fmt`: the block cache and the values the kernels read, the
+    # dequantized values rounded to `Float16`.
+    function stored(fmt, x, hd)
+        b = reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(fmt, hd)), fmt, r) for r in eachcol(x)])
+        v = reduce(hcat, [dequantize_kv_row!(zeros(Float32, hd), fmt, r) for r in eachcol(reshape(b, :, nkv * ns))])
+        return BlockRows(fmt, DevArray(b)), reshape(Float32.(Float16.(v)), hd, nkv, ns)
+    end
+    function reference(q, kv, vv, last, hd)
+        out = zeros(hd, nh)
+        for h in 0:(nh - 1)
+            kvh = h ÷ G
+            s = [sum(Float64(q[h * hd + d]) * kv[d, kvh + 1, u + 1] for d in 1:hd) for u in 0:last]
+            p = exp.(s .- maximum(s))
+            out[:, h + 1] = sum(p[u + 1] * vv[:, kvh + 1, u + 1] for u in 0:last) ./ sum(p)
+        end
+        return vec(out)
+    end
+
+    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat())
+    # Three tokens take `attention_partials!` (`attention_tensor_kernel!`), sixteen
+    # `attention_direct!` (`attention_flash_kernel!`); head sizes 128 and 256 stage 16 and 8
+    # positions per tile.
+    for (kf, vf) in (((f, f) for f in fmts)..., (Q8_0Format(), Q4_0Format())), hd in (128, 256), T in (3, 16)
+        x = randn(rng, Float32, hd, nkv * ns) .* 2
+        (kb, kv), (vb, vv) = stored(kf, x, hd), stored(vf, x, hd)
+        q = randn(rng, Float32, hd * nh * T) ./ 4
+        lasts = Int32[199 - T + 1 + t for t in 0:(T - 1)]
+        scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd; tokens = T))
+        out = devzeros(Float32, hd * nh * T)
+        attention!(out, DevArray(q), kb, vb, scratch, 0, 199, hd, nh, nkv, ns; last_from = DevArray(lasts), tokens = T)
+        got = Array(out)
+        @testset "$(typeof(kf)), $(typeof(vf)), hd $hd, $T tokens, token $t" for t in 0:(T - 1)
+            r = (t * hd * nh + 1):((t + 1) * hd * nh)
+            @test got[r] ≈ reference(q[r], kv, vv, Int(lasts[t + 1]), hd) rtol = 1.0e-5
+        end
+    end
 end
 
 @testitem "chunk_attention! reads block caches as attention! does" setup = [Dev] begin
