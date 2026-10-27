@@ -334,7 +334,8 @@ Base.wait(s::ModelServer) = wait(s.http)
 """
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
-          ssl_key = nothing, draft = nothing, draft_max = 2, ui = nothing, watchdog = WATCHDOG) -> ModelServer
+          ssl_key = nothing, draft = nothing, draft_max = 2, ui = nothing, watchdog = WATCHDOG,
+          cache_type_k = "f16", cache_type_v = "f16") -> ModelServer
 
 Load the GGUF model at `model_path` and serve it on `host:port`: `GET /health`,
 `GET /v1/models`, `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic),
@@ -349,16 +350,20 @@ the model's next-token-prediction block, replies are
 decoded speculatively with up to `draft_max` proposals per step (see [`Engine`](@ref)).
 With `ui`, the path of a llama.cpp web UI build (its `dist` directory), the UI is served at `/`
 without an API key and the endpoints it reads at startup (`GET /props`) are answered.
+`cache_type_k` and `cache_type_v` name the key and value cache types ([`cache_format`](@ref)).
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
         chunk::Integer = 512, alias = nothing, api_key = nothing, api_key_file = nothing,
         ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2, ui = nothing, watchdog::Real = WATCHDOG,
+        cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16",
     )
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
-    return serve(Engine(model_path; ctx, chunk, alias, draft, draft_max); host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
+    cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
+    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v)
+    return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
 """
@@ -430,6 +435,9 @@ options:
   --ssl-key FILE   the certificate's PEM private key (needs --ssl-cert)
   --draft FILE     GGUF file with the model's next-token-prediction block: decode with it
   --draft-max N    tokens proposed per step with --draft (default 2)
+  --cache-type-k T key cache type: f16 or f32 (default f16; with --models-dir, for every model
+                   whose .anvillm.toml does not set cache_type_k)
+  --cache-type-v T value cache type, as --cache-type-k; keys and values take the same type
   --ui DIR         serve the llama.cpp web UI build in DIR (its dist directory) at /, without an API key
   --watchdog S     exit with status 1 when a request makes no progress for S seconds (default $WATCHDOG)
   --help           show this text
@@ -439,14 +447,15 @@ options:
     parse_serve_args(args) -> (path, options)
 
 Parse the arguments after `serve`; `path` is `nothing` with `--models-dir`. Throws
-`ArgumentError` for unknown options, missing values, values that are not numbers, `--api-key`
+`ArgumentError` for unknown options, missing values, values that are not numbers, unknown
+cache types, `--api-key`
 with `--api-key-file`, only one of `--ssl-cert` and `--ssl-key`, a model file with
 `--models-dir` or neither, and `--models-dir` with an option for a single model.
 """
 function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v)
     numeric = (:port, :ctx, :chunk, :draft_max, :watchdog)
     i = firstindex(args)
     while i <= lastindex(args)
@@ -467,6 +476,9 @@ function parse_serve_args(args)
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 1) && throw(ArgumentError("$name needs a positive integer, got \"$value\""))
                 options[key] = n
+            elseif key in (:cache_type_k, :cache_type_v)
+                cache_format(value)
+                options[key] = String(value)
             else
                 options[key] = String(value)
             end

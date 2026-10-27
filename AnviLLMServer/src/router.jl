@@ -18,6 +18,22 @@ end
 
 state_bytes(l::MemoryLayout, ctx::Integer) = l.fixed + l.per_position * ctx
 
+# Cache types by llama.cpp's `--cache-type-k`/`--cache-type-v` names.
+const CACHE_TYPES = Dict(
+    "f32" => AnviLLM.F32Format(), "f16" => AnviLLM.F16Format(), "bf16" => AnviLLM.BF16Format(),
+    "q8_0" => AnviLLM.Q8_0Format(), "q4_0" => AnviLLM.Q4_0Format(), "q4_1" => AnviLLM.Q4_1Format(),
+    "iq4_nl" => AnviLLM.IQ4_NLFormat(), "q5_0" => AnviLLM.Q5_0Format(), "q5_1" => AnviLLM.Q5_1Format(),
+)
+
+"""
+    cache_format(name) -> AbstractQuantFormat
+
+The cache storage format llama.cpp calls `name` (`f16`, `q8_0`, ...). Throws `ArgumentError`
+for other names.
+"""
+cache_format(name::AbstractString) =
+    get(() -> throw(ArgumentError("unknown cache type \"$name\" (known: $(join(sort!(collect(keys(CACHE_TYPES))), ", ")))")), CACHE_TYPES, name)
+
 # An attention layer as its cache sees it: head size, query and key/value heads, sliding
 # window (0 for full attention).
 const AttentionShape = @NamedTuple{hd::Int, nh::Int, nkv::Int, window::Int}
@@ -202,8 +218,8 @@ A model the router serves: its `id` in the API, other `aliases` that select it, 
 `path`, the `draft` file of its next-token-prediction block (`nothing`: no drafting) with
 `draft_max` proposals per step, a context `ctx` set by its override file (`nothing`: the
 largest that fits), its trained context, the [`MemoryLayout`](@ref), the sampling defaults
-of its override file, and `error`, a problem with its override file reported when the model
-is requested.
+of its override file, `error`, a problem with its override file reported when the model
+is requested, and the key and value cache formats.
 """
 struct ModelEntry
     id::String
@@ -217,6 +233,8 @@ struct ModelEntry
     layout::MemoryLayout
     sampling::Dict{String, Any}
     error::Union{Nothing, String}
+    cache_k::AnviLLM.AbstractQuantFormat
+    cache_v::AnviLLM.AbstractQuantFormat
 end
 
 # Proposals per step without an override, by architecture: the fastest measured
@@ -290,7 +308,7 @@ function sidecar_draft(main, drafts)
     return length(matches) == 1 ? only(matches) : nothing
 end
 
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "sampling")
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "sampling", "cache_type_k", "cache_type_v")
 const SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty", "frequency_penalty", "presence_penalty")
 
 """
@@ -298,9 +316,10 @@ const SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty
 
 The settings in the override file `path`, read with the TOML standard library: `alias`
 (the model's id in the API; the file name stays an alias), `ctx`, `draft` (a GGUF file,
-relative to the override file's directory, or `false` for no drafting), `draft_max` and a
-`sampling` table of request defaults. Throws `ArgumentError` for other keys, values of the
-wrong type, and a `draft` file that does not exist.
+relative to the override file's directory, or `false` for no drafting), `draft_max`, a
+`sampling` table of request defaults, and `cache_type_k`/`cache_type_v` (names as
+[`cache_format`](@ref) takes them). Throws `ArgumentError` for other keys, values of the
+wrong type, unknown cache types, and a `draft` file that does not exist.
 """
 function read_override(path::AbstractString)
     t = try
@@ -326,6 +345,11 @@ function read_override(path::AbstractString)
             bad("draft must be a file name or false")
         end
     end
+    for k in ("cache_type_k", "cache_type_v")
+        haskey(t, k) || continue
+        t[k] isa String || bad("$k must be a string")
+        haskey(CACHE_TYPES, t[k]) || bad("unknown $k \"$(t[k])\" (known: $(join(sort!(collect(keys(CACHE_TYPES))), ", ")))")
+    end
     s = get(t, "sampling", Dict{String, Any}())
     s isa AbstractDict || bad("sampling must be a table")
     for (k, v) in s
@@ -338,19 +362,25 @@ end
 override_path(model_path) = joinpath(dirname(model_path), first(splitext(basename(model_path))) * ".anvillm.toml")
 
 """
-    discover_models(dir; chunk = 512, snapshots = 4, log = devnull) -> Vector{ModelEntry}
+    discover_models(dir; chunk = 512, snapshots = 4, cache_type_k = "f16", cache_type_v = "f16",
+                    log = devnull) -> Vector{ModelEntry}
 
 The models under `dir` (searched recursively, in name order): every GGUF file
 [`gguf_role`](@ref) calls `:main`, with id the file name without `.gguf`. A model's draft
 head is its own next-token-prediction block when the file has one, else a matching
 draft-only file ([`sidecar_draft`](@ref)), used with [`DEFAULT_DRAFT_MAX`](@ref) proposals;
 architectures without a draft recipe, or without a default, decode without one. A file
-`NAME.anvillm.toml` beside `NAME.gguf` overrides these ([`read_override`](@ref)); a broken
-one is kept as the entry's `error`. Skipped files and the choices made are written to `log`.
+`NAME.anvillm.toml` beside `NAME.gguf` overrides these and the cache types
+`cache_type_k`/`cache_type_v` ([`read_override`](@ref)); a broken one is kept as the entry's
+`error`. Skipped files and the choices made are written to `log`.
 Throws `ArgumentError` when two models would answer to the same name.
 """
-function discover_models(dir::AbstractString; chunk::Integer = 512, snapshots::Integer = 4, log::IO = devnull)
+function discover_models(
+        dir::AbstractString; chunk::Integer = 512, snapshots::Integer = 4,
+        cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16", log::IO = devnull,
+    )
     isdir(dir) || throw(ArgumentError("no such directory: $dir"))
+    cache_format(cache_type_k), cache_format(cache_type_v) # fail before reading the models
     paths = String[]
     for (root, _, files) in walkdir(dir), name in files
         endswith(lowercase(name), ".gguf") && push!(paths, joinpath(root, name))
@@ -389,8 +419,10 @@ function discover_models(dir::AbstractString; chunk::Integer = 512, snapshots::I
         draft === false && (draft = nothing)
         draft_max = isnothing(draft) ? 0 : get(o, "draft_max", get(DEFAULT_DRAFT_MAX, arch, 0))
         iszero(draft_max) && (draft = nothing)
+        cache_k = cache_format(get(o, "cache_type_k", cache_type_k))
+        cache_v = cache_format(get(o, "cache_type_v", cache_type_v))
         layout = try
-            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_gguf(draft), draft_max)
+            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_gguf(draft), draft_max, cache_k, cache_v)
         catch e
             e isa ArgumentError || rethrow()
             println(log, "skipping $p: ", e.msg)
@@ -401,6 +433,7 @@ function discover_models(dir::AbstractString; chunk::Integer = 512, snapshots::I
             entries, ModelEntry(
                 alias, alias == id ? String[] : [id], p, arch, draft, draft_max, get(o, "ctx", nothing),
                 Int(arch_key(md, "context_length", 4096)), layout, Dict{String, Any}(get(o, "sampling", Dict())), err,
+                cache_k, cache_v,
             )
         )
         println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
@@ -643,20 +676,27 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
         ctx = e.ctx
         fit = () -> check_state_fits(e.layout, ctx, free(); margin)
     end
-    return Engine(e.path; ctx, chunk, alias = e.id, draft = e.draft, draft_max = max(e.draft_max, 1), defaults = e.sampling, fit_ctx = fit)
+    return Engine(
+        e.path; ctx, chunk, alias = e.id, draft = e.draft, draft_max = max(e.draft_max, 1), defaults = e.sampling, fit_ctx = fit,
+        e.cache_k, e.cache_v,
+    )
 end
 
 """
-    serve_models(dir; chunk = 512, host, port, api_key, api_key_file, ssl_cert, ssl_key, ui) -> ModelServer
+    serve_models(dir; chunk = 512, cache_type_k = "f16", cache_type_v = "f16", host, port, api_key,
+                 api_key_file, ssl_cert, ssl_key, ui) -> ModelServer
 
 Serve the models under `dir` ([`discover_models`](@ref)) through a [`Router`](@ref), each
-loaded with [`load_engine`](@ref) when a request names it. The other options are
-[`serve`](@ref)'s.
+loaded with [`load_engine`](@ref) when a request names it. The cache types apply to every
+model whose override file does not set its own. The other options are [`serve`](@ref)'s.
 """
-function serve_models(dir::AbstractString; chunk::Integer = 512, api_key = nothing, api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing, kw...)
+function serve_models(
+        dir::AbstractString; chunk::Integer = 512, cache_type_k = "f16", cache_type_v = "f16",
+        api_key = nothing, api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing, kw...,
+    )
     serve_credentials(api_key, api_key_file, ssl_cert, ssl_key) # fail before reading the models
     ui_root(ui)
-    entries = discover_models(dir; chunk, log = stderr)
+    entries = discover_models(dir; chunk, cache_type_k, cache_type_v, log = stderr)
     isempty(entries) && throw(ArgumentError("no models to serve in $dir"))
     r = Router(entries, e -> load_engine(e; chunk); free = device_free)
     return serve(r; api_key, api_key_file, ssl_cert, ssl_key, ui, kw...)

@@ -19,7 +19,9 @@ model name in the API, by default the file name without `.gguf`), `--api-key` (t
 required as a bearer token or `x-api-key` header) or `--api-key-file` (the key read from a
 file, without its trailing newline; not together with `--api-key`), and `--ssl-cert` and
 `--ssl-key` (PEM certificate chain and private key; give both or neither) to serve HTTPS,
-and `--watchdog` (see [below](#requests-clients-that-leave-and-the-watchdog)).
+`--watchdog` (see [below](#requests-clients-that-leave-and-the-watchdog)), and `--cache-type-k`
+and `--cache-type-v` (the key and value cache types, by llama.cpp's names; `f16`, the default,
+or `f32`, the same for both).
 `~/.julia/bin` must be on `PATH`. A `--ctx` whose states, with the margin of the
 [router's contexts](#router-mode), do not fit in the device memory left after the weights
 stops the load with an error.
@@ -111,7 +113,8 @@ one model on the GPU at a time. `/v1/models` lists them all; a request loads the
 freed (its state, draft head, weights and tokenizer). Requests run one at a time, as with
 one model. The log reports each load and unload with its time, context and the free device
 memory. `--ctx`, `--alias`, `--draft` and `--draft-max` apply to one model and are
-rejected with `--models-dir`; the other options are the same.
+rejected with `--models-dir`; the other options are the same, and `--cache-type-k` and
+`--cache-type-v` apply to every model whose override file does not set its own.
 
 **Which files are models.** A GGUF file is a model when it has a chat template, an
 architecture AnviLLM has a recipe for, and block 0's tensors. Files named `mmproj*`, or
@@ -170,7 +173,8 @@ first request is compilation for a model kind the process had not run yet. Unloa
 
 **Override files.** A file `NAME.anvillm.toml` beside `NAME.gguf` sets, all optional:
 `alias` (the model's id in the API; the file name still selects it), `ctx`, `draft` (a GGUF
-file, relative to the override file, or `false` for no drafting), `draft_max`, and a
+file, relative to the override file, or `false` for no drafting), `draft_max`,
+`cache_type_k` and `cache_type_v` (as `--cache-type-k` and `--cache-type-v`), and a
 `[sampling]` table of request defaults (`temperature`, `top_k`, `top_p`, `min_p`,
 `repeat_penalty`, `frequency_penalty`, `presence_penalty`) that apply when a request leaves
 them out. For example, `Qwen3.8-27B-pi-Q4_K_M.anvillm.toml` holding `alias = "qwenpi-27b"`

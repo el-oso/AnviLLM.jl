@@ -37,8 +37,23 @@ the sampler sequence) are left out.
 gguf_sampling(md) = Dict{String, Any}(field => md[key] for (key, field) in GGUF_SAMPLING if haskey(md, key))
 
 """
+    cache_eltype(cache_k, cache_v) -> Type
+
+The element type of key and value caches stored in formats `cache_k` and `cache_v`. Throws
+`ArgumentError` for formats the attention kernels do not read: anything but `F16Format` or
+`F32Format`, the same for keys and values.
+"""
+function cache_eltype(cache_k::AnviLLM.AbstractQuantFormat, cache_v::AnviLLM.AbstractQuantFormat)
+    T = cache_k === AnviLLM.F16Format() ? Float16 : cache_k === AnviLLM.F32Format() ? Float32 : nothing
+    cache_k === cache_v && !isnothing(T) && return T
+    throw(ArgumentError("cache types $(cache_name(cache_k)) for keys and $(cache_name(cache_v)) for values are not supported: the caches hold f16 or f32, the same for both"))
+end
+
+cache_name(fmt) = only(k for (k, v) in CACHE_TYPES if v === fmt)
+
+"""
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2,
-           defaults = Dict(), fit_ctx = nothing)
+           defaults = Dict(), fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format())
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
@@ -56,7 +71,8 @@ weights and the draft head are on the device; `ctx` is then the context the weig
 loaded for (`load_model`'s `nctx`). Without it, `ctx` is checked against the free device
 memory before the states are allocated ([`check_state_fits`](@ref)), so a context that does
 not fit throws instead of over-subscribing the device. A load that fails frees what it had
-allocated.
+allocated. The model's and the draft head's caches hold keys in format `cache_k` and values
+in `cache_v` ([`cache_eltype`](@ref) says which are supported; others throw before loading).
 
 The engine remembers the tokens its state holds, and a request whose tokens start with
 some of them continues from there instead of running them again. The caches that hold every
@@ -93,17 +109,19 @@ end
 function Engine(
         path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4,
         draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2, defaults::AbstractDict = Dict{String, Any}(),
-        fit_ctx = nothing,
+        fit_ctx = nothing, cache_k::AnviLLM.AbstractQuantFormat = AnviLLM.F16Format(),
+        cache_v::AnviLLM.AbstractQuantFormat = AnviLLM.F16Format(),
     )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
     draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))
+    kv_eltype = cache_eltype(cache_k, cache_v)
     f = read_gguf(path)
     md = f.metadata
     haskey(md, "tokenizer.chat_template") || throw(ArgumentError("$path has no tokenizer.chat_template"))
     tokens = md["tokenizer.ggml.tokens"]
     token_text(key) = haskey(md, key) ? String(tokens[Int(md[key]) + 1]) : ""
     template_source = String(md["tokenizer.chat_template"])
-    model = load_model(f, DEVICE[]; nctx = ctx)
+    model = load_model(f, DEVICE[]; nctx = ctx, kv_eltype)
     progress!(false)
     head = state = ds = nothing
     # A file that holds its own block shares its embedding and output with the model.
@@ -114,16 +132,16 @@ function Engine(
             progress!(false)
         end
         if isnothing(fit_ctx)
-            layout = memory_layout(f; chunk, snapshots, draft = own || isnothing(draft) ? nothing : read_gguf(draft), draft_max = isnothing(draft) ? 0 : draft_max)
+            layout = memory_layout(f; chunk, snapshots, draft = own || isnothing(draft) ? nothing : read_gguf(draft), draft_max = isnothing(draft) ? 0 : draft_max, cache_k, cache_v)
             check_state_fits(layout, ctx, device_free(); margin = MARGIN)
         else
             ctx = Int(fit_ctx())
         end
-        state = ModelState(model, DEVICE[]; nctx = ctx, chunk)
+        state = ModelState(model, DEVICE[]; nctx = ctx, chunk, kv_eltype)
         progress!(false)
         drafting = nothing
         if !isnothing(head)
-            ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk)
+            ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, kv_eltype)
             drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = draft_max), draft_max)
         end
         return Engine(
