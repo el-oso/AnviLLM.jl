@@ -107,6 +107,13 @@ same algorithm, but GLSL leaves `round` ties, division precision and contraction
 implementation, so its blocks can differ from these at rounding boundaries. Gate 2's
 near-tie clause covers that.
 
+Step 4's write is in `attn_heads!`: a `BlockRows` cache (a format and its bytes) is
+written from the normed, rotated head in local memory, one block per thread, by the same
+block functions as the host reference; a block holding a non-finite value gets a NaN scale.
+On the R9700 and on KernelAbstractions' CPU backend its bytes equal `quantize_kv_row!` of
+the values a `Float32` cache receives, for every format. The `Float16` path's decode speed
+is not yet re-measured.
+
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.
 

@@ -62,3 +62,54 @@
     @test_throws "non-finite" quantize_kv_row!(Vector{UInt8}(undef, 34), Q8_0Format(), fill(Inf32, 32))
     @test_throws DimensionMismatch quantize_kv_row!(Vector{UInt8}(undef, 33), Q8_0Format(), zeros(Float32, 32))
 end
+
+@testitem "attn_heads! writes block caches as quantize_kv_row! does" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random
+    using AnviLLM: BlockRows, quantize_kv_row!, dequantize_kv_row!, kv_row_bytes
+
+    rng = MersenneTwister(17)
+    hd, nh, nkv, ns, base = 128, 2, 2, 4, 1.0e4
+    R, qo, ko, vo = (nh + 2nkv) * hd, 0, nh * hd, (nh + nkv) * hd
+    qw, kw = DevArray(randn(rng, Float32, hd)), DevArray(randn(rng, Float32, hd))
+    pos = DevArray(Int32[5, 6, 7])  # slots 1, 2 and 3; slot 0 is not written
+    blocks(f) = BlockRows(f, devzeros(UInt8, kv_row_bytes(f, hd) * nkv * ns))
+    # The bytes of `quantize_kv_row!` for each row of the plain cache `c`'s slots `slots`.
+    want(f, c, slots) = reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, r) for r in eachcol(reshape(Array(c), hd, :)[:, (nkv * first(slots) + 1):(nkv * (last(slots) + 1))])])
+    rows(b) = reshape(Array(b.data), :, nkv * ns)
+
+    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat())
+    for (kf, vf) in ((f, f) for f in fmts), y in (randn(rng, Float32, 3R), randn(rng, Float32, 3R) .* 30)
+        kc, vc = devzeros(Float32, hd * nkv * ns), devzeros(Float32, hd * nkv * ns)
+        yc = DevArray(copy(y))
+        attn_heads!(yc, R, qo, ko, vo, kc, vc, qw, kw, nothing, pos, base, 1.0e-6, hd, nh, nkv; rot = 64)
+        kb, vb = blocks(kf), blocks(vf)
+        yb = DevArray(copy(y))
+        attn_heads!(yb, R, qo, ko, vo, kb, vb, qw, kw, nothing, pos, base, 1.0e-6, hd, nh, nkv; rot = 64)
+        @test Array(yb) == Array(yc)
+        for (c, b, f) in ((kc, kb, kf), (vc, vb, vf))
+            @test vec(rows(b)[:, (nkv + 1):end]) == want(f, c, 1:3)
+            @test iszero(rows(b)[:, 1:nkv])
+        end
+    end
+
+    # One position, different formats for keys and values.
+    q, k, v = randn(rng, Float32, hd * nh), randn(rng, Float32, hd * nkv), randn(rng, Float32, hd * nkv)
+    kc, vc = devzeros(Float32, hd * nkv * ns), devzeros(Float32, hd * nkv * ns)
+    attn_heads!(DevArray(copy(q)), DevArray(k), DevArray(v), kc, vc, qw, kw, nothing, DevArray(Int32[9]), base, 1.0e-6, hd, nh, nkv)
+    kb, vb = blocks(Q8_0Format()), blocks(Q4_0Format())
+    attn_heads!(DevArray(copy(q)), DevArray(k), DevArray(v), kb, vb, qw, kw, nothing, DevArray(Int32[9]), base, 1.0e-6, hd, nh, nkv)
+    @test vec(rows(kb)[:, (nkv + 1):(2nkv)]) == want(Q8_0Format(), kc, 1:1)
+    @test vec(rows(vb)[:, (nkv + 1):(2nkv)]) == want(Q4_0Format(), vc, 1:1)
+
+    # A non-finite key reads back as NaN, in every block of its row.
+    for f in fmts
+        k[3] = NaN32
+        kn = blocks(f)
+        attn_heads!(DevArray(copy(q)), DevArray(k), DevArray(v), kn, blocks(f), qw, kw, nothing, DevArray(Int32[0]), base, 1.0e-6, hd, nh, nkv)
+        @test all(isnan, dequantize_kv_row!(zeros(Float32, hd), f, rows(kn)[:, 1]))
+        @test all(isfinite, dequantize_kv_row!(zeros(Float32, hd), f, rows(kn)[:, 2]))
+    end
+
+    @test_throws "does not fill blocks" attn_heads!(devzeros(Float32, 48), devzeros(Float32, 48), devzeros(Float32, 48), blocks(Q8_0Format()), blocks(Q8_0Format()), devzeros(Float32, 48), devzeros(Float32, 48), nothing, DevArray(Int32[0]), base, 1.0e-6, 48, 1, 1)
+    @test_throws "not whole blocks" BlockRows(Q8_0Format(), zeros(UInt8, 35))
+end

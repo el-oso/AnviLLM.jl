@@ -611,13 +611,36 @@ end
     return nothing
 end
 
+# `norm_rope_head!` (scale 1) to row `row` of a cache: straight into a cache of plain values
+# (`fmt` nothing), or into `hv` and from there, one block per thread, into a cache of `fmt`
+# blocks.
+@inline function cache_head!(
+        cache, ::Nothing, row, src, soff, w, normalize, rotate, factors, pos, base, eps, hv, buf, part, li, vhd::Val{HD}, vrot, vwg, vw, backend
+    ) where {HD}
+    norm_rope_head!(cache, row * HD, src, soff, w, normalize, rotate, 1.0f0, factors, pos, base, eps, hv, buf, part, li, vhd, vrot, vwg, vw, backend)
+    return nothing
+end
+
+@inline function cache_head!(
+        cache, fmt::KVBlockFormat, row, src, soff, w, normalize, rotate, factors, pos, base, eps, hv, buf, part, li, vhd::Val{HD}, vrot, vwg::Val{WG}, vw, backend
+    ) where {HD, WG}
+    norm_rope_head!(hv, 0, src, soff, w, normalize, rotate, 1.0f0, factors, pos, base, eps, hv, buf, part, li, vhd, vrot, vwg, vw, backend)
+    @synchronize
+    nb = HD ÷ block_elems(fmt)
+    for b in (li - 1):WG:(nb - 1)
+        quantize_cache_block!(cache, (row * nb + b) * block_bytes(fmt), fmt, hv, b * block_elems(fmt))
+    end
+    return nothing
+end
+
 # Workgroup `t * (NH + 2NKV) + g + 1` takes token `t` (position `positions[t + 1]`, its q, k
 # and v from `qo`, `ko`, `vo` plus `t * S` in `q`, `k`, `v`) and its query head g (in place),
 # key head g - NH (to `kcache`) or value head g - NH - NKV (to `vcache`), at the position's
-# slot of the `NS`-slot caches. Only the last `NS` positions are written, so that no two of
-# them share a slot.
+# slot of the `NS`-slot caches, whose block formats are `kfmt` and `vfmt` (`nothing` for
+# plain values). Only the last `NS` positions are written, so that no two of them share a
+# slot.
 @kernel function attn_heads_kernel!(
-        q, k, v, kcache, vcache, qw, kw, factors, positions, base, eps, qscale, qo, ko, vo, S, ::Val{VNORM},
+        q, k, v, kcache, vcache, kfmt, vfmt, qw, kw, factors, positions, base, eps, qscale, qo, ko, vo, S, ::Val{VNORM},
         ::Val{HD}, ::Val{ROT}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{WG}, ::Val{W}, backend
     ) where {VNORM, HD, ROT, NH, NKV, NS, WG, W}
     li = @index(Local, Linear)
@@ -631,10 +654,10 @@ end
         norm_rope_head!(q, qo + t * S + g * HD, q, qo + t * S + g * HD, qw, true, true, qscale, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
     elseif g < NH + NKV
         kh = g - NH
-        cached && norm_rope_head!(kcache, ((pos % NS) * NKV + kh) * HD, k, ko + t * S + kh * HD, kw, true, true, 1.0f0, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
+        cached && cache_head!(kcache, kfmt, (pos % NS) * NKV + kh, k, ko + t * S + kh * HD, kw, true, true, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
     else
         vh = g - NH - NKV
-        cached && norm_rope_head!(vcache, ((pos % NS) * NKV + vh) * HD, v, vo + t * S + vh * HD, nothing, VNORM, false, 1.0f0, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
+        cached && cache_head!(vcache, vfmt, (pos % NS) * NKV + vh, v, vo + t * S + vh * HD, nothing, VNORM, false, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
     end
 end
 
@@ -649,10 +672,11 @@ angle `pos * base^(-2i/rot) / factors[i+1]`; the rest pass through, all of them 
 written to `kcache` at position `positions[1]`'s slot. Each head of `v` is normalized
 without a weight (unless `vnorm` is false) and written to `vcache`. `v` may be `k`: it is
 read unnormalized. The caches are `hd × nkv × ns`, slot slowest, of any float type (values
-are rounded to it); position `p` is in slot `p % ns`.
+are rounded to it) or [`BlockRows`](@ref) (each row quantized as `quantize_kv_row!` does;
+a block holding a non-finite value reads back as NaN); position `p` is in slot `p % ns`.
 """
 function attn_heads!(
-        q::DenseVector{Float32}, k::DenseVector{Float32}, v::DenseVector{Float32}, kcache::DenseVector{<:AbstractFloat}, vcache::DenseVector{<:AbstractFloat},
+        q::DenseVector{Float32}, k::DenseVector{Float32}, v::DenseVector{Float32}, kcache::KVRows, vcache::KVRows,
         qw, kw, factors, positions::DenseVector{<:Integer}, base::Real, eps::Real, hd::Integer, nh::Integer, nkv::Integer;
         rot::Integer = hd, vnorm::Bool = true, qscale::Real = 1
     )
@@ -660,7 +684,10 @@ function attn_heads!(
     iseven(rot) && 0 <= rot <= hd || throw(ArgumentError(lazy"rotated size $rot must be even and in 0:$hd"))
     length(q) == hd * nh || throw(DimensionMismatch(lazy"q has $(length(q)) values, not hd * nh = $(hd * nh)"))
     length(k) == length(v) == hd * nkv || throw(DimensionMismatch(lazy"k and v need hd * nkv = $(hd * nkv) values"))
-    length(kcache) == length(vcache) && length(kcache) >= hd * nkv && iszero(length(kcache) % (hd * nkv)) ||
+    check_cache_rows(kcache, hd)
+    check_cache_rows(vcache, hd)
+    nc = cache_length(kcache)
+    nc == cache_length(vcache) && nc >= hd * nkv && iszero(nc % (hd * nkv)) ||
         throw(DimensionMismatch(lazy"caches must be equal positive multiples of hd * nkv = $(hd * nkv)"))
     length(qw) == length(kw) == hd || throw(DimensionMismatch(lazy"q and k norm weights need hd = $hd values"))
     isnothing(factors) || length(factors) == rot ÷ 2 || throw(DimensionMismatch(lazy"factors has $(length(factors)) values, not rot/2 = $(rot ÷ 2)"))
@@ -679,7 +706,7 @@ token `t`'s queries, keys and values starting after `y[t * R + qo]`, `y[t * R + 
 to the caches, except where a later token of the chunk takes the same slot.
 """
 function attn_heads!(
-        y::DenseVector{Float32}, R::Integer, qo::Integer, ko::Integer, vo::Integer, kcache::DenseVector{<:AbstractFloat}, vcache::DenseVector{<:AbstractFloat},
+        y::DenseVector{Float32}, R::Integer, qo::Integer, ko::Integer, vo::Integer, kcache::KVRows, vcache::KVRows,
         qw, kw, factors, positions::DenseVector{<:Integer}, base::Real, eps::Real, hd::Integer, nh::Integer, nkv::Integer;
         rot::Integer = hd, vnorm::Bool = true, qscale::Real = 1
     )
@@ -688,7 +715,10 @@ function attn_heads!(
     iseven(rot) && 0 <= rot <= hd || throw(ArgumentError(lazy"rotated size $rot must be even and in 0:$hd"))
     length(y) == T * R || throw(DimensionMismatch(lazy"y has $(length(y)) values, not $T columns of R = $R"))
     max(qo + hd * nh, ko + hd * nkv, vo + hd * nkv) <= R || throw(DimensionMismatch(lazy"the heads do not fit in a column of R = $R values"))
-    length(kcache) == length(vcache) && length(kcache) >= hd * nkv && iszero(length(kcache) % (hd * nkv)) ||
+    check_cache_rows(kcache, hd)
+    check_cache_rows(vcache, hd)
+    nc = cache_length(kcache)
+    nc == cache_length(vcache) && nc >= hd * nkv && iszero(nc % (hd * nkv)) ||
         throw(DimensionMismatch(lazy"caches must be equal positive multiples of hd * nkv = $(hd * nkv)"))
     length(qw) == length(kw) == hd || throw(DimensionMismatch(lazy"q and k norm weights need hd = $hd values"))
     isnothing(factors) || length(factors) == rot ÷ 2 || throw(DimensionMismatch(lazy"factors has $(length(factors)) values, not rot/2 = $(rot ÷ 2)"))
@@ -702,8 +732,9 @@ function launch_attn_heads!(q, k, v, qo, ko, vo, S, kcache, vcache, qw, kw, fact
     W = default_reduction_width(backend)
     wg = 256
     attn_heads_kernel!(backend, wg)(
-        q, k, v, kcache, vcache, qw, kw, factors, positions, Float32(base), Float32(eps), Float32(qscale), Int(qo), Int(ko), Int(vo), Int(S), Val(vnorm),
-        Val(Int(hd)), Val(Int(rot)), Val(Int(nh)), Val(Int(nkv)), Val(length(kcache) ÷ (Int(hd) * Int(nkv))), Val(wg), Val(W), backend; ndrange = wg * (nh + 2nkv) * length(positions)
+        q, k, v, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), qw, kw, factors, positions,
+        Float32(base), Float32(eps), Float32(qscale), Int(qo), Int(ko), Int(vo), Int(S), Val(vnorm),
+        Val(Int(hd)), Val(Int(rot)), Val(Int(nh)), Val(Int(nkv)), Val(cache_length(kcache) ÷ (Int(hd) * Int(nkv))), Val(wg), Val(W), backend; ndrange = wg * (nh + 2nkv) * length(positions)
     )
     return nothing
 end
