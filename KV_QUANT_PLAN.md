@@ -117,6 +117,18 @@ before and after, interleaved, gave 33.25–33.27 tokens/s at positions 12–75 
 31.89, 33.20 and 33.25 after (the low run unexplained), and 32.98–33.05 at 1000–1031 both
 before and after.
 
+Step 5's decode reads are in `attention!`'s head, chunk and tokens kernels: each cached value
+of a `BlockRows` cache is read by `cache_value` (`block_value` of its block, the same code
+`dequantize_kv_row!` runs), and the mma path takes only caches of floats, so a block cache
+at several chunks takes the chunk kernel. The result equals Float64 attention over the
+dequantized values to a relative 1e-5 for every format, on the R9700 and on the CPU
+backend (where attention of several tokens fails for any cache: the per-token `view`s are
+not `DenseVector`s). For the `Float16` decode, 18 interleaved runs of
+`decode.jl Float16 separate qwenpi` gave 32.85–32.99 tokens/s at 1000–1031 before and
+32.88–33.01 after, except one run at 32.52. At 12–75, 9 runs before gave 33.09–33.26 and 7 of 9 after
+33.16–33.26, but 2 after gave 29.28 and 29.4; the step-4 runs had one such run after
+(31.89) and none before. Not yet explained.
+
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.
 

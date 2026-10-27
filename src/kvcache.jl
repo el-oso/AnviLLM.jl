@@ -258,66 +258,36 @@ function dequantize_kv_row!(x::AbstractVector{Float32}, fmt::KVBlockFormat, src:
     return x
 end
 
-# Each `dequantize_kv_block!(x, xo, fmt, y, yo)` writes the block after `y[yo]` to the 32
-# values after `x[xo]`.
-
-function dequantize_kv_block!(x, xo, ::Q8_0Format, y, yo)
-    d = Float32(get_bytes(Float16, y, yo))
-    for j in 1:32
-        x[xo + j] = Float32(reinterpret(Int8, y[yo + 2 + j])) * d
+# Writes the block after `y[yo]` to the 32 values after `x[xo]`.
+function dequantize_kv_block!(x, xo, fmt, y, yo)
+    for j in 0:31
+        x[xo + j + 1] = block_value(fmt, y, yo, j)
     end
     return x
 end
 
-function dequantize_kv_block!(x, xo, ::Q4_0Format, y, yo)
-    d = Float32(get_bytes(Float16, y, yo))
-    for j in 1:16
-        x[xo + j] = Float32(Int(y[yo + 2 + j] & 0x0f) - 8) * d
-        x[xo + j + 16] = Float32(Int(y[yo + 2 + j] >> 4) - 8) * d
-    end
-    return x
-end
+# Each `block_value(fmt, y, yo, j)` is value `j` (0-based) of the block after `y[yo]`.
 
-function dequantize_kv_block!(x, xo, ::Q4_1Format, y, yo)
-    d = Float32(get_bytes(Float16, y, yo))
-    m = Float32(get_bytes(Float16, y, yo + 2))
-    for j in 1:16
-        x[xo + j] = Float32(y[yo + 4 + j] & 0x0f) * d + m
-        x[xo + j + 16] = Float32(y[yo + 4 + j] >> 4) * d + m
-    end
-    return x
-end
+# The 4-bit code of value `j` in codes that start after `y[i]`: the low nibbles hold values
+# 0–15 and the high nibbles 16–31.
+@inline nibble(y, i, j) = j < 16 ? y[i + j + 1] & 0x0f : y[i + j - 15] >> 4
+# Bit `j` of `qh` as the fifth bit of a code.
+@inline high_bit(qh, j) = UInt8((qh >> j) & 0x01) << 4
+@inline block_scale(y, yo) = Float32(get_bytes(Float16, y, yo))
 
-function dequantize_kv_block!(x, xo, ::IQ4_NLFormat, y, yo)
-    d = Float32(get_bytes(Float16, y, yo))
-    for j in 1:16
-        x[xo + j] = d * Float32(IQ4NL_VALUES[(y[yo + 2 + j] & 0x0f) + 1])
-        x[xo + j + 16] = d * Float32(IQ4NL_VALUES[(y[yo + 2 + j] >> 4) + 1])
-    end
-    return x
-end
+@inline block_value(::Q8_0Format, y, yo, j) = Float32(reinterpret(Int8, y[yo + 3 + j])) * block_scale(y, yo)
+@inline block_value(::Q4_0Format, y, yo, j) = Float32(Int(nibble(y, yo + 2, j)) - 8) * block_scale(y, yo)
+@inline block_value(::Q4_1Format, y, yo, j) = Float32(nibble(y, yo + 4, j)) * block_scale(y, yo) + block_scale(y, yo + 2)
+@inline block_value(::IQ4_NLFormat, y, yo, j) = block_scale(y, yo) * Float32(IQ4NL_VALUES[nibble(y, yo + 2, j) + 1])
+@inline block_value(::Q5_0Format, y, yo, j) =
+    Float32(Int(nibble(y, yo + 6, j) | high_bit(get_bytes(UInt32, y, yo + 2), j)) - 16) * block_scale(y, yo)
+@inline block_value(::Q5_1Format, y, yo, j) =
+    Float32(nibble(y, yo + 8, j) | high_bit(get_bytes(UInt32, y, yo + 4), j)) * block_scale(y, yo) + block_scale(y, yo + 2)
 
-function dequantize_kv_block!(x, xo, ::Q5_0Format, y, yo)
-    d = Float32(get_bytes(Float16, y, yo))
-    qh = get_bytes(UInt32, y, yo + 2)
-    for j in 1:16
-        h0 = ((qh >> (j - 1)) << 4) & 0x10
-        h1 = (qh >> (j - 1 + 12)) & 0x10
-        x[xo + j] = Float32(Int((y[yo + 6 + j] & 0x0f) | h0) - 16) * d
-        x[xo + j + 16] = Float32(Int((y[yo + 6 + j] >> 4) | h1) - 16) * d
-    end
-    return x
-end
-
-function dequantize_kv_block!(x, xo, ::Q5_1Format, y, yo)
-    d = Float32(get_bytes(Float16, y, yo))
-    m = Float32(get_bytes(Float16, y, yo + 2))
-    qh = get_bytes(UInt32, y, yo + 4)
-    for j in 1:16
-        h0 = ((qh >> (j - 1)) << 4) & 0x10
-        h1 = (qh >> (j - 1 + 12)) & 0x10
-        x[xo + j] = Float32(Int((y[yo + 8 + j] & 0x0f) | h0)) * d + m
-        x[xo + j + 16] = Float32(Int((y[yo + 8 + j] >> 4) | h1)) * d + m
-    end
-    return x
+# Value `i` (1-based) of a kernel's cache argument: the array `c` indexed directly, or the
+# values its blocks hold.
+@inline cache_value(c, ::Nothing, i) = c[i]
+@inline function cache_value(c, fmt::KVBlockFormat, i)
+    b, j = divrem(i - 1, block_elems(fmt))
+    return block_value(fmt, c, b * block_bytes(fmt), j)
 end

@@ -113,3 +113,56 @@ end
     @test_throws "does not fill blocks" attn_heads!(devzeros(Float32, 48), devzeros(Float32, 48), devzeros(Float32, 48), blocks(Q8_0Format()), blocks(Q8_0Format()), devzeros(Float32, 48), devzeros(Float32, 48), nothing, DevArray(Int32[0]), base, 1.0e-6, 48, 1, 1)
     @test_throws "not whole blocks" BlockRows(Q8_0Format(), zeros(UInt8, 35))
 end
+
+@testitem "attention! reads block caches as their dequantized values" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random
+    using AnviLLM: BlockRows, quantize_kv_row!, dequantize_kv_row!, kv_row_bytes
+
+    rng = MersenneTwister(23)
+    hd, nh, nkv, ns = 128, 4, 2, 200
+    G = nh ÷ nkv
+    x = randn(rng, Float32, hd, nkv * ns) .* 2
+    # The rows of `x` in `fmt`: the block cache and the values it holds.
+    function stored(fmt)
+        b = reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(fmt, hd)), fmt, r) for r in eachcol(x)])
+        v = reduce(hcat, [dequantize_kv_row!(zeros(Float32, hd), fmt, r) for r in eachcol(reshape(b, :, nkv * ns))])
+        return BlockRows(fmt, DevArray(b)), reshape(v, hd, nkv, ns)
+    end
+    # Attention of query `q` over positions `first:last` of the values `kv`, `vv`, in Float64.
+    function reference(q, kv, vv, first, last)
+        out = zeros(hd, nh)
+        for h in 0:(nh - 1)
+            kvh = h ÷ G
+            s = [sum(Float64(q[h * hd + d]) * kv[d, kvh + 1, u % ns + 1] for d in 1:hd) for u in first:last]
+            p = exp.(s .- maximum(s))
+            out[:, h + 1] = sum(p[i] * vv[:, kvh + 1, u % ns + 1] for (i, u) in enumerate(first:last)) ./ sum(p)
+        end
+        return vec(out)
+    end
+
+    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat())
+    for (kf, vf) in (((f, f) for f in fmts)..., (Q8_0Format(), Q4_0Format()))
+        (kb, kv), (vb, vv) = stored(kf), stored(vf)
+        scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd; tokens = 3))
+        # One chunk, several chunks, and several chunks wrapping the ring.
+        @testset "$(typeof(kf)), $(typeof(vf)), positions $first:$last" for (first, last) in ((0, 40), (0, 199), (150, 330))
+            q = randn(rng, Float32, hd * nh) ./ 4
+            out = devzeros(Float32, hd * nh)
+            attention!(out, DevArray(q), kb, vb, scratch, first, last, hd, nh, nkv, ns)
+            @test Array(out) ≈ reference(q, kv, vv, first, last) rtol = 1.0e-5
+        end
+        # The last position read from the device, with a window, and three tokens.
+        q = randn(rng, Float32, hd * nh * 3) ./ 4
+        out = devzeros(Float32, hd * nh)
+        attention!(out, DevArray(q[1:(hd * nh)]), kb, vb, scratch, 119, 150, hd, nh, nkv, ns; last_from = DevArray(Int32[150]), window = 32)
+        @test Array(out) ≈ reference(q, kv, vv, 119, 150) rtol = 1.0e-5
+        out = devzeros(Float32, hd * nh * 3)
+        attention!(out, DevArray(q), kb, vb, scratch, 0, 102, hd, nh, nkv, ns; last_from = DevArray(Int32[100, 101, 102]), tokens = 3)
+        for t in 0:2
+            @test Array(out)[(t * hd * nh + 1):((t + 1) * hd * nh)] ≈ reference(q[(t * hd * nh + 1):((t + 1) * hd * nh)], kv, vv, 0, 100 + t) rtol = 1.0e-5
+        end
+    end
+
+    kb, _ = stored(Q8_0Format())
+    @test_throws "caches need" attention!(devzeros(Float32, 64), devzeros(Float32, 64), kb, kb, devzeros(Float32, 4096), 0, 1, 64, 1, 1, 2)
+end
