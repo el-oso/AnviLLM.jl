@@ -1139,11 +1139,13 @@ function attention_direct! end
 
 # `attention!` of `tokens` consecutive tokens, the last at position `last`, with
 # `attention_tokens_kernel!` and `attention_combine_kernel!`: as many tokens per workgroup as
-# keep its queries within 4096 values.
+# keep its queries within 4096 values, and within 16 query rows for a `BlockRows` cache
+# (Metal's compiler does not finish the kernel for a Q5_1 cache at 32 rows of 128).
 function attention_tokens!(out, q, kcache, vcache, scratch, last_from, last, hd, nh, nkv, ns, window, tokens, qstride, backend)
     W = default_reduction_width(backend)
     wg = 256
-    TQ = max(1, 4096 ÷ (hd * (nh ÷ nkv)))
+    rows = kcache isa BlockRows || vcache isa BlockRows ? min(16, 4096 ÷ hd) : 4096 ÷ hd
+    TQ = max(1, rows ÷ (nh ÷ nkv))
     nchunks = cld(last - first_position(last - tokens + 1, window) + 1, ATTN_CHUNK)
     attention_partials!(scratch, q, kcache, vcache, last_from, Int(window), nchunks, Int(tokens), Int(qstride), Int(hd), Int(nh), Int(nkv), Int(ns), backend) ||
         attention_tokens_kernel!(backend, (wg, 1, 1))(
