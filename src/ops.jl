@@ -1204,11 +1204,13 @@ end
     p = reinterpret(Core.LLVMPtr{NTuple{8, VecElement{eltype(a)}}, 1}, pointer(a))
     return map(v -> v.value, unsafe_load(p, i0 ÷ 8 + 1, Val(16)))
 end
-# `vload8` of a kernel's cache argument; for a block format, 8 values of one block.
+# `vload8` of a kernel's cache argument; for a block format, 8 values of one block (`i0` a
+# multiple of 8, as for `vload8`, so they do not leave the block whose bytes are checked).
 @inline cache_load8(c, ::Nothing, i0) = vload8(c, i0)
 @inline function cache_load8(c, fmt, i0)
     b, j0 = divrem(i0, block_elems(fmt))
-    return block_values8(fmt, c, b * block_bytes(fmt), j0)
+    yo = check_block(c, fmt, b)
+    return @inbounds block_values8(fmt, c, yo, j0)
 end
 @inline keep8(x, keep) = map(v -> ifelse(keep, v, zero(v)), x)
 @inline zero8() = ntuple(_ -> 0.0f0, Val(8))
