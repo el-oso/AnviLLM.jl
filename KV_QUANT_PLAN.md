@@ -64,8 +64,9 @@ on the same model:
    `-ctk`/`-ctv`), keys in `NAME.anvillm.toml`, a field for the draft head's cache
    (llama.cpp has `--cache-type-k-draft`), and `state_layout` taking bytes per position from
    the format instead of `KV_BYTES`.
-7. **Metal.** Out of scope for the first pass: the Metal extension must reject a quantized
-   cache with a clear error, not read it as floats.
+7. **Metal.** Ported, including Metal's own kernels: the generic write and decode kernels
+   run there, and the extension's tensor-operation attention kernels read block caches
+   through `Float16` tiles (status below).
 
 ## Work, in order
 
@@ -79,7 +80,7 @@ Marked **CPU** when it needs no GPU and **GPU** when it does.
    against the context numbers quoted above (151552 and 262144 on the R9700 need the real
    free-memory figure, so that check is **GPU**).
 3. **Server plumbing (CPU).** The flags, override keys, `Engine` → `load_model` →
-   `ModelState` path, `/props` reporting the types, and the load-time error for Metal and for
+   `ModelState` path, `/props` reporting the types, and the load-time error for
    unsupported combinations (llama.cpp requires flash attention for a quantized V cache;
    AnviLLM always has it).
 4. **Write kernel (GPU).** Quantize in `attn_heads!`; test the stored blocks against the
@@ -136,6 +137,30 @@ caches within 3e-5 for every format on the R9700, at head sizes 256 and 512. Its
 time is the open problem: the first call at head size 256 / 512 takes 18 / 51 s for Q8_0,
 63 / 130 s for Q4_1 and 117 / 199 s for Q5_1, against 2.3 / 2.9 s for a `Float32` cache
 (the first call's time, compile plus one run; no speed has been measured yet).
+
+On Metal (Apple M6) the block-cache write in `attn_heads!` and the generic decode kernels
+run unchanged, and the extension's own kernels read `BlockRows` caches:
+`attention_tensor_kernel!` (`attention_partials!`, several tokens) and
+`attention_flash_kernel!` (`attention_direct!`, more than `COLS_MAX` tokens) dequantize each
+chunk `KV_TILE ÷ hd` positions at a time into a `Float16` threadgroup tile, which the same
+tensor operations then read; `chunk_attention!` and the mma path need `mma_tile`, which
+Metal lacks. The tiles round the values to `Float16`, so these kernels are tested against
+Float64 attention over the dequantized values rounded to `Float16`: within 2.8e-6 of the
+largest output for every format and for Q8_0 keys with Q4_0 values, at head sizes 128 and
+256 (rtol 1e-5 in `test/kvcache_tests.jl`); against the unrounded values the error is
+5e-4 to 1.4e-3 for Q8_0. On Ornith-1.5-9B with `Float16` caches, six interleaved processes
+before (9ca7fff) and after, three timed runs each, gave the same speeds within the run-to-run
+spread: prompt of 512 in one chunk 821–840 tokens/s before and 833–840 after; of 4096 in
+chunks of 512, 706–783 and 728–776; of 512 in chunks of 8, 83–95 and 76–93; decode of 128
+from position 16, 21.5–27.7 and 23.6–27.7 (the spread unexplained; it is as wide before as
+after). With block caches, two processes each, interleaved with `Float16`: the prompt of 512
+in one chunk takes 590–602 tokens/s for Q8_0 and 558–568 for Q4_0 (822–834 `Float16`), of
+4096 179–187 and 163–164 (689–737), of 512 in chunks of 8 81–87 and 72–85 (80–95); decode
+from position 16 is 26.0–27.0 and 25.4–26.9 (26.1–27.4). Where the flash kernel's time goes
+with block caches (the staging loads, or the 16 tiles of 8 positions per 128-position chunk at head size 256) is not
+yet measured. Model state does not allocate block caches yet; these runs replaced
+`kv_array`, and defined `tune_attention!` and `free_arrays!` for `BlockRows`, in the
+benchmark script.
 
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.
