@@ -158,14 +158,16 @@ before (9ca7fff) and after, three timed runs each, gave the same speeds within t
 spread: prompt of 512 in one chunk 821–840 tokens/s before and 833–840 after; of 4096 in
 chunks of 512, 706–783 and 728–776; of 512 in chunks of 8, 83–95 and 76–93; decode of 128
 from position 16, 21.5–27.7 and 23.6–27.7 (the spread unexplained; it is as wide before as
-after). With block caches, two processes each, interleaved with `Float16`: the prompt of 512
-in one chunk takes 590–602 tokens/s for Q8_0 and 558–568 for Q4_0 (822–834 `Float16`), of
-4096 179–187 and 163–164 (689–737), of 512 in chunks of 8 81–87 and 72–85 (80–95); decode
-from position 16 is 26.0–27.0 and 25.4–26.9 (26.1–27.4). Where the flash kernel's time goes
-with block caches (the staging loads, or the 16 tiles of 8 positions per 128-position chunk at head size 256) is not
-yet measured. Model state does not allocate block caches yet; these runs replaced
-`kv_array`, and defined `tune_attention!` and `free_arrays!` for `BlockRows`, in the
-benchmark script.
+after). With block caches, through `cache_k`/`cache_v` (`speedc.jl` with the formats passed to
+`load_model` and `ModelState`), two processes each interleaved with `Float16`: the prompt of
+512 in one chunk takes 759–764 tokens/s for Q8_0 and 758–762 for Q4_0 (833–839 `Float16`), of
+4096 in chunks of 512 447–450 and 439–441 (773–782); decode from position 16 is 26.9–27.5 and
+26.8–27.3 (27.5–28.0). In `attention_flash_kernel!` alone (512 tokens ending at 4096
+positions, Ornith-1.5-9B's shape) a `Float16` cache takes 13 ms and Q8_0 152 ms. Of the
+staged path, the tensor operations on 8-position tiles with the staging left out take 58 ms
+and the staging with the operations left out 61 ms; tiles of 16 or 4 positions are slower
+(159 and 223 ms). Each threadgroup takes 2 tokens and stages every position they attend, so
+the cache is decoded once per pair of tokens.
 
 `ModelState`, `load_model`, `DraftState` and `Engine` take the caches' formats as
 `cache_k` and `cache_v` (`F16Format()` by default, `F32Format()`, or a block format, K and V

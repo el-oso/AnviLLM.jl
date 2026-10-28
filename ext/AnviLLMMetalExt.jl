@@ -532,11 +532,17 @@ const KV_TILE = 2048
 
 # Positions `u0 .+ (0:n-1)` of key/value head `kvh` of the block cache `data` as the first
 # `n` columns of `tile`, each position's `HD` values contiguous. Positions are slots: the
-# kernels attend every earlier position (no window), so none wraps around the cache.
+# kernels attend every earlier position (no window), so none wraps around the cache. A
+# thread decodes 8 values of one block at a time (`cache_load8`, the block's fields read
+# once): one value per thread through `cache_value` takes about three times as long
+# (Ornith-1.5-9B's shape, 512 tokens at 4096 positions, Q8_0).
 @inline function stage_block_rows!(tile, data, fmt, u0, n, kvh, li, ::Val{HD}, ::Val{NKV}, ::Val{NT}) where {HD, NKV, NT}
-    for i in li:NT:(HD * n)
-        u, d = divrem(i - 1, HD)
-        tile[d + 1, u + 1] = Float16(AnviLLM.cache_value(data, fmt, ((u0 + u) * NKV + kvh) * HD + d + 1))
+    for job in (li - 1):NT:(HD ÷ 8 * n - 1)
+        u, d8 = divrem(job, HD ÷ 8)
+        vals = AnviLLM.cache_load8(data, fmt, ((u0 + u) * NKV + kvh) * HD + 8 * d8)
+        for k in 1:8
+            tile[8 * d8 + k, u + 1] = Float16(vals[k])
+        end
     end
     return nothing
 end
