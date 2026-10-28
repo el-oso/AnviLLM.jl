@@ -273,19 +273,36 @@ function dequantize_kv_block!(x, xo, fmt, y, yo)
     return x
 end
 
+# The formats whose values are 4-bit codes, the fifth bit apart.
+const NibbleFormat = Union{Q4_0Format, Q4_1Format, IQ4_NLFormat, Q5_0Format, Q5_1Format}
+
 # Value `j` (0-based) of the block after `y[yo]`.
 Base.@propagate_inbounds block_value(fmt, y, yo, j) = field_value(fmt, y, yo, j, block_fields(fmt, y, yo))
-# Values `j0 .+ (0:7)` of the block after `y[yo]`, its fields read once.
+# Values `j0 .+ (0:7)` of the block after `y[yo]` (`j0` a multiple of 8), its fields read
+# once.
 Base.@propagate_inbounds function block_values8(fmt, y, yo, j0)
     p = block_fields(fmt, y, yo)
     return Base.Cartesian.@ntuple 8 k -> field_value(fmt, y, yo, j0 + k - 1, p)
 end
+# For 4-bit codes the 8 values' codes are 8 consecutive bytes, all low or all high nibbles:
+# indexed from one base with one shift, so the compiler can read them together.
+Base.@propagate_inbounds function block_values8(fmt::NibbleFormat, y, yo, j0)
+    p = fields_from(fmt, block_fields(fmt, y, yo), j0)
+    i = yo + code_offset(fmt) + j0 % 16
+    s = 4 * (j0 ÷ 16) & 7  # 0 or 4; the mask spares the check for shifts of 8 or more
+    return Base.Cartesian.@ntuple 8 k -> code_value(fmt, (y[i + k] >> s) & 0x0f, k - 1, p)
+end
+# The fields `p` as `code_value` reads them for values numbered from `j0`: the high bits
+# shifted once, not per value.
+@inline fields_from(fmt, p, j0) = p
+@inline fields_from(::Q5_0Format, p, j0) = (p[1], p[2] >> j0)
+@inline fields_from(::Q5_1Format, p, j0) = (p[1], p[2], p[3] >> j0)
 
 # The 4-bit code of value `j` in codes that start after `y[i]`: the low nibbles hold values
 # 0–15 and the high nibbles 16–31.
-Base.@propagate_inbounds nibble(y, i, j) = (y[i + j % 16 + 1] >> (4 * (j ÷ 16))) & 0x0f
+Base.@propagate_inbounds nibble(y, i, j) = (y[i + j % 16 + 1] >> (4 * (j ÷ 16) & 7)) & 0x0f
 # Bit `j` of `qh` as the fifth bit of a code.
-@inline high_bit(qh, j) = UInt8((qh >> j) & 0x01) << 4
+@inline high_bit(qh, j) = UInt8((qh >> (j & 31)) & 0x01) << 4
 Base.@propagate_inbounds block_scale(y, yo) = Float32(get_bytes(Float16, y, yo))
 
 # Each `block_fields(fmt, y, yo)` is the block's scale, and its minimum and high bits where
@@ -296,11 +313,19 @@ Base.@propagate_inbounds block_fields(::Q5_0Format, y, yo) = (block_scale(y, yo)
 Base.@propagate_inbounds block_fields(::Q5_1Format, y, yo) = (block_scale(y, yo), block_scale(y, yo + 2), get_bytes(UInt32, y, yo + 4))
 
 Base.@propagate_inbounds field_value(::Q8_0Format, y, yo, j, p) = Float32(reinterpret(Int8, y[yo + 3 + j])) * p[1]
-Base.@propagate_inbounds field_value(::Q4_0Format, y, yo, j, p) = Float32(Int(nibble(y, yo + 2, j)) - 8) * p[1]
-Base.@propagate_inbounds field_value(::Q4_1Format, y, yo, j, p) = Float32(nibble(y, yo + 4, j)) * p[1] + p[2]
-Base.@propagate_inbounds field_value(::IQ4_NLFormat, y, yo, j, p) = p[1] * Float32(IQ4NL_VALUES[nibble(y, yo + 2, j) + 1])
-Base.@propagate_inbounds field_value(::Q5_0Format, y, yo, j, p) = Float32(Int(nibble(y, yo + 6, j) | high_bit(p[2], j)) - 16) * p[1]
-Base.@propagate_inbounds field_value(::Q5_1Format, y, yo, j, p) = Float32(nibble(y, yo + 8, j) | high_bit(p[3], j)) * p[1] + p[2]
+Base.@propagate_inbounds field_value(fmt::NibbleFormat, y, yo, j, p) = code_value(fmt, nibble(y, yo + code_offset(fmt), j), j, p)
+
+# A `NibbleFormat` block's codes start after `y[yo + code_offset(fmt)]`; `code_value(fmt, q,
+# j, p)` is value `j` from its 4-bit code `q` and the block's fields `p`.
+code_offset(::Union{Q4_0Format, IQ4_NLFormat}) = 2
+code_offset(::Q4_1Format) = 4
+code_offset(::Q5_0Format) = 6
+code_offset(::Q5_1Format) = 8
+@inline code_value(::Q4_0Format, q, j, p) = (Float32(q) - 8.0f0) * p[1]
+@inline code_value(::Q4_1Format, q, j, p) = Float32(q) * p[1] + p[2]
+@inline code_value(::IQ4_NLFormat, q, j, p) = p[1] * elem_value(IQ4NL_TABLE, q)
+@inline code_value(::Q5_0Format, q, j, p) = (Float32(q | high_bit(p[2], j)) - 16.0f0) * p[1]
+@inline code_value(::Q5_1Format, q, j, p) = Float32(q | high_bit(p[3], j)) * p[1] + p[2]
 
 # Value `i` (1-based) of a kernel's cache argument: the array `c` indexed directly, or the
 # values its blocks hold. A block's bytes are bounds-checked once, not byte by byte: with a
