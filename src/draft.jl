@@ -44,7 +44,7 @@ draft_recipe(::Val{A}, f, to_device, target, shared) where {A} = throw(ArgumentE
 from_target(target::Model, field::Symbol) = getfield(target, field)
 
 """
-    DraftState(head::DraftHead, to_device; nctx = 4096, kv_eltype = Float16, chunk = 64)
+    DraftState(head::DraftHead, to_device; nctx = 4096, cache_k = F16Format(), cache_v = F16Format(), chunk = 64)
 
 The draft head's sequence state: its layer's key/value cache for positions `0:nctx-1` and the
 buffers for `chunk` rows at once ([`draft_rows!`](@ref)) or one ([`draft_step!`](@ref)).
@@ -60,8 +60,11 @@ struct DraftState{S <: ModelState, V, P}
     chunk::Int
 end
 
-function DraftState(head::DraftHead, to_device; nctx::Integer = 4096, kv_eltype::Type{<:AbstractFloat} = Float16, chunk::Integer = 64)
-    st = ModelState(head.model, to_device; nctx, kv_eltype, chunk, graphs = false)
+function DraftState(
+        head::DraftHead, to_device; nctx::Integer = 4096, cache_k::AbstractQuantFormat = F16Format(),
+        cache_v::AbstractQuantFormat = F16Format(), chunk::Integer = 64,
+    )
+    st = ModelState(head.model, to_device; nctx, cache_k, cache_v, chunk, graphs = false)
     n = head.model.nembd
     z(len) = to_device(zeros(Float32, len))
     packed = to_device(zeros(Float16, matmul_scratch_length(head.eh.fmt, head.eh.K, chunk; parts = st.pre.parts)))

@@ -17,7 +17,7 @@ end
     ref = host_draft_hidden(f, head, tokens, Float64.(hin))
 
     # One token at a time, with a Float32 cache: the matvec path.
-    ds = DraftState(head, DevArray; nctx = 64, kv_eltype = Float32, chunk = 8)
+    ds = DraftState(head, DevArray; nctx = 64, cache_k = F32Format(), cache_v = F32Format(), chunk = 8)
     for t in 1:3
         draft_step!(ds, head, DevArray(hin[:, t]), t - 1; token = tokens[t])
     end

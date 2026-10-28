@@ -103,7 +103,7 @@ function decode(source)
     f = source == "hf" ? hf("Q8_0") : gguf("Q8_0")
     tok = GGUFTokenizer(gguf("Q8_0"))
     m = load_model(f, ROCArray)
-    st = ModelState(m, ROCArray; nctx = 2048, kv_eltype = Float16)
+    st = ModelState(m, ROCArray; nctx = 2048, cache_k = F16Format(), cache_v = F16Format())
     ids = Int32.(tokenize(tok, read(joinpath(ROOT, "DESIGN.md"), String)))[1:32]
     function steps(start, n)
         AMDGPU.synchronize()

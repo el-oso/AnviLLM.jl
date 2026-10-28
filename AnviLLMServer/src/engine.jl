@@ -37,17 +37,14 @@ the sampler sequence) are left out.
 gguf_sampling(md) = Dict{String, Any}(field => md[key] for (key, field) in GGUF_SAMPLING if haskey(md, key))
 
 """
-    cache_eltype(cache_k, cache_v) -> Type
+    check_cache_format(fmt) -> fmt
 
-The element type of key and value caches stored in formats `cache_k` and `cache_v`. Throws
-`ArgumentError` for formats the attention kernels do not read: anything but `F16Format` or
-`F32Format`, the same for keys and values.
+`fmt` if key or value caches can be stored in it: any of llama.cpp's cache types but
+`bf16`. Throws `ArgumentError` otherwise.
 """
-function cache_eltype(cache_k::AnviLLM.AbstractQuantFormat, cache_v::AnviLLM.AbstractQuantFormat)
-    T = cache_k === AnviLLM.F16Format() ? Float16 : cache_k === AnviLLM.F32Format() ? Float32 : nothing
-    cache_k === cache_v && !isnothing(T) && return T
-    throw(ArgumentError("cache types $(cache_name(cache_k)) for keys and $(cache_name(cache_v)) for values are not supported: the caches hold f16 or f32, the same for both"))
-end
+check_cache_format(fmt::AnviLLM.AbstractQuantFormat) =
+    fmt isa Union{AnviLLM.F16Format, AnviLLM.F32Format, AnviLLM.KVBlockFormat} ? fmt :
+    throw(ArgumentError("cache type $(cache_name(fmt)) is not supported (supported: $(join(sort!([k for (k, v) in CACHE_TYPES if v !== AnviLLM.BF16Format()]), ", ")))"))
 
 cache_name(fmt) = only(k for (k, v) in CACHE_TYPES if v === fmt)
 
@@ -72,7 +69,7 @@ loaded for (`load_model`'s `nctx`). Without it, `ctx` is checked against the fre
 memory before the states are allocated ([`check_state_fits`](@ref)), so a context that does
 not fit throws instead of over-subscribing the device. A load that fails frees what it had
 allocated. The model's and the draft head's caches hold keys in format `cache_k` and values
-in `cache_v` ([`cache_eltype`](@ref) says which are supported; others throw before loading).
+in `cache_v` ([`check_cache_format`](@ref) says which are supported; others throw before loading).
 
 The engine remembers the tokens its state holds, and a request whose tokens start with
 some of them continues from there instead of running them again. The caches that hold every
@@ -114,14 +111,15 @@ function Engine(
     )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
     draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))
-    kv_eltype = cache_eltype(cache_k, cache_v)
+    check_cache_format(cache_k)
+    check_cache_format(cache_v)
     f = read_gguf(path)
     md = f.metadata
     haskey(md, "tokenizer.chat_template") || throw(ArgumentError("$path has no tokenizer.chat_template"))
     tokens = md["tokenizer.ggml.tokens"]
     token_text(key) = haskey(md, key) ? String(tokens[Int(md[key]) + 1]) : ""
     template_source = String(md["tokenizer.chat_template"])
-    model = load_model(f, DEVICE[]; nctx = ctx, kv_eltype)
+    model = load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v)
     progress!(false)
     head = state = ds = nothing
     # A file that holds its own block shares its embedding and output with the model.
@@ -137,11 +135,11 @@ function Engine(
         else
             ctx = Int(fit_ctx())
         end
-        state = ModelState(model, DEVICE[]; nctx = ctx, chunk, kv_eltype)
+        state = ModelState(model, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
         progress!(false)
         drafting = nothing
         if !isnothing(head)
-            ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, kv_eltype)
+            ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
             drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = draft_max), draft_max)
         end
         return Engine(

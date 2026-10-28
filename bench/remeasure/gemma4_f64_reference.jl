@@ -266,7 +266,7 @@ chunks = [
 
 m = load_model(f, ROCArray)
 # Separate launches: DESIGN.md's comparison with this reference is of that path.
-st = ModelState(m, ROCArray; nctx = CHUNK, kv_eltype = Float32, persistent = false)
+st = ModelState(m, ROCArray; nctx = CHUNK, cache_k = F32Format(), cache_v = F32Format(), persistent = false)
 ours_greedy = anvillm_greedy(m, st, prompt, NGEN)
 ours_lp = [anvillm_logprobs(m, st, c) for c in chunks]
 m = nothing; st = nothing; GC.gc(true)

@@ -1463,6 +1463,10 @@ function tune_attention!(kcache::DenseVector, vcache::DenseVector, hd::Integer, 
     end
 end
 
+# `BlockRows` caches take no mma path, the only one tuned.
+tune_attention!(kcache::BlockRows, vcache::KVRows, hd::Integer, nh::Integer, nkv::Integer, ns::Integer, window::Integer) = nothing
+tune_attention!(kcache::DenseVector, vcache::BlockRows, hd::Integer, nh::Integer, nkv::Integer, ns::Integer, window::Integer) = nothing
+
 # The shapes `tune_attention!` was asked to measure inside `deferring_tuning`, and how many
 # `deferring_tuning` calls are running. Guarded by `TUNING_LOCK`.
 const TUNING_DEFERRED = (depth = Ref(0), requests = Any[])

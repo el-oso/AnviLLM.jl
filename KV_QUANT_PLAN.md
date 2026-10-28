@@ -162,6 +162,16 @@ yet measured. Model state does not allocate block caches yet; these runs replace
 `kv_array`, and defined `tune_attention!` and `free_arrays!` for `BlockRows`, in the
 benchmark script.
 
+`ModelState`, `load_model`, `DraftState` and `Engine` take the caches' formats as
+`cache_k` and `cache_v` (`F16Format()` by default, `F32Format()`, or a block format, K and V
+independent) in place of `kv_eltype`; the server's `--cache-type-k`/`--cache-type-v` reach
+them, and only `bf16` is refused before loading. On the R9700 the synthetic models of every
+recipe decode with (f16, f16), (q8_0, q4_0) and (f32, q5_1) caches, and a snapshot of
+Qwen3.8-27B-pi and of gemma4-v2-Q6_K with q8_0 keys and q4_0 values restores bit for bit
+(gate 5), the restored prompt's logits equal to a fresh prefill's. The generic kernel for
+`attention!` of several tokens takes at most 16 query rows per workgroup for block caches
+(Metal's compiler does not finish the kernel for Q5_1 at 32).
+
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.
 

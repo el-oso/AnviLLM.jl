@@ -244,7 +244,7 @@ block, so a decode token runs 20 of each.
   weight (one launch); gate and up run as one launch whose epilogue writes
   `gelu(gate·x) * (up·x)` (`mv_id2!` with an epilogue function). Sliding-window layers
   keep a ring of `window` cache slots, global layers one slot per position; caches hold
-  Float16 by default (`kv_eltype = Float32` keeps the pass within ~1e-5 of Float64). Checked against
+  Float16 by default (`cache_k = cache_v = F32Format()` keeps the pass within ~1e-5 of Float64). Checked against
   llama.cpp's intermediates (`bench/remeasure/dump_layer_outputs.cpp`) on gemma-4-31B: each
   layer, given llama.cpp's input, matches it to 0.4% (median; 1.8% worst), and a float64
   CPU computation of the same layer to 5e-7, so the difference is llama.cpp's int8
@@ -1001,7 +1001,7 @@ does not cover these either. The workload adds about 35 s to the extension's
 precompilation.
 
 **Overlap.** `load_model` (`warm = true`) allocates and zeroes the weights, then runs the
-launches of one token step of a throwaway state with the caller's `nctx` and `kv_eltype` on
+launches of one token step of a throwaway state with the caller's `nctx` and cache formats on
 another thread while the copies run, and records that step's graph after them (a HIP
 stream capture forbids other threads' copies).
 

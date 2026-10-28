@@ -8,7 +8,9 @@
 # vocabulary adds one. Only the second half is scored: the positions `ctx/2 .. ctx-2` predict
 # the tokens after them, `ctx - ctx/2 - 1` per chunk. The per-token negative log-likelihoods
 # (Float32, chunk after chunk) go to <outdir>/anvillm_<model>_<ctx>.nll.f32 and a summary line
-# to <outdir>/anvillm_ppl_summary.txt.
+# to <outdir>/anvillm_ppl_summary.txt. CACHE (environment) is the key and value cache type,
+# llama.cpp's names, one for both or `k,v` (default `f16`); a cache other than f16 adds
+# `_<k>_<v>` to the file names.
 using AnviLLM, GGUFForge, AMDGPU, Statistics, KernelAbstractions, Random
 
 const MODELS = Dict(
@@ -21,6 +23,13 @@ const MODELS = Dict(
     "brilliance" => "davidau/Qwen3.8-27B-Turbo-Brilliance-50X-RI-NEO-MAX-MTP-Q4_K_M.gguf",
 )
 name, textfile, tokfile, outdir = ARGS[1:4]
+const CACHE_NAMES = Dict(
+    "f32" => F32Format(), "f16" => F16Format(), "q8_0" => Q8_0Format(), "q4_0" => Q4_0Format(),
+    "q4_1" => Q4_1Format(), "q5_0" => Q5_0Format(), "q5_1" => Q5_1Format(), "iq4_nl" => IQ4_NLFormat(),
+)
+cache_names = split(get(ENV, "CACHE", "f16"), ",")
+cache_k, cache_v = CACHE_NAMES[first(cache_names)], CACHE_NAMES[last(cache_names)]
+tag = cache_names == ["f16"] ? "" : "_$(first(cache_names))_$(last(cache_names))"
 cases = [(parse(Int, first(split(a, ':'))), parse(Int, last(split(a, ':')))) for a in ARGS[5:end]]
 mkpath(outdir)
 
@@ -108,7 +117,7 @@ end
 for (ctx, nchunk) in cases
     nchunk = min(nchunk, length(ids) ÷ ctx)
     first_scored = ctx ÷ 2
-    st = ModelState(m, ROCArray; nctx = ctx, kv_eltype = Float16, chunk = 512)
+    st = ModelState(m, ROCArray; nctx = ctx, cache_k, cache_v, chunk = 512)
     nll = Float32[]
     t0 = time()
     for ch in 0:(nchunk - 1)
@@ -134,8 +143,8 @@ for (ctx, nchunk) in cases
         flush(stdout)
     end
     @assert length(nll) == nchunk * (ctx - first_scored - 1)
-    write(joinpath(outdir, "anvillm_$(name)_$(ctx)$(haskey(ENV, "PERTURB") ? "_perturb" : "").nll.f32"), nll)
-    line = "$name ctx=$ctx chunks=$nchunk count=$(length(nll)) ppl=$(exp(mean(Float64, nll))) seconds=$(round(time() - t0; digits = 1))"
+    write(joinpath(outdir, "anvillm_$(name)$(tag)_$(ctx)$(haskey(ENV, "PERTURB") ? "_perturb" : "").nll.f32"), nll)
+    line = "$name$tag ctx=$ctx chunks=$nchunk count=$(length(nll)) ppl=$(exp(mean(Float64, nll))) seconds=$(round(time() - t0; digits = 1))"
     open(io -> println(io, line), joinpath(outdir, "anvillm_ppl_summary.txt"), "a")
     println(line)
     flush(stdout)

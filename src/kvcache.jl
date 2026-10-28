@@ -48,6 +48,13 @@ cache_data(c::BlockRows) = c.data
 cache_block_format(::AbstractVector) = nothing
 cache_block_format(c::BlockRows) = c.fmt
 
+Base.copy(c::BlockRows) = BlockRows(c.fmt, copy(c.data))
+function Base.copyto!(dst::BlockRows, src::BlockRows)
+    dst.fmt === src.fmt || throw(ArgumentError(lazy"cannot copy a $(typeof(src.fmt)) cache into a $(typeof(dst.fmt)) one"))
+    copyto!(dst.data, src.data)
+    return dst
+end
+
 # Throws unless a row of `hd` values is a whole number of the cache's blocks.
 check_cache_rows(::AbstractVector, hd) = nothing
 check_cache_rows(c::BlockRows, hd) = (kv_row_bytes(c.fmt, hd); nothing)

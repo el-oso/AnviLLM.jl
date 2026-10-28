@@ -95,9 +95,9 @@ end
 
 Keys and values of `nslots` positions, as rings: position `p` in slot `p % nslots`.
 """
-struct KVCache{C}
-    k::C
-    v::C
+struct KVCache{K, V}
+    k::K
+    v::V
     nslots::Int
 end
 
@@ -105,6 +105,12 @@ free_arrays!(c::KVCache) = (free_arrays!(c.k); free_arrays!(c.v))
 
 # `len` zeros of `T` for a cache's keys or values, placed on the device by `cache_array`.
 kv_array(to_device, ::Type{T}, len) where {T} = cache_array(get_backend(to_device(T[])), to_device, T, len)
+# `nrows` zero rows of `hd` values stored in `fmt`, for a cache's keys or values.
+kv_array(to_device, ::F16Format, hd, nrows) = kv_array(to_device, Float16, hd * nrows)
+kv_array(to_device, ::F32Format, hd, nrows) = kv_array(to_device, Float32, hd * nrows)
+kv_array(to_device, fmt::KVBlockFormat, hd, nrows) = BlockRows(fmt, kv_array(to_device, UInt8, kv_row_bytes(fmt, hd) * nrows))
+kv_array(to_device, fmt::AbstractQuantFormat, hd, nrows) =
+    throw(ArgumentError(lazy"$(typeof(fmt)) is not a cache format: caches hold F16Format, F32Format or one of $KVBlockFormat"))
 
 # Where a cache array starts decides how fast `attention!` reads it on some devices (see the
 # AMD method); the default places nothing.
@@ -112,11 +118,10 @@ cache_array(::KernelAbstractions.Backend, to_device, ::Type{T}, len) where {T} =
 
 # A sliding window's ring holds `window + chunk - 1` positions: a chunk of `chunk` positions
 # writes all its keys before its first position's attention reads the window before it.
-function state_for(a::Attention, nctx::Int, kv_eltype, to_device, chunk::Int = 1)
+function state_for(a::Attention, nctx::Int, cache, to_device, chunk::Int = 1)
     s = spec(a)
     ns = iszero(s.window) ? nctx : min(nctx, s.window + chunk - 1)
-    z() = kv_array(to_device, kv_eltype, s.hd * s.nkv * ns)
-    c = KVCache(z(), z(), ns)
+    c = KVCache(kv_array(to_device, cache.k, s.hd, s.nkv * ns), kv_array(to_device, cache.v, s.hd, s.nkv * ns), ns)
     tune_attention!(c.k, c.v, s.hd, s.nh, s.nkv, ns, s.window)
     return c
 end
@@ -178,7 +183,7 @@ head(g::GLU) = paired(g) ? GatedMatvec(g.gate, g.up, g.act) : Matvec(g.gate)
 tail_weight(g::GLU) = g.down
 middle_name(::GLU) = "ffn_act"
 residual_name(::GLU) = "l_out"
-state_for(::GLU, nctx::Int, kv_eltype, to_device, chunk::Int = 1) = nothing
+state_for(::GLU, nctx::Int, cache, to_device, chunk::Int = 1) = nothing
 buffers(g::GLU, ::Nothing) = (y = (paired(g) ? 1 : 2) * g.gate.M,)
 
 function middle!(g::GLU, ::Nothing, st, m, pos)
@@ -234,7 +239,7 @@ head(::MoE) = nothing
 tail_weight(::MoE) = nothing
 middle_name(::MoE) = "ffn_moe_out"
 residual_name(::MoE) = "l_out"
-state_for(::MoE, nctx::Int, kv_eltype, to_device, chunk::Int = 1) = nothing
+state_for(::MoE, nctx::Int, cache, to_device, chunk::Int = 1) = nothing
 
 function buffers(moe::MoE, ::Nothing)
     E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
@@ -299,8 +304,8 @@ head(p::Parallel) = head(p.a)
 tail_weight(::Parallel) = nothing
 middle_name(::Parallel) = "ffn_moe_combined"
 residual_name(::Parallel) = "l_out"
-state_for(p::Parallel, nctx::Int, kv_eltype, to_device, chunk::Int = 1) =
-    (state_for(p.a, nctx, kv_eltype, to_device, chunk), state_for(p.b, nctx, kv_eltype, to_device, chunk))
+state_for(p::Parallel, nctx::Int, cache, to_device, chunk::Int = 1) =
+    (state_for(p.a, nctx, cache, to_device, chunk), state_for(p.b, nctx, cache, to_device, chunk))
 
 function buffers(p::Parallel, (sa, sb))
     n = p.n
@@ -446,7 +451,7 @@ free_arrays!(r::RecurrentState) = foreach(free_arrays!, (r.conv, r.s, r.conv_tra
 trail_slots(r::RecurrentState) = length(r.s_trail) ÷ length(r.s)
 clear_recurrent!(r::RecurrentState) = (fill!(r.conv, 0); fill!(r.s, 0); nothing)
 
-state_for(d::GatedDeltaNet, nctx::Int, kv_eltype, to_device, chunk::Int = 1) =
+state_for(d::GatedDeltaNet, nctx::Int, cache, to_device, chunk::Int = 1) =
 let S = spec(d)
     RecurrentState(to_device(zeros(Float32, (S.kw - 1) * conv_channels(S))), to_device(zeros(Float32, S.nv * S.dk * S.dv)))
 end

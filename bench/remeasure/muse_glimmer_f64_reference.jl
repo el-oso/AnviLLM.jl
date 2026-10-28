@@ -43,7 +43,7 @@ if GPU
     using AMDGPU
     logsumexp(x) = (mx = maximum(x); mx + log(sum(v -> exp(Float64(v) - mx), x)))
     mg = load_model(f, ROCArray)
-    st = ModelState(mg, ROCArray; nctx = CHUNK, kv_eltype = Float32, persistent = false)
+    st = ModelState(mg, ROCArray; nctx = CHUNK, cache_k = F32Format(), cache_v = F32Format(), persistent = false)
     for (t, id) in enumerate(prompt)
         forward!(st, mg, id, t - 1)
     end

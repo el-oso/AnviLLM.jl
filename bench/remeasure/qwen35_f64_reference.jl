@@ -65,10 +65,10 @@ chunks = [design_ids[(k * CHUNK + 1):((k + 1) * CHUNK)] for k in 0:2]
 
 m = load_model(f, ROCArray)
 # Separate launches, Float32 cache: the path compared with this reference in DESIGN.md.
-st = ModelState(m, ROCArray; nctx = CHUNK, kv_eltype = Float32, persistent = false)
+st = ModelState(m, ROCArray; nctx = CHUNK, cache_k = F32Format(), cache_v = F32Format(), persistent = false)
 ours_greedy = anvillm_greedy(m, st, prompt, NGEN)
 ours_lp = map(chunks) do c
-    s = ModelState(m, ROCArray; nctx = CHUNK, kv_eltype = Float32, persistent = false)
+    s = ModelState(m, ROCArray; nctx = CHUNK, cache_k = F32Format(), cache_v = F32Format(), persistent = false)
     anvillm_logprobs(m, s, c)
 end
 m = nothing; st = nothing; GC.gc(true)

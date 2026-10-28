@@ -295,8 +295,8 @@ end
     # cache type runs with the junctions between blocks as persistent kernels and as
     # separate launches. One function call per state, so the previous state is unreachable
     # (and its device memory reclaimable) before the next is built.
-    function check(kv_eltype, tol, persistent)
-        st = ModelState(m, DevArray; nctx = 64, kv_eltype, persistent)
+    function check(cache, tol, persistent)
+        st = ModelState(m, DevArray; nctx = 64, cache_k = cache, cache_v = cache, persistent)
         @test isnothing(st.sync) == !persistent
         worst = 0.0f0
         for (t, id) in enumerate(prompt_ids)
@@ -307,7 +307,7 @@ end
         # llama.cpp quantizes activations to int8 in its matmuls, so its logits differ from
         # the exact ones by its rounding, compounded over 60 layers.
         @test worst < 0.6f0           # measured 0.30
-        println("$kv_eltype cache: largest top-5 logit difference from llama.cpp: ", worst)
+        println("$cache cache: largest top-5 logit difference from llama.cpp: ", worst)
         gen = Int32[]
         top = Float32[]
         lg = Array(st.logits)
@@ -322,13 +322,13 @@ end
         @test gen == ref_ids
         @test gen[1:19] == greedy[1:19]
         @test maximum(abs.(top .- ref_top)) < tol
-        println("$kv_eltype cache, persistent = $persistent: largest top logit difference from the Float64 reference: ", maximum(abs.(top .- ref_top)))
+        println("$cache cache, persistent = $persistent: largest top logit difference from the Float64 reference: ", maximum(abs.(top .- ref_top)))
         return nothing
     end
-    check(Float32, 1.0f-3, false)    # measured 7.6e-6
-    check(Float32, 1.0f-3, true)     # measured 4.0e-5
-    check(Float16, 5.0f-2, false)    # measured 7.1e-3
-    check(Float16, 5.0f-2, true)     # measured 6.5e-3
+    check(F32Format(), 1.0f-3, false)    # measured 7.6e-6
+    check(F32Format(), 1.0f-3, true)     # measured 4.0e-5
+    check(F16Format(), 5.0f-2, false)    # measured 7.1e-3
+    check(F16Format(), 5.0f-2, true)     # measured 6.5e-3
 
     # One junction (layer 1: wo, the residual step, gate/up) both ways, against the residual
     # step in Float64 on the same matvec output; then a barrier that timed out.
@@ -364,12 +364,12 @@ end
     # The prompt in chunks (`prefill!`): the last position's logits against `forward!` over
     # the same tokens, then the greedy continuation against the Float64 reference. Chunks of
     # 4 and 16 split the prompt differently; the measured differences were the same for both.
-    function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
-        st1 = ModelState(m, DevArray; nctx = 64, kv_eltype)
+    function check_chunks(cache, parts, chunk, tol_fwd, tol_ref)
+        st1 = ModelState(m, DevArray; nctx = 64, cache_k = cache, cache_v = cache)
         for (t, id) in enumerate(prompt_ids)
             forward!(st1, m, id, t - 1)
         end
-        st2 = ModelState(m, DevArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+        st2 = ModelState(m, DevArray; nctx = 64, cache_k = cache, cache_v = cache, chunk, prefill_parts = parts)
         lg = Array(prefill!(st2, m, prompt_ids))
         @test maximum(abs.(lg .- Array(st1.logits))) < tol_fwd
         gen = Int32[]
@@ -387,18 +387,18 @@ end
         release!(st2)
         return nothing
     end
-    check_chunks(Float32, 2, 4, 1.0e-3, 1.0e-3)       # measured 2.4e-4 and 1.4e-4
-    check_chunks(Float32, 2, 16, 1.0e-3, 1.0e-3)
-    check_chunks(Float16, 2, 16, 5.0e-2, 5.0e-2)      # measured 7.3e-3 and 4.5e-3
-    check_chunks(Float16, 1, 16, 5.0e-2, 5.0e-2)      # measured 2.2e-2 from the reference
+    check_chunks(F32Format(), 2, 4, 1.0e-3, 1.0e-3)       # measured 2.4e-4 and 1.4e-4
+    check_chunks(F32Format(), 2, 16, 1.0e-3, 1.0e-3)
+    check_chunks(F16Format(), 2, 16, 5.0e-2, 5.0e-2)      # measured 7.3e-3 and 4.5e-3
+    check_chunks(F16Format(), 1, 16, 5.0e-2, 5.0e-2)      # measured 2.2e-2 from the reference
     # A prompt longer than the sliding window (1024): chunks of 512 attend through the wider
     # rings. Measured for 1300 tokens: 1.4e-2 (largest logit 22), the same top token.
     toks = Int32.(rand(MersenneTwister(5), 1000:200000, 1100))
-    st1 = ModelState(m, DevArray; nctx = 1200, kv_eltype = Float32)
+    st1 = ModelState(m, DevArray; nctx = 1200, cache_k = F32Format(), cache_v = F32Format())
     for (t, id) in enumerate(toks)
         forward!(st1, m, id, t - 1)
     end
-    st2 = ModelState(m, DevArray; nctx = 1200, kv_eltype = Float32, chunk = 512, prefill_parts = 2)
+    st2 = ModelState(m, DevArray; nctx = 1200, cache_k = F32Format(), cache_v = F32Format(), chunk = 512, prefill_parts = 2)
     lg = Array(prefill!(st2, m, toks))
     @test maximum(abs.(lg .- Array(st1.logits))) < 5.0e-2
     @test argmax(lg) == argmax(Array(st1.logits))
@@ -580,8 +580,8 @@ end
     @test length(m.order) == 30
     @test all(k -> all(l -> l[2].block isa Parallel, k), m.kinds)
 
-    function check(kv_eltype, tol, persistent)
-        st = ModelState(m, DevArray; nctx = 64, kv_eltype, persistent)
+    function check(cache, tol, persistent)
+        st = ModelState(m, DevArray; nctx = 64, cache_k = cache, cache_v = cache, persistent)
         worst = 0.0f0
         for (t, id) in enumerate(prompt_ids)
             lg = Array(forward!(st, m, id, t - 1))
@@ -602,25 +602,25 @@ end
         end
         @test gen == ref_ids
         @test maximum(abs.(top .- ref_top)) < tol
-        println("26B, $kv_eltype cache, persistent = $persistent: largest top logit difference from the Float64 reference: ", maximum(abs.(top .- ref_top)))
+        println("26B, $cache cache, persistent = $persistent: largest top logit difference from the Float64 reference: ", maximum(abs.(top .- ref_top)))
         return nothing
     end
     # The persistent junction needs device-scope atomics, which not every backend has.
-    check(Float32, 1.0f-3, false)    # measured 5.7e-6
-    AnviLLM.has_grid_sync(DEV_BACKEND) && check(Float32, 1.0f-3, true)     # measured 9.5e-6
-    check(Float16, 0.1f0, false)     # measured 0.053
-    AnviLLM.has_grid_sync(DEV_BACKEND) && check(Float16, 0.1f0, true)      # measured 0.026
+    check(F32Format(), 1.0f-3, false)    # measured 5.7e-6
+    AnviLLM.has_grid_sync(DEV_BACKEND) && check(F32Format(), 1.0f-3, true)     # measured 9.5e-6
+    check(F16Format(), 0.1f0, false)     # measured 0.053
+    AnviLLM.has_grid_sync(DEV_BACKEND) && check(F16Format(), 0.1f0, true)      # measured 0.026
     # The prompt in chunks (`prefill!`, the experts grouped by expert): the last position's
     # logits against `forward!`, then the greedy continuation against the Float64 reference.
     # With one part the dense products' rounding changes some tokens' choice of experts.
-    st1 = ModelState(m, DevArray; nctx = 64, kv_eltype = Float32)
+    st1 = ModelState(m, DevArray; nctx = 64, cache_k = F32Format(), cache_v = F32Format())
     for (t, id) in enumerate(prompt_ids)
         forward!(st1, m, id, t - 1)
     end
     lf = Array(st1.logits)
     release!(st1)
-    function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
-        st = ModelState(m, DevArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+    function check_chunks(cache, parts, chunk, tol_fwd, tol_ref)
+        st = ModelState(m, DevArray; nctx = 64, cache_k = cache, cache_v = cache, chunk, prefill_parts = parts)
         lg = Array(prefill!(st, m, prompt_ids))
         @test maximum(abs.(lg .- lf)) < tol_fwd
         gen = Int32[]
@@ -637,10 +637,10 @@ end
         release!(st)
         return nothing
     end
-    check_chunks(Float32, 2, 4, 1.0e-3, 1.0e-3)       # measured 9.7e-5 and 1.9e-5
-    check_chunks(Float32, 2, 16, 1.0e-3, 1.0e-3)
-    check_chunks(Float16, 2, 16, 5.0e-2, 0.1)         # measured 5.2e-3 and 0.034
-    check_chunks(Float16, 1, 16, 0.2, 0.75)           # measured 0.049 and 0.37
+    check_chunks(F32Format(), 2, 4, 1.0e-3, 1.0e-3)       # measured 9.7e-5 and 1.9e-5
+    check_chunks(F32Format(), 2, 16, 1.0e-3, 1.0e-3)
+    check_chunks(F16Format(), 2, 16, 5.0e-2, 0.1)         # measured 5.2e-3 and 0.034
+    check_chunks(F16Format(), 1, 16, 0.2, 0.75)           # measured 0.049 and 0.37
     # Recorded steps against direct launches, the same logits at every position through
     # attention's first three 64-position chunks: one chunk, then two (other kernels, so
     # a new graph), then three (the same graph updated). Recorded steps need
@@ -876,8 +876,8 @@ end
     @test all(i -> (blocks[i] isa Attention) == iszero(i % 4), eachindex(blocks))
     @test count(b -> b isa GatedDeltaNet, blocks) == 48
 
-    function check(kv_eltype, tol, persistent)
-        st = ModelState(m, DevArray; nctx = 64, kv_eltype, persistent)
+    function check(cache, tol, persistent)
+        st = ModelState(m, DevArray; nctx = 64, cache_k = cache, cache_v = cache, persistent)
         worst = 0.0f0
         for (t, id) in enumerate(prompt_ids)
             lg = Array(forward!(st, m, id, t - 1))
@@ -898,7 +898,7 @@ end
         @test gen == ref_ids == greedy
         @test maximum(abs.(top .- ref_top)) < tol
         println(
-            "qwen35, $kv_eltype cache, persistent = $persistent: largest top-5 logit difference from llama.cpp: ", worst,
+            "qwen35, $cache cache, persistent = $persistent: largest top-5 logit difference from llama.cpp: ", worst,
             "; largest top logit difference from the Float64 reference: ", maximum(abs.(top .- ref_top))
         )
         return worst
@@ -912,14 +912,14 @@ end
     # The prompt in chunks (`prefill!`, the delta nets token by token within a chunk): the
     # last position's logits against `forward!`, then the greedy continuation against the
     # Float64 reference. Chunks of 4 and 16 split the prompt differently.
-    st1 = ModelState(m, DevArray; nctx = 64, kv_eltype = Float32)
+    st1 = ModelState(m, DevArray; nctx = 64, cache_k = F32Format(), cache_v = F32Format())
     for (t, id) in enumerate(prompt_ids)
         forward!(st1, m, id, t - 1)
     end
     lf = Array(st1.logits)
     release!(st1)
-    function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
-        st = ModelState(m, DevArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+    function check_chunks(cache, parts, chunk, tol_fwd, tol_ref)
+        st = ModelState(m, DevArray; nctx = 64, cache_k = cache, cache_v = cache, chunk, prefill_parts = parts)
         lg = Array(prefill!(st, m, prompt_ids))
         dfwd = maximum(abs.(lg .- lf))
         @test dfwd < tol_fwd
@@ -937,12 +937,12 @@ end
         release!(st)
         return nothing
     end
-    check_chunks(Float32, 2, 4, 1.0e-3, 1.0e-3)       # measured 1.2e-4 and 4.4e-5
-    check_chunks(Float32, 2, 16, 1.0e-3, 1.0e-3)
-    check_chunks(Float16, 2, 16, 1.0e-2, 1.0e-2)      # measured 6.7e-4 and 6.3e-4
-    check_chunks(Float16, 1, 16, 5.0e-2, 5.0e-2)      # measured 4.1e-3 and 1.4e-3
+    check_chunks(F32Format(), 2, 4, 1.0e-3, 1.0e-3)       # measured 1.2e-4 and 4.4e-5
+    check_chunks(F32Format(), 2, 16, 1.0e-3, 1.0e-3)
+    check_chunks(F16Format(), 2, 16, 1.0e-2, 1.0e-2)      # measured 6.7e-4 and 6.3e-4
+    check_chunks(F16Format(), 1, 16, 5.0e-2, 5.0e-2)      # measured 4.1e-3 and 1.4e-3
     # A state reused after `reset!` gives a fresh state's logits.
-    st = ModelState(m, DevArray; nctx = 64, kv_eltype = Float32)
+    st = ModelState(m, DevArray; nctx = 64, cache_k = F32Format(), cache_v = F32Format())
     other = Int32[9, 2001, 377, 12, 4096]
     for (t, id) in enumerate(other)
         forward!(st, m, id, t - 1)
@@ -975,7 +975,7 @@ end
     @test length(unique(GGUFForge.tensor_meta(f, n).dtype for n in GGUFForge.tensor_names(f))) == 11
     @test tokenize(GGUFTokenizer(f), read(joinpath(pkgdir(AnviLLM), "bench", "remeasure", "layer_prompt.txt"), String)) == prompt_ids
     m = load_model(f, DevArray)
-    st = ModelState(m, DevArray; nctx = 64, kv_eltype = Float32)
+    st = ModelState(m, DevArray; nctx = 64, cache_k = F32Format(), cache_v = F32Format())
     # The largest top-5 logit difference over the prompt, then the greedy continuation.
     function run_prompt(st)
         worst = 0.0f0
@@ -1033,8 +1033,8 @@ end
     @test all(i -> (layers[i][1].block isa Attention) == iszero(i % 4), eachindex(layers))
     @test all(l -> l[2].block isa Parallel && l[2].block.b isa MoE && !isnothing(l[2].block.gate), layers)
 
-    function check(kv_eltype, tol, persistent)
-        st = ModelState(m, DevArray; nctx = 64, kv_eltype, persistent)
+    function check(cache, tol, persistent)
+        st = ModelState(m, DevArray; nctx = 64, cache_k = cache, cache_v = cache, persistent)
         worst = 0.0f0
         for (t, id) in enumerate(prompt_ids)
             lg = Array(forward!(st, m, id, t - 1))
@@ -1058,20 +1058,20 @@ end
         release!(st)
         return worst
     end
-    worst = [check(Float32, 1.0f-3, false), check(Float32, 1.0f-3, true), check(Float16, 1.0f-2, false), check(Float16, 1.0f-2, true)]
+    worst = [check(F32Format(), 1.0f-3, false), check(F32Format(), 1.0f-3, true), check(F16Format(), 1.0f-2, false), check(F16Format(), 1.0f-2, true)]
     # measured 5.7e-6, 7.6e-6, 1.3e-3, 1.4e-3 from the Float64 reference. llama.cpp's
     # layers, given its own inputs, are 0.4-1% from Float64 computations (AnviLLM's 1.3e-6).
     @test maximum(worst) < 1.5f0     # measured 1.12
     # The prompt in chunks: the last position's logits against `forward!`, then the greedy
     # continuation against the Float64 reference.
-    st1 = ModelState(m, DevArray; nctx = 64, kv_eltype = Float32)
+    st1 = ModelState(m, DevArray; nctx = 64, cache_k = F32Format(), cache_v = F32Format())
     for (t, id) in enumerate(prompt_ids)
         forward!(st1, m, id, t - 1)
     end
     lf = Array(st1.logits)
     release!(st1)
-    function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
-        st = ModelState(m, DevArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+    function check_chunks(cache, parts, chunk, tol_fwd, tol_ref)
+        st = ModelState(m, DevArray; nctx = 64, cache_k = cache, cache_v = cache, chunk, prefill_parts = parts)
         lg = Array(prefill!(st, m, prompt_ids))
         @test maximum(abs.(lg .- lf)) < tol_fwd
         gen = Int32[]
@@ -1088,10 +1088,10 @@ end
         release!(st)
         return nothing
     end
-    check_chunks(Float32, 2, 4, 1.0e-3, 1.0e-3)       # measured 9.5e-6 and 5.7e-6
-    check_chunks(Float32, 2, 16, 1.0e-3, 1.0e-3)      # measured 1.0e-4 and 2.1e-5
-    check_chunks(Float16, 2, 16, 1.0e-2, 1.0e-2)      # measured 1.7e-3 and 1.5e-3
-    check_chunks(Float16, 1, 16, 0.3, 0.6)            # measured 0.10 and 0.33
+    check_chunks(F32Format(), 2, 4, 1.0e-3, 1.0e-3)       # measured 9.5e-6 and 5.7e-6
+    check_chunks(F32Format(), 2, 16, 1.0e-3, 1.0e-3)      # measured 1.0e-4 and 2.1e-5
+    check_chunks(F16Format(), 2, 16, 1.0e-2, 1.0e-2)      # measured 1.7e-3 and 1.5e-3
+    check_chunks(F16Format(), 1, 16, 0.3, 0.6)            # measured 0.10 and 0.33
     # The model's device memory must be free for the next test item in this worker.
     release!(m)
 end
@@ -1125,8 +1125,8 @@ end
     @test all(l -> l[1].post_eps == l[2].post_eps == 1.0f-8, layers)
     @test m.embed_norm
 
-    function check(kv_eltype, tol, persistent)
-        st = ModelState(m, DevArray; nctx = 64, kv_eltype, persistent)
+    function check(cache, tol, persistent)
+        st = ModelState(m, DevArray; nctx = 64, cache_k = cache, cache_v = cache, persistent)
         worst = 0.0f0
         for (t, id) in enumerate(prompt_ids)
             lg = Array(forward!(st, m, id, t - 1))
@@ -1146,25 +1146,25 @@ end
         @test gen == ref_ids
         @test maximum(abs.(top .- ref_top)) < tol
         println(
-            "muse-glimmer, $kv_eltype cache, persistent = $persistent: largest top-5 logit difference from llama.cpp: ", worst,
+            "muse-glimmer, $cache cache, persistent = $persistent: largest top-5 logit difference from llama.cpp: ", worst,
             "; largest top logit difference from the Float64 reference: ", maximum(abs.(top .- ref_top))
         )
         release!(st)
         return worst
     end
-    worst = [check(Float32, 1.0f-3, false), check(Float32, 1.0f-3, true), check(Float16, 0.1f0, false), check(Float16, 0.1f0, true)]
+    worst = [check(F32Format(), 1.0f-3, false), check(F32Format(), 1.0f-3, true), check(F16Format(), 0.1f0, false), check(F16Format(), 0.1f0, true)]
     # llama.cpp's CPU logits are as far from the Float64 reference (0.561) as AnviLLM's.
     @test maximum(worst) < 0.6f0     # measured 0.561
     # The prompt in chunks (`prefill!`): the last position's logits against `forward!`, then
     # the greedy continuation against the Float64 reference.
-    st1 = ModelState(m, DevArray; nctx = 64, kv_eltype = Float32)
+    st1 = ModelState(m, DevArray; nctx = 64, cache_k = F32Format(), cache_v = F32Format())
     for (t, id) in enumerate(prompt_ids)
         forward!(st1, m, id, t - 1)
     end
     lf = Array(st1.logits)
     release!(st1)
-    function check_chunks(kv_eltype, parts, chunk, tol_fwd, tol_ref)
-        st = ModelState(m, DevArray; nctx = 64, kv_eltype, chunk, prefill_parts = parts)
+    function check_chunks(cache, parts, chunk, tol_fwd, tol_ref)
+        st = ModelState(m, DevArray; nctx = 64, cache_k = cache, cache_v = cache, chunk, prefill_parts = parts)
         lg = Array(prefill!(st, m, prompt_ids))
         @test maximum(abs.(lg .- lf)) < tol_fwd
         gen = Int32[]
@@ -1181,10 +1181,10 @@ end
         release!(st)
         return nothing
     end
-    check_chunks(Float32, 2, 4, 1.0e-3, 1.0e-3)
-    check_chunks(Float32, 2, 16, 1.0e-3, 1.0e-3)
-    check_chunks(Float16, 2, 16, 2.0e-2, 1.0e-2)     # measured 0.0117 against the Float32 cache
-    check_chunks(Float16, 1, 16, 5.0e-2, 5.0e-2)
+    check_chunks(F32Format(), 2, 4, 1.0e-3, 1.0e-3)
+    check_chunks(F32Format(), 2, 16, 1.0e-3, 1.0e-3)
+    check_chunks(F16Format(), 2, 16, 2.0e-2, 1.0e-2)     # measured 0.0117 against the Float32 cache
+    check_chunks(F16Format(), 1, 16, 5.0e-2, 5.0e-2)
     # The model's device memory must be free for the next test item in this worker.
     release!(m)
 end
@@ -1210,13 +1210,24 @@ end
         @test !isempty(files)
         for f in files
             m = load_model(f, DevArray)
-            st = ModelState(m, DevArray; nctx = 128)
-            for p in 0:65
-                forward!(st, m, Int32(1), p)
-                greedy!(st)
+            # Keys and values in different formats, block formats included.
+            for (cache_k, cache_v) in ((F16Format(), F16Format()), (Q8_0Format(), Q4_0Format()), (F32Format(), Q5_1Format()))
+                st = ModelState(m, DevArray; nctx = 128, cache_k, cache_v)
+                for p in 0:65
+                    forward!(st, m, Int32(1), p)
+                    greedy!(st)
+                end
+                @test all(isfinite, Array(st.logits))
+                @test 0 <= only(Array(st.row)) < length(st.logits)
+                caches = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.KVCache]
+                @test !isempty(caches)
+                for c in caches
+                    @test c.k isa (cache_k isa F16Format ? DenseVector{Float16} : cache_k isa F32Format ? DenseVector{Float32} : AnviLLM.BlockRows{typeof(cache_k)})
+                    @test c.v isa (cache_v isa F32Format ? DenseVector{Float32} : cache_v isa F16Format ? DenseVector{Float16} : AnviLLM.BlockRows{typeof(cache_v)})
+                end
+                release!(st)
             end
-            @test all(isfinite, Array(st.logits))
-            @test 0 <= only(Array(st.row)) < length(st.logits)
+            release!(m)
         end
     end
     GC.gc(true)
@@ -1401,40 +1412,43 @@ end
         tokens = Int32.(tokenize(GGUFTokenizer(f), text))
         @test length(tokens) > n + 300
         m = load_model(f, DevArray; nctx = 4096)
-        st = ModelState(m, DevArray; nctx = 4096, chunk = 512)
-        reset!(st)
-        fresh = Array(prefill!(st, m, tokens[1:n], 0))
-        forward!(st, m, tokens[n + 1], n)
-        fresh_next = Array(st.logits)
-
-        # Restoring at a position and running the rest equals running everything, for
-        # positions at and between the chunk boundaries (past 1024 the rings have wrapped).
-        snap = snapshot(st)
-        for s in (1024, 1300, 2000)
+        # Keys and values in block formats too: a snapshot copies their bytes.
+        for (cache_k, cache_v) in ((F16Format(), F16Format()), (Q8_0Format(), Q4_0Format()))
+            st = ModelState(m, DevArray; nctx = 4096, chunk = 512, cache_k, cache_v)
             reset!(st)
-            prefill!(st, m, tokens[1:s], 0)
-            snapshot!(snap, st)
-            # Run other tokens past the snapshot's position, which overwrites the caches
-            # there and moves the recurrent states and rings on.
-            prefill!(st, m, tokens[(end - 299):end], s)
-            restore!(st, snap)
-            @test Array(prefill!(st, m, tokens[(s + 1):n], s)) == fresh
+            fresh = Array(prefill!(st, m, tokens[1:n], 0))
             forward!(st, m, tokens[n + 1], n)
-            @test Array(st.logits) == fresh_next
+            fresh_next = Array(st.logits)
+
+            # Restoring at a position and running the rest equals running everything, for
+            # positions at and between the chunk boundaries (past 1024 the rings have wrapped).
+            snap = snapshot(st)
+            for s in (1024, 1300, 2000)
+                reset!(st)
+                prefill!(st, m, tokens[1:s], 0)
+                snapshot!(snap, st)
+                # Run other tokens past the snapshot's position, which overwrites the caches
+                # there and moves the recurrent states and rings on.
+                prefill!(st, m, tokens[(end - 299):end], s)
+                restore!(st, snap)
+                @test Array(prefill!(st, m, tokens[(s + 1):n], s)) == fresh
+                forward!(st, m, tokens[n + 1], n)
+                @test Array(st.logits) == fresh_next
+            end
+
+            # A prompt split into other chunks gives the same logits: prefill! does not depend on
+            # where the chunks start.
+            st2 = ModelState(m, DevArray; nctx = 4096, chunk = 500, cache_k, cache_v)
+            @test Array(prefill!(st2, m, tokens[1:n], 0)) == fresh
+            release!(st2)
+
+            # A snapshot holds only what cannot roll back by position, so it is smaller than the
+            # state: the caches that hold every position are not copied.
+            @test 0 < bytes(snap.saved) < bytes(st.states)
+            println(basename(path), ", ", (cache_k, cache_v), ": snapshot ", bytes(snap.saved) / 2^20, " MiB of the state's ", bytes(st.states) / 2^20)
+            release!(snap)
+            release!(st)
         end
-
-        # A prompt split into other chunks gives the same logits: prefill! does not depend on
-        # where the chunks start.
-        st2 = ModelState(m, DevArray; nctx = 4096, chunk = 500)
-        @test Array(prefill!(st2, m, tokens[1:n], 0)) == fresh
-        release!(st2)
-
-        # A snapshot holds only what cannot roll back by position, so it is smaller than the
-        # state: the caches that hold every position are not copied.
-        @test 0 < bytes(snap.saved) < bytes(st.states)
-        println(basename(path), ": snapshot ", bytes(snap.saved) / 2^20, " MiB of the state's ", bytes(st.states) / 2^20)
-        release!(snap)
-        release!(st)
         release!(m)
     end
 end

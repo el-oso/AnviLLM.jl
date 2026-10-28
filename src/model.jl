@@ -189,14 +189,17 @@ end
 with_kind(f, ::Tuple{}, ::Tuple{}, k, j) = throw(ArgumentError(lazy"layer kind out of range"))
 
 """
-    ModelState(m::Model, to_device; nctx = 4096, kv_eltype = Float16, persistent = false, graphs,
-               chunk = 0, prefill_parts = 1)
+    ModelState(m::Model, to_device; nctx = 4096, cache_k = F16Format(), cache_v = F16Format(),
+               persistent = false, graphs, chunk = 0, prefill_parts = 1)
 
 One sequence's state for `forward!` with model `m`, for positions `0:nctx-1`: each
-block's per-sequence state (key/value caches hold `kv_eltype` values; `Float16` rounds
-each to 11 significant bits, `Float32` keeps the forward pass within ~1e-5 of a Float64
-computation), and scratch buffers sized for the largest layer. `row` holds the current
-token id on the device; `greedy!(st)` sets it to the next one.
+block's per-sequence state (key caches stored in format `cache_k`, value caches in
+`cache_v`: `F16Format()` rounds each value to 11 significant bits, `F32Format()` keeps the
+forward pass within ~1e-5 of a Float64 computation, and a 32-value block format
+(`Q8_0Format()`, `Q4_0Format()`, `Q4_1Format()`, `Q5_0Format()`, `Q5_1Format()`,
+`IQ4_NLFormat()`) stores each head's row as ggml's blocks, quantized when written), and
+scratch buffers sized for the largest layer. `row` holds the current token id on the
+device; `greedy!(st)` sets it to the next one.
 
 With `persistent = true` (on a backend with device-scope atomics), each junction between
 blocks that ends in a matvec runs as one persistent kernel (src/junction.jl), not
@@ -285,7 +288,7 @@ function StepGraphs(m::Model, backend)
 end
 
 function ModelState(
-        m::Model, to_device; nctx::Integer = 4096, kv_eltype::Type{<:AbstractFloat} = Float16,
+        m::Model, to_device; nctx::Integer = 4096, cache_k::AbstractQuantFormat = F16Format(), cache_v::AbstractQuantFormat = F16Format(),
         persistent::Bool = false, graphs::Bool = has_graphs(get_backend(m.ids0)) && !persistent,
         chunk::Integer = 0, prefill_parts::Integer = 1,
     )
@@ -301,7 +304,7 @@ function ModelState(
     graphs && !has_graphs(get_backend(m.ids0)) &&
         throw(ArgumentError(lazy"graphs = true needs recorded launches, which $(get_backend(m.ids0)) does not provide"))
     states = map(m.kinds) do layers
-        [map(s -> state_for(s.block, Int(nctx), kv_eltype, to_device, max(Int(chunk), 1)), layer) for layer in layers]
+        [map(s -> state_for(s.block, Int(nctx), (k = cache_k, v = cache_v), to_device, max(Int(chunk), 1)), layer) for layer in layers]
     end
     # Each block names the buffers it needs, as a length (Float32) or `(eltype, length)`.
     lens = Dict{Symbol, Tuple{DataType, Int}}()
@@ -463,7 +466,8 @@ Sets the current token (`st.row`) to the argmax of `st.logits`, on the device.
 greedy!(st::ModelState) = greedy!(st.row, st.logits, st.bestv, st.besti)
 
 """
-    load_model(f::GGUFForge.GGUFFile, to_device; warm = true, nctx = 4096, kv_eltype = Float16) -> Model
+    load_model(f::GGUFForge.GGUFFile, to_device; warm = true, nctx = 4096, cache_k = F16Format(),
+               cache_v = F16Format()) -> Model
 
 The model in GGUF file `f`, its weights moved to the device by `to_device` (e.g.
 `ROCArray`), built by the recipe registered for its `general.architecture`. Throws
@@ -472,16 +476,17 @@ kernel for. It calls [`settle_frees!`](@ref) before uploading, for device memory
 before the call.
 
 With `warm`, the launches of one token step of a throwaway `ModelState` with `nctx` and
-`kv_eltype` run while the weights are copied to the device, on another thread when Julia
-has more than one, so that the compilation a first step needs overlaps the copying; the
-step is then run once more as `forward!` runs it (recorded, where the state records
-steps). A state made with the same `nctx` and `kv_eltype` then starts compiled (attention
-kernels are specialized on the cache size). The weights are zeroed first, so that the
-step beside the copies reads zeros and copied values only. Attention for the throwaway
+cache formats `cache_k` and `cache_v` run while the weights are copied to the device, on
+another thread when Julia has more than one, so that the compilation a first step needs
+overlaps the copying; the step is then run once more as `forward!` runs it (recorded, where
+the state records steps). A state made with the same `nctx` and cache formats then starts
+compiled (attention kernels are specialized on the cache size). The weights are zeroed
+first, so that the step beside the copies reads zeros and copied values only. Attention for the throwaway
 state's caches is tuned (`tune_attention!`) once the copies are done.
 """
 function load_model(
-        f::GGUFForge.GGUFFile, to_device; warm::Bool = true, nctx::Integer = 4096, kv_eltype::Type{<:AbstractFloat} = Float16,
+        f::GGUFForge.GGUFFile, to_device; warm::Bool = true, nctx::Integer = 4096,
+        cache_k::AbstractQuantFormat = F16Format(), cache_v::AbstractQuantFormat = F16Format(),
     )
     arch = get(f.metadata, "general.architecture", nothing)
     arch isa AbstractString || throw(ArgumentError(lazy"the GGUF has no general.architecture: $(repr(arch))"))
@@ -502,7 +507,7 @@ function load_model(
     st = (
         deferring_tuning() do
             step = spawn_on_device(backend) do
-                st = ModelState(m, to_device; nctx, kv_eltype)
+                st = ModelState(m, to_device; nctx, cache_k, cache_v)
                 fill!(st.row, 0)
                 fill!(st.pos, 0)
                 launch_step!(st, m, 0, no_observe)
@@ -612,6 +617,7 @@ settle_frees!(::KernelAbstractions.Backend) = nothing
 free_arrays!(a::AbstractArray) = isbitstype(eltype(a)) ? KernelAbstractions.unsafe_free!(a) : foreach(free_arrays!, a)
 free_arrays!(t::Union{Tuple, NamedTuple}) = foreach(free_arrays!, t)
 free_arrays!(::Nothing) = nothing
+free_arrays!(c::BlockRows) = free_arrays!(c.data)
 
 """
     spawn_on_device(f, backend) -> Task

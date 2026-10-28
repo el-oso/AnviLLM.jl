@@ -47,7 +47,7 @@ end
 for L in lengths
     result = (; model = name, L, weights)
     try
-        st = ModelState(m, ROCArray; nctx = L + 64, kv_eltype = Float16, chunk = 512)
+        st = ModelState(m, ROCArray; nctx = L + 64, cache_k = F16Format(), cache_v = F16Format(), chunk = 512)
         AMDGPU.synchronize()
         after_state = vram() - base
         toks = Int32.(rand(MersenneTwister(9), 100:50000, L))

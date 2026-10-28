@@ -2,7 +2,10 @@
 # positions 1000–1031, with the next token chosen on the device and read back (4 bytes)
 # every token.
 #
-#   julia --project=bench bench/remeasure/decode.jl [Float32|Float16] [separate|direct|persistent] [31b|26b|qwen27b|qwenpi|35b|muse]
+#   julia --project=bench bench/remeasure/decode.jl [CACHE] [separate|direct|persistent] [31b|26b|qwen27b|qwenpi|35b|muse]
+#
+# CACHE is the key and value cache type: `Float16` (the default), `Float32`, or llama.cpp's
+# names, one for both or `k,v` (`q8_0`, `q8_0,q4_0`, ...).
 #
 # The second argument chooses how each step is launched: `separate` (the default) is
 # `ModelState`'s default, separate launches for the junctions between blocks, recorded and
@@ -26,13 +29,20 @@ const MODELS = Dict(
     "swift" => ("ukisai/Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf", "swift_iq3s_ref.txt"),
 )
 file, ref = MODELS[get(ARGS, 3, "31b")]
-kv_eltype = Dict("Float32" => Float32, "Float16" => Float16)[get(ARGS, 1, "Float16")]
+const CACHE_NAMES = Dict(
+    "Float32" => F32Format(), "Float16" => F16Format(), "f32" => F32Format(), "f16" => F16Format(),
+    "q8_0" => Q8_0Format(), "q4_0" => Q4_0Format(), "q4_1" => Q4_1Format(), "q5_0" => Q5_0Format(),
+    "q5_1" => Q5_1Format(), "iq4_nl" => IQ4_NLFormat(),
+)
+cache = get(ARGS, 1, "Float16")
+names = split(cache, ",")
+cache_k, cache_v = CACHE_NAMES[first(names)], CACHE_NAMES[last(names)]
 mode = get(ARGS, 2, "separate")
 persistent, graphs = Dict("separate" => (false, true), "direct" => (false, false), "persistent" => (true, false))[mode]
 
 f = read_gguf(joinpath("/home/el_oso/Documents/claude/ornith15/models", file))
 m = load_model(f, ROCArray)
-st = ModelState(m, ROCArray; nctx = 2048, kv_eltype, persistent, graphs)
+st = ModelState(m, ROCArray; nctx = 2048, cache_k, cache_v, persistent, graphs)
 ids = parse.(Int32, split(first(filter(l -> !startswith(l, "#"), readlines(joinpath(@__DIR__, "..", "..", "test", "data", ref)))), ','))
 
 function decode(start, n)
@@ -60,6 +70,6 @@ end
 greedy!(st); decode(p, 32)
 greedy!(st); long = decode(p, 32)
 println(
-    "$file, $kv_eltype cache, $mode launches: $(round(short, digits = 2)) tokens/s at positions $(length(ids))–$(length(ids) + 63); ",
+    "$file, $cache cache, $mode launches: $(round(short, digits = 2)) tokens/s at positions $(length(ids))–$(length(ids) + 63); ",
     "$(round(long, digits = 2)) at $(p)–$(p + 31)"
 )

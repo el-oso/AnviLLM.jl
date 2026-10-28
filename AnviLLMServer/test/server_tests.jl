@@ -456,10 +456,10 @@ end
     path, o = S.parse_serve_args(["m.gguf", "--cache-type-k", "q8_0", "--cache-type-v=q4_0"])
     @test o == Dict(:cache_type_k => "q8_0", :cache_type_v => "q4_0")
     @test_throws "unknown cache type \"q3\"" S.parse_serve_args(["m.gguf", "--cache-type-k", "q3"])
-    @test S.cache_eltype(S.cache_format("f16"), S.cache_format("f16")) === Float16
-    @test S.cache_eltype(S.cache_format("f32"), S.cache_format("f32")) === Float32
-    @test_throws "cache types q8_0 for keys and q4_0 for values are not supported" S.cache_eltype(S.cache_format("q8_0"), S.cache_format("q4_0"))
-    @test_throws "cache types f16 for keys and f32 for values are not supported" S.cache_eltype(S.cache_format("f16"), S.cache_format("f32"))
+    for name in ("f16", "f32", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl")
+        @test S.check_cache_format(S.cache_format(name)) === S.cache_format(name)
+    end
+    @test_throws "cache type bf16 is not supported (supported: f16, f32, iq4_nl, q4_0, q4_1, q5_0, q5_1, q8_0)" S.check_cache_format(S.cache_format("bf16"))
     redirect_stderr(devnull) do
         redirect_stdout(devnull) do
             @test S.run_cli(String[]) == 2
