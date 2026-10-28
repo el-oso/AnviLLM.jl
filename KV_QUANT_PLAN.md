@@ -172,6 +172,20 @@ Qwen3.8-27B-pi and of gemma4-v2-Q6_K with q8_0 keys and q4_0 values restores bit
 `attention!` of several tokens takes at most 16 query rows per workgroup for block caches
 (Metal's compiler does not finish the kernel for Q5_1 at 32).
 
+Gates 1 and 2 on Qwen3.8-27B-pi (R9700) with q8_0 keys and q4_0 values. Perplexity by
+`bench/remeasure/ppl.jl` (`CACHE=q8_0,q4_0`) on the first 620,000 bytes of Julia 1.13.3's
+`base/*.jl` concatenated in sorted order (198,013 tokens, identical to llama.cpp's): 2.1652,
+1.9785, 1.9242 and 2.2214 at 8K, 32K, 64K and 128K, against 2.1639, 1.9772, 1.9231 and
+2.2193 with f16 caches (at most +0.09%); llama-perplexity Vulkan at 8K gives 2.1695 with
+q8_0/q4_0 and 2.1661 with f16. Greedy tokens (`bench/remeasure/greedy.jl` against
+`greedy_llamacpp.cpp`, llama.cpp Vulkan with flash attention, 32 tokens of
+`activation_prompt.txt`, `layer_prompt.txt` and `muse_prompt.txt`): equal to llama.cpp's
+for all three prompts with q8_0/q8_0, q8_0/q4_0 and q4_0/q4_0 caches; with f16 caches one
+prompt diverges at token 11, where both engines' top two logits are within 0.07. The same
+perplexity runs took 92.6, 281, 468 and 1684 s with block caches against 51.5, 87, 99 and
+242 s with f16 (the 8K figure includes compiling): `chunk_attention!` over block caches is
+the slow part, not yet measured on its own.
+
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.
 
