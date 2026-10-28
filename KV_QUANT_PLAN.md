@@ -133,10 +133,15 @@ not `DenseVector`s). For the `Float16` decode, 18 interleaved runs of
 `chunk_attention!` (prefill) reads `BlockRows` caches too: keys through `cache_load8`, which
 decodes 8 values of one block with its scale fields read once, and values through the
 staged tile load (`tile_load8` takes only `Float16`). It equals `attention!` over the same
-caches within 3e-5 for every format on the R9700, at head sizes 256 and 512. Its compile
-time is the open problem: the first call at head size 256 / 512 takes 18 / 51 s for Q8_0,
-63 / 130 s for Q4_1 and 117 / 199 s for Q5_1, against 2.3 / 2.9 s for a `Float32` cache
-(the first call's time, compile plus one run; no speed has been measured yet).
+caches within 3e-5 for every format on the R9700, at head sizes 256 and 512. A block's
+bytes are bounds-checked once per read, not byte by byte. At Qwen3.8-27B's shape (head size
+256, 24 query and 4 key/value heads), 512 tokens at position 130000, median of 10 on the
+R9700: 86.5 ms for f16, 147.9 for f32 (the staged value load without decoding), 177.2 for
+q8_0, 664.3 for q4_0, 589.5 for q4_1 and 780.1 for q5_1; the first call (compile plus one
+run) takes 2.0, 1.9, 4.1, 4.9, 5.2 and 6.7 s. With a check per byte read the q8_0 kernel
+was 347 KB of code (15 KB for f16, 74 KB now) and took 548 ms, q4_0 1039. The 4-bit formats'
+time is not yet explained: their codes are still read byte by byte, while q8_0's loads
+merge.
 
 On Metal (Apple M6) the block-cache write in `attn_heads!` and the generic decode kernels
 run unchanged, and the extension's own kernels read `BlockRows` caches:

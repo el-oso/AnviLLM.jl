@@ -14,12 +14,12 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | Feature | llama.cpp flag/field | AnviLLM status | Evidence | Notes |
 |:--|:--|:--|:--|:--|
 | Context size | `-c/--ctx-size` | Has | `server.jl:449`, `router.jl:291` | `--ctx` or `ctx` key; default 32768; refused at load if it does not fit (`engine.jl:40`). Router mode picks the largest fitting multiple of 4096 (`docs/src/server.md:134`). |
-| KV type f16 | `-ctk/-ctv f16` | Has | `src/model.jl:192` | Default and only type the server uses. |
-| KV type f32 | `-ctk/-ctv f32` | Partial | `src/model.jl:192`, `test/model_tests.jl:397` | `kv_eltype` is a `ModelState` keyword used in tests; `Engine` calls `load_model(f, DEVICE[]; nctx = ctx)` without it (`engine.jl:106`), so no CLI/TOML access. |
-| KV type bf16 | `-ctk/-ctv bf16` | Partial | `src/model.jl:288` | Signature accepts any `AbstractFloat`; not exposed by the server; no test with `BFloat16` found, and the tiled attention path checks `eltype(vcache) === Float16` (`src/ops.jl:1359`). Untested, not claimed to work. |
-| KV type q8_0 | `-ctk/-ctv q8_0` | Missing | `src/blocks.jl:107-118` | Caches are plain `kv_array`s of a float type; no quantized cache or attention dequant path. |
-| KV types q4_0, q4_1, iq4_nl, q5_0, q5_1 | `-ctk/-ctv` | Missing | same | Same reason. Weight dequantization for these formats exists (`src/quant/`) but not for the cache. |
-| Separate K and V types | `-ctk` vs `-ctv` | Missing | `src/model.jl:192` | One `kv_eltype` for both. |
+| KV type f16 | `-ctk/-ctv f16` | Has | `src/model.jl:192` | Default (`F16Format()`). |
+| KV type f32 | `-ctk/-ctv f32` | Has | `src/blocks.jl:110`, `AnviLLMServer/src/engine.jl:45` | `cache_k`/`cache_v = F32Format()`; `--cache-type-k/-v f32` and the override keys reach `ModelState`. |
+| KV type bf16 | `-ctk/-ctv bf16` | Missing | `AnviLLMServer/src/engine.jl:45` | Refused before loading (`check_cache_format`). |
+| KV type q8_0 | `-ctk/-ctv q8_0` | Has | `src/kvcache.jl`, `src/ops.jl` | `BlockRows` caches, quantized in `attn_heads!` as ggml does, read by every attention kernel (`KV_QUANT_PLAN.md`). Perplexity and greedy tokens checked against llama.cpp on Qwen3.8-27B-pi; prompt processing slower than f16 (gate 3 open). |
+| KV types q4_0, q4_1, iq4_nl, q5_0, q5_1 | `-ctk/-ctv` | Has | same | As q8_0; q4_0 checked against llama.cpp (perplexity, greedy), the others against the host reference only. |
+| Separate K and V types | `-ctk` vs `-ctv` | Has | `src/blocks.jl:98` | `KVCache{K, V}`; `cache_k` and `cache_v` independent. |
 | Flash attention | `-fa on/off/auto` | Has (always on, no switch) | `src/ops.jl:1244`, `src/ops.jl:1543` | Attention is a fused online-softmax kernel over the cache; there is no unfused path and no flag. |
 | Context shift | `--context-shift` | Missing | `engine.jl:224`, `engine.jl:252` | Prompt of `n >= nctx` tokens gives HTTP 400; generation stops with `finish_reason: length` when the context is full. No discard-and-continue. |
 | Keep N tokens | `--keep` | Missing | n/a | Only meaningful with context shift. |
