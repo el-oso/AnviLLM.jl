@@ -18,7 +18,7 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | KV type f32 | `-ctk/-ctv f32` | Has | `src/blocks.jl:110`, `AnviLLMServer/src/engine.jl:45` | `cache_k`/`cache_v = F32Format()`; `--cache-type-k/-v f32` and the override keys reach `ModelState`. |
 | KV type bf16 | `-ctk/-ctv bf16` | Missing | `AnviLLMServer/src/engine.jl:45` | Refused before loading (`check_cache_format`). |
 | KV type q8_0 | `-ctk/-ctv q8_0` | Has | `src/kvcache.jl`, `src/ops.jl` | `BlockRows` caches, quantized in `attn_heads!` as ggml does, read by every attention kernel (`KV_QUANT_PLAN.md`). Perplexity and greedy tokens checked against llama.cpp on Qwen3.8-27B-pi; prompt processing slower than f16 (gate 3 open). |
-| KV types q4_0, q4_1, iq4_nl, q5_0, q5_1 | `-ctk/-ctv` | Has | same | As q8_0; q4_0 checked against llama.cpp (perplexity, greedy), the others against the host reference only. |
+| KV types q4_0, q4_1, iq4_nl, q5_0, q5_1 | `-ctk/-ctv` | Has | same | As q8_0; each checked against llama.cpp on Qwen3.8-27B-pi (perplexity at 8K, greedy tokens). |
 | Separate K and V types | `-ctk` vs `-ctv` | Has | `src/blocks.jl:98` | `KVCache{K, V}`; `cache_k` and `cache_v` independent. |
 | Flash attention | `-fa on/off/auto` | Has (always on, no switch) | `src/ops.jl:1244`, `src/ops.jl:1543` | Attention is a fused online-softmax kernel over the cache; there is no unfused path and no flag. |
 | Context shift | `--context-shift` | Missing | `engine.jl:224`, `engine.jl:252` | Prompt of `n >= nctx` tokens gives HTTP 400; generation stops with `finish_reason: length` when the context is full. No discard-and-continue. |
