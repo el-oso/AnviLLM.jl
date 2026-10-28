@@ -196,6 +196,13 @@ checked once per block): `chunk_attention!` over block caches is the slow part (
 retrieved at 7.8K, 32K, 66K and 121K prompt tokens and 10, 50 and 90% depth, the 121K
 prompts in 598 s each; `/props` reports the two types.
 
+The other block formats, the same type for keys and values, on Qwen3.8-27B-pi at 8K (four
+chunks), AnviLLM against llama-perplexity Vulkan: q4_1 2.1677 / 2.1703, q5_0 2.1651 /
+2.1690, q5_1 2.1653 / 2.1674, iq4_nl 2.1672 / 2.1680. Greedy tokens on the three prompts:
+equal for q5_1; for q4_1, q5_0 and iq4_nl one prompt diverges at token 11, the position
+where f16 caches leave the top two logits within 0.07: AnviLLM gives token 2086 there with
+every cache type, llama.cpp 2086 or 4602 depending on the type.
+
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.
 
