@@ -188,8 +188,8 @@ q8_0/q4_0 and 2.1661 with f16. Greedy tokens (`bench/remeasure/greedy.jl` agains
 for all three prompts with q8_0/q8_0, q8_0/q4_0 and q4_0/q4_0 caches; with f16 caches one
 prompt diverges at token 11, where both engines' top two logits are within 0.07. The same
 perplexity runs took 92.6, 281, 468 and 1684 s with block caches against 51.5, 87, 99 and
-242 s with f16 (the 8K figure includes compiling): `chunk_attention!` over block caches is
-the slow part, not yet measured on its own.
+242 s with f16 (the 8K figure includes compiling; measured at a7f5261, before cache reads were
+checked once per block): `chunk_attention!` over block caches is the slow part (its times above).
 
 `bench/remeasure/needle.sh` through the server with `--cache-type-k q8_0 --cache-type-v q4_0`
 (Qwen3.8-27B-pi, context 139264, the same `base/*.jl` text as filler): 12 of 12 passphrases
