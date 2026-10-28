@@ -277,7 +277,7 @@ end
     @test spec.sampling == S.SamplingParams(temperature = 0.6, top_k = 30, top_p = 0.95)
 
     # /props reports the model's defaults.
-    info = (; alias = "m", path = "/m.gguf", nctx = 4096, template = "", bos = "", eos = "", speculative = false, sampling = S.sampling_params(defaults))
+    info = (; alias = "m", path = "/m.gguf", nctx = 4096, template = "", bos = "", eos = "", cache_types = ("f16", "f16"), speculative = false, sampling = S.sampling_params(defaults))
     p = JSON.parse(JSON.json(S.props_json(info, false)))["default_generation_settings"]["params"]
     @test p["temperature"] ≈ 1.0 && p["top_k"] == 30 && p["top_p"] ≈ 0.95 && p["min_p"] ≈ 0.05
 end
@@ -524,10 +524,11 @@ end
     gunzip(b) = String(read(pipeline(IOBuffer(b), `gzip -dc`)))
 
     struct FakeEngine end
-    S.model_info(::FakeEngine) = (; alias = "m", path = "/models/m.gguf", nctx = 4096, template = "{{ messages }}", bos = "<s>", eos = "</s>", speculative = true, sampling = S.SamplingParams())
+    S.model_info(::FakeEngine) = (; alias = "m", path = "/models/m.gguf", nctx = 4096, template = "{{ messages }}", bos = "<s>", eos = "</s>", cache_types = ("q8_0", "q4_0"), speculative = true, sampling = S.SamplingParams())
 
     p = JSON.parse(JSON.json(S.props_json(S.model_info(FakeEngine()), true)))
     @test p["role"] == "model" && p["model_alias"] == "m" && p["model_path"] == "/models/m.gguf"
+    @test p["cache_type_k"] == "q8_0" && p["cache_type_v"] == "q4_0"
     @test p["default_generation_settings"]["n_ctx"] == 4096 && p["default_generation_settings"]["speculative"] === true
     @test p["default_generation_settings"]["params"]["top_k"] == 40 && p["default_generation_settings"]["params"]["temperature"] ≈ 0.8
     @test p["modalities"] == Dict("vision" => false, "video" => false, "audio" => false)
@@ -834,7 +835,7 @@ end
     end
     FakeEngine(id, nctx) = FakeEngine(id, nctx, String[])
     Base.close(e::FakeEngine) = push!(e.log, "close $(e.id)")
-    S.model_info(e::FakeEngine) = (; alias = e.id, path = "/m/$(e.id).gguf", nctx = e.nctx, template = "{{ m }}", bos = "", eos = "", speculative = false, sampling = S.SamplingParams())
+    S.model_info(e::FakeEngine) = (; alias = e.id, path = "/m/$(e.id).gguf", nctx = e.nctx, template = "{{ m }}", bos = "", eos = "", cache_types = ("f16", "f16"), speculative = false, sampling = S.SamplingParams())
     S.chat_completions(e::FakeEngine, r, body) = S.send_json!(r, 200, Dict("model" => e.id, "temperature" => get(body, "temperature", nothing)))
     S.messages(e::FakeEngine, r, body) = S.send_json!(r, 200, Dict("type" => "message", "model" => e.id))
 

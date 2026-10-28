@@ -88,6 +88,7 @@ mutable struct Engine
     nctx::Int
     alias::String
     path::String # the GGUF file the model was loaded from
+    cache_types::NTuple{2, String} # the key and value caches' types, llama.cpp's names
     bos::String
     eos::String
     lock::ReentrantLock
@@ -144,7 +145,7 @@ function Engine(
         end
         return Engine(
             model, state, GGUFTokenizer(f), ChatTemplate(template_source), reply_format(template_source), ctx,
-            something(alias, first(splitext(basename(path)))), String(path),
+            something(alias, first(splitext(basename(path)))), String(path), (cache_name(cache_k), cache_name(cache_v)),
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
             Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, merge(gguf_sampling(md), defaults),
         )

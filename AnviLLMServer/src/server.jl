@@ -106,7 +106,7 @@ end
 
 "The model facts `/props` and `/v1/models` report, read from the engine."
 model_info(e::Engine) = (;
-    alias = e.alias, path = e.path, nctx = e.nctx, template = e.template.source, bos = e.bos, eos = e.eos,
+    alias = e.alias, path = e.path, nctx = e.nctx, template = e.template.source, bos = e.bos, eos = e.eos, cache_types = e.cache_types,
     speculative = !isnothing(e.draft), sampling = sampling_params(e.defaults),
 )
 
@@ -119,7 +119,8 @@ The body of `GET /props` as llama-server sends it in single-model mode, which th
 UI reads at startup. `info` is [`model_info`](@ref); `ui` says whether the UI is served.
 Sampling settings are the model's defaults (`info.sampling`); those this server has no
 sampler for (dynamic temperature, XTC, typical-p, DRY) are reported at llama-server's
-disabled values.
+disabled values. `cache_type_k` and `cache_type_v`, which llama-server does not send, name
+the cache types.
 """
 function props_json(info, ui::Bool)
     d = info.sampling
@@ -137,6 +138,8 @@ function props_json(info, ui::Bool)
         "total_slots" => 1,
         "model_alias" => info.alias,
         "model_path" => info.path,
+        "cache_type_k" => info.cache_types[1],
+        "cache_type_v" => info.cache_types[2],
         "role" => "model",
         "modalities" => obj("vision" => false, "video" => false, "audio" => false),
         "endpoint_slots" => false,
