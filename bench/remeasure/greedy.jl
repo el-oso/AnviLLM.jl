@@ -1,7 +1,7 @@
 # Greedy continuation of prompts by AnviLLM, in the output format of greedy_llamacpp.cpp: per
-# prompt file, the prompt's token ids (BOS first when the vocabulary adds one), the `n_gen`
-# greedy ids, and at each generated position the gap between the largest and second-largest
-# logit. CACHE (environment) is the key and value cache type, llama.cpp's names, one for both
+# prompt file, the prompt's token ids (`tokenize` puts the BOS first when the vocabulary adds
+# one), the `n_gen` greedy ids, and at each generated position the gap between the largest
+# and second-largest logit. CACHE (environment) is the key and value cache type, llama.cpp's names, one for both
 # or `k,v` (default `f16`).
 #
 #   julia --project=bench bench/remeasure/greedy.jl model.gguf n_gen prompt.txt...
@@ -20,7 +20,6 @@ tok = GGUFTokenizer(f)
 m = load_model(f, ROCArray; cache_k, cache_v)
 for p in prompts
     ids = Int32.(tokenize(tok, read(p, String)))
-    tok.add_bos && pushfirst!(ids, tok.bos)
     st = ModelState(m, ROCArray; nctx = length(ids) + n_gen + 16, cache_k, cache_v, chunk = 512)
     logits = Array(prefill!(st, m, ids, 0))
     gen, gap = Int32[], Float32[]

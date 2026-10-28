@@ -8,7 +8,8 @@
 # at the context, the most device memory in use while the requests ran (sampled every 0.2 s),
 # the process's eviction time from `amd-smi process` (time its buffers spent evicted to host
 # memory), and one line per request. The engine is closed and the device synchronized before
-# the process exits.
+# the process exits. CACHE (environment) is the key and value cache type, llama.cpp's names,
+# one for both or `k,v` (default `f16`).
 using AnviLLMServer, AnviLLM, AMDGPU, GGUFForge, Printf
 const S = AnviLLMServer
 
@@ -17,7 +18,9 @@ lengths = parse.(Int, ARGS[6:end])
 draft = draftarg == "none" ? nothing : draftarg == "self" ? path : draftarg
 draft_max = isnothing(draft) ? 0 : parse(Int, ndraft)
 f = read_gguf(path)
-layout = S.memory_layout(f; draft = isnothing(draft) || draft == path ? nothing : read_gguf(draft), draft_max)
+cache_names = split(get(ENV, "CACHE", "f16"), ",")
+cache_k, cache_v = S.cache_format(first(cache_names)), S.cache_format(last(cache_names))
+layout = S.memory_layout(f; draft = isnothing(draft) || draft == path ? nothing : read_gguf(draft), draft_max, cache_k, cache_v)
 trained = Int(S.arch_key(f.metadata, "context_length", 4096))
 free0 = S.device_free()
 ctx = ctxarg == "auto" ? S.fit_context(free0, layout; margin = S.MARGIN, trained) : parse(Int, ctxarg)
@@ -36,7 +39,7 @@ function evicted()
     return isnothing(m) ? -1 : parse(Int, m[1])
 end
 
-e = S.Engine(path; ctx, draft, draft_max = max(draft_max, 1))
+e = S.Engine(path; ctx, draft, draft_max = max(draft_max, 1), cache_k, cache_v)
 @printf("loaded: device memory in use %.2f GiB, free %.2f GiB; eviction %d ms\n", vram() / 2^30, S.device_free() / 2^30, evicted())
 text = read(textfile, String)
 words = ["amber", "basalt", "cedar", "delta", "ember", "falcon", "granite", "harbor", "indigo", "juniper", "kestrel", "lantern", "meadow"]

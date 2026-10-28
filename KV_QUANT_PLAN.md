@@ -203,6 +203,29 @@ equal for q5_1; for q4_1, q5_0 and iq4_nl one prompt diverges at token 11, the p
 where f16 caches leave the top two logits within 0.07: AnviLLM gives token 2086 there with
 every cache type, llama.cpp 2086 or 4602 depending on the type.
 
+Gemma-4-31B (gemma-4-31B-it-qat-UD-Q4_K_XL), the same text (209,920 tokens, identical to
+llama.cpp's with `--no-escape`), at 8K: AnviLLM 13.037 (f32), 13.031 (f16), 12.985
+(q8_0/q8_0) and 12.824 (q8_0/q4_0); llama-perplexity Vulkan 12.767 (f16), 12.841
+(q8_0/q8_0) and 12.864 (q8_0/q4_0); at 32K AnviLLM 8.596 (f16) and 8.282 (q8_0/q4_0). The
+f16 gap to llama.cpp (+2.1%) is within the 0.1–2.5% measured before on Gemma, and f32 shows
+it is not the f16 rounding. Not explained: AnviLLM's perplexity falls as the value cache
+gets coarser (−0.35% for q8_0, −1.6% for q4_0 values at 8K, −3.7% at 32K), llama.cpp's
+rises. Greedy tokens on the three prompts: with f16 caches one prompt diverges at token 20
+(top-two gaps 0.14 and 0.21); with block caches every first divergence is at a position
+where one engine's top two logits are within 0.25 (most within 0.05).
+
+Gate 4 on Qwen3.8-27B-pi without a draft head (`bench/remeasure/fit_probe.jl`, context
+`auto`): f16 caches fit 176128 positions (states 12.2 GiB; 28.17 GiB of 31.86 in use at
+the peak, 3.7 s evicted); q8_0/q4_0 caches 262144, the model's trained context and
+llama.cpp's with the same types (states 8.2 GiB; 24.16 GiB in use at the peak, 0.44 s
+evicted), and a passphrase is retrieved at 10, 50 and 90% of 32K and 189K tokens, the 189K
+prompts in 1309 s each.
+
+Decode (`bench/remeasure/decode.jl`, Qwen3.8-27B-pi, separate launches, two interleaved runs
+each): f16 33.17–33.3 tokens/s at positions 12–75 and 33.01–33.1 at 1000–1031; q8_0 33.07
+and 32.22; q8_0/q4_0 32.71–32.88 and 32.21–32.3; q4_0 32.76–32.8 and 32.15–32.22. The block
+caches decode 1–3% slower at these positions; at depth not measured yet.
+
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.
 
