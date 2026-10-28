@@ -1227,11 +1227,11 @@ end
 # rescaled by `al`, plus the weights `sc` of the chunk's `nv` positions from `c0` times
 # their values (clamped to `c1`, staged through `vt`), for the `G` query rows as `NA` tiles
 # of 16: `os[(j - 1) * NA + a]` holds rows `16 * (a - 1) .+ (0:15)` of tile `j`.
-@inline function values_step(os::NTuple{N, NTuple{8, Float32}}, al, sc, vt, vcache, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, NPT, wave, lane, ::Val{TR}, ::Val{NA}, backend) where {N, TR, NA}
+@inline function values_step(os::NTuple{N, NTuple{8, Float32}}, al, sc, vt, vcache, vfmt, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, NPT, wave, lane, ::Val{TR}, ::Val{NA}, backend) where {N, TR, NA}
     half = lane ÷ 16
     o = ntuple(i -> rescale8(os[i], al, half, 16 * ((i - 1) % NA)), Val(N))
     for p in 0:(NPT - 1)
-        o = values_position_tile(o, p, sc, vt, vcache, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, wave, lane, Val(TR), Val(NA), backend)
+        o = values_position_tile(o, p, sc, vt, vcache, vfmt, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, wave, lane, Val(TR), Val(NA), backend)
     end
     return o
 end
@@ -1239,7 +1239,7 @@ end
 # The sums `o` plus the weights of position tile `p` times its values. The weights' parts
 # are formed once and serve every dimension tile; forming them per dimension tile makes
 # the kernel about 10% slower at 24 query rows (Qwen3.8-27B, 4 tokens, 32K positions).
-@inline function values_position_tile(o::NTuple{N, NTuple{8, Float32}}, p, sc, vt, vcache, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, wave, lane, ::Val{TR}, ::Val{NA}, backend) where {N, TR, NA}
+@inline function values_position_tile(o::NTuple{N, NTuple{8, Float32}}, p, sc, vt, vcache, vfmt, c0, c1, nv, NS, NKV, kvh, HD, G, C, NW, wave, lane, ::Val{TR}, ::Val{NA}, backend) where {N, TR, NA}
     r = lane % 16
     half = lane ÷ 16
     u0 = p * 16 + 8 * half
@@ -1256,7 +1256,7 @@ end
                 # `8 * half + lane % 8` (clamped to `c1`) at column `8 * ((lane ÷ 8) % 2)`.
                 tile_load8(vcache, ((min(c0 + p * 16 + 8 * half + lane % 8, c1) % NS) * NKV + kvh) * HD + dt * 16 + 8 * ((lane ÷ 8) % 2), backend)
             else
-                values8_staged(vt, wave * 272, vcache, nothing, c0 + p * 16, c1, NS, NKV, kvh, HD, dt * 16, r, half)
+                values8_staged(vt, wave * 272, vcache, vfmt, c0 + p * 16, c1, NS, NKV, kvh, HD, dt * 16, r, half)
             end
             vp = tile_parts(v)
             ntuple(a -> mma_parts_sum(wf[a], vp, oj[a], backend), Val(NA))
@@ -1387,14 +1387,15 @@ end
 
 # The tuned total workgroups for these static parameters, or `nothing`.
 tuned_groups(backend, hd, nh, nkv, ns, window, kcache, vcache) =
-    @lock TUNING_LOCK get(TUNED_GROUPS, (tuning_device(backend), hd, nh, nkv, ns, window, eltype(kcache), eltype(vcache)), nothing)
+    @lock TUNING_LOCK get(TUNED_GROUPS, (tuning_device(backend), hd, nh, nkv, ns, window, cache_kind(kcache), cache_kind(vcache)), nothing)
 
 # Whether `attention!` takes the mma path for query heads `G` per key/value head over
-# several chunks, with these arrays; `BlockRows` caches take the other kernels.
-mma_attention(backend, W, G, arrays) = has_mma_tile(backend) && W == 32 && G <= 16 && all(a -> a isa AbstractArray && iszero(UInt(pointer(a)) % 16), arrays)
+# several chunks, with these arrays (plain arrays 16-byte aligned for `vload8`; `BlockRows`
+# caches are read through `cache_load8`).
+mma_attention(backend, W, G, arrays) = has_mma_tile(backend) && W == 32 && G <= 16 && all(a -> a isa BlockRows || a isa AbstractArray && iszero(UInt(pointer(a)) % 16), arrays)
 
 # The kernel of the mma path and its arguments for `tg` tokens per workgroup, with the
-# split count in `args[7]` a placeholder (it only scales the grid, so the compiled kernel is
+# split count in `args[9]` a placeholder (it only scales the grid, so the compiled kernel is
 # the same for every value).
 function attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg, tg = 1)
     W = default_reduction_width(backend)
@@ -1402,7 +1403,7 @@ function attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd
     NDS = wg ÷ W ÷ (ATTN_CHUNK ÷ 16)
     kern = attention_mma_kernel!(backend, (wg, 1))
     tr = has_tile_load(backend) && vcache isa AbstractVector{Float16}
-    args = (scratch, q, kcache, vcache, lastp, win, 1, 1, Int(hd * nh), Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * GR * ATTN_CHUNK), Val(GR * ATTN_CHUNK), Val(tr), Val(Int(tg)), Val(cld(GR, 16)), backend)
+    args = (scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), lastp, win, 1, 1, Int(hd * nh), Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * GR * ATTN_CHUNK), Val(GR * ATTN_CHUNK), Val(tr), Val(Int(tg)), Val(cld(GR, 16)), backend)
     return kern, args
 end
 
@@ -1428,8 +1429,8 @@ fastest, which means the device was not running the kernels alone, is discarded 
 again, up to $TUNING_ATTEMPTS in all; only a consistent one is recorded. Throws if all are
 inconsistent, or if a time is not positive.
 """
-function tune_attention!(kcache::DenseVector, vcache::DenseVector, hd::Integer, nh::Integer, nkv::Integer, ns::Integer, window::Integer)
-    backend = get_backend(kcache)
+function tune_attention!(kcache::KVRows, vcache::KVRows, hd::Integer, nh::Integer, nkv::Integer, ns::Integer, window::Integer)
+    backend = get_backend(cache_data(kcache))
     id = tuning_identity(backend)
     # Precompilation must not measure or write the tuning file.
     (isnothing(id) || Base.generating_output()) && return nothing
@@ -1439,13 +1440,13 @@ function tune_attention!(kcache::DenseVector, vcache::DenseVector, hd::Integer, 
     first = first_position(last, window)
     nchunks = attention_chunks(last, window)
     (isone(nchunks) || !iszero(hd % W) || !mma_attention(backend, W, G, (kcache, vcache))) && return nothing
-    key = (tuning_device(backend), Int(hd), Int(nh), Int(nkv), Int(ns), Int(window), eltype(kcache), eltype(vcache))
+    key = (tuning_device(backend), Int(hd), Int(nh), Int(nkv), Int(ns), Int(window), cache_kind(kcache), cache_kind(vcache))
     return @lock TUNING_LOCK begin
         haskey(TUNED_GROUPS, key) && return TUNED_GROUPS[key]
         # shortcut: the version in the key does not change when the kernels are edited in a
         # development checkout, upgrade to a hash of the kernels' source if stale entries
         # bite; until then call `clear_tuning!()` after changing them.
-        name = "$id | anvillm $(pkgversion(@__MODULE__)) | hd=$hd nh=$nh nkv=$nkv ns=$ns window=$window k=$(eltype(kcache)) v=$(eltype(vcache)) chunk=$ATTN_CHUNK"
+        name = "$id | anvillm $(pkgversion(@__MODULE__)) | hd=$hd nh=$nh nkv=$nkv ns=$ns window=$window k=$(nameof(cache_kind(kcache))) v=$(nameof(cache_kind(vcache))) chunk=$ATTN_CHUNK"
         stored = get(read_tuning(), name, nothing)
         if !isnothing(stored)
             stored isa Integer && stored > 0 || throw(ErrorException(lazy"$(tuning_file()): the entry for \"$name\" is $(repr(stored)), not a positive integer; call clear_tuning!() to remove it"))
@@ -1464,10 +1465,6 @@ function tune_attention!(kcache::DenseVector, vcache::DenseVector, hd::Integer, 
         TUNED_GROUPS[key] = groups
     end
 end
-
-# `BlockRows` caches take no mma path, the only one tuned.
-tune_attention!(kcache::BlockRows, vcache::KVRows, hd::Integer, nh::Integer, nkv::Integer, ns::Integer, window::Integer) = nothing
-tune_attention!(kcache::DenseVector, vcache::BlockRows, hd::Integer, nh::Integer, nkv::Integer, ns::Integer, window::Integer) = nothing
 
 # The shapes `tune_attention!` was asked to measure inside `deferring_tuning`, and how many
 # `deferring_tuning` calls are running. Guarded by `TUNING_LOCK`.
@@ -1502,7 +1499,7 @@ function deferring_tuning(f)
 end
 
 function measure_attention_groups(backend, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks)
-    q = fill!(similar(kcache, Float32, hd * nh), 1)
+    q = fill!(similar(cache_data(kcache), Float32, hd * nh), 1)
     out = similar(q)
     scratch = similar(q, Float32, attention_scratch_length(ns, nh, hd))
     last_from = fill!(similar(q, Int32, 1), last)
@@ -1595,7 +1592,7 @@ end
 # registers across chunks and multiplies the weights (`GR` rows) by the values of each
 # position tile. Every input enters the tile multiplies as its `mma_parts`.
 @kernel function attention_mma_kernel!(
-        part, q, kcache, vcache, lastp, window, nsplits, ntok, qstride,
+        part, q, kcache, vcache, kfmt, vfmt, lastp, window, nsplits, ntok, qstride,
         ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{C}, ::Val{WG}, ::Val{SP}, ::Val{SC}, ::Val{TR}, ::Val{TG}, ::Val{NA}, backend
     ) where {HD, NH, NKV, NS, C, WG, SP, SC, TR, TG, NA}
     li = @index(Local, Linear)
@@ -1653,7 +1650,7 @@ end
             sacc = zeros8(Val(NA))
             for i in 0:(TPS - 1)
                 d0 = (ds * TPS + i) * 16
-                kp = tile_parts(vload8(kcache, kb + d0))
+                kp = tile_parts(cache_load8(kcache, kfmt, kb + d0))
                 sacc = row_scores(sacc, q, qbs, d0, kp, r, GR, backend)
             end
             for a in 1:NA, k in 1:8
@@ -1675,7 +1672,7 @@ end
             @synchronize
             chunk_softmax!(sc, mz, al, rb, c0, wave, lane, c1 - c0 + 1, Val(GR), Val(C), Val(NW), backend)
             @synchronize
-            os = values_step(os, al, sc, vt, vcache, c0, c1, c1 - c0 + 1, NS, NKV, kvh, HD, GR, C, NW, NPT, wave, lane, Val(TR), Val(NA), backend)
+            os = values_step(os, al, sc, vt, vcache, vfmt, c0, c1, c1 - c0 + 1, NS, NKV, kvh, HD, GR, C, NW, NPT, wave, lane, Val(TR), Val(NA), backend)
             ci += 1
             @synchronize
         end
@@ -1922,7 +1919,7 @@ function attention!(
         nsplits = attention_splits(nchunks, nkv, total)
         ngx = cld(Int(tokens), tg) * Int(nkv)
         gxs = padded_groups(ngx * nsplits, wg) == ngx * nsplits ? ngx : ngx + 1
-        kern(Base.setindex(Base.setindex(Base.setindex(args, nsplits, 7), Int(tokens), 8), Int(qstride), 9)...; ndrange = (wg * gxs, nsplits))
+        kern(Base.setindex(Base.setindex(Base.setindex(args, nsplits, 9), Int(tokens), 10), Int(qstride), 11)...; ndrange = (wg * gxs, nsplits))
         DP = combine_values(Int(hd))
         attention_combine_kernel!(backend, wg)(out, scratch, nsplits, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * tokens * (Int(hd) ÷ DP))
     else

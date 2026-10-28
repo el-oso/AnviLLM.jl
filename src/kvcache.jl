@@ -47,6 +47,9 @@ cache_data(c::AbstractVector) = c
 cache_data(c::BlockRows) = c.data
 cache_block_format(::AbstractVector) = nothing
 cache_block_format(c::BlockRows) = c.fmt
+# What a cache holds, for keys of tuned settings: the element type, or the block format.
+cache_kind(c::AbstractVector) = eltype(c)
+cache_kind(c::BlockRows) = typeof(c.fmt)
 
 Base.copy(c::BlockRows) = BlockRows(c.fmt, copy(c.data))
 function Base.copyto!(dst::BlockRows, src::BlockRows)
