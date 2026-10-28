@@ -199,7 +199,7 @@ end
         mps = multiprocessor_count(DEV_BACKEND)
         @test !isfile(tuning_file())
         groups = tune_attention!(kc, vc, hd, nh, nkv, ns, 0)
-        @test groups in 1:(16 * mps)
+        @test groups in 1:(32 * mps)
         @test TUNED_GROUPS[(AMDGPU.device_id(), hd, nh, nkv, ns, 0, Float16, Float16)] == groups
         table = Base.parsed_toml(tuning_file())["attention"]
         @test collect(values(table)) == [groups]
@@ -222,7 +222,7 @@ end
         @test tune_attention!(kc, vc, hd, nh, nkv, ns, 0) == 1234
 
         # A sliding layer's shape is a separate entry; one chunk or fewer takes no tuning.
-        @test tune_attention!(kc, vc, hd, nh, nkv, ns, 1024) in 1:(16 * mps)
+        @test tune_attention!(kc, vc, hd, nh, nkv, ns, 1024) in 1:(32 * mps)
         @test length(Base.parsed_toml(tuning_file())["attention"]) == 2
         @test isnothing(tune_attention!(kc, vc, hd, nh, nkv, ns, 64))
 

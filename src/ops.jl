@@ -1418,8 +1418,8 @@ mma_tokens(tokens, G) = tokens == 1 ? 1 : min(cld(tokens, cld(tokens * G, 32)), 
 Chooses the total number of workgroups of `attention!`'s mma path for caches of this shape
 (the arguments `attention!` takes) and records it for `attention!` to use: the one in
 `tuning_file()` if it has an entry for this device, driver, AnviLLM version and shape, else
-the fastest of a few candidates (one to four per multiprocessor, and as many as the kernel
-can have resident), timed over `min(ns, $TUNING_SPAN)` positions, or the `window`. Returns
+the fastest of a few candidates (one to four, 8, 16 and 32 per multiprocessor, and as many as
+the kernel can have resident), timed over `min(ns, $TUNING_SPAN)` positions, or the `window`. Returns
 the chosen count, or `nothing` if the backend cannot time attention or the shape does not
 take the mma path.
 
@@ -1518,7 +1518,7 @@ function time_attention_groups(backend, q, out, scratch, last_from, kcache, vcac
     kern, args = attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg)
     mps = multiprocessor_count(backend)
     resident = prod(resident_groups(kern, args, wg))
-    wanted = sort!(unique!(vcat([round(Int, c * mps) for c in 1:0.5:4], resident)))
+    wanted = sort!(unique!(vcat([round(Int, c * mps) for c in (1:0.5:4..., 8, 16, 32)], resident)))
     # Totals that give the same number of splits for this span run the same grid.
     candidates = Int[]
     splits = Int[]
