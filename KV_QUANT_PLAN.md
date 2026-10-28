@@ -191,6 +191,11 @@ perplexity runs took 92.6, 281, 468 and 1684 s with block caches against 51.5, 8
 242 s with f16 (the 8K figure includes compiling): `chunk_attention!` over block caches is
 the slow part, not yet measured on its own.
 
+`bench/remeasure/needle.sh` through the server with `--cache-type-k q8_0 --cache-type-v q4_0`
+(Qwen3.8-27B-pi, context 139264, the same `base/*.jl` text as filler): 12 of 12 passphrases
+retrieved at 7.8K, 32K, 66K and 121K prompt tokens and 10, 50 and 90% depth, the 121K
+prompts in 598 s each; `/props` reports the two types.
+
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.
 
