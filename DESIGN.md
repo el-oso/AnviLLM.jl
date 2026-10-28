@@ -1553,6 +1553,38 @@ read at 575 GB/s against llama.cpp's 623 with 32 lanes per row; 16 lanes per row
 rows of each matrix per lane (`mv2_lanes`) takes it to 12769 µs and the model to 33.99–34.05
 tokens/s (from 32.62–32.85; llama.cpp 33.90).
 
+### 3.20 Quantized key/value caches
+
+`cache_k`/`cache_v` (`ModelState`, `load_model`, the server's `--cache-type-k/-v`) store a
+cache as ggml's 32-value blocks (`BlockRows`, `src/kvcache.jl`), written by `attn_heads!`
+with the rounding of ggml's CPU quantizers and read by every attention kernel through the
+same block functions. Accuracy against llama.cpp, the needle test and snapshots are in
+`KV_QUANT_PLAN.md`. Qwen3.8-27B-pi on the R9700 fits 262144 positions with q8_0 keys and q4_0
+values, against 176128 with f16 caches.
+
+**Speed** (Qwen3.8-27B-pi, `bench/remeasure/longctx.jl`, tokens/s; q8_0 keys, q4_0 values):
+
+| | 8K | 32K | 64K | 128K |
+|:--|--:|--:|--:|--:|
+| prompt, f16 | 1046 | 914 | 782 | 610 |
+| prompt, q8_0/q4_0 | 983 | 750 | 565 | 377 |
+| decode, f16 | 32.3 | 29.8 | 27.1 | 22.7 |
+| decode, q8_0/q4_0 | 32.0 | 29.3 | 26.4 | 22.1 |
+
+Decode is within 3% of f16. The prompt loses 6% at 8K and 38% at 128K. Of the prompt's
+kernels `attn_heads!` writes the caches (its time with block caches not measured on its
+own) and attention reads them: `chunk_attention!` over 512 tokens at position
+130000 takes 87 ms with f16 caches, 178 with q8_0, 231–256 with the 4-bit formats and
+336–373 with the 5-bit ones, and 148 with f32, which reads values through the same staged
+load as the block formats. The f16 kernel reads each lane's values with the transposed tile
+load; block values are decoded into a `Float32` tile in local memory and read back
+transposed. How the time divides between that staging and the decoding is not measured
+(f32 also reads twice the bytes of f16). The code reading the blocks has to avoid costs
+that are not visible in the source: a bounds check per byte read (the q8_0 kernel 347 KB of
+code instead of 74, three times as slow, and its first call 18 s instead of 4) and, for
+4-bit codes, per-value index and shift arithmetic that keeps the byte loads from merging,
+64-bit integer conversions, and shifts checked for widths past 8.
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,

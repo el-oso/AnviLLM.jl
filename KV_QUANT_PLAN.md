@@ -120,9 +120,9 @@ before and after.
 
 Step 5's decode reads are in `attention!`'s head, chunk and tokens kernels: each cached value
 of a `BlockRows` cache is read by `cache_value` (`block_value` of its block, the same code
-`dequantize_kv_row!` runs), and the mma path takes only caches of floats, so a block cache
-at several chunks takes the chunk kernel. The result equals Float64 attention over the
-dequantized values to a relative 1e-5 for every format, on the R9700 and on the CPU
+`dequantize_kv_row!` runs); over several chunks a block cache takes the mma path (below).
+The result equals Float64 attention over the dequantized values to a relative 1e-5 for every
+format, on the R9700 and on the CPU
 backend (where attention of several tokens fails for any cache: the per-token `view`s are
 not `DenseVector`s). For the `Float16` decode, 18 interleaved runs of
 `decode.jl Float16 separate qwenpi` gave 32.85–32.99 tokens/s at 1000–1031 before and
@@ -224,7 +224,15 @@ prompts in 1309 s each.
 Decode (`bench/remeasure/decode.jl`, Qwen3.8-27B-pi, separate launches, two interleaved runs
 each): f16 33.17–33.3 tokens/s at positions 12–75 and 33.01–33.1 at 1000–1031; q8_0 33.07
 and 32.22; q8_0/q4_0 32.71–32.88 and 32.21–32.3; q4_0 32.76–32.8 and 32.15–32.22. The block
-caches decode 1–3% slower at these positions; at depth not measured yet.
+caches decode 1–3% slower at these positions (before the mma path took them; at depth below).
+
+The mma decode path takes block caches (keys through `cache_load8`, values through the
+staged tile load), and `tune_attention!` keys its choice on the formats (`cache_kind`), so
+the rest of step 5 is done. Gate 3 (`bench/remeasure/longctx.jl`, Qwen3.8-27B-pi, q8_0 keys
+and q4_0 values against f16): decode 32.0 / 29.3 / 26.4 / 22.1 tokens/s at 8K / 32K / 64K /
+128K against 32.3 / 29.8 / 27.1 / 22.7, within 3%; prompt 983 / 750 / 565 / 377 against
+1046 / 914 / 782 / 610, 6–38% slower. The prompt loss is recorded in DESIGN.md (3.20), as
+gate 3 asks for a type whose purpose is the context it gains.
 
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.
