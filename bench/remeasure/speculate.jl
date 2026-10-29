@@ -1,7 +1,8 @@
 # Decode speed of Qwen3.8-27B-pi (or, with `MODEL=35b`, Ornith-1.5-35B; `fcfusion` and
 # `brilliance`, two Qwen3.8-27B fine-tunes) with and without speculative decoding by its
 # next-token-prediction block (src/speculate.jl), and the share of proposals kept. Every model
-# but Qwen3.8-27B-pi holds the block in its own file.
+# but Qwen3.8-27B-pi and the base Qwen3.8-27B (`qwenbase`, which takes Qwen3.8-27B-pi's block)
+# holds the block in its own file.
 #
 #   [MODEL=35b] taskset -c 0-5,12-17 julia --project=bench bench/remeasure/speculate.jl [depth] [ntokens] [nmax...]
 #
@@ -9,7 +10,12 @@
 # prompt; the prompt is run untimed, then `ntokens` (default 128) tokens are decoded greedily,
 # three times each, and the median rate is reported: `forward!` steps with the token read back
 # (no drafts), and `Speculator` cycles for each `nmax` (default 1 and 2). The outputs of all
-# are compared. One JSON line per configuration goes to bench/results/speculate/.
+# are compared. One JSON line per configuration goes to bench/results/speculate/. CACHE
+# (environment) is the key and value cache type of the model and the head, llama.cpp's names,
+# one for both or `k,v` (default `f16`; another type adds `_<k>_<v>` to the file name);
+# CONTEXT_FILE, a text file, replaces the source text as the context; DRAFT, a GGUF file, is
+# the file whose next-token-prediction block drafts (default: the model's own, or
+# Qwen3.8-27B-pi's for the two models without one).
 using AnviLLM, GGUFForge, AMDGPU, Statistics, Printf
 
 const MODELS = "/home/el_oso/Documents/claude/ornith15/models"
@@ -20,6 +26,7 @@ outdir = joinpath(@__DIR__, "..", "results", "speculate")
 key = get(ENV, "MODEL", "qwen27b")
 const FILES = Dict(
     "qwen27b" => "Qwen3.8-27B-pi-Q4_K_M.gguf",
+    "qwenbase" => "qwen/Qwen3.8-27B-Q4_K_M.gguf",
     "35b" => "Ornith-1.5-35B-Q4_K_M.gguf",
     "fcfusion" => "davidau/Qwen3.8-27B-TurboFCFusion-735-882-Here-Uncen-NEO-CODER-MAX-MTP-Q4_K_M.gguf",
     "brilliance" => "davidau/Qwen3.8-27B-Turbo-Brilliance-50X-RI-NEO-MAX-MTP-Q4_K_M.gguf",
@@ -28,17 +35,27 @@ mkpath(outdir)
 
 fm = read_gguf(joinpath(MODELS, FILES[key]))
 nctx = depth + 512 + ntokens + 64
-m = load_model(fm, ROCArray; nctx)
-own = key != "qwen27b"
-head = load_draft_head(own ? fm : read_gguf(joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")), ROCArray, m; shared = own)
+const CACHE_NAMES = Dict(
+    "f32" => F32Format(), "f16" => F16Format(), "q8_0" => Q8_0Format(), "q4_0" => Q4_0Format(),
+    "q4_1" => Q4_1Format(), "q5_0" => Q5_0Format(), "q5_1" => Q5_1Format(), "iq4_nl" => IQ4_NLFormat(),
+)
+cache_names = split(get(ENV, "CACHE", "f16"), ",")
+cache_k, cache_v = CACHE_NAMES[first(cache_names)], CACHE_NAMES[last(cache_names)]
+tag = cache_names == ["f16"] ? "" : "_$(first(cache_names))_$(last(cache_names))"
+m = load_model(fm, ROCArray; nctx, cache_k, cache_v)
+own = key ∉ ("qwen27b", "qwenbase")
+draftfile = get(ENV, "DRAFT", joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf"))
+head = own && !haskey(ENV, "DRAFT") ? load_draft_head(fm, ROCArray, m; shared = true) : load_draft_head(read_gguf(draftfile), ROCArray, m; shared = false)
+haskey(ENV, "DRAFT") && (tag *= "_" * first(first(splitext(basename(ENV["DRAFT"]))), 16))
 tok = GGUFTokenizer(fm)
-st = ModelState(m, ROCArray; nctx, chunk = 512)
-ds = DraftState(head, ROCArray; nctx, chunk = 512)
+st = ModelState(m, ROCArray; nctx, chunk = 512, cache_k, cache_v)
+ds = DraftState(head, ROCArray; nctx, chunk = 512, cache_k, cache_v)
 
 context = Int32[]
 if depth > 0
     srcdir = joinpath(@__DIR__, "..", "..", "src")
-    text = join((read(joinpath(srcdir, f), String) for f in sort(readdir(srcdir)) if endswith(f, ".jl") && f != "tokenizer.jl"), "\n")
+    text = haskey(ENV, "CONTEXT_FILE") ? read(ENV["CONTEXT_FILE"], String) :
+        join((read(joinpath(srcdir, f), String) for f in sort(readdir(srcdir)) if endswith(f, ".jl") && f != "tokenizer.jl"), "\n")
     context = tokenize(tok, text)
     length(context) >= depth || error("the source text has only $(length(context)) tokens")
     context = context[1:depth]
@@ -76,7 +93,7 @@ function report(name, runs, ref, extra = "")
     rate = median([(ntokens - 1) / t for (_, t) in runs])
     same = all(o == ref for (o, _) in runs)
     @printf("%-8s %7.2f tok/s  %s%s\n", name, rate, same ? "output equal" : "OUTPUT DIFFERS", extra)
-    open(joinpath(outdir, "speculate_$(key == "qwen27b" ? "" : key * "_")$(depth)_$(name).json"), "w") do io
+    open(joinpath(outdir, "speculate_$(key == "qwen27b" ? "" : key * "_")$(depth)$(tag)_$(name).json"), "w") do io
         println(io, "{\"depth\":$depth,\"config\":\"$name\",\"ntokens\":$ntokens,\"tokens_per_s\":$rate,\"output_equal\":$same$(isempty(extra) ? "" : ",\"detail\":\"$extra\"")}")
     end
     return rate
