@@ -1333,9 +1333,10 @@ tuning_identity(::KernelAbstractions.Backend) = nothing
 tuning_device(::KernelAbstractions.Backend) = 0
 function multiprocessor_count end
 
-# Total workgroups of the mma path chosen by `tune_attention!`, by device number and the
-# kernel's static parameters; `attention!` reads it. Guarded by `TUNING_LOCK`.
-const TUNED_GROUPS = Dict{Tuple{Int, Int, Int, Int, Int, Int, DataType, DataType}, Int}()
+# Total workgroups of the mma path chosen by `tune_attention!`, by device number, the
+# kernel's static parameters and its tokens per workgroup; `attention!` reads it. Guarded by
+# `TUNING_LOCK`.
+const TUNED_GROUPS = Dict{Tuple{Int, Int, Int, Int, Int, Int, DataType, DataType, Int}, Int}()
 const TUNING_LOCK = ReentrantLock()
 
 # Positions of the span `tune_attention!` times at most (a global layer's cache is capped
@@ -1386,8 +1387,8 @@ function write_tuning(entries::AbstractDict)
 end
 
 # The tuned total workgroups for these static parameters, or `nothing`.
-tuned_groups(backend, hd, nh, nkv, ns, window, kcache, vcache) =
-    @lock TUNING_LOCK get(TUNED_GROUPS, (tuning_device(backend), hd, nh, nkv, ns, window, cache_kind(kcache), cache_kind(vcache)), nothing)
+tuned_groups(backend, hd, nh, nkv, ns, window, kcache, vcache, tg) =
+    @lock TUNING_LOCK get(TUNED_GROUPS, (tuning_device(backend), hd, nh, nkv, ns, window, cache_kind(kcache), cache_kind(vcache), tg), nothing)
 
 # Whether `attention!` takes the mma path for query heads `G` per key/value head over
 # several chunks, with these arrays (plain arrays 16-byte aligned for `vload8`; `BlockRows`
@@ -1411,17 +1412,20 @@ end
 # their rows fill as few workgroups of at most 32 rows (two 16-row tiles) as they can, spread
 # evenly over them.
 mma_tokens(tokens, G) = tokens == 1 ? 1 : min(cld(tokens, cld(tokens * G, 32)), 32 ÷ G)
+# The tokens per workgroup `attention!` takes for 1 to `COLS_MAX` tokens.
+mma_token_counts(G) = sort!(unique!([mma_tokens(t, G) for t in 1:COLS_MAX]))
 
 """
     tune_attention!(kcache, vcache, hd, nh, nkv, ns, window) -> Union{Int, Nothing}
 
 Chooses the total number of workgroups of `attention!`'s mma path for caches of this shape
-(the arguments `attention!` takes) and records it for `attention!` to use: the one in
-`tuning_file()` if it has an entry for this device, driver, AnviLLM version and shape, else
-the fastest of a few candidates (one to four, 8, 16 and 32 per multiprocessor, and as many as
-the kernel can have resident), timed over `min(ns, $TUNING_SPAN)` positions, or the `window`. Returns
-the chosen count, or `nothing` if the backend cannot time attention or the shape does not
-take the mma path.
+(the arguments `attention!` takes), for each number of tokens per workgroup it takes
+(`mma_token_counts`, timed with that many tokens), and records them for `attention!` to use:
+the one in `tuning_file()` if it has an entry for this device, driver, AnviLLM version and
+shape, else the fastest of a few candidates (one to four, 8, 16 and 32 per multiprocessor,
+and as many as the kernel can have resident), timed over `min(ns, $TUNING_SPAN)` positions,
+or the `window`. Returns the count chosen for one token, or `nothing` if the backend cannot
+time attention or the shape does not take the mma path.
 
 Each candidate is run twice untimed, then sampled in turn (interleaved with the others),
 and its median taken. A measurement whose slowest candidate takes more than 10 times the
@@ -1430,6 +1434,13 @@ again, up to $TUNING_ATTEMPTS in all; only a consistent one is recorded. Throws 
 inconsistent, or if a time is not positive.
 """
 function tune_attention!(kcache::KVRows, vcache::KVRows, hd::Integer, nh::Integer, nkv::Integer, ns::Integer, window::Integer)
+    counts = mma_token_counts(nh ÷ nkv)
+    groups = map(tg -> tune_attention!(kcache, vcache, hd, nh, nkv, ns, window, tg), counts)
+    return groups[findfirst(isone, counts)]
+end
+
+# `tune_attention!` for `tg` tokens per workgroup.
+function tune_attention!(kcache::KVRows, vcache::KVRows, hd::Integer, nh::Integer, nkv::Integer, ns::Integer, window::Integer, tg::Integer)
     backend = get_backend(cache_data(kcache))
     id = tuning_identity(backend)
     # Precompilation must not measure or write the tuning file.
@@ -1440,24 +1451,24 @@ function tune_attention!(kcache::KVRows, vcache::KVRows, hd::Integer, nh::Intege
     first = first_position(last, window)
     nchunks = attention_chunks(last, window)
     (isone(nchunks) || !iszero(hd % W) || !mma_attention(backend, W, G, (kcache, vcache))) && return nothing
-    key = (tuning_device(backend), Int(hd), Int(nh), Int(nkv), Int(ns), Int(window), cache_kind(kcache), cache_kind(vcache))
+    key = (tuning_device(backend), Int(hd), Int(nh), Int(nkv), Int(ns), Int(window), cache_kind(kcache), cache_kind(vcache), Int(tg))
     return @lock TUNING_LOCK begin
         haskey(TUNED_GROUPS, key) && return TUNED_GROUPS[key]
         # shortcut: the version in the key does not change when the kernels are edited in a
         # development checkout, upgrade to a hash of the kernels' source if stale entries
         # bite; until then call `clear_tuning!()` after changing them.
-        name = "$id | anvillm $(pkgversion(@__MODULE__)) | hd=$hd nh=$nh nkv=$nkv ns=$ns window=$window k=$(nameof(cache_kind(kcache))) v=$(nameof(cache_kind(vcache))) chunk=$ATTN_CHUNK"
+        name = "$id | anvillm $(pkgversion(@__MODULE__)) | hd=$hd nh=$nh nkv=$nkv ns=$ns window=$window k=$(nameof(cache_kind(kcache))) v=$(nameof(cache_kind(vcache))) chunk=$ATTN_CHUNK$(isone(tg) ? "" : " tg=$tg")"
         stored = get(read_tuning(), name, nothing)
         if !isnothing(stored)
             stored isa Integer && stored > 0 || throw(ErrorException(lazy"$(tuning_file()): the entry for \"$name\" is $(repr(stored)), not a positive integer; call clear_tuning!() to remove it"))
             return TUNED_GROUPS[key] = Int(stored)
         end
         if TUNING_DEFERRED.depth[] > 0
-            push!(TUNING_DEFERRED.requests, (kcache, vcache, hd, nh, nkv, ns, window))
+            push!(TUNING_DEFERRED.requests, (kcache, vcache, hd, nh, nkv, ns, window, tg))
             return nothing
         end
         t0 = time_ns()
-        groups, report = measure_attention_groups(backend, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks)
+        groups, report = measure_attention_groups(backend, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks, Int(tg))
         entries = read_tuning()
         entries[name] = groups
         write_tuning(entries)
@@ -1498,13 +1509,14 @@ function deferring_tuning(f)
     return result
 end
 
-function measure_attention_groups(backend, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks)
-    q = fill!(similar(cache_data(kcache), Float32, hd * nh), 1)
+# `tg` tokens ending at `last`, the last one attending `first:last`.
+function measure_attention_groups(backend, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks, tg)
+    q = fill!(similar(cache_data(kcache), Float32, hd * nh * tg), 1)
     out = similar(q)
-    scratch = similar(q, Float32, attention_scratch_length(ns, nh, hd))
-    last_from = fill!(similar(q, Int32, 1), last)
+    scratch = similar(q, Float32, attention_scratch_length(ns, nh, hd; tokens = tg))
+    last_from = copyto!(similar(q, Int32, tg), Int32.((last - tg + 1):last))
     try
-        return time_attention_groups(backend, q, out, scratch, last_from, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks)
+        return time_attention_groups(backend, q, out, scratch, last_from, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks, tg)
     finally
         # The scratch is large: free it now, and settle, so that later uploads are safe.
         free_arrays!((q, out, scratch, last_from))
@@ -1512,10 +1524,10 @@ function measure_attention_groups(backend, kcache, vcache, hd, nh, nkv, ns, wind
     end
 end
 
-function time_attention_groups(backend, q, out, scratch, last_from, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks)
+function time_attention_groups(backend, q, out, scratch, last_from, kcache, vcache, hd, nh, nkv, ns, window, first, last, nchunks, tg)
     wg = 256
     lastp, win = position_args(last_from, first, last, window)
-    kern, args = attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg)
+    kern, args = attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg, tg)
     mps = multiprocessor_count(backend)
     resident = prod(resident_groups(kern, args, wg))
     wanted = sort!(unique!(vcat([round(Int, c * mps) for c in (1:0.5:4..., 8, 16, 32)], resident)))
@@ -1526,7 +1538,7 @@ function time_attention_groups(backend, q, out, scratch, last_from, kcache, vcac
         s = attention_splits(nchunks, nkv, g)
         s in splits || (push!(candidates, g); push!(splits, s))
     end
-    run(g) = attention!(out, q, kcache, vcache, scratch, first, last, hd, nh, nkv, ns; last_from, window, groups = g)
+    run(g) = attention!(out, q, kcache, vcache, scratch, first, last, hd, nh, nkv, ns; last_from, window, groups = g, tokens = tg, qstride = hd * nh)
     for g in candidates, _ in 1:2
         run(g)
     end
@@ -1855,8 +1867,8 @@ With `tokens > 1`, `q` holds the queries of that many consecutive positions, tok
 device array of the tokens' last positions, and `first:last` the span of the final token. On
 the mma path the tokens share one launch, and a workgroup takes the query heads of up to 32
 of them (`mma_tokens`) as the rows of its tile multiplies, so it reads each cache chunk once
-for all of them; unless `groups` is given, the launch has as many workgroups as can be
-resident at once. `scratch` needs `attention_scratch_length(ns, nh, hd; tokens)` values.
+for all of them; unless `groups` is given, the launch takes `tune_attention!`'s count for
+that many tokens per workgroup, else as many workgroups as can be resident at once. `scratch` needs `attention_scratch_length(ns, nh, hd; tokens)` values.
 Otherwise the tokens are attended one after another, or on a backend with
 `batched_attention` together, several tokens to a workgroup. More than `COLS_MAX` tokens on a
 backend with `direct_attention` go to its `attention_direct!`, which needs no `scratch`.
@@ -1912,9 +1924,9 @@ function attention!(
     elseif mma_attention(backend, W, G, (q, kcache, vcache))
         tg = mma_tokens(Int(tokens), G)
         kern, args = attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg, tg)
-        # `groups`, else `tune_attention!`'s choice for this shape (tuned for one token per
-        # workgroup), else the kernel's occupancy (`resident_groups`).
-        total = !isnothing(groups) ? Int(groups) : isone(tg) ? tuned_groups(backend, Int(hd), Int(nh), Int(nkv), Int(ns), Int(window), kcache, vcache) : nothing
+        # `groups`, else `tune_attention!`'s choice for this shape and `tg`, else the kernel's
+        # occupancy (`resident_groups`).
+        total = !isnothing(groups) ? Int(groups) : tuned_groups(backend, Int(hd), Int(nh), Int(nkv), Int(ns), Int(window), kcache, vcache, tg)
         isnothing(total) && (total = prod(resident_groups(kern, args, wg)))
         nsplits = attention_splits(nchunks, nkv, total)
         ngx = cld(Int(tokens), tg) * Int(nkv)

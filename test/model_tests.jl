@@ -200,30 +200,41 @@ end
         @test !isfile(tuning_file())
         groups = tune_attention!(kc, vc, hd, nh, nkv, ns, 0)
         @test groups in 1:(32 * mps)
-        @test TUNED_GROUPS[(AMDGPU.device_id(), hd, nh, nkv, ns, 0, Float16, Float16)] == groups
+        @test TUNED_GROUPS[(AMDGPU.device_id(), hd, nh, nkv, ns, 0, Float16, Float16, 1)] == groups
+        # One entry per number of tokens per workgroup, the one-token entry named as before.
+        counts = AnviLLM.mma_token_counts(nh ÷ nkv)
         table = Base.parsed_toml(tuning_file())["attention"]
-        @test collect(values(table)) == [groups]
-        @test startswith(only(keys(table)), AMDGPU.HIP.gcn_arch(AMDGPU.device()))
-        @test occursin("hd=256 nh=8 nkv=2 ns=4096 window=0", only(keys(table)))
+        @test length(table) == length(counts) && isone(first(counts))
+        key = only(k for k in keys(table) if !occursin(" tg=", k))
+        @test table[key] == groups
+        @test all(tg -> count(k -> endswith(k, " tg=$tg"), keys(table)) == 1, counts[2:end])
+        @test all(k -> startswith(k, AMDGPU.HIP.gcn_arch(AMDGPU.device())), keys(table))
+        @test occursin("hd=256 nh=8 nkv=2 ns=4096 window=0", key)
 
-        # attention! uses the recorded count.
-        q = DevArray(randn(rng, Float32, hd * nh))
-        scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd))
+        # attention! uses the recorded counts, for one token and for several.
+        q = DevArray(randn(rng, Float32, hd * nh * 4))
+        scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd; tokens = 4))
         out, ref = devzeros(Float32, hd * nh), devzeros(Float32, hd * nh)
         attention!(out, q, kc, vc, scratch, 0, ns - 1, hd, nh, nkv, ns)
         attention!(ref, q, kc, vc, scratch, 0, ns - 1, hd, nh, nkv, ns; groups)
         @test Array(out) == Array(ref)
+        tg = AnviLLM.mma_tokens(4, nh ÷ nkv)
+        g4 = TUNED_GROUPS[(AMDGPU.device_id(), hd, nh, nkv, ns, 0, Float16, Float16, tg)]
+        last_from = DevArray(Int32.((ns - 4):(ns - 1)))
+        out4, ref4 = devzeros(Float32, hd * nh * 4), devzeros(Float32, hd * nh * 4)
+        attention!(out4, q, kc, vc, scratch, 0, ns - 1, hd, nh, nkv, ns; last_from, tokens = 4, qstride = hd * nh)
+        attention!(ref4, q, kc, vc, scratch, 0, ns - 1, hd, nh, nkv, ns; last_from, tokens = 4, qstride = hd * nh, groups = g4)
+        @test Array(out4) == Array(ref4)
 
         # A fresh process finds the entry in the file: an entry rewritten to a value no
         # measurement would choose is returned as it stands.
-        key = only(keys(table))
         write(tuning_file(), "[attention]\n\"$key\" = 1234\n")
         empty!(TUNED_GROUPS)
         @test tune_attention!(kc, vc, hd, nh, nkv, ns, 0) == 1234
 
         # A sliding layer's shape is a separate entry; one chunk or fewer takes no tuning.
         @test tune_attention!(kc, vc, hd, nh, nkv, ns, 1024) in 1:(32 * mps)
-        @test length(Base.parsed_toml(tuning_file())["attention"]) == 2
+        @test length(Base.parsed_toml(tuning_file())["attention"]) == 2 * length(counts)
         @test isnothing(tune_attention!(kc, vc, hd, nh, nkv, ns, 64))
 
         write(tuning_file(), "[attention]\n\"$key\" = \"x\"\n")
@@ -238,8 +249,8 @@ end
             :done
         end
         @test r === :done
-        @test TUNED_GROUPS[(AMDGPU.device_id(), hd, nh, nkv, ns, 0, Float16, Float16)] in 1:(16 * mps)
-        @test length(Base.parsed_toml(tuning_file())["attention"]) == 1
+        @test TUNED_GROUPS[(AMDGPU.device_id(), hd, nh, nkv, ns, 0, Float16, Float16, 1)] in 1:(32 * mps)
+        @test length(Base.parsed_toml(tuning_file())["attention"]) == length(counts)
 
         clear_tuning!()
         @test isempty(TUNED_GROUPS)
