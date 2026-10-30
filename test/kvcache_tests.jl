@@ -249,3 +249,48 @@ end
         @test_throws "does not fill blocks" chunk_attention!(devzeros(Float32, 48 * 37), devzeros(Float32, 48 * 37), 48, 0, kc, kc, 0, 48, 1, 1)
     end
 end
+
+@testitem "chunk_attention! through Float16 staging is as close to attention! as reading block caches" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random
+    using AnviLLM: BlockRows, chunk_attention!, chunk_acc_length, quantize_kv_row!, kv_row_bytes
+
+    # chunk_attention! takes mma_tile, which not every backend has.
+    if AnviLLM.has_mma_tile(DEV_BACKEND)
+        rng = MersenneTwister(31)
+        blocks(f, hd, n) = BlockRows(f, DevArray(reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, randn(rng, Float32, hd)) for _ in 1:n])))
+        floats(hd, n) = DevArray(Float16.(randn(rng, Float32, hd * n)))
+        caches = ((Q4_0Format(), Q4_0Format()), (Q8_0Format(), Q4_0Format()), (Q5_1Format(), IQ4_NLFormat()), (nothing, Q4_0Format()))
+        # Rings of 64 and 96 positions, so that the keys take several launches (and one that
+        # holds them all); head sizes 256 and 512 (one wavefront per head, and two); a
+        # sliding window over a ring.
+        for (kf, vf) in caches, (hd, nh, nkv, window, p0, T, ns, S) in (
+                    (256, 8, 4, 0, 300, 37, 400, 64), (256, 8, 4, 0, 300, 37, 400, 352),
+                    (512, 8, 2, 0, 250, 37, 300, 96), (256, 8, 4, 100, 500, 37, 140, 64),
+                )
+            nq, R, qo = hd * nh, hd * nh + 48, 8
+            yh = randn(rng, Float32, R * T) .* 0.3f0
+            kc = isnothing(kf) ? floats(hd, nkv * ns) : blocks(kf, hd, nkv * ns)
+            vc = blocks(vf, hd, nkv * ns)
+            staging = (k = devzeros(Float16, S * hd * nkv), v = devzeros(Float16, S * hd * nkv), acc = devzeros(Float32, chunk_acc_length(T, nh, hd)))
+            run(; kw...) = (out = devzeros(Float32, nq * T); chunk_attention!(out, DevArray(yh), R, qo, kc, vc, p0, hd, nh, nkv; window, parts = 1, kw...); reshape(Array(out), nq, T))
+            staged, direct = run(; staging), run()
+            scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd))
+            worst_staged = worst_direct = 0.0
+            for t in 0:(T - 1)
+                p = p0 + t
+                o = devzeros(Float32, nq)
+                attention!(o, DevArray(yh[(t * R + qo + 1):(t * R + qo + nq)]), kc, vc, scratch, iszero(window) ? 0 : max(0, p - window + 1), p, hd, nh, nkv, ns; window)
+                oh = Array(o)
+                worst_staged = max(worst_staged, maximum(abs.(staged[:, t + 1] .- oh)) / maximum(abs.(oh)))
+                worst_direct = max(worst_direct, maximum(abs.(direct[:, t + 1] .- oh)) / maximum(abs.(oh)))
+            end
+            # One part rounds the values, weights and queries to `Float16` either way; the staged
+            # keys are split into ranges whose weights are rounded against their own maximum.
+            @test worst_staged <= 2 * worst_direct
+            @test worst_direct < 3.0e-3
+        end
+        kc = BlockRows(Q4_0Format(), devzeros(UInt8, 18 * 8 * 4 * 64))
+        tiny = (k = devzeros(Float16, 16 * 256 * 4), v = devzeros(Float16, 16 * 256 * 4), acc = devzeros(Float32, chunk_acc_length(37, 8, 256)))
+        @test_throws "must hold at least" chunk_attention!(devzeros(Float32, 256 * 8 * 37), devzeros(Float32, (256 * 8 + 48) * 37), 256 * 8 + 48, 0, kc, kc, 0, 256, 8, 4; parts = 1, staging = tiny)
+    end
+end

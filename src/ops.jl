@@ -2046,6 +2046,34 @@ end
     return chunk_pv_tiles(o, Base.tail(ps), vcache, vfmt, kb + 16, kmax, kvh, ds, lane, tile, tb, vhd, vnkv, vns, vp, vtr, backend)
 end
 
+# Where `acc` keeps the maximum of token `tr`, head `h`, for the wavefront of dimension split
+# `ds` (each wavefront of a row keeps its own copy); its sum is `T * NH * DS` further on.
+@inline chunk_mz(T, tr, h, ds, ::Val{NH}, ::Val{HD}, ::Val{DS}) where {NH, HD, DS} = T * NH * HD + (tr * NH + h) * DS + ds
+
+# A lane's output tiles `o` with maximum `m` and sum `z` over some keys, merged with those
+# `acc` holds from `base` (the maximum at `mzi + 1`, the sum `zoff` further on): to `dst`
+# normalized when `LAST`, else back to `acc` with the merged maximum and sum. The two lanes of
+# a row read the maximum and sum before either writes them: they are one wavefront's.
+@inline function merge_tiles!(dst, acc, base, mzi, zoff, o::NTuple{NO}, m, z, half, ::Val{LAST}) where {NO, LAST}
+    mo, zo = acc[mzi + 1], acc[mzi + 1 + zoff]
+    mn = max(mo, m)
+    ao = mo == -Inf32 ? 0.0f0 : exp(mo - mn)
+    an = m == -Inf32 ? 0.0f0 : exp(m - mn)
+    zn = zo * ao + z * an
+    s = LAST ? 1.0f0 / zn : 1.0f0
+    foreach(ntuple(identity, Val(NO))) do j
+        foreach(ntuple(identity, Val(8))) do k
+            i = base + 16 * (j - 1) + k
+            dst[i] = (acc[i] * ao + o[j][k] * an) * s
+        end
+    end
+    if !LAST && iszero(half)
+        acc[mzi + 1] = mn
+        acc[mzi + 1 + zoff] = zn
+    end
+    return nothing
+end
+
 # `o` scaled by `zi`, to `out` from `base`: tile `j` at `16 * (j - 1)`.
 @inline function store_tiles!(out, base, o::NTuple{NO}, zi) where {NO}
     foreach(ntuple(identity, Val(NO))) do j
@@ -2068,9 +2096,17 @@ end
 # for every wavefront of the workgroup: it runs over the keys of all the workgroup's rows,
 # a row's mask removing the keys past its own. `sx` holds two steps' partial sums, written
 # in turn, so one barrier per step orders the writes before the reads.
+#
+# A launch takes only the keys in `klo:khi` (`klo` a multiple of `16 * KT`, or the first key).
+# With `ACC`, a row's maximum, sum and unnormalized output over those keys are merged after
+# the key loop into those `acc` holds (`chunk_acc_length`, from `chunk_acc_init!` before the
+# first launch), and with `LAST` the merged output is written to `out` instead of `acc`.
+# Every launch starts its rows afresh, so that the key loop is the same as without `ACC`:
+# carrying `acc`'s values into it takes registers through it.
 @kernel function chunk_attention_kernel!(
-        out, y, R, qo, kcache, vcache, kfmt, vfmt, p0, window, ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{DS}, ::Val{NWV}, ::Val{KT}, ::Val{AL}, ::Val{P}, ::Val{TR}, backend
-    ) where {HD, NH, NKV, NS, DS, NWV, KT, AL, P, TR}
+        out, acc, y, R, qo, kcache, vcache, kfmt, vfmt, p0, window, klo, khi, ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{DS}, ::Val{NWV}, ::Val{KT}, ::Val{AL}, ::Val{P}, ::Val{TR},
+        ::Val{ACC}, ::Val{LAST}, backend
+    ) where {HD, NH, NKV, NS, DS, NWV, KT, AL, P, TR, ACC, LAST}
     li = @index(Local, Linear)
     gk, gq = @index(Group, NTuple)
     kvh = gk - 1
@@ -2090,7 +2126,7 @@ end
     t_lo = rlo ÷ G
     if t_lo < T
         t_hi = min(T - 1, rhi ÷ G)
-        kmax = p0 + t_hi
+        kmax = min(p0 + t_hi, khi)
         tr, h = chunk_row(row0 + r, G, kvh)
         plast = p0 + min(tr, T - 1)
         pfirst = first_position(plast, window)
@@ -2100,7 +2136,7 @@ end
         # Key tiles start at multiples of 16 positions, so a row sums the same tiles in the same
         # order wherever the chunk starts; tiles before its window are masked entirely and
         # change nothing.
-        kb = first_position(p0 + t_lo, window) ÷ 16 * 16
+        kb = max(first_position(p0 + t_lo, window) ÷ 16 * 16, klo)
         qf = chunk_queries(y, R, qo, row0 + r, G, kvh, T, half, ds * NO * 16, Val(HD), Val(NO), Val(AL), Val(P))
         par = 0
         while kb <= kmax
@@ -2127,13 +2163,64 @@ end
             kb += 16 * KT
         end
         if tr < T
-            store_tiles!(out, tr * NH * HD + h * HD + ds * NO * 16 + 8 * half, o, 1.0f0 / z)
+            base = tr * NH * HD + h * HD + ds * NO * 16 + 8 * half
+            if ACC
+                merge_tiles!(LAST ? out : acc, acc, base, chunk_mz(T, tr, h, ds, Val(NH), Val(HD), Val(DS)), T * NH * DS, o, m, z, half, Val(LAST))
+            else
+                store_tiles!(out, base, o, 1.0f0 / z)
+            end
         end
     end
 end
 
+# How many wavefronts take a head of `hd` dimensions in `chunk_attention_kernel!`: each keeps
+# at most 16 output tiles (256 dimensions). `nothing` when 4 are not enough.
+function chunk_split(hd)
+    i = findfirst(d -> iszero((hd ÷ 16) % d) && hd ÷ 16 ÷ d <= 16, (1, 2, 4))
+    return isnothing(i) ? nothing : (1, 2, 4)[i]
+end
+
+"Values `chunk_attention!` keeps per query row between launches over parts of the keys: `hd` outputs, and the maximum and sum of each wavefront of the row."
+chunk_acc_length(T::Integer, nh::Integer, hd::Integer) = T * nh * (hd + 2 * something(chunk_split(hd), 1))
+
+# `acc` as before any keys: outputs and sums zero, maximums -Inf.
+function chunk_acc_init!(acc, T, nh, hd)
+    DS = chunk_split(hd)
+    fill!(view(acc, 1:(T * nh * hd)), 0.0f0)
+    fill!(view(acc, (T * nh * hd + 1):(T * nh * (hd + DS))), -Inf32)
+    fill!(view(acc, (T * nh * (hd + DS) + 1):(T * nh * (hd + 2DS))), 0.0f0)
+    return acc
+end
+
+"Positions of block caches that `chunk_attention!` turns into `Float16` per launch, when given staging buffers."
+const STAGE_POSITIONS = 4096
+
+# Positions `lo .+ (0:n8 ÷ (W ÷ 8) - 1)` of `src` (`W` values per slot, position `p` in slot
+# `p % ns`; floats or blocks of `fmt`) as `Float16` to slot `p % S` of `dst`, 8 values per
+# thread.
+@kernel function stage_rows_kernel!(dst, src, fmt, lo, n8, ns, ::Val{S}, ::Val{W}) where {S, W}
+    i = @index(Global, Linear) - 1
+    if i < n8
+        j, c = divrem(i, W ÷ 8)
+        p = lo + j
+        v = cache_load8(src, fmt, (p % ns) * W + 8 * c)
+        d = (p % S) * W + 8 * c
+        for k in 1:8
+            dst[d + k] = Float16(v[k])
+        end
+    end
+end
+
+# Positions `lo:hi` of `cache` (`hd × nkv` per slot) into the `S`-slot `Float16` ring `dst`.
+function stage_rows!(dst, cache, lo, hi, hd, nkv, S)
+    W = hd * nkv
+    n8 = (hi - lo + 1) * (W ÷ 8)
+    stage_rows_kernel!(get_backend(dst), 256)(dst, cache_data(cache), cache_block_format(cache), Int(lo), n8, cache_length(cache) ÷ W, Val(S), Val(W); ndrange = n8)
+    return dst
+end
+
 """
-    chunk_attention!(out, y, R, qo, kcache, vcache, p0, hd, nh, nkv; window = 0, parts = 2) -> out
+    chunk_attention!(out, y, R, qo, kcache, vcache, p0, hd, nh, nkv; window = 0, parts = 2, staging = nothing) -> out
 
 Attention for `T` consecutive positions `p0 .+ (0:T-1)` at once, `T = length(out) ÷ (hd *
 nh)`: token `t`'s queries are `nh` heads of `hd` values after `y[t * R + qo]` (normalized,
@@ -2145,10 +2232,19 @@ must already hold every one of those positions: a sliding ring of `ns` slots hol
 backend with `mma_tile` and 32-lane wavefronts, and `hd` a multiple of 16 of at most 1024.
 The tile multiplies take `parts` `Float16` parts of the queries, keys, weights and values
 (1 or 2, as `matmul!`'s `parts`).
+
+With `staging`, a named tuple of device vectors `k` and `v` (`Float16`, `S` positions of
+`hd * nkv` values or more, `S` taken as a multiple of 32) and `acc` (`Float32`, at least
+`chunk_acc_length(T, nh, hd)`), `parts = 1` and a cache of blocks, the keys go `S` positions
+at a time: both caches' values there are turned into `Float16` in `k` and `v` and attended as
+`Float16` caches, and the ranges' results are merged. One part takes each value as its
+`Float16` rounding either way; the weights are rounded against their range's maximum. On the
+R9700, 512 tokens at 130000 positions with q4_0 caches take 32 ms this way (`S` = 4096)
+against 114 read directly, and 29 with `Float16` caches of the same values.
 """
 function chunk_attention!(
         out::DenseVector{Float32}, y::DenseVector{Float32}, R::Integer, qo::Integer, kcache::KVRows, vcache::KVRows,
-        p0::Integer, hd::Integer, nh::Integer, nkv::Integer; window::Integer = 0, parts::Integer = 2,
+        p0::Integer, hd::Integer, nh::Integer, nkv::Integer; window::Integer = 0, parts::Integer = 2, staging = nothing,
     )
     parts in (1, 2) || throw(ArgumentError(lazy"parts must be 1 or 2, got $parts"))
     check_cache_rows(kcache, hd)
@@ -2157,11 +2253,8 @@ function chunk_attention!(
     iszero(rem) || throw(DimensionMismatch(lazy"out has $(length(out)) values, not a whole number of tokens of hd * nh = $(hd * nh)"))
     length(y) >= (T - 1) * R + qo + hd * nh || throw(DimensionMismatch(lazy"y has $(length(y)) values, too few for $T tokens of R = $R"))
     iszero(hd % 16) || throw(ArgumentError(lazy"head size $hd is not a multiple of 16"))
-    # Each wavefront keeps at most 16 output tiles (256 dimensions): 1, 2 or 4 wavefronts
-    # split a head.
-    split = findfirst(d -> iszero((hd ÷ 16) % d) && hd ÷ 16 ÷ d <= 16, (1, 2, 4))
-    isnothing(split) && throw(ArgumentError(lazy"head size $hd does not split into at most 4 parts of at most 256 dimensions"))
-    DS = (1, 2, 4)[split]
+    DS = chunk_split(hd)
+    isnothing(DS) && throw(ArgumentError(lazy"head size $hd does not split into at most 4 parts of at most 256 dimensions"))
     iszero(nh % nkv) || throw(ArgumentError(lazy"$nh query heads do not divide into $nkv key/value heads"))
     ns, crem = divrem(cache_length(kcache), hd * nkv)
     cache_length(vcache) == cache_length(kcache) && ns > 0 && iszero(crem) || throw(DimensionMismatch(lazy"caches must be equal positive multiples of hd * nkv = $(hd * nkv)"))
@@ -2182,11 +2275,33 @@ function chunk_attention!(
     # wavefronts; at hd 256 one tile is fastest).
     NWV = isone(DS) ? 4 : DS
     KT = isone(DS) ? 1 : 2
-    chunk_attention_kernel!(backend, (32 * NWV, 1))(
-        out, y, Int(R), Int(qo), cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache),
-        Int(p0), Int(window), Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(ns), Val(DS), Val(NWV), Val(KT), Val(aligned), Val(Int(parts)), Val(tr), backend;
+    launch(acc, kc, vc, kfmt, vfmt, NS, tr, klo, khi, merge, last) = chunk_attention_kernel!(backend, (32 * NWV, 1))(
+        out, acc, y, Int(R), Int(qo), kc, vc, kfmt, vfmt, Int(p0), Int(window), Int(klo), Int(khi),
+        Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(NS), Val(DS), Val(NWV), Val(KT), Val(aligned), Val(Int(parts)), Val(tr), Val(merge), Val(last), backend;
         ndrange = (32 * NWV * nkv, cld(cld(T * G, 16), NWV ÷ DS)),
     )
+    blocks = !isnothing(cache_block_format(kcache)) || !isnothing(cache_block_format(vcache))
+    if isnothing(staging) || parts != 1 || !blocks
+        launch(out, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), ns, tr, 0, typemax(Int), false, true)
+        return out
+    end
+    S = min(length(staging.k), length(staging.v)) ÷ (hd * nkv) ÷ 32 * 32
+    S > 0 || throw(DimensionMismatch(lazy"staging k and v must hold at least 32 * hd * nkv = $(32 * hd * nkv) values, got $(length(staging.k)) and $(length(staging.v))"))
+    length(staging.acc) >= chunk_acc_length(T, nh, hd) ||
+        throw(DimensionMismatch(lazy"staging acc holds $(length(staging.acc)) values, $T tokens need $(chunk_acc_length(T, nh, hd))"))
+    # Ranges that start at multiples of `S` (and of `16 * KT`): a range's positions take
+    # distinct slots of the rings, and the kernel steps through the same key tiles as in one
+    # launch.
+    kfirst, klast = first_position(p0, window) ÷ 16 * 16, p0 + T - 1
+    ranges = (kfirst ÷ S * S):S:klast
+    merge = length(ranges) > 1
+    merge && chunk_acc_init!(staging.acc, T, nh, hd)
+    for lo in ranges
+        a, b = max(lo, kfirst), min(lo + S - 1, klast)
+        stage_rows!(staging.k, kcache, a, b, hd, nkv, S)
+        stage_rows!(staging.v, vcache, a, b, hd, nkv, S)
+        launch(staging.acc, staging.k, staging.v, nothing, nothing, S, has_tile_load(backend), a, b, merge, b == klast)
+    end
     return out
 end
 

@@ -771,9 +771,11 @@ end
     @test fixed == 5 * 6 * recurrent[1] + scores
 
     # Quantized caches: a row of 128 values is 4 blocks, 34 bytes each in Q8_0 and 18 in Q4_0.
+    # The prompt's staging adds two Float16 rings of STAGE_POSITIONS × 2 heads × 128 values
+    # and the kept values of 512 tokens × 4 heads × (128 + 2).
     pq, fq = S.state_layout(attention, recurrent, 512, 5; cache_k = AnviLLM.Q8_0Format(), cache_v = AnviLLM.Q4_0Format())
     @test pq == 2 * (2 * (4 * 34 + 4 * 18)) + cld(scores, 64)
-    @test fq == fixed
+    @test fq == fixed + 2 * 2 * AnviLLM.STAGE_POSITIONS * 2 * 128 + 4 * 512 * 4 * (128 + 2)
 
     # With a draft head: one more full-attention layer, its scratch, and a trail of 3 + 1.
     f = (; metadata = md, tensor_infos = [])

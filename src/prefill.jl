@@ -89,7 +89,23 @@ function chunk_buffers(p::Parallel, chunk)
     return merge_buffers(merge_buffers(chunk_buffers(p.a, chunk), chunk_buffers(p.b, chunk)), own)
 end
 
-function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int)
+# The attention shapes among a block's parts.
+attention_specs(b) = ()
+attention_specs(a::Attention) = (spec(a),)
+attention_specs(p::Parallel) = (attention_specs(p.a)..., attention_specs(p.b)...)
+
+# `chunk_attention!`'s staging buffers, for block caches read with one part by chunks that
+# take the chunk kernel (more than `COLS_MAX` positions): `STAGE_POSITIONS` positions of the
+# widest layer.
+function chunk_staging(blocks, chunk, parts, cache_k, cache_v)
+    specs = [s for b in blocks for s in attention_specs(b)]
+    parts == 1 && chunk > COLS_MAX && !isempty(specs) && (cache_k isa KVBlockFormat || cache_v isa KVBlockFormat) || return (;)
+    W = maximum(s -> s.hd * s.nkv, specs)
+    acc = maximum(s -> chunk_acc_length(chunk, s.nh, s.hd), specs)
+    return (stage_k = (Float16, STAGE_POSITIONS * W), stage_v = (Float16, STAGE_POSITIONS * W), stage_acc = acc)
+end
+
+function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = F16Format(), cache_v = F16Format())
     blocks = [s.block for kind in m.kinds for layer in kind for s in layer]
     ncopies = maximum(s -> length(s.pre), (s for kind in m.kinds for layer in kind for s in layer))
     rows = maximum(chunk_rows, blocks)
@@ -97,6 +113,7 @@ function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int)
     packed = maximum(b -> chunk_packed(b, chunk, parts), blocks)
     spec(s) = s isa Integer ? (Float32, Int(s)) : (s[1], Int(s[2]))
     named = foldl(merge_buffers, (chunk_buffers(b, chunk) for b in blocks); init = (;))
+    named = merge_buffers(named, chunk_staging(blocks, chunk, parts, cache_k, cache_v))
     buf = map(s -> to_device(zeros(spec(s)...)), named)
     E, k = foldl((a, b) -> max.(a, b), (chunk_experts(b) for b in blocks); init = (0, 0))
     slots = iszero(E) ? nothing : ExpertSlots(to_device, E, k, chunk)
@@ -264,7 +281,8 @@ function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
     )
     att = view(pre.att, 1:(nq * T))
     if T > COLS_MAX && mma_products(get_backend(att))
-        chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window, pre.parts)
+        staging = haskey(pre.buf, :stage_k) ? (k = pre.buf.stage_k, v = pre.buf.stage_v, acc = pre.buf.stage_acc) : nothing
+        chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window, pre.parts, staging)
     else
         # Up to `COLS_MAX` positions per launch of `attention!` (its scratch holds that many),
         # or all of them where the backend attends them directly: the chunk kernel's grid

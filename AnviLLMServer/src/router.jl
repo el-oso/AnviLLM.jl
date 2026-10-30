@@ -79,6 +79,13 @@ end
 # Scores scratch of attention over `ns` positions, as `buffers(::Attention, ...)` sizes it.
 scores_bytes(a::AttentionShape, ns) = 4 * AnviLLM.attention_scratch_length(ns, a.nh, a.hd; tokens = AnviLLM.COLS_MAX)
 
+# Prompt attention's staging of block caches, as `ModelState` allocates it with one part.
+function staging_bytes(attention, chunk, cache_k, cache_v)
+    chunk > AnviLLM.COLS_MAX && !isempty(attention) && (cache_k isa AnviLLM.KVBlockFormat || cache_v isa AnviLLM.KVBlockFormat) || return 0
+    return 2 * 2 * AnviLLM.STAGE_POSITIONS * maximum(a -> a.hd * a.nkv, attention) +
+        4 * maximum(a -> AnviLLM.chunk_acc_length(chunk, a.nh, a.hd), attention)
+end
+
 # Per-position and fixed bytes of one `ModelState` over `attention` and `recurrent` layers
 # with prompt chunks of `chunk` positions, for any context of at least the longest window
 # plus `chunk`: full-attention caches grow with the context, sliding-window rings hold
@@ -102,6 +109,7 @@ function state_layout(attention, recurrent, chunk, copies; cache_k = AnviLLM.F16
         fixed += slope
     end
     fixed += maximum(a -> scores_bytes(a, a.window + chunk - 1), ring; init = 0)
+    fixed += staging_bytes(attention, chunk, cache_k, cache_v)
     return per_position, fixed
 end
 

@@ -325,7 +325,7 @@ function ModelState(
         states, buf, z(m.nembd), z(ncopies * m.nembd), z(m.nembd), z(m.output.w.M), to_device(Int32[0]), to_device(Int32[0]),
         z(GREEDY_GROUPS), to_device(zeros(Int32, GREEDY_GROUPS)), Int(nctx), persistent ? GridSync(to_device) : nothing,
         graphs ? StepGraphs(m, get_backend(m.ids0)) : nothing,
-        iszero(chunk) ? nothing : prefill_buffers(m, to_device, Int(chunk), Int(prefill_parts)),
+        iszero(chunk) ? nothing : prefill_buffers(m, to_device, Int(chunk), Int(prefill_parts); cache_k, cache_v),
     )
 end
 

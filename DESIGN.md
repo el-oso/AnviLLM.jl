@@ -1567,19 +1567,33 @@ values, against 176128 with f16 caches.
 | | 8K | 32K | 64K | 128K |
 |:--|--:|--:|--:|--:|
 | prompt, f16 | 1046 | 914 | 782 | 610 |
-| prompt, q8_0/q4_0 | 983 | 750 | 565 | 377 |
+| prompt, q8_0/q4_0 | 1038 | 897 | 760 | 585 |
 | decode, f16 | 32.3 | 29.8 | 27.1 | 22.7 |
 | decode, q8_0/q4_0 | 32.0 | 29.3 | 26.4 | 22.1 |
 
-Decode is within 3% of f16. The prompt loses 6% at 8K and 38% at 128K. Of the prompt's
-kernels `attn_heads!` writes the caches (its time with block caches not measured on its
-own) and attention reads them: `chunk_attention!` over 512 tokens at position
-130000 takes 87 ms with f16 caches, 178 with q8_0, 231–256 with the 4-bit formats and
-336–373 with the 5-bit ones, and 148 with f32, which reads values through the same staged
-load as the block formats. The f16 kernel reads each lane's values with the transposed tile
-load; block values are decoded into a `Float32` tile in local memory and read back
-transposed. How the time divides between that staging and the decoding is not measured
-(f32 also reads twice the bytes of f16). The code reading the blocks has to avoid costs
+Decode is within 3% of f16, the prompt within 1% at 8K and 4% at 128K. The prompt's
+`chunk_attention!` reads block caches through staging (`staging`, buffers of the state's
+prompt chunks): `STAGE_POSITIONS` (4096) positions of both caches at a time turned into
+`Float16` (0.8 ms per cache for all of 130000 positions), attended as `Float16` caches, and
+the ranges' results merged. Over 512 tokens at position 130000 with one part, as prompts take
+it: 32 ms for q4_0 and q8_0 staged, against 114 and 99 read directly and 29–30 with f16
+caches of the same values (41 with f16 caches of zeros). The merge has to come after a
+launch's key loop: a kernel that carried the previous range's maximum, sum and output into
+the loop took 243–256 vector registers against 238 and was 45–70% slower over the same keys
+(why, beyond the registers, not measured). Staging rounds a range's weights against that
+range's maximum: at 130000 positions the staged output's largest difference from
+`attention!`'s, relative to its largest value, is 4.6e-4 against 5.9e-4 read directly, and
+the perplexity (`bench/remeasure/ppl.jl` on the text of `KV_QUANT_PLAN.md`) 1.97856 at 32K and 2.22097 at 128K
+against 1.97847 and 2.22138. The staging takes 30 MB for Qwen3.8-27B, as much again for its
+MTP head's state; served with q4_0 caches and three proposals it fits 245760 positions.
+
+Read directly (two parts, and decode's `attention!`): `chunk_attention!` over 512 tokens at
+position 130000 with two parts takes 87 ms with f16 caches, 178 with q8_0, 231–256 with the
+4-bit formats and 336–373 with the 5-bit ones, and 148 with f32, which reads values through
+the same staged load as the block formats. The f16 kernel reads each lane's values with the
+transposed tile load; block values are decoded into a `Float32` tile in local memory and
+read back transposed. How the time divides between that staging and the decoding is not
+measured (f32 also reads twice the bytes of f16). The code reading the blocks has to avoid costs
 that are not visible in the source: a bounds check per byte read (the q8_0 kernel 347 KB of
 code instead of 74, three times as slow, and its first call 18 s instead of 4) and, for
 4-bit codes, per-value index and shift arithmetic that keeps the byte loads from merging,
