@@ -438,9 +438,10 @@ options:
   --ssl-key FILE   the certificate's PEM private key (needs --ssl-cert)
   --draft FILE     GGUF file with the model's next-token-prediction block: decode with it
   --draft-max N    tokens proposed per step with --draft (default 2)
-  --cache-type-k T key cache type: f16 or f32 (default f16; with --models-dir, for every model
-                   whose .anvillm.toml does not set cache_type_k)
-  --cache-type-v T value cache type, as --cache-type-k; keys and values take the same type
+  --cache-type-k T key cache type: any of llama.cpp's but bf16, such as f16, q8_0 or q4_0
+                   (default f16; with --models-dir, for every model whose .anvillm.toml does
+                   not set cache_type_k)
+  --cache-type-v T value cache type, as --cache-type-k; it may differ from the key cache's
   --ui DIR         serve the llama.cpp web UI build in DIR (its dist directory) at /, without an API key
   --watchdog S     exit with status 1 when a request makes no progress for S seconds (default $WATCHDOG)
   --help           show this text

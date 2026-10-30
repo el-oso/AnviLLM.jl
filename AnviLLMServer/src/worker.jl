@@ -86,11 +86,19 @@ function work!(w::Worker)
 end
 
 function watch(w::Worker)
+    reported = nothing # the job whose stall has been logged
     while !istaskdone(w.task)
         sleep(min(5.0, w.timeout / 4))
         job = @atomic w.job
         isnothing(job) && continue
         idle = (time_ns() - @atomic(w.stamp)) / 1.0e9
+        # Logged once per stalled job, so that a stall that never ends in `on_stall` shows
+        # whether the watchdog saw it.
+        if idle > min(60, w.timeout / 2) && reported !== job
+            reported = job
+            println(stderr, "anvillm: watchdog: no progress for ", round(idle; digits = 1), " s in job \"", job.what, "\"")
+            flush(stderr)
+        end
         # The job may have ended after it was read; then it is no longer the worker's.
         idle > w.timeout && job === @atomic(w.job) && w.on_stall(w, job, idle)
     end

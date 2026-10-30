@@ -223,6 +223,14 @@ struct Completion
     prefilled_tokens::Int
 end
 
+# A request's steps go to stderr, the service's log; a request that stops showing them
+# while its job runs is stuck inside a step.
+log_request(parts...) = (println(stderr, "anvillm: ", parts...); flush(stderr); nothing)
+seconds(t) = round(t; digits = 1)
+
+"Seconds between log lines that report how far a long prompt has got."
+const PROMPT_LOG_INTERVAL = 30
+
 """
     complete(engine, body, spec; on_start, on_reply) -> Completion
 
@@ -242,9 +250,13 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
     return lock(e.lock) do
         on_start(n)
         st, m = e.state, e.model
+        t0 = time()
         start = resume!(e, tokens)
+        log_request("request: ", n, " prompt tokens, ", start, " of them already in the state")
         try
             run_prompt!(e, tokens, start)
+            t1 = time()
+            log_request("prompt: ", n - start, " tokens in ", seconds(t1 - t0), " s")
             decoder, stopper, bytes = TextDecoder(), StopFilter(spec.stops), UInt8[]
             text, generated, finish = "", 0, :length
             # Takes the next token of the reply; true when the reply ends with it.
@@ -286,10 +298,12 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                 speculate!(e, consume, tokens, spec)
             end
             keep!(e, length(e.held))
+            log_request("reply: ", generated, " tokens in ", seconds(time() - t1), " s, ", finish)
             text *= feed!(stopper, flush!(decoder))
             isnothing(stopper.hit) && (text *= finish!(stopper))
             Completion(parse_reply(e.format, genprompt, text, spec.tools, false), finish, stopper.hit, n, generated, n - start)
-        catch
+        catch err
+            log_request("request ended after ", seconds(time() - t0), " s: ", sprint(showerror, err))
             invalidate!(e)
             rethrow()
         end
@@ -359,14 +373,25 @@ end
 function run_prompt!(e::Engine, tokens, start)
     st, m = e.state, e.model
     n = length(tokens)
+    t0 = shown = time()
+    # After each chunk, ending before position `reached`: `progress!`, and a log line every
+    # `PROMPT_LOG_INTERVAL` seconds.
+    function chunk_done(reached)
+        progress!()
+        now = time()
+        if now - shown >= PROMPT_LOG_INTERVAL
+            shown = now
+            log_request("prompt: at ", reached, " of ", n, " tokens after ", seconds(now - t0), " s")
+        end
+        return nothing
+    end
     # With a draft head, the head runs the same positions right after the state does.
-    # `progress!` after each chunk; `prefill_prompt!` takes no callback, so it gets the
-    # chunks one call each.
+    # `prefill_prompt!` takes no callback, so it gets the chunks one call each.
     function run(ts, pos)
-        isnothing(e.draft) && return prefill!(st, m, ts, pos; on_chunk = (_, _) -> progress!())
+        isnothing(e.draft) && return prefill!(st, m, ts, pos; on_chunk = (_, c) -> chunk_done(pos + last(c) - firstindex(ts) + 1))
         for c in Iterators.partition(eachindex(ts), st.pre.chunk)
             AnviLLM.prefill_prompt!(e.draft.speculator, view(ts, c), pos + first(c) - firstindex(ts))
-            progress!()
+            chunk_done(pos + last(c) - firstindex(ts) + 1)
         end
         return nothing
     end
