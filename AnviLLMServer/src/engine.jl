@@ -167,6 +167,18 @@ function invalidate!(e::Engine)
     return nothing
 end
 
+# Puts the state back to its latest snapshot after a request was cancelled. The snapshots stay
+# valid: each is of a prefix of `e.held`, and a request writes only positions after them.
+function fall_back!(e::Engine)
+    isempty(e.saved) && return invalidate!(e)
+    s = argmax(s -> s.pos, e.saved)
+    restore!(e.state, s.snap)
+    s.stamp = (e.tick += 1)
+    isnothing(e.draft) || copyto!(e.draft.speculator.pending, s.pending)
+    resize!(e.held, s.pos)
+    return nothing
+end
+
 function Base.close(e::Engine)
     lock(e.lock) do
         invalidate!(e)
@@ -304,7 +316,8 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
             Completion(parse_reply(e.format, genprompt, text, spec.tools, false), finish, stopper.hit, n, generated, n - start)
         catch err
             log_request("request ended after ", seconds(time() - t0), " s: ", sprint(showerror, err))
-            invalidate!(e)
+            # `Cancelled` comes between steps; any other error may leave the snapshots unknown.
+            err isa Cancelled ? fall_back!(e) : invalidate!(e)
             rethrow()
         end
     end

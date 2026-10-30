@@ -384,6 +384,52 @@ end
     end
 end
 
+@testitem "draft head: a cancelled request leaves the state at its latest snapshot (real GGUF)" setup = [DraftServer] begin
+    using AnviLLMServer, AMDGPU
+    const S = AnviLLMServer
+    # What `progress!` needs of a worker.
+    mutable struct Running
+        @atomic stamp::UInt64
+    end
+
+    if !DraftServer.available()
+        @info "skipping the cancelled request test: model files not found"
+    else
+        engine = Engine(DraftServer.MODEL; ctx = 4096, chunk = 512, alias = "test-model", draft = DraftServer.DRAFT, draft_max = 2)
+        try
+            drafting = engine.draft
+            system = join(("Rule $i: answer in plain words and keep every reply under forty words." for i in 1:40), " ")
+            ask(b; kw...) = complete(engine, b, S.gen_spec(b); kw...)
+            fresh(b) = with_draft(() -> ask(b), engine, drafting, true)
+            # A job that is cancelled before it runs.
+            job = S.Job(identity, "cancelled")
+            S.cancel!(job)
+            in_cancelled_job(f) = Base.ScopedValues.with(f, S.RUNNING => (Running(0), job))
+            first_turn = [Dict("role" => "system", "content" => system), Dict("role" => "user", "content" => "Name three colours.")]
+            b1 = body(first_turn; max_tokens = 30)
+            c1 = fresh(b1)
+            followup(text) = body(vcat(first_turn, [Dict("role" => "assistant", "content" => c1.reply.content), Dict("role" => "user", "content" => text)]); max_tokens = 40)
+            # Cancelled while it replies, and while its prompt runs (a prompt longer than a chunk).
+            long_question = join(("Point $i: say which colour you like best and why." for i in 1:80), " ")
+            @testset "cancelled $label" for (label, b2, cancelled) in (
+                    ("during the reply", followup("And another one?"), b -> ask(b; on_reply = _ -> throw(S.Cancelled()))),
+                    ("during the prompt", followup(long_question), b -> in_cancelled_job(() -> ask(b))),
+                )
+                ask(b1)
+                @test_throws S.Cancelled cancelled(b2)
+                @test !isempty(engine.saved)
+                reused = ask(b2)
+                @test reused.prefilled_tokens < reused.prompt_tokens - c1.prompt_tokens + 5
+                @test key(reused) == key(fresh(b2))
+            end
+            @test length(engine.saved) + length(engine.spare) <= engine.max_snapshots
+        finally
+            close(engine)
+        end
+        GC.gc(true)
+    end
+end
+
 @testitem "router: contexts computed for the service models stay within the measured peaks (model files)" begin
     using AnviLLMServer
     const S = AnviLLMServer
