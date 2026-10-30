@@ -140,6 +140,11 @@ end
         return vec(out)
     end
 
+    # The tile multiplies of the mma path (several chunks, a backend with `mma_tile`) and Metal's
+    # tensor-operation kernels (several tokens) read the values rounded to `Float16`.
+    r16(x) = Float32.(Float16.(x))
+    mma = AnviLLM.has_mma_tile(DEV_BACKEND)
+    tensor = AnviLLM.has_chunk_matmul(DEV_BACKEND) && !mma
     fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat())
     for (kf, vf) in (((f, f) for f in fmts)..., (Q8_0Format(), Q4_0Format()))
         (kb, kv), (vb, vv) = stored(kf), stored(vf)
@@ -149,7 +154,8 @@ end
             q = randn(rng, Float32, hd * nh) ./ 4
             out = devzeros(Float32, hd * nh)
             attention!(out, DevArray(q), kb, vb, scratch, first, last, hd, nh, nkv, ns)
-            @test Array(out) ≈ reference(q, kv, vv, first, last) rtol = 1.0e-5
+            rounded = mma && AnviLLM.attention_chunks(last, 0) > 1
+            @test Array(out) ≈ reference(q, (rounded ? r16.((kv, vv)) : (kv, vv))..., first, last) rtol = 1.0e-5
         end
         # The last position read from the device, with a window, and three tokens.
         q = randn(rng, Float32, hd * nh * 3) ./ 4
@@ -158,9 +164,7 @@ end
         @test Array(out) ≈ reference(q, kv, vv, 119, 150) rtol = 1.0e-5
         out = devzeros(Float32, hd * nh * 3)
         attention!(out, DevArray(q), kb, vb, scratch, 0, 102, hd, nh, nkv, ns; last_from = DevArray(Int32[100, 101, 102]), tokens = 3)
-        # A backend's own tensor-operation kernels (Metal's) take these tokens and read the
-        # values rounded to `Float16`.
-        kt, vt = AnviLLM.has_chunk_matmul(DEV_BACKEND) && !AnviLLM.has_mma_tile(DEV_BACKEND) ? (Float32.(Float16.(kv)), Float32.(Float16.(vv))) : (kv, vv)
+        kt, vt = mma || tensor ? r16.((kv, vv)) : (kv, vv)
         for t in 0:2
             @test Array(out)[(t * hd * nh + 1):((t + 1) * hd * nh)] ≈ reference(q[(t * hd * nh + 1):((t + 1) * hd * nh)], kt, vt, 0, 100 + t) rtol = 1.0e-5
         end
@@ -243,7 +247,9 @@ end
                 oh = Array(o)
                 worst = max(worst, maximum(abs.(got[:, t + 1] .- oh)) / maximum(abs.(oh)))
             end
-            @test worst < 3.0e-5
+            # Without the window attention! takes its mma path, which reads block-cache values
+            # rounded to `Float16`; with it (one chunk per position) its exact one-chunk kernel.
+            @test worst < (iszero(window) ? 3.0e-3 : 3.0e-5)
         end
         kc = BlockRows(Q8_0Format(), devzeros(UInt8, 34 * 96))
         @test_throws "does not fill blocks" chunk_attention!(devzeros(Float32, 48 * 37), devzeros(Float32, 48 * 37), 48, 0, kc, kc, 0, 48, 1, 1)

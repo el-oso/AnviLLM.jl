@@ -7,7 +7,8 @@
 #
 # `model` is a key of ppl.jl's table. Prints the perplexity of each depth's `n` tokens and
 # writes every step's negative log-likelihood (Float32, depth after depth) to `out.f32`, for
-# comparing two builds token by token.
+# comparing two builds token by token. CACHE (environment) is the key and value cache type,
+# llama.cpp's names, one for both or `k,v` (default `f16`).
 using AnviLLM, GGUFForge, AMDGPU, Statistics, Printf
 
 const MODELS = Dict(
@@ -22,8 +23,14 @@ n = parse(Int, ARGS[4])
 depths = parse.(Int, ARGS[5:end])
 ids = Int32.(reinterpret(Int32, read(tokfile)))
 f = read_gguf(joinpath("/home/el_oso/Documents/claude/ornith15/models", MODELS[name]))
-m = load_model(f, ROCArray)
-st = ModelState(m, ROCArray; nctx = maximum(depths) + n + 1, chunk = 512)
+const CACHE_NAMES = Dict(
+    "f32" => F32Format(), "f16" => F16Format(), "q8_0" => Q8_0Format(), "q4_0" => Q4_0Format(),
+    "q4_1" => Q4_1Format(), "q5_0" => Q5_0Format(), "q5_1" => Q5_1Format(), "iq4_nl" => IQ4_NLFormat(),
+)
+cache_names = split(get(ENV, "CACHE", "f16"), ",")
+cache_k, cache_v = CACHE_NAMES[first(cache_names)], CACHE_NAMES[last(cache_names)]
+m = load_model(f, ROCArray; cache_k, cache_v)
+st = ModelState(m, ROCArray; nctx = maximum(depths) + n + 1, chunk = 512, cache_k, cache_v)
 
 # -log softmax(logits)[target + 1], in Float64 on the host.
 function nll(logits, target)

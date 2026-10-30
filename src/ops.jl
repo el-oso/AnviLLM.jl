@@ -1185,6 +1185,11 @@ end
 # The same with at most `P` parts: one part is each value rounded to `Float16`.
 @inline tile_parts(x::NTuple{8}, ::Val{2}) = tile_parts(x)
 @inline tile_parts(x::NTuple{8}, ::Val{1}) = (map(Float16, x),)
+# The parts of 8 values `attention_mma_kernel!` read from a cache: two for a cache of floats, one
+# for a `BlockRows` cache, whose values are rounded to `Float16` (far below their
+# quantization error).
+@inline cache_parts(x::NTuple{8}, ::Nothing) = tile_parts(x)
+@inline cache_parts(x::NTuple{8}, fmt) = tile_parts(x, Val(1))
 
 # `C + A * B` from the parts of A and B. Products of parts `i` and `j` with
 # `i + j > max(NA, NB) + 1` lie below the precision of the parts and are left out.
@@ -1258,7 +1263,7 @@ end
             else
                 values8_staged(vt, wave * 272, vcache, vfmt, c0 + p * 16, c1, NS, NKV, kvh, HD, dt * 16, r, half)
             end
-            vp = tile_parts(v)
+            vp = cache_parts(v, vfmt)
             ntuple(a -> mma_parts_sum(wf[a], vp, oj[a], backend), Val(NA))
         else
             oj
@@ -1662,7 +1667,7 @@ end
             sacc = zeros8(Val(NA))
             for i in 0:(TPS - 1)
                 d0 = (ds * TPS + i) * 16
-                kp = tile_parts(cache_load8(kcache, kfmt, kb + d0))
+                kp = cache_parts(cache_load8(kcache, kfmt, kb + d0), kfmt)
                 sacc = row_scores(sacc, q, qbs, d0, kp, r, GR, backend)
             end
             for a in 1:NA, k in 1:8
