@@ -18,7 +18,9 @@ target's state `st` (made with `chunk >= nmax + 1`) and the head's `ds` (a
 [`DraftState`](@ref) with `chunk >= st`'s). [`generate!`](@ref) runs it. It decodes greedily
 unless `sampling` is a [`SamplingParams`](@ref) with a temperature above zero, in which case
 the tokens are draws from `sample!`'s distribution for the target, by the rule of
-[`verify!`](@ref), reproducible from `seed`.
+[`verify!`](@ref), reproducible from `seed`. The constructor runs every chunk size a cycle
+takes once, so that decoding does not wait for their kernels' compilation; this clears
+`st`'s recurrent state and overwrites `nmax + 2` positions of both caches.
 """
 mutable struct Speculator{M <: Model, H <: DraftHead, S <: ModelState, D <: DraftState, V, I}
     m::M
@@ -52,7 +54,25 @@ function Speculator(m::Model, head::DraftHead, st::ModelState, ds::DraftState; n
         m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, n * (nmax + 1)), z(Float32, n),
         z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[],
     )
-    return configure!(sp, sampling, seed)
+    return configure!(warm_chunks!(sp), sampling, seed)
+end
+
+# Runs every chunk size a cycle can take once, so that their kernels are compiled before
+# decoding starts: the target's checks of 1 to `nmax + 1` tokens and the head's runs of 1 to
+# `nmax + 2` rows. They run from position `ATTN_CHUNK`, where attention spans more than one
+# chunk of the cache and takes the kernels of later positions. Overwrites those positions of
+# both caches and clears the target's recurrent state.
+function warm_chunks!(sp::Speculator)
+    (; m, head, st, ds, nmax) = sp
+    p = clamp(ATTN_CHUNK, 0, min(st.nctx, ds.st.nctx) - nmax - 2)
+    for T in 1:(nmax + 1)
+        prefill!(st, m, zeros(Int, T), p; logits = sp.logits)
+    end
+    for T in 1:min(nmax + 2, ds.chunk)
+        draft_rows!(ds, head, zeros(Int, T), ds.hs, p)
+    end
+    reset!(st)
+    return sp
 end
 
 """
