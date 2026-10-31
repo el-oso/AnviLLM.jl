@@ -67,6 +67,40 @@ kept the token after them is drawn from `p`. Both `p` and `q` are the distributi
 `sample!` with the same parameters (penalties, top-k, top-p, min-p, temperature),
 computed over the whole vocabulary on the device by [`sample_probs!`](@ref).
 
+## Draft vocabulary
+
+The head's output projection scores the whole vocabulary (248320 rows for Qwen3.8-27B-pi),
+and at one row per token it is the largest product a draft runs. `load_draft_head(...; vocab)`
+keeps only the rows of the tokens in `vocab`, gathered at load into a weight of their own in
+the output weight's format, and [`DraftState`](@ref)'s `logits` holds the head's logits
+over the whole vocabulary with `-Inf` for every other token. Greedy drafts are the argmax over
+the vocabulary given; sampled drafts are drawn from `sample!`'s distribution over those
+logits, which is zero outside it, and the same distribution is the `q` the target checks
+them with. The target still checks every draft, so the output is unchanged. In the server it
+is an override file's `draft_vocab` ([Server](server.md)); `bench/remeasure/draft_vocab.jl`
+writes the `K` tokens most frequent in a text corpus.
+
+The same setup as the table below, 256 tokens (median of three, a fresh process per
+setting), with the 16384, 32768 and 65536 tokens most frequent in 8.9 million tokens of
+coding transcripts (26891 distinct tokens; the larger sets add the rest by id):
+
+| Drafts per cycle | Vocabulary | tokens/s | tokens per cycle |
+|---|---|---|---|
+| 1 | whole | 52.9 | 1.94 |
+| 1 | 32768 | 55.6 | 1.94 |
+| 2 | whole | 67.7 | 2.82 |
+| 2 | 16384 | 73.1 | 2.76 |
+| 2 | 32768 | 74.3 | 2.82 |
+| 2 | 65536 | 73.0 | 2.82 |
+| 3 | whole | 75.4 | 3.63 |
+| 3 | 16384 | 82.3 | 3.49 |
+| 3 | 32768 | 85.1 | 3.63 |
+| 3 | 65536 | 83.4 | 3.63 |
+
+The head's Q8_0 output product takes 2.13 ms per draft over the whole vocabulary and 0.29 ms
+over 32768 tokens (`bench/remeasure/kernel_times.jl`), and its weight shrinks from 1.35 GB
+to 0.18 GB.
+
 ## In the server
 
 `anvillm serve --draft FILE` decodes every reply this way; see [Server](server.md).

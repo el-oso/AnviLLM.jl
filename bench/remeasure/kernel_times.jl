@@ -4,7 +4,8 @@
 #   MODEL=<35b|muse|qwen27b> taskset -c 0-5,12-17 julia --project=bench bench/remeasure/kernel_times.jl [nmax]
 #
 # Without `nmax`, steps are `forward!` plus `greedy!`; with it, `Speculator` cycles with `nmax`
-# drafts (MODEL 35b or qwen27b). The state launches directly (`graphs = false`) so that every
+# drafts (MODEL 35b or qwen27b); DRAFT_VOCAB, a token id list (`read_draft_vocab`), limits
+# the draft head to those tokens. The state launches directly (`graphs = false`) so that every
 # launch passes through `AMDGPU.Runtime.launch_tuple`, which this script wraps with a timing
 # event before and after the launch. A kernel's time is the span between its two events, so
 # the GPU idling while the host launches is not counted. Each profiled step starts behind a
@@ -147,7 +148,8 @@ if plain
     foreach(_ -> step!(), 1:64)
     runs = profile(step!)
 else
-    head = draftfile == file ? load_draft_head(fm, ROCArray, m; shared = true) : load_draft_head(read_gguf(joinpath(DIR, draftfile)), ROCArray, m)
+    vocab = haskey(ENV, "DRAFT_VOCAB") ? read_draft_vocab(ENV["DRAFT_VOCAB"]) : nothing
+    head = draftfile == file ? load_draft_head(fm, ROCArray, m; shared = true, vocab) : load_draft_head(read_gguf(joinpath(DIR, draftfile)), ROCArray, m; vocab)
     ds = DraftState(head, ROCArray; nctx, chunk = 512)
     sp = Speculator(m, head, st, ds; nmax)
     AnviLLM.start!(sp, prompt)

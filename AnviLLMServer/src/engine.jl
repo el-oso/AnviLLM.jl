@@ -50,14 +50,16 @@ cache_name(fmt) = only(k for (k, v) in CACHE_TYPES if v === fmt)
 
 """
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2,
-           defaults = Dict(), fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format())
+           draft_vocab = nothing, defaults = Dict(), fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format())
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
 next-token-prediction block, replies are decoded speculatively: the block proposes up to
 `draft_max` tokens after each one and the model checks them in one pass
 (`AnviLLM.Speculator`). Greedy replies are the same tokens as without it; sampled replies
-follow the same distribution but not the same random stream. The chat template, tokenizer and reply format come from the
+follow the same distribution but not the same random stream. With `draft_vocab`, the path of a
+token id list (`AnviLLM.read_draft_vocab`), the block scores and proposes only those tokens
+(`AnviLLM.load_draft_head`'s `vocab`); the model still checks every proposal. The chat template, tokenizer and reply format come from the
 file. [`complete`](@ref) runs requests one at a time. `close(engine)` frees the state and
 the weights.
 
@@ -106,7 +108,8 @@ end
 
 function Engine(
         path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4,
-        draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2, defaults::AbstractDict = Dict{String, Any}(),
+        draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2, draft_vocab::Union{Nothing, AbstractString} = nothing,
+        defaults::AbstractDict = Dict{String, Any}(),
         fit_ctx = nothing, cache_k::AnviLLM.AbstractQuantFormat = AnviLLM.F16Format(),
         cache_v::AnviLLM.AbstractQuantFormat = AnviLLM.F16Format(),
     )
@@ -127,7 +130,8 @@ function Engine(
     own = !isnothing(draft) && samefile(draft, path)
     try
         if !isnothing(draft)
-            head = AnviLLM.load_draft_head(own ? f : read_gguf(draft), DEVICE[], model; shared = own)
+            vocab = isnothing(draft_vocab) ? nothing : AnviLLM.read_draft_vocab(draft_vocab)
+            head = AnviLLM.load_draft_head(own ? f : read_gguf(draft), DEVICE[], model; shared = own, vocab)
             progress!(false)
         end
         if isnothing(fit_ctx)

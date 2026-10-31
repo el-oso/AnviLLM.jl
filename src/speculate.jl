@@ -47,6 +47,7 @@ function Speculator(m::Model, head::DraftHead, st::ModelState, ds::DraftState; n
     nmax < st.pre.chunk || throw(ArgumentError(lazy"nmax = $nmax drafts and the last token do not fit the state's chunk of $(st.pre.chunk)"))
     ds.chunk >= st.pre.chunk || throw(ArgumentError(lazy"the draft state's chunk ($(ds.chunk)) is smaller than the target's ($(st.pre.chunk))"))
     m.nembd == head.model.nembd || throw(DimensionMismatch("the draft head and the target have different hidden sizes"))
+    length(ds.logits) == m.output.w.M || throw(DimensionMismatch(lazy"the draft head's logits have $(length(ds.logits)) values, the target's $(m.output.w.M)"))
     z(T, len) = fill!(similar(st.x, T, len), zero(T))
     enable_trail!(st, nmax + 1)
     n = m.nembd
@@ -182,9 +183,9 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax)
         for i in 1:nmax
             i > 1 && draft_step!(ds, head, h, sp.n + i - 1)
             if isnothing(sp.rejection)
-                greedy!(ds.st)
+                greedy!(ds.st.row, ds.logits, ds.st.bestv, ds.st.besti)
             else
-                propose!(ds.st.row, sp.rejection, i, ds.st.logits, penalty_history(sp, proposed))
+                propose!(ds.st.row, sp.rejection, i, ds.logits, penalty_history(sp, proposed))
                 push!(proposed, Int(only(Array(ds.st.row))))
             end
             copyto!(view(sp.drafts, i:i), ds.st.row)

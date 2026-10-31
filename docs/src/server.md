@@ -173,12 +173,14 @@ first request is compilation for a model kind the process had not run yet. Unloa
 
 **Override files.** A file `NAME.anvillm.toml` beside `NAME.gguf` sets, all optional:
 `alias` (the model's id in the API; the file name still selects it), `ctx`, `draft` (a GGUF
-file, relative to the override file, or `false` for no drafting), `draft_max`,
+file, relative to the override file, or `false` for no drafting), `draft_max`, `draft_vocab`
+(a file of 0-based token ids, one per line, relative to the override file: the draft head then
+scores and proposes only those tokens; see [Speculative decoding](speculative.md)),
 `cache_type_k` and `cache_type_v` (as `--cache-type-k` and `--cache-type-v`), and a
 `[sampling]` table of request defaults (`temperature`, `top_k`, `top_p`, `min_p`,
 `repeat_penalty`, `frequency_penalty`, `presence_penalty`) that apply when a request leaves
 them out. For example, `Qwen3.8-27B-pi-Q4_K_M.anvillm.toml` holding `alias = "qwenpi-27b"`
-serves that model as `qwenpi-27b`. The file is read with Julia's TOML standard library. Unknown keys, values of the wrong type, and a `draft` file that does not exist make the model
+serves that model as `qwenpi-27b`. The file is read with Julia's TOML standard library. Unknown keys, values of the wrong type, and a `draft` or `draft_vocab` file that does not exist make the model
 fail to load with that message. A `ctx` that does not fit is refused when the model loads.
 
 **Endpoints.** The routes follow `llama-server`'s router (`tools/server/server-models.cpp`):

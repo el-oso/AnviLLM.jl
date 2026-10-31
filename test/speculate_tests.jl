@@ -104,6 +104,88 @@ end
     release!(m)
 end
 
+@testitem "qwen35 speculative decoding with a draft vocabulary: greedy equals decoding without drafts, sampled drafts follow the vocabulary's distribution (real GGUF)" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random
+
+    fm = read_gguf(joinpath(MODELS, "Qwen3.8-27B-pi-Q4_K_M.gguf"))
+    m = load_model(fm, DevArray; nctx = 2048)
+    fh = read_gguf(joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf"))
+    V = m.output.w.M
+    # The 32768 tokens most frequent in coding transcripts (bench/remeasure/draft_vocab.jl).
+    common = read_draft_vocab(joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.vocab32768.txt"))
+    @test length(common) == 32768
+    @test_throws "is empty" load_draft_head(fh, DevArray, m; vocab = Int[])
+    @test_throws "repeats a token id" load_draft_head(fh, DevArray, m; vocab = [1, 2, 1])
+    @test_throws "outside the vocabulary 0:$(V - 1)" load_draft_head(fh, DevArray, m; vocab = [0, V])
+
+    tok = GGUFTokenizer(fm)
+    chat(u) = "<|im_start|>user\n$u<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    prompt = tokenize(tok, chat("Write a Julia function that computes the n-th Fibonacci number iteratively, and explain how it works."); parse_special = true)
+    st = ModelState(m, DevArray; nctx = 2048, chunk = 64)
+    ref_st = ModelState(m, DevArray; nctx = 2048, chunk = 64)
+    reset!(ref_st)
+    prefill!(ref_st, m, prompt, 0)
+    greedy!(ref_st)
+    expected = [Int(only(Array(ref_st.row)))]
+    while length(expected) < 120
+        forward!(ref_st, m, length(prompt) + length(expected) - 1)
+        greedy!(ref_st)
+        push!(expected, Int(only(Array(ref_st.row))))
+    end
+
+    full = load_draft_head(fh, DevArray, m)
+    fds = DraftState(full, DevArray; nctx = 64, chunk = 8)
+    rng = MersenneTwister(5)
+    hin = DevArray(randn(rng, Float32, m.nembd))
+    lf = Array(draft_step!(fds, full, hin, 0; token = 107))
+    foreach(release!, (fds, full))
+    # The second vocabulary leaves out tokens of the reply, which then are never proposed.
+    for vocab in (common, common[1:512])
+        head = load_draft_head(fh, DevArray, m; vocab)
+        @test head.model.output.w.M == length(vocab)
+        inside = falses(V)
+        inside[vocab .+ 1] .= true
+        ds = DraftState(head, DevArray; nctx = 2048, chunk = 64)
+        # Each token's logit is the full head's; the others are -Inf.
+        l = Array(draft_step!(ds, head, hin, 0; token = 107))
+        @test l[inside] ≈ lf[inside] rtol = 1.0e-5
+        @test all(==(-Inf32), l[.!inside])
+        @test l[sort(vocab) .+ 1] == Array(ds.st.logits)
+        vocab === common || @test count(t -> !inside[t + 1], expected) > 10
+        for nmax in (1, 3)
+            sp = Speculator(m, head, st, ds; nmax)
+            @test generate!(sp, prompt, 120) == expected
+            vocab === common && @test sp.accepted > 0.75 * sp.drafted
+            release!(sp)
+        end
+
+        # Sampled: each proposal's distribution is the head's over the vocabulary, zero elsewhere,
+        # and the proposals are draws from it.
+        T = 0.7f0
+        sp = Speculator(m, head, st, ds; nmax = 3, sampling = SamplingParams(temperature = T, top_k = 0, top_p = 1, min_p = 0), seed = 3)
+        AnviLLM.start!(sp, prompt)
+        for _ in 1:20
+            AnviLLM.cycle!(sp)
+            q = Array(sp.rejection.q)
+            for i in 1:3
+                qi = q[((i - 1) * V + 1):(i * V)]
+                @test iszero(sum(qi[.!inside]))
+                @test sum(Float64, qi) ≈ 1 rtol = 1.0e-4
+            end
+            @test all(d -> inside[d + 1], Array(sp.drafts)[1:3])
+            # The last proposal's logits are still the head's.
+            lh = Float64.(Array(ds.logits))
+            w = exp.((lh .- maximum(lh)) ./ T)
+            @test q[(2V + 1):(3V)] ≈ w ./ sum(w) rtol = 1.0e-4 atol = 1.0e-7
+        end
+        release!(sp)
+        release!(ds)
+        release!(head)
+    end
+    foreach(release!, (st, ref_st))
+    release!(m)
+end
+
 @testitem "qwen35moe speculative decoding with the model's own block equals decoding without drafts (real GGUF)" setup = [Dev] begin
     using AnviLLM, GGUFForge
 

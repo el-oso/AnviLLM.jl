@@ -15,7 +15,10 @@
 # one for both or `k,v` (default `f16`; another type adds `_<k>_<v>` to the file name);
 # CONTEXT_FILE, a text file, replaces the source text as the context; DRAFT, a GGUF file, is
 # the file whose next-token-prediction block drafts (default: the model's own, or
-# Qwen3.8-27B-pi's for the two models without one).
+# Qwen3.8-27B-pi's for the two models without one). DRAFT_VOCAB, a token id list
+# (`read_draft_vocab`), limits the head to those tokens (`_v<K>` in the file name); with
+# VOCAB_ROWS=target their output rows are the model's own output weight's instead of the
+# head's (`_v<K>t`).
 using AnviLLM, GGUFForge, AMDGPU, Statistics, Printf
 
 const MODELS = "/home/el_oso/Documents/claude/ornith15/models"
@@ -45,8 +48,21 @@ tag = cache_names == ["f16"] ? "" : "_$(first(cache_names))_$(last(cache_names))
 m = load_model(fm, ROCArray; nctx, cache_k, cache_v)
 own = key ∉ ("qwen27b", "qwenbase")
 draftfile = get(ENV, "DRAFT", joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf"))
-head = own && !haskey(ENV, "DRAFT") ? load_draft_head(fm, ROCArray, m; shared = true) : load_draft_head(read_gguf(draftfile), ROCArray, m; shared = false)
+vocab = haskey(ENV, "DRAFT_VOCAB") ? read_draft_vocab(ENV["DRAFT_VOCAB"]) : nothing
+head = own && !haskey(ENV, "DRAFT") ? load_draft_head(fm, ROCArray, m; shared = true, vocab) : load_draft_head(read_gguf(draftfile), ROCArray, m; shared = false, vocab)
 haskey(ENV, "DRAFT") && (tag *= "_" * first(first(splitext(basename(ENV["DRAFT"]))), 16))
+if !isnothing(vocab)
+    rows = get(ENV, "VOCAB_ROWS", "head")
+    if rows == "target"
+        hm = head.model
+        out = OutputHead(AnviLLM.output_rows(m.output.w, sort(vocab), ROCArray), hm.output.pre, hm.output.softcap)
+        AnviLLM.free_arrays!(hm.output.w.data)
+        head = DraftHead(Model(hm.kinds, hm.order, hm.embed, hm.embed_scale, hm.embed_norm, out, hm.nembd, hm.eps, hm.ids0), head.enorm, head.hnorm, head.eh, head.vocab)
+    else
+        rows == "head" || error("VOCAB_ROWS must be head or target")
+    end
+    tag *= "_v$(length(vocab))" * (rows == "target" ? "t" : "")
+end
 tok = GGUFTokenizer(fm)
 st = ModelState(m, ROCArray; nctx, chunk = 512, cache_k, cache_v)
 ds = DraftState(head, ROCArray; nctx, chunk = 512, cache_k, cache_v)
@@ -107,6 +123,6 @@ for nmax in nmaxs
     sp = Speculator(m, head, st, ds; nmax)
     speculate(sp)
     local runs = [speculate(sp) for _ in 1:3]
-    rate = report("nmax$nmax", runs, ref, @sprintf(" accepted %.1f%% of proposals, %.2fx plain", 100 * sp.accepted / max(sp.drafted, 1), median([(ntokens - 1) / t for (_, t) in runs]) / base))
+    rate = report("nmax$nmax", runs, ref, @sprintf(" accepted %.1f%% of proposals, %.3f tokens/cycle, %.2fx plain", 100 * sp.accepted / max(sp.drafted, 1), (sp.accepted + sp.cycles) / max(sp.cycles, 1), median([(ntokens - 1) / t for (_, t) in runs]) / base))
     release!(sp)
 end

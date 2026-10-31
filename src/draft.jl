@@ -4,40 +4,75 @@
 # token and chaining on its own output; the target checks them in one chunk pass.
 
 """
-    DraftHead(model, enorm, hnorm, eh)
+    DraftHead(model, enorm, hnorm, eh, vocab = nothing)
 
 A next-token-prediction block: `model` holds its one layer, its token embedding and its output
 head; for a token `t` at position `p` and the target's normalized output `h` at `p - 1`, the
 residual stream entering the layer is `eh * [rmsnorm(embed(t)) .* enorm; rmsnorm(h) .* hnorm]`
 (`eh` takes `2n` values). The layer's output through the head gives the logits for position
-`p + 1`; its normalized output is the `h` of the next draft. Built by [`load_draft_head`](@ref).
+`p + 1`; its normalized output is the `h` of the next draft. With `vocab`, a device vector of
+sorted 0-based token ids, the output head holds only those tokens' rows, one per id in that
+order, and the head scores no other token. Built by [`load_draft_head`](@ref).
 """
-struct DraftHead{M <: Model, V, E <: QWeight}
+struct DraftHead{M <: Model, V, E <: QWeight, I}
     model::M
     enorm::V
     hnorm::V
     eh::E
+    vocab::I
 end
+DraftHead(model, enorm, hnorm, eh) = DraftHead(model, enorm, hnorm, eh, nothing)
 
 """
-    load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; shared = false) -> DraftHead
+    load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; shared = false, vocab = nothing) -> DraftHead
 
 The next-token-prediction block in `f` (for qwen35, a separate file holding block
 `block_count - 1`), its weights on the device. The embedding and output weights come from `f`
 when it has them, else from the `Model` `target`; with `shared` (`f` is the file `target` was
-loaded from), always from `target`, so they are on the device once. Throws `ArgumentError`
-for an architecture without a `draft_recipe`, a file without such a block, or a file without
-the weights `target` should supply when none is given.
+loaded from), always from `target`, so they are on the device once. With `vocab`, a
+collection of 0-based token ids ([`read_draft_vocab`](@ref)), the head's output weight is only
+those tokens' rows, copied from the output weight it would otherwise use, in that weight's
+format: the head then proposes only those tokens. Throws `ArgumentError` for an architecture
+without a `draft_recipe`, a file without such a block, the file without the weights `target`
+should supply when none is given, and a `vocab` that is empty, repeats an id or holds one
+outside the vocabulary.
 """
-function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; shared::Bool = false)
+function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; shared::Bool = false, vocab = nothing)
     shared && isnothing(target) && throw(ArgumentError("shared = true needs the target model"))
     arch = get(f.metadata, "general.architecture", nothing)
     arch isa AbstractString || throw(ArgumentError(lazy"the GGUF has no general.architecture: $(repr(arch))"))
+    ids = isnothing(vocab) ? nothing : sort!(Int32.(collect(vocab)))
+    if !isnothing(ids)
+        isempty(ids) && throw(ArgumentError("the draft vocabulary is empty"))
+        allunique(ids) || throw(ArgumentError("the draft vocabulary repeats a token id"))
+    end
     settle_frees!(get_backend(to_device(UInt8[])))
-    return draft_recipe(Val(Symbol(arch)), f, to_device, target, shared)
+    return draft_recipe(Val(Symbol(arch)), f, to_device, target, shared, ids)
 end
 
-draft_recipe(::Val{A}, f, to_device, target, shared) where {A} = throw(ArgumentError(lazy"no draft head recipe for architecture $A"))
+draft_recipe(::Val{A}, f, to_device, target, shared, vocab) where {A} = throw(ArgumentError(lazy"no draft head recipe for architecture $A"))
+
+"""
+    read_draft_vocab(path) -> Vector{Int32}
+
+The token ids in the text file `path`, one decimal 0-based id per line (blank lines are
+skipped): a vocabulary for [`load_draft_head`](@ref).
+"""
+read_draft_vocab(path::AbstractString) = Int32[parse(Int32, l) for l in eachline(path) if !isempty(strip(l))]
+
+# Rows `ids` (sorted, 0-based) of an `M`-row output weight as a weight of their own, on the
+# device: of tensor `name` of `f`, or of the device weight `w`.
+function output_rows(f::GGUFForge.GGUFFile, name::AbstractString, ids, to_device)
+    raw, _, fmt, K, M = tensor_layout(f, name)
+    check_vocab(ids, M)
+    return QWeight(upload(to_device, weight_eltype(fmt), row_pieces(raw, M, ids)), fmt, K, length(ids))
+end
+function output_rows(w::QWeight, ids, to_device)
+    check_vocab(ids, w.M)
+    raw = reinterpret(UInt8, Array(w.data))
+    return QWeight(upload(to_device, eltype(w.data), row_pieces(raw, w.M, ids)), w.fmt, w.K, length(ids))
+end
+check_vocab(ids, M) = 0 <= first(ids) && last(ids) < M || throw(ArgumentError(lazy"draft vocabulary ids $(first(ids)):$(last(ids)) outside the vocabulary 0:$(M - 1)"))
 
 # Always throws (`Union{}`), which StrictMode reports as not concrete (el-oso/StrictMode.jl#36).
 @strict_exempt :typestable from_target(::Nothing, field::Symbol) = throw(ArgumentError(lazy"the file has no $field of its own and no target model was given"))
@@ -48,9 +83,12 @@ from_target(target::Model, field::Symbol) = getfield(target, field)
 
 The draft head's sequence state: its layer's key/value cache for positions `0:nctx-1` and the
 buffers for `chunk` rows at once ([`draft_rows!`](@ref)) or one ([`draft_step!`](@ref)).
+`logits` holds the logits of the head's last run over the whole vocabulary: `st.logits` itself,
+or for a head with a `vocab`, a vector whose entries outside it stay `-Inf`.
 """
 struct DraftState{S <: ModelState, V, P}
     st::S
+    logits::V
     emb::V
     en::V
     hn::V
@@ -68,7 +106,8 @@ function DraftState(
     n = head.model.nembd
     z(len) = to_device(zeros(Float32, len))
     packed = to_device(zeros(Float16, matmul_scratch_length(head.eh.fmt, head.eh.K, chunk; parts = st.pre.parts)))
-    return DraftState(st, z(n * chunk), z(n * chunk), z(n * chunk), z(2n * chunk), z(n * chunk), packed, Int(chunk))
+    logits = isnothing(head.vocab) ? st.logits : to_device(fill(-Inf32, head.model.embed.M))
+    return DraftState(st, logits, z(n * chunk), z(n * chunk), z(n * chunk), z(2n * chunk), z(n * chunk), packed, Int(chunk))
 end
 
 """
@@ -85,6 +124,7 @@ end
 
 function release!(ds::DraftState)
     release!(ds.st)
+    ds.logits === ds.st.logits || free_arrays!(ds.logits)
     foreach(free_arrays!, (ds.emb, ds.en, ds.hn, ds.cat, ds.hs, ds.packed))
     return nothing
 end
@@ -112,7 +152,7 @@ end
 
 Runs the head on `tokens` (a host vector of at most `ds.chunk`) at positions `pos .+ (0:length(tokens)-1)`,
 adding their keys and values to its cache; `h` holds the target's normalized output before each
-token, `n` values per token. Returns the last row's logits (`ds.st.logits`); that row's
+token, `n` values per token. Returns the last row's logits (`ds.logits`); that row's
 normalized output is `last_hidden(ds, head, length(tokens))`.
 """
 function draft_rows!(ds::DraftState, head::DraftHead, tokens::AbstractVector{<:Integer}, h, pos::Integer)
@@ -128,7 +168,7 @@ function draft_rows!(ds::DraftState, head::DraftHead, tokens::AbstractVector{<:I
         T <= COLS_MAX ? matvec_cols!(y, w, x, T) : matmul!(y, w.data, x, w.fmt, w.K, w.M; pre.parts, ds.packed)
     end
     prefill_layers!(st, m, pos, T)
-    return st.logits
+    return spread_logits!(ds, head)
 end
 
 last_hidden(ds::DraftState, head::DraftHead, T::Integer) = view(ds.st.pre.h, ((T - 1) * head.model.nembd + 1):(T * head.model.nembd))
@@ -137,8 +177,9 @@ last_hidden(ds::DraftState, head::DraftHead, T::Integer) = view(ds.st.pre.h, ((T
     draft_step!(ds, head, h, pos; token = nothing) -> logits
 
 Runs the head on one token at position `pos` with the target's (or the previous draft's)
-normalized output `h` before it: `token`, or the token in `ds.st.row`, which `greedy!(ds.st)`
-sets from the logits on the device. The step's normalized output is `view(ds.st.h, 1:n)`.
+normalized output `h` before it: `token`, or the token in `ds.st.row`, which `greedy!` sets
+from the returned logits (`ds.logits`) on the device. The step's normalized output is
+`view(ds.st.h, 1:n)`.
 """
 function draft_step!(ds::DraftState, head::DraftHead, h, pos::Integer; token::Union{Nothing, Integer} = nothing)
     st = ds.st
@@ -150,5 +191,17 @@ function draft_step!(ds::DraftState, head::DraftHead, h, pos::Integer; token::Un
         matvec!(y, w, x, m.ids0)
     end
     launch_layers!(st, m, pos, no_observe)
-    return st.logits
+    return spread_logits!(ds, head)
+end
+
+# `ds.logits` from the head's logits: for a head with a `vocab`, each of its tokens' entries.
+function spread_logits!(ds::DraftState, head::DraftHead)
+    isnothing(head.vocab) && return ds.logits
+    spread_kernel!(get_backend(ds.logits), 256)(ds.logits, ds.st.logits, head.vocab; ndrange = length(head.vocab))
+    return ds.logits
+end
+
+@kernel function spread_kernel!(full, logits, ids)
+    i = @index(Global, Linear)
+    full[ids[i] + 1] = logits[i]
 end

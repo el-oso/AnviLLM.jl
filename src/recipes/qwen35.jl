@@ -95,21 +95,28 @@ recipe(::Val{:qwen35moe}, f::GGUFForge.GGUFFile, to_device) = recipe(Val(:qwen35
 
 # The next-token-prediction block of file `f` (its tensors `blk.<block_count - 1>.*`;
 # `token_embd.weight` and `output.weight` when the file has them and they are not `shared` with
-# `target`, else `target`'s): llama.cpp's
-# `graph_mtp` in `src/models/qwen35.cpp` and `src/models/qwen35moe.cpp`.
-function draft_recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device, target, shared)
+# `target`, else `target`'s; of the output weight, only the rows `vocab` unless it is
+# `nothing`): llama.cpp's `graph_mtp` in `src/models/qwen35.cpp` and `src/models/qwen35moe.cpp`.
+function draft_recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device, target, shared, vocab)
     (; key, v32, q, layer, eps) = qwen35_parts(f, to_device)
     nextn = Int(qwen35_key(f.metadata, "nextn_predict_layers", 0))
     nextn == 1 || throw(ArgumentError(lazy"the file has nextn_predict_layers = $nextn; the draft head needs exactly 1"))
     L = Int(key("block_count")) - 1
     p = "blk.$L.nextn."
+    # The output rows first: a vocabulary outside them throws before any other upload.
+    out = if !shared && haskey(f.index, "output.weight")
+        isnothing(vocab) ? q("output.weight") : output_rows(f, "output.weight", vocab, to_device)
+    else
+        w = from_target(target, :output).w
+        isnothing(vocab) ? w : output_rows(w, vocab, to_device)
+    end
     embd = !shared && haskey(f.index, "token_embd.weight") ? q("token_embd.weight") : from_target(target, :embed)
-    out = !shared && haskey(f.index, "output.weight") ? q("output.weight") : from_target(target, :output).w
     norm = haskey(f.index, p * "shared_head_norm.weight") ? v32(p * "shared_head_norm.weight") : from_target(target, :output).pre
     head = Model([layer(L)]; embed = embd, embed_scale = 1, output = OutputHead(out, norm, 0.0f0), eps, ids0 = to_device(Int32[0]))
-    return DraftHead(head, v32(p * "enorm.weight"), v32(p * "hnorm.weight"), q(p * "eh_proj.weight"))
+    ids = isnothing(vocab) ? nothing : to_device(vocab)
+    return DraftHead(head, v32(p * "enorm.weight"), v32(p * "hnorm.weight"), q(p * "eh_proj.weight"), ids)
 end
-draft_recipe(::Val{:qwen35moe}, f::GGUFForge.GGUFFile, to_device, target, shared) = draft_recipe(Val(:qwen35), f, to_device, target, shared)
+draft_recipe(::Val{:qwen35moe}, f::GGUFForge.GGUFFile, to_device, target, shared, vocab) = draft_recipe(Val(:qwen35), f, to_device, target, shared, vocab)
 
 # Three delta-net layers then one attention layer, twice, each layer's weights in the next
 # quantization format; for qwen35moe the feed-forward blocks are experts and a shared block,

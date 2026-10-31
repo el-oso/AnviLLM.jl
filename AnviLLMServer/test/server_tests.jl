@@ -707,7 +707,8 @@ end
         )
         write_toml(joinpath(dir, "C.anvillm.toml"), Dict("draft" => false, "cache_type_k" => "f32", "cache_type_v" => "f32"))
         write_toml(joinpath(dir, "Z.anvillm.toml"), Dict("draft" => "mtp/missing.gguf"))
-        write_toml(joinpath(dir, "M.anvillm.toml"), Dict("draft" => "../$(basename(dir))/mtp/mtp-A-Q8_0.gguf", "draft_max" => 4))
+        write(joinpath(dir, "mtp", "A.vocab.txt"), "5\n0\n")
+        write_toml(joinpath(dir, "M.anvillm.toml"), Dict("draft" => "../$(basename(dir))/mtp/mtp-A-Q8_0.gguf", "draft_max" => 4, "draft_vocab" => "mtp/A.vocab.txt"))
         entries = S.discover_models(dir)
         byid = Dict(e.id => e for e in entries)
         b = byid["bee"]
@@ -721,6 +722,7 @@ end
         @test c.layout.per_position - S.memory_layout(cf).per_position == sum(a -> 2 * 2 * a.hd * a.nkv, full)
         @test occursin("the draft file $(joinpath(dir, "mtp", "missing.gguf")) does not exist", byid["Z"].error)
         @test byid["M"].draft == joinpath(dir, "mtp", "mtp-A-Q8_0.gguf") && byid["M"].draft_max == 4
+        @test byid["M"].draft_vocab == joinpath(dir, "mtp", "A.vocab.txt") && isnothing(b.draft_vocab)
 
         bad = joinpath(dir, "bad.toml")
         write_toml(bad, Dict("contxt" => 1))
@@ -733,6 +735,8 @@ end
         @test_throws "sampling.top_p must be a number" S.read_override(bad)
         write_toml(bad, Dict("draft" => 3))
         @test_throws "draft must be a file name or false" S.read_override(bad)
+        write_toml(bad, Dict("draft_vocab" => "none.txt"))
+        @test_throws "the draft vocabulary file $(joinpath(dir, "none.txt")) does not exist" S.read_override(bad)
         write_toml(bad, Dict("cache_type_k" => "q3"))
         @test_throws "unknown cache_type_k \"q3\"" S.read_override(bad)
         write_toml(bad, Dict("cache_type_v" => 8))
@@ -842,7 +846,7 @@ end
     S.messages(e::FakeEngine, r, body) = S.send_json!(r, 200, Dict("type" => "message", "model" => e.id))
 
     entry(id; aliases = String[], error = nothing, ctx = nothing) =
-        S.ModelEntry(id, aliases, "/m/$id.gguf", "qwen35", nothing, 0, ctx, 65536, S.MemoryLayout(2^30, 1024, 2^20), Dict{String, Any}(), error, S.AnviLLM.F16Format(), S.AnviLLM.F16Format())
+        S.ModelEntry(id, aliases, "/m/$id.gguf", "qwen35", nothing, 0, ctx, 65536, S.MemoryLayout(2^30, 1024, 2^20), Dict{String, Any}(), error, S.AnviLLM.F16Format(), S.AnviLLM.F16Format(), nothing)
 
     function free_port()
         l = Sockets.listen(IPv4("127.0.0.1"), 0)
