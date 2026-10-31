@@ -55,6 +55,20 @@ for M in (1, 2, 4, 8)
         reinterpret(Float32, Base.llvmcall(($ir, "entry"), Int32, Tuple{Int32}, reinterpret(Int32, v)))
 end
 
+# `v_dot4_i32_iu8`: four byte products added to `c`, each operand's bytes signed or not.
+for (f, sa) in ((:dot4_us, "false"), (:dot4_ss, "true"))
+    ir = """
+    declare i32 @llvm.amdgcn.sudot4(i1 immarg, i32, i1 immarg, i32, i32, i1 immarg)
+    define i32 @entry(i32 %a, i32 %b, i32 %c) #0 {
+      %r = call i32 @llvm.amdgcn.sudot4(i1 $sa, i32 %a, i1 true, i32 %b, i32 %c, i1 false)
+      ret i32 %r
+    }
+    attributes #0 = { alwaysinline }
+    """
+    @eval @inline AnviLLM.$f(a::UInt32, b::UInt32, c::Int32, ::ROCBackend) =
+        Base.llvmcall(($ir, "entry"), Int32, Tuple{UInt32, UInt32, Int32}, a, b, c)
+end
+
 const WMMA = AMDGPU.Device.WMMA_RDNA4
 
 # gfx12's transposed 16-byte load: within each group of 8 lanes, lane `j` supplies the

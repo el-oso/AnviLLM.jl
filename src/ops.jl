@@ -1716,6 +1716,329 @@ end
     end
 end
 
+# Attention of one token over block caches (`BlockRows`, `kfmt` and `vfmt` not `nothing`),
+# without tile multiplies. Workgroup (kvh + 1, s + 1) takes the `G` query heads of key/value
+# head `kvh` and split `s` of the `nsplits` that the tiles of `WG` positions are divided
+# into (`cld` of them each; the last splits may be empty), tile by tile. Both caches are
+# bounds-checked once, for all their slots (`check_slots`). Scores: each thread takes one
+# position of the tile and loads its key row whole (`load_row`), then multiplies it with the
+# `G` queries (`key_row_scores`: in `Float32` from `qs`, or for Q4_0 and Q8_0 keys as integer
+# products with the queries rounded to 8 bits in `qw`, `qd`, `qc`). The weights are an
+# online softmax over the tiles: wavefront `g` takes head `g`'s scores, raises its running
+# maximum `m` and leaves `exp(m_old - m)` in `st`. Values: each wavefront takes every
+# `NW`-th position of the tile, two at a time, and lane `l` dimensions `8l .+ (0:7)` of each
+# 256 of it (`HD` a multiple of 256), with its `G × HD ÷ 32` sums and their block offsets'
+# corrections in registers (`add_weighted`); the wavefronts' sums are added through `red` at
+# the end. Writes the same partial sums, maximum and total weight to `part` as
+# `attention_mma_kernel!` for one token, for `attention_combine_kernel!`.
+@kernel function attention_block_token_kernel!(
+        part, q, kcache, vcache, kfmt, vfmt, lastp, window, nsplits,
+        ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{WG}, backend
+    ) where {HD, NH, NKV, NS, WG}
+    li = @index(Local, Linear)
+    gk, gs = @index(Group, NTuple)
+    kvh = gk - 1
+    s = gs - 1
+    if kvh < NKV
+        G = NH ÷ NKV
+        NW = WG ÷ 32
+        wave, lane = divrem(li - 1, 32)
+        qs = @localmem Float32 (NH ÷ NKV * HD,)
+        sc = @localmem Float32 (NH ÷ NKV * WG,)
+        st = @localmem Float32 (3 * (NH ÷ NKV),)
+        red = @localmem Float32 (NH ÷ NKV * HD,)
+        qw = @localmem UInt32 (NH ÷ NKV * HD ÷ 4,)
+        qd = @localmem Float32 (NH ÷ NKV * HD ÷ 32,)
+        qc = @localmem Float32 (NH ÷ NKV * HD ÷ 32,)
+        i = li
+        while i <= G * HD
+            qs[i] = q[kvh * G * HD + i]
+            red[i] = 0.0f0
+            i += WG
+        end
+        if li <= G
+            st[3li - 2] = -Inf32
+            st[3li - 1] = 0.0f0
+            st[3li] = 1.0f0
+        end
+        last = last_position(lastp)
+        check_slots(kcache, kfmt, NS * NKV * HD)
+        check_slots(vcache, vfmt, NS * NKV * HD)
+        first = first_position(last, window)
+        ntiles = cld(last - first + 1, WG)
+        per = cld(ntiles, nsplits)
+        t1 = min(s * per + per, ntiles) - 1
+        NJ = HD ÷ 256
+        acc = zeros8(Val(G * NJ))
+        cor = ntuple(_ -> 0.0f0, Val(G * NJ))
+        @synchronize
+        quantize_queries!(qw, qd, qc, qs, li, Val(G * HD ÷ 32), Val(WG))
+        @synchronize
+        for t in (s * per):t1
+            p0 = first + t * WG
+            u = p0 + li - 1
+            sg = key_row_scores(kcache, kfmt, ((min(u, last) % NS) * NKV + kvh) * HD, qs, qw, qd, qc, Val(G), Val(HD), backend)
+            for g in 1:G
+                sc[(g - 1) * WG + li] = u <= last ? sg[g] : -Inf32
+            end
+            @synchronize
+            tile_softmax!(sc, st, wave, lane, Val(G), Val(WG), Val(NW), backend)
+            @synchronize
+            acc = rescale_heads(acc, st, Val(NJ))
+            cor = rescale_heads(cor, st, Val(NJ))
+            r0 = p0 % NS
+            j = wave
+            while j < WG && p0 + j <= last
+                vs = tile_codes8(vcache, vfmt, r0, j, last - p0, kvh, lane, Val(NS), Val(NKV), Val(HD), Val(WG), Val(NW), Val(NJ), Val(2))
+                acc, cor = add_weighted(acc, cor, sc, j, vs, Val(WG), Val(NJ), Val(NW))
+                j += 2NW
+            end
+            @synchronize
+        end
+        for w in 0:(NW - 1)
+            if wave == w
+                for g in 1:G, jj in 1:NJ, k in 1:8
+                    red[(g - 1) * HD + 256 * (jj - 1) + 8 * lane + k] += acc[(g - 1) * NJ + jj][k] - cor[(g - 1) * NJ + jj]
+                end
+            end
+            @synchronize
+        end
+        i = li
+        while i <= G * HD
+            part[(s * NH + kvh * G) * HD + i] = red[i]
+            i += WG
+        end
+        if li <= G
+            moff = nsplits * NH * HD + 2 * (s * NH + kvh * G + li - 1)
+            part[moff + 1] = st[3li - 2]
+            part[moff + 2] = st[3li - 1]
+        end
+    end
+end
+
+# Whether `attention_block_token_kernel!` takes these caches for `G` query heads per
+# key/value head: block caches with `hd` a multiple of 256, key rows of whole 16-byte loads
+# (`load_row`), a value cache whose byte offsets fit 32 bits (`tile_codes8`), and at most
+# 2048 query values per workgroup (`G * hd`), whose `G * hd ÷ 32` value sums per lane stay in
+# registers and whose workgroup memory stays within 64 KiB (Gemma 4's 16 × 512 does not).
+block_token_attention(kcache, vcache, hd, G) = false
+function block_token_attention(kcache::BlockRows, vcache::BlockRows, hd, G)
+    kf = cache_block_format(kcache)
+    return iszero(hd % 256) && G * hd <= 2048 && iszero(hd ÷ block_elems(kf) * block_bytes(kf) % 16) &&
+        iszero(UInt(pointer(cache_data(kcache))) % 16) && length(cache_data(vcache)) <= typemax(Int32)
+end
+
+# The value sums `acc` of `attention_block_token_kernel!` (`NJ` per head) scaled by their
+# head's `exp(m_old - m)` in `st`.
+@inline rescale_heads(acc::NTuple{N}, st, ::Val{NJ}) where {N, NJ} =
+    ntuple(i -> map(x -> x * st[3 * ((i - 1) ÷ NJ + 1)], acc[i]), Val(N))
+# Throws unless the block cache `c` holds `n` values, so that every slot of it can be read
+# without a check per block.
+@inline check_slots(c, fmt, n) = (checkbounds(c, 1:(n ÷ block_elems(fmt) * block_bytes(fmt))); nothing)
+
+# Each value of a block is `d * (x - o)` from its block's scale `d`, a code `x` and the
+# format's offset `o` (`value_codes8`), so the value sums take `w * d` once per block and
+# position, add `w * d * x` per value, and add `w * d * o` once to a correction that is
+# subtracted at the end.
+
+# The codes of tile positions `j .+ NW .* (0:P-1)`, `NJ` blocks each, all loaded before any
+# is used: tile position `u` is in slot `r0 + u` modulo `NS`, and positions past `n` read
+# `n` (their weights are zero). Offsets are 32-bit (`block_token_attention` checks that the
+# value cache allows it).
+@inline function tile_codes8(c, fmt, r0, j, n, kvh, lane, ::Val{NS}, ::Val{NKV}, ::Val{HD}, ::Val{WG}, ::Val{NW}, ::Val{NJ}, ::Val{P}) where {NS, NKV, HD, WG, NW, NJ, P}
+    rb = Int32(HD ÷ block_elems(fmt) * block_bytes(fmt))
+    return ntuple(Val(P)) do r
+        u = min(j + (r - 1) * NW, n)
+        slot = Int32(r0 + u)
+        # A tile spans `WG` slots, so a ring of at least `WG` wraps it at most once.
+        slot = NS >= WG ? slot - ifelse(slot >= Int32(NS), Int32(NS), Int32(0)) : slot % Int32(NS)
+        row = (slot * Int32(NKV) + Int32(kvh)) * rb
+        ntuple(Val(NJ)) do jj
+            b, j0 = divrem(Int32(8 * lane + 256 * (jj - 1)), Int32(block_elems(fmt)))
+            # In bounds: `check_slots` checked every slot of the cache.
+            @inbounds value_codes8(fmt, c, row + b * Int32(block_bytes(fmt)), j0)
+        end
+    end
+end
+# `(d, x, o)` of values `j0 .+ (0:7)` of the block after `y[yo]`: its scale, their codes as
+# `Float32` and the format's offset; for other formats the values themselves, scale 1.
+Base.@propagate_inbounds value_codes8(fmt, y, yo, j0) = (1.0f0, block_values8(fmt, y, yo, j0), 0.0f0)
+Base.@propagate_inbounds function value_codes8(::Q4_0Format, y, yo, j0)
+    d = Float32(get_bytes(Float16, y, yo))
+    w = (get_bytes(UInt64, y, yo + 2 + j0 % 16) >> (4 * (j0 ÷ 16))) & 0x0f0f0f0f0f0f0f0f
+    return (d, ntuple(k -> Float32((w >> (8 * (k - 1))) % UInt8), Val(8)), 8.0f0)
+end
+Base.@propagate_inbounds function value_codes8(::Q8_0Format, y, yo, j0)
+    d = Float32(get_bytes(Float16, y, yo))
+    w = get_bytes(UInt64, y, yo + 2 + j0)
+    return (d, ntuple(k -> Float32(reinterpret(Int8, (w >> (8 * (k - 1))) % UInt8)), Val(8)), 0.0f0)
+end
+# `acc` and `cor` plus each head's weights of tile positions `j .+ NW .* (0:P-1)` (in `sc`)
+# times their codes `vs` and offsets.
+@inline function add_weighted(acc::NTuple{N}, cor::NTuple{N}, sc, j, vs::NTuple{P}, ::Val{WG}, ::Val{NJ}, ::Val{NW}) where {N, P, WG, NJ, NW}
+    for r in 1:P
+        acc, cor = let acc = acc, cor = cor, u = j + (r - 1) * NW, v = vs[r]
+            ws = ntuple(Val(N)) do i
+                g, jj = divrem(i - 1, NJ)
+                (u < WG ? sc[g * WG + u + 1] : 0.0f0) * v[jj + 1][1]
+            end
+            (
+                ntuple(i -> map((a, x) -> muladd(ws[i], x, a), acc[i], v[(i - 1) % NJ + 1][2]), Val(N)),
+                ntuple(i -> muladd(ws[i], v[(i - 1) % NJ + 1][3], cor[i]), Val(N)),
+            )
+        end
+    end
+    return acc, cor
+end
+
+# The scores of the `G` queries in `qs` (head `g` at `(g - 1) * HD`) with the key row of
+# `HD` values at value offset `kb` of a block cache, the whole row loaded before any of it is
+# used (`check_slots` checked every slot of the cache).
+@inline function key_row_scores(c, fmt, kb, qs, qw, qd, qc, ::Val{G}, ::Val{HD}, backend) where {G, HD}
+    rb = HD ÷ block_elems(fmt) * block_bytes(fmt)
+    yo0 = kb ÷ block_elems(fmt) * block_bytes(fmt)
+    row = load_row(c, yo0, Val(rb ÷ 16))
+    return row_dots(ntuple(_ -> 0.0f0, Val(G)), qs, row, fmt, Val(HD))
+end
+# `s` plus the dot products of the queries with the `HD` values of the block row `row`, 8
+# values at a time. Written out step by step: the steps index `row` with constants, so it
+# stays in registers (a loop over the steps puts it in scratch memory).
+@generated function row_dots(s, qs, row, fmt, ::Val{HD}) where {HD}
+    steps = [:(s = row_dots8(s, qs, row, fmt, $i, Val(HD))) for i in 0:(HD ÷ 8 - 1)]
+    return :(@inline; $(steps...); s)
+end
+@inline function row_dots8(s, qs, row, fmt, i, ::Val{HD}) where {HD}
+    b, j0 = divrem(8i, block_elems(fmt))
+    v = @inbounds block_values8(fmt, row, b * block_bytes(fmt), j0)
+    return head_dots(s, qs, v, 8i, Val(HD))
+end
+# For Q4_0 and Q8_0 keys the scores are integer dot products with the queries rounded to
+# 8 bits per block of 32 (`quantize_queries!`), as in the integer variant of llama.cpp's
+# Vulkan flash attention: value `(c - o) * d` of a key block with codes `c` (offset `o`: 8
+# for Q4_0, 0 for Q8_0) against query `x * dq` adds `d * dq * (Σ c * x - o * Σ x)`. Decode
+# perplexity of Qwen3.8-27B (q4_0 caches, 2048 tokens after 131072): 2.1149 against 2.1108
+# with `Float32` queries, a difference within the noise of the per-token differences.
+@inline function key_row_scores(c, fmt::Union{Q4_0Format, Q8_0Format}, kb, qs, qw, qd, qc, ::Val{G}, ::Val{HD}, backend) where {G, HD}
+    rb = HD ÷ 32 * block_bytes(fmt)
+    yo0 = kb ÷ 32 * block_bytes(fmt)
+    row = load_row(c, yo0, Val(rb ÷ 16))
+    return row_int_dots(ntuple(_ -> 0.0f0, Val(G)), row, qw, qd, qc, fmt, Val(HD), backend)
+end
+# `row_dots` of the integer products, block by block, written out as `row_dots` is.
+@generated function row_int_dots(s, row, qw, qd, qc, fmt, ::Val{HD}, backend) where {HD}
+    steps = [:(s = block_int_dots(s, row, qw, qd, qc, fmt, $b, Val(HD), backend)) for b in 0:(HD ÷ 32 - 1)]
+    return :(@inline; $(steps...); s)
+end
+# Bytes `i0 .+ (1:4)` of the byte tuple `row` as a little-endian word.
+@inline row_word(row, i0) = UInt32(row[i0 + 1]) | UInt32(row[i0 + 2]) << 8 | UInt32(row[i0 + 3]) << 16 | UInt32(row[i0 + 4]) << 24
+@inline function block_int_dots(s::NTuple{G}, row, qw, qd, qc, fmt::Q4_0Format, b, ::Val{HD}, backend) where {G, HD}
+    yo = 18b
+    d = Float32(get_bytes(Float16, row, yo))
+    w = ntuple(i -> row_word(row, yo + 2 + 4 * (i - 1)), Val(4))
+    lo = map(x -> x & 0x0f0f0f0f, w)
+    hi = map(x -> (x >> 4) & 0x0f0f0f0f, w)
+    return ntuple(Val(G)) do g
+        k = (g - 1) * (HD ÷ 32) + b
+        t = Int32(0)
+        for i in 1:4
+            t = dot4_us(lo[i], qw[8k + i], t, backend)
+            t = dot4_us(hi[i], qw[8k + 4 + i], t, backend)
+        end
+        muladd(d, muladd(qd[k + 1], Float32(t), -qc[k + 1]), s[g])
+    end
+end
+@inline function block_int_dots(s::NTuple{G}, row, qw, qd, qc, fmt::Q8_0Format, b, ::Val{HD}, backend) where {G, HD}
+    yo = 34b
+    d = Float32(get_bytes(Float16, row, yo))
+    w = ntuple(i -> row_word(row, yo + 2 + 4 * (i - 1)), Val(8))
+    return ntuple(Val(G)) do g
+        k = (g - 1) * (HD ÷ 32) + b
+        t = Int32(0)
+        for i in 1:8
+            t = dot4_ss(w[i], qw[8k + i], t, backend)
+        end
+        muladd(d * qd[k + 1], Float32(t), s[g])
+    end
+end
+
+# The `NB` blocks of 32 queries in `qs` rounded to 8 bits as llama.cpp's `quantize_q8_1`
+# rounds them: scale `d = max|x| / 127` into `qd`, codes `round(x / d)` packed 4 to a word
+# into `qw`, and `8 d Σ codes` (the Q4_0 offset's share) into `qc`.
+@inline function quantize_queries!(qw, qd, qc, qs, li, ::Val{NB}, ::Val{WG}) where {NB, WG}
+    i = li
+    while i <= NB
+        base = (i - 1) * 32
+        amax = 0.0f0
+        for k in 1:32
+            amax = max(amax, abs(qs[base + k]))
+        end
+        d = amax / 127.0f0
+        t = Int32(0)
+        for w in 0:7
+            word = UInt32(0)
+            for k in 0:3
+                x = iszero(amax) ? Int32(0) : unsafe_trunc(Int32, round(qs[base + 4w + k + 1] / d, RoundNearestTiesAway))
+                t += x
+                word |= (x % UInt32 & 0xff) << (8k)
+            end
+            qw[8 * (i - 1) + w + 1] = word
+        end
+        qd[i] = d
+        qc[i] = 8.0f0 * d * Float32(t)
+        i += WG
+    end
+    return nothing
+end
+
+# The `16N` bytes of `c` after offset `yo0` as `N` 16-byte loads: `yo0` a multiple of 16
+# and `c` 16-byte aligned.
+@inline function load_row(c, yo0, ::Val{N}) where {N}
+    p = reinterpret(Core.LLVMPtr{NTuple{16, VecElement{UInt8}}, 1}, pointer(c))
+    chunks = ntuple(i -> unsafe_load(p, yo0 ÷ 16 + i, Val(16)), Val(N))
+    return ntuple(i -> chunks[(i - 1) ÷ 16 + 1][(i - 1) % 16 + 1].value, Val(16N))
+end
+# `s[g]` plus head `g`'s queries in `qs` from dimension `d0` times the 8 values `v`.
+@inline head_dots(s::NTuple{G}, qs, v, d0, ::Val{HD}) where {G, HD} = ntuple(Val(G)) do g
+    t = s[g]
+    for k in 1:8
+        t = muladd(qs[(g - 1) * HD + d0 + k], v[k], t)
+    end
+    t
+end
+
+# The online softmax step of a tile of `WG` scores per head in `sc` (`-Inf` for positions
+# not attended): wavefront `g` takes head `g` (every `NW`-th head from its own), raises its
+# running maximum in `st[3g + 1]`, turns its scores into weights `exp(score - m)`, adds their
+# sum to the running total weight `st[3g + 2]` rescaled by `exp(m_old - m)`, and leaves that
+# scale in `st[3g + 3]` (1 while the head has attended no position).
+@inline function tile_softmax!(sc, st, wave, lane, ::Val{G}, ::Val{WG}, ::Val{NW}, backend) where {G, WG, NW}
+    g = wave
+    while g < G
+        mold = st[3g + 1]
+        m = mold
+        for k in 0:(WG ÷ 32 - 1)
+            m = max(m, sc[g * WG + lane + 32k + 1])
+        end
+        m = wave_reduce(max, m, backend)
+        z = 0.0f0
+        for k in 0:(WG ÷ 32 - 1)
+            x = sc[g * WG + lane + 32k + 1]
+            p = x == -Inf32 ? 0.0f0 : exp(x - m)
+            sc[g * WG + lane + 32k + 1] = p
+            z += p
+        end
+        z = wave_reduce(+, z, backend)
+        if iszero(lane)
+            a = m == -Inf32 ? 1.0f0 : exp(mold - m)
+            st[3g + 3] = a
+            st[3g + 1] = m
+            st[3g + 2] = muladd(a, st[3g + 2], z)
+        end
+        g += NW
+    end
+    return nothing
+end
+
 # The score tiles `sacc` (one per row tile) plus this lane's rows' queries from dimension `d0`
 # times the keys `kp`; rows from `GR` on are zero.
 @inline row_scores(sacc::NTuple{NA}, q, qbs, d0, kp, r, GR, backend) where {NA} =
@@ -1926,6 +2249,20 @@ function attention!(
             out, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), scratch, lastp, win, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK),
             Val(wg), Val(W), Val(Int(hd) ÷ W), Val(wg ÷ W * Int(hd)), backend; ndrange = wg * nh
         )
+    elseif isone(tokens) && block_token_attention(kcache, vcache, hd, G) && mma_attention(backend, W, G, (q, kcache, vcache))
+        kern = attention_block_token_kernel!(backend, (wg, 1))
+        args = (
+            scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), lastp, win, 1,
+            Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(wg), backend,
+        )
+        # `groups`, else `tune_attention!`'s choice for this shape, else the kernel's occupancy.
+        total = !isnothing(groups) ? Int(groups) : tuned_groups(backend, Int(hd), Int(nh), Int(nkv), Int(ns), Int(window), kcache, vcache, 1)
+        isnothing(total) && (total = prod(resident_groups(kern, args, wg)))
+        nsplits = clamp(total ÷ nkv, 1, cld(last - first + 1, wg))
+        gxs = padded_groups(nkv * nsplits, wg) == nkv * nsplits ? Int(nkv) : nkv + 1
+        kern(Base.setindex(args, nsplits, 9)...; ndrange = (wg * gxs, nsplits))
+        DP = combine_values(Int(hd))
+        attention_combine_kernel!(backend, wg)(out, scratch, nsplits, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * (Int(hd) ÷ DP))
     elseif mma_attention(backend, W, G, (q, kcache, vcache))
         tg = mma_tokens(Int(tokens), G)
         kern, args = attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg, tg)
@@ -1960,6 +2297,20 @@ function lane_xor end
 has_lane_xor(backend) = has_mma_tile(backend)
 # The same with the mask known when compiling, which a backend may exchange faster.
 @inline lane_xor(v, ::Val{M}, backend) where {M} = lane_xor(v, M, backend)
+
+# `c` plus the dot product of the 4 bytes of `a` with the 4 signed bytes of `b`, the bytes of
+# `a` read as unsigned (`dot4_us`) or signed (`dot4_ss`). A backend with a 4-byte dot
+# instruction defines its own.
+@inline dot4_us(a::UInt32, b::UInt32, c::Int32, backend) = dot4_bytes(a, b, c, false)
+@inline dot4_ss(a::UInt32, b::UInt32, c::Int32, backend) = dot4_bytes(a, b, c, true)
+@inline function dot4_bytes(a, b, c, signed_a)
+    for k in 0:3
+        x = (a >> (8k)) % UInt8
+        y = reinterpret(Int8, (b >> (8k)) % UInt8)
+        c += (signed_a ? Int32(reinterpret(Int8, x)) : Int32(x)) * Int32(y)
+    end
+    return c
+end
 
 # Query row `gr` (0-based) of a key/value head: token `gr ÷ G`, query head `kvh * G + gr % G`.
 @inline chunk_row(gr, G, kvh) = (gr ÷ G, kvh * G + gr % G)

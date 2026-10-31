@@ -219,7 +219,80 @@ end
     end
 end
 
-@testitem "chunk_attention! reads block caches as attention! does" setup = [Dev] begin
+# Exact attention over the values a cache holds, for the attention kernels' tests.
+@testmodule AttnRef begin
+    using AnviLLM
+    using AnviLLM: BlockRows, cache_data, cache_block_format, block_bytes, block_elems, dequantize_kv_row!
+    export held_values, exact_attention, rounded_queries
+
+    # The values of a cache on the host: a block cache's as `dequantize_kv_row!` gives them.
+    held_values(c::AbstractVector) = Float64.(Array(c))
+    function held_values(c::BlockRows)
+        fmt, b = cache_block_format(c), Array(cache_data(c))
+        return Float64.(dequantize_kv_row!(zeros(Float32, length(b) ÷ block_bytes(fmt) * block_elems(fmt)), fmt, b))
+    end
+    # Attention of the `nh` heads of `q` over positions `first:last` of caches holding `kv`,
+    # `vv` (`hd × nkv × ns`, position `p` in slot `p % ns`), in Float64.
+    function exact_attention(q, kv, vv, first, last, hd, nh, nkv, ns)
+        G = nh ÷ nkv
+        out = zeros(hd * nh)
+        for h in 0:(nh - 1)
+            kvh = h ÷ G
+            row(p) = ((p % ns) * nkv + kvh) * hd
+            s = [sum(Float64(q[h * hd + d]) * kv[row(p) + d] for d in 1:hd) for p in first:last]
+            w = exp.(s .- maximum(s))
+            for d in 1:hd
+                out[h * hd + d] = sum(w[i] * vv[row(p) + d] for (i, p) in enumerate(first:last)) / sum(w)
+            end
+        end
+        return out
+    end
+    # The queries `q` rounded to 8 bits per block of 32 as `attention!` rounds them for Q4_0
+    # and Q8_0 keys of one token: scale `max|x| / 127`, codes rounded to nearest, ties away.
+    function rounded_queries(q)
+        out = zeros(length(q))
+        for b in 0:(length(q) ÷ 32 - 1)
+            x = q[(32b + 1):(32b + 32)]
+            d = maximum(abs, x) / 127.0f0
+            out[(32b + 1):(32b + 32)] = iszero(d) ? zeros(32) : Float64.(round.(x ./ d, RoundNearestTiesAway)) .* d
+        end
+        return out
+    end
+end
+
+@testitem "attention! of one token over block caches matches exact attention (8-bit queries for Q4_0 and Q8_0 keys)" setup = [Dev, AttnRef] begin
+    using AnviLLM, GGUFForge, Random
+    using AnviLLM: BlockRows, quantize_kv_row!, kv_row_bytes, attention_scratch_length, block_token_attention
+
+    rng = MersenneTwister(37)
+    blocks(f, hd, n) = BlockRows(f, DevArray(reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, randn(rng, Float32, hd)) for _ in 1:n])))
+    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat())
+    # The kernel runs on a backend with `mma_tile`. Head sizes 256 and 512; rings smaller and
+    # larger than a tile of 256 positions (and one the positions wrap around); a sliding
+    # window; Q8_0 keys with Q4_0 values; one split and many.
+    AnviLLM.has_mma_tile(DEV_BACKEND) && for (kf, vf) in (((f, f) for f in fmts)..., (Q8_0Format(), Q4_0Format())),
+            (hd, nh, nkv, ns, last, window) in ((256, 24, 4, 71, 70, 0), (256, 24, 4, 1100, 1000, 0), (512, 8, 2, 700, 1300, 512), (256, 24, 4, 300, 2000, 300)),
+            groups in (nothing, 8, 1024)
+        kc, vc = blocks(kf, hd, nkv * ns), blocks(vf, hd, nkv * ns)
+        @test block_token_attention(kc, vc, hd, nh ÷ nkv)
+        q = randn(rng, Float32, hd * nh) ./ 4
+        out = devzeros(Float32, hd * nh)
+        first = iszero(window) ? 0 : last - window + 1
+        attention!(out, DevArray(q), kc, vc, devzeros(Float32, attention_scratch_length(ns, nh, hd)), first, last, hd, nh, nkv, ns; window, groups)
+        qr = kf isa Union{Q4_0Format, Q8_0Format} ? rounded_queries(q) : q
+        r = exact_attention(qr, held_values(kc), held_values(vc), first, last, hd, nh, nkv, ns)
+        @test maximum(abs.(Array(out) .- r)) / maximum(abs.(r)) < 2.0e-5
+    end
+    # The fallback of the 4-byte dot products, against their definition.
+    for _ in 1:100
+        a, b, c = rand(rng, UInt32), rand(rng, UInt32), rand(rng, Int32(-1000):Int32(1000))
+        bytes(x, signed) = [signed ? Int32(reinterpret(Int8, (x >> (8k)) % UInt8)) : Int32((x >> (8k)) % UInt8) for k in 0:3]
+        @test AnviLLM.dot4_us(a, b, c, nothing) == c + sum(bytes(a, false) .* bytes(b, true))
+        @test AnviLLM.dot4_ss(a, b, c, nothing) == c + sum(bytes(a, true) .* bytes(b, true))
+    end
+end
+
+@testitem "chunk_attention! over block caches matches exact attention" setup = [Dev, AttnRef] begin
     using AnviLLM, GGUFForge, Random
     using AnviLLM: BlockRows, chunk_attention!, quantize_kv_row!, kv_row_bytes
 
@@ -228,8 +301,9 @@ end
         rng = MersenneTwister(29)
         blocks(f, hd, n) = BlockRows(f, DevArray(reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, randn(rng, Float32, hd)) for _ in 1:n])))
         fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat())
-        # Against the one-position kernel for each position: head sizes 256 and 512 (one and two
-        # wavefronts per head), a sliding window, and Q8_0 keys with Q4_0 values.
+        # Against exact attention over the values the caches hold, for each position: head
+        # sizes 256 and 512 (one and two wavefronts per head), a sliding window, and Q8_0 keys
+        # with Q4_0 values.
         for (kf, vf) in (((f, f) for f in fmts)..., (Q8_0Format(), Q4_0Format())),
                 (hd, nh, nkv, window, p0, T, ns) in ((256, 8, 4, 0, 100, 37, 256), (512, 8, 2, 64, 300, 37, 100))
             nq, R, qo = hd * nh, hd * nh + 48, 8
@@ -238,25 +312,21 @@ end
             out = devzeros(Float32, nq * T)
             chunk_attention!(out, DevArray(yh), R, qo, kc, vc, p0, hd, nh, nkv; window)
             got = reshape(Array(out), nq, T)
-            scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd))
+            kv, vv = held_values(kc), held_values(vc)
             worst = 0.0
             for t in 0:(T - 1)
                 p = p0 + t
-                o = devzeros(Float32, nq)
-                attention!(o, DevArray(yh[(t * R + qo + 1):(t * R + qo + nq)]), kc, vc, scratch, iszero(window) ? 0 : max(0, p - window + 1), p, hd, nh, nkv, ns; window)
-                oh = Array(o)
+                oh = exact_attention(yh[(t * R + qo + 1):(t * R + qo + nq)], kv, vv, iszero(window) ? 0 : max(0, p - window + 1), p, hd, nh, nkv, ns)
                 worst = max(worst, maximum(abs.(got[:, t + 1] .- oh)) / maximum(abs.(oh)))
             end
-            # Without the window attention! takes its mma path, which reads block-cache values
-            # rounded to `Float16`; with it (one chunk per position) its exact one-chunk kernel.
-            @test worst < (iszero(window) ? 3.0e-3 : 3.0e-5)
+            @test worst < 3.0e-5
         end
         kc = BlockRows(Q8_0Format(), devzeros(UInt8, 34 * 96))
         @test_throws "does not fill blocks" chunk_attention!(devzeros(Float32, 48 * 37), devzeros(Float32, 48 * 37), 48, 0, kc, kc, 0, 48, 1, 1)
     end
 end
 
-@testitem "chunk_attention! through Float16 staging is as close to attention! as reading block caches" setup = [Dev] begin
+@testitem "chunk_attention! through Float16 staging is as close to exact attention as reading block caches" setup = [Dev, AttnRef] begin
     using AnviLLM, GGUFForge, Random
     using AnviLLM: BlockRows, chunk_attention!, chunk_acc_length, quantize_kv_row!, kv_row_bytes
 
@@ -280,13 +350,11 @@ end
             staging = (k = devzeros(Float16, S * hd * nkv), v = devzeros(Float16, S * hd * nkv), acc = devzeros(Float32, chunk_acc_length(T, nh, hd)))
             run(; kw...) = (out = devzeros(Float32, nq * T); chunk_attention!(out, DevArray(yh), R, qo, kc, vc, p0, hd, nh, nkv; window, parts = 1, kw...); reshape(Array(out), nq, T))
             staged, direct = run(; staging), run()
-            scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd))
+            kv, vv = held_values(kc), held_values(vc)
             worst_staged = worst_direct = 0.0
             for t in 0:(T - 1)
                 p = p0 + t
-                o = devzeros(Float32, nq)
-                attention!(o, DevArray(yh[(t * R + qo + 1):(t * R + qo + nq)]), kc, vc, scratch, iszero(window) ? 0 : max(0, p - window + 1), p, hd, nh, nkv, ns; window)
-                oh = Array(o)
+                oh = exact_attention(yh[(t * R + qo + 1):(t * R + qo + nq)], kv, vv, iszero(window) ? 0 : max(0, p - window + 1), p, hd, nh, nkv, ns)
                 worst_staged = max(worst_staged, maximum(abs.(staged[:, t + 1] .- oh)) / maximum(abs.(oh)))
                 worst_direct = max(worst_direct, maximum(abs.(direct[:, t + 1] .- oh)) / maximum(abs.(oh)))
             end
