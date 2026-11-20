@@ -2938,14 +2938,13 @@ end
 # exchanges. No lane waits on a barrier.
 @inline scale_state(s::NTuple{N}, c) where {N} = ntuple(i -> s[i] * c, Val(N))
 @inline update_state(s::NTuple{N}, k::NTuple{N}, d) where {N} = ntuple(i -> muladd(k[i], d, s[i]), Val(N))
-@inline dot_state(s::NTuple{N}, x::NTuple{N}) where {N} = pairwise_sum(ntuple(i -> s[i] * x[i], Val(N)))
 # A sum of halves: a chain of `log2(N)` additions rather than `N`.
 @inline pairwise_sum(t::Tuple{Any}) = t[1]
 @inline function pairwise_sum(t::NTuple{N}) where {N}
     h = N ÷ 2
     return pairwise_sum(ntuple(i -> t[i], Val(h))) + pairwise_sum(ntuple(i -> t[h + i], Val(N - h)))
 end
-# The sum of the products of `s` and `x`, one fused multiply-add after another.
+# The sum of the products of `s` and `x` as a chain of `muladd`s, which the backend may fuse.
 @inline fma_dot(acc, ::Tuple{}, ::Tuple{}) = acc
 @inline fma_dot(acc, s::Tuple, x::Tuple) = fma_dot(muladd(first(s), first(x), acc), Base.tail(s), Base.tail(x))
 # Unchecked: the reads are `R` values `stride` apart from a base inside the arrays, whose

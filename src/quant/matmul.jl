@@ -96,7 +96,7 @@ end
 @inline mm_tokens(t, tend, ::Val{NTW}) where {NTW} = ntuple(j -> min(t + 16 * (j - 1), tend - 1), Val(NTW))
 
 # Whether a wavefront whose first token is `t` has a token in the tile. One matrix's wavefronts all run
-# (a partial last tile's repeat its last token): skipping them there slows the product.
+# (a partial last tile's repeat its last token): for one matrix, the skip costs more than it saves.
 @inline mm_active(::Nothing, t, tend) = true
 @inline mm_active(tiles, t, tend) = t < tend
 
