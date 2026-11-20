@@ -11,7 +11,8 @@
 # tokens, reading the tokens' parts straight from the packed activations.
 #
 # `matmul_experts!` runs the same kernel over a list of tiles, each one expert's matrix by a
-# run of that expert's slots (`expert_slots!`), with `MM_TN_E` slots per tile.
+# run of that expert's slots (`expert_slots!`), with `MM_TN_E` slots per tile. Activations shared by
+# a token's slots (`gather`) are packed once per token, and each slot reads its token's column.
 
 const MM_TM = 64
 const MM_TN = 128
@@ -171,7 +172,7 @@ end
     return nothing
 end
 
-@kernel function mm_kernel!(y, w, xp, tiles, fmt, T, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{P}, ::Val{TM}, ::Val{TN}, ::Val{NTW}, backend) where {K, M, KT, P, TM, TN, NTW}
+@kernel function mm_kernel!(y, w, xp, cols, tiles, fmt, T, NC, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{P}, ::Val{TM}, ::Val{TN}, ::Val{NTW}, backend) where {K, M, KT, P, TM, TN, NTW}
     li = @index(Local, Linear)
     gm, gt = @index(Group, NTuple)
     e0, t0, tend, live = mm_tile(tiles, gt, T, M, TN)
@@ -191,6 +192,7 @@ end
     # for tiles past `tend` (their sums are not stored). A wavefront whose tokens all lie past `tend`
     # runs no multiplies: its sums are zero and not stored.
     toks = mm_tokens(t0 + wn * 16 * NTW + r, tend, Val(NTW))
+    bcols = map(t -> mm_col(cols, t), toks)
     acc = ntuple(_ -> zero8(), Val(2 * NTW))
     active = mm_active(tiles, t0 + wn * 16 * NTW, tend)
     # Workgroups past the last tile run no passes and store nothing (the whole workgroup together).
@@ -205,7 +207,7 @@ end
         # A sum restarted every pass: `mma_tile`'s own accumulation loses accuracy over long
         # chains (measured: error growing with K, 9e-5 at K = 17408 against 3e-6 this way).
         pass = if active
-            mm_pass(ntuple(_ -> zero8(), Val(2 * NTW)), ws, (wm * 32 + r) * KPAD + 8 * half, xp, toks, T, KT, p * KP + 8 * half, Val(P), backend)
+            mm_pass(ntuple(_ -> zero8(), Val(2 * NTW)), ws, (wm * 32 + r) * KPAD + 8 * half, xp, bcols, NC, KT, p * KP + 8 * half, Val(P), backend)
         else
             ntuple(_ -> zero8(), Val(2 * NTW))
         end
@@ -293,7 +295,7 @@ function matmul!(
             mm_pack_kernel!(backend, 256)(xp, x, pair, nothing, Int(T), fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
             WG = mm_workgroup(MM_TM, MM_TN, MM_NTW)
             mm_kernel!(backend, (WG, 1))(
-                y, w, xp, nothing, fmt, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN), Val(MM_NTW), backend;
+                y, w, xp, nothing, nothing, fmt, Int(T), Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN), Val(MM_NTW), backend;
                 ndrange = (cld(M, MM_TM) * WG, cld(T, MM_TN)),
             )
         else
@@ -339,10 +341,10 @@ function matmul_experts!(
     has_mma_tile(backend) && default_reduction_width(backend) == 32 ||
         throw(ArgumentError(lazy"matmul_experts! needs mma_tile, which $backend does not provide"))
     KT = mm_packed_length(fmt, K, parts)
-    mm_pack_kernel!(backend, 256)(packed, x, nothing, gather ? slots.tok : nothing, S, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = S * KT)
+    mm_pack_kernel!(backend, 256)(packed, x, nothing, nothing, ncols, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = ncols * KT)
     WG = mm_workgroup(MM_TM, MM_TN_E, MM_NTW)
     mm_kernel!(backend, (WG, 1))(
-        y, w, packed, slots.tiles, fmt, S, Int(M), 0, Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN_E), Val(MM_NTW), backend;
+        y, w, packed, gather ? slots.tok : nothing, slots.tiles, fmt, S, ncols, Int(M), 0, Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN_E), Val(MM_NTW), backend;
         ndrange = (cld(M, MM_TM) * WG, max_tiles(slots)),
     )
     return y
