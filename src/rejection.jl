@@ -85,12 +85,12 @@ function verify!(out, r::Rejection, logits, proposals, history = ())
         pd = Array(view(row(r, r.p, j), (d + 1):(d + 1)))[1]
         qd = Array(view(row(r, r.q, j), (d + 1):(d + 1)))[1]
         uniform!(r.target) * qd < pd && continue
-        p = Float64.(Array(row(r, r.p, j)))
-        q = Float64.(Array(row(r, r.q, j)))
-        residual = max.(p .- q, 0.0)
+        p = Array(row(r, r.p, j))
+        q = Array(row(r, r.q, j))
+        residual = max.(Float64.(p) .- Float64.(q), 0.0)
         total = sum(residual)
         # Equal distributions keep every proposal; a total of zero is rounding.
-        iszero(total) && (residual = p; total = sum(p))
+        iszero(total) && (residual = Float64.(p); total = sum(residual))
         target = uniform!(r.target) * total
         token = something(findfirst(>(target), cumsum(residual)), findlast(>(0), residual))
         return j - 1, token - 1
