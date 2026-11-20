@@ -94,6 +94,11 @@ end
 # The token at `t` and the next `NTW - 1` tiles' (16 apart), clamped to the tile's last token `tend - 1`.
 @inline mm_tokens(t, tend, ::Val{NTW}) where {NTW} = ntuple(j -> min(t + 16 * (j - 1), tend - 1), Val(NTW))
 
+# Whether a wavefront whose first token is `t` has a token in the tile. One matrix's wavefronts all run
+# (a partial last tile's repeat its last token): skipping them there slows the product.
+@inline mm_active(::Nothing, t, tend) = true
+@inline mm_active(tiles, t, tend) = t < tend
+
 # Workgroup column `gt`'s tile: the first weight row (`e * M` for expert `e`), its columns
 # `t0:(tend - 1)`, and whether the tile exists. `tiles` is `nothing` (one matrix, every
 # column) or `[n; e₁; s₁; s₁′; …]`, `n` tiles of expert `eᵢ` over columns `sᵢ:(sᵢ′ - 1)`.
@@ -183,9 +188,11 @@ end
     wl = @localmem Float16 (P == 2 ? TM * mm_kpad(P) : 1,)
     ws = PartsStore{P}(P == 2 ? (wh, wl) : (wh,))
     # This lane's token in each of the wavefront's token tiles, the tile's last real token
-    # for tiles past `tend` (their sums are not stored).
+    # for tiles past `tend` (their sums are not stored). A wavefront whose tokens all lie past `tend`
+    # runs no multiplies: its sums are zero and not stored.
     toks = mm_tokens(t0 + wn * 16 * NTW + r, tend, Val(NTW))
     acc = ntuple(_ -> zero8(), Val(2 * NTW))
+    active = mm_active(tiles, t0 + wn * 16 * NTW, tend)
     # Workgroups past the last tile run no passes and store nothing (the whole workgroup together).
     # The weights of the next pass are loaded before this pass's multiplies, which hide the
     # loads' latency, and written to local memory after them.
@@ -197,7 +204,11 @@ end
         p + 1 < NP && (loads = mm_loads(fmt, w, p + 1, li, r0, e0, M, Val(K), Val(P), Val(TM), Val(WG)))
         # A sum restarted every pass: `mma_tile`'s own accumulation loses accuracy over long
         # chains (measured: error growing with K, 9e-5 at K = 17408 against 3e-6 this way).
-        pass = mm_pass(ntuple(_ -> zero8(), Val(2 * NTW)), ws, (wm * 32 + r) * KPAD + 8 * half, xp, toks, T, KT, p * KP + 8 * half, Val(P), backend)
+        pass = if active
+            mm_pass(ntuple(_ -> zero8(), Val(2 * NTW)), ws, (wm * 32 + r) * KPAD + 8 * half, xp, toks, T, KT, p * KP + 8 * half, Val(P), backend)
+        else
+            ntuple(_ -> zero8(), Val(2 * NTW))
+        end
         acc = map((s, q) -> map(+, s, q), acc, pass)
         @synchronize
     end
