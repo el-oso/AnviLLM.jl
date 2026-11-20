@@ -1548,6 +1548,19 @@ end
     @test got[1] == expected[1]
     @test s.demand_misses > 1000
     @test s.prefetch_used > 0
+    @test s.streamed > 0
+
+    # A prompt chunk does not evict the experts it keeps: repeating it finds many of them in place,
+    # where evicting by recency would find none (the chunk uses more experts than the cache holds).
+    st = ModelState(m, DevArray; nctx = 1024, chunk = 512, prefill_parts = 1)
+    chunk = Int32.(rand(MersenneTwister(9), 100:50000, 512))
+    prefill!(st, m, chunk)
+    reset_offload_stats!(m)
+    reset!(st)
+    prefill!(st, m, chunk)
+    s = offload_stats(m)
+    @test s.demand_hits > (s.demand_hits + s.demand_misses) ÷ 20
+    release!(st)
     release!(m)
     GC.gc(true)
 end

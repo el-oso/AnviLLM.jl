@@ -10,6 +10,10 @@
 # At each break the experts the next layer will probably choose (its router applied to this
 # layer's input) start uploading at once, on the upload task (`Uploader`), while this layer
 # computes.
+#
+# A prompt chunk (more than `COLS_MAX` positions) uses most experts of every layer, more than the
+# pool holds, so evicting by recency would upload every expert again for each chunk. It keeps the
+# most used experts resident instead and streams the rest through a scratch ring (`claim_chunk!`).
 
 # --- Backend operations ------------------------------------------------------------------
 
@@ -50,6 +54,12 @@ abstract type OffloadHost end
 slots form a list from least to most recently used (`head` to `tail`); a slot is not
 evicted while it holds an expert the current break asked for (`stamp`) or is still being
 filled (`pending`: 1 until the upload task reports it done).
+
+A prompt chunk of more than `COLS_MAX` positions does not go through the list: it ranks the slots
+by the use counts of their experts (`rank`, least used first). The first `nscratch` of them form the
+scratch ring (`ring` the last one handed out): experts the chunk does not keep are uploaded
+there, over one another. The others are resident: an expert takes the slot of the next least used
+one (`cursor` in `rank`) only when it is used more than the expert there.
 """
 mutable struct ExpertPool{G, D}
     gu::G
@@ -65,16 +75,21 @@ mutable struct ExpertPool{G, D}
     stamp::Vector{Int}
     pending::Vector{Int8}
     prefetched::Vector{Bool}
+    rank::Vector{Int32}
+    nscratch::Int
+    cursor::Int
+    ring::Int
 end
 
-function ExpertPool(gu, down, gu_bytes, down_bytes, nslots)
+function ExpertPool(gu, down, gu_bytes, down_bytes, nslots, nscratch)
     nslots >= 1 || throw(ArgumentError("an expert pool needs at least one slot"))
+    nscratch < nslots || throw(ArgumentError("an expert pool needs more slots than its scratch ring"))
     prev = Int32.(0:(nslots - 1))
     next = Int32.(2:(nslots + 1))
     next[end] = 0
     return ExpertPool(
         gu, down, Int(gu_bytes), Int(down_bytes), Int(nslots), fill(Int32(-1), nslots), prev, next, Int32(1), Int32(nslots),
-        zeros(Int, nslots), zeros(Int8, nslots), fill(false, nslots),
+        zeros(Int, nslots), zeros(Int8, nslots), fill(false, nslots), Int32.(1:nslots), Int(nscratch), nscratch + 1, 0,
     )
 end
 
@@ -90,6 +105,19 @@ function touch!(p::ExpertPool, s::Integer)
     p.next[s] = 0
     p.next[p.tail] = s
     p.tail = s
+    return nothing
+end
+
+# Moves slot `s` to the least recently used end.
+function cool!(p::ExpertPool, s::Integer)
+    p.head == s && return nothing
+    a, b = p.prev[s], p.next[s]
+    p.next[a] = b
+    iszero(b) ? (p.tail = a) : (p.prev[b] = a)
+    p.prev[s] = 0
+    p.next[s] = p.head
+    p.prev[p.head] = s
+    p.head = s
     return nothing
 end
 
@@ -313,8 +341,9 @@ mutable struct OffloadStats
     wait_ns::Int
     break_ns::Int
     sync_ns::Int
+    streamed::Int
 end
-OffloadStats() = OffloadStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+OffloadStats() = OffloadStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 """
     ExpertOffload
@@ -326,7 +355,9 @@ slot holding expert `key % E` of layer `key ÷ E` (`0` if none). `epoch` counts 
 vector, every demanded `key` is appended to it. `spin_limit` is the number of polls after which
 a device gives up waiting for the host. `fault`, when not `nothing`, is called as
 `fault(:before_ack, break_number)` before the host answers a break through the mailbox, to test
-recovery. `busy` is 1 while a step runs: steps of one model do not run concurrently.
+recovery. `busy` is 1 while a step runs: steps of one model do not run concurrently. `uses[key + 1]`
+counts the positions routed to the expert `key` (halved at each prompt chunk), which decides which
+experts a prompt chunk keeps resident (`ExpertPool`).
 """
 mutable struct ExpertOffload <: OffloadHost
     pools::Vector{ExpertPool}
@@ -354,6 +385,9 @@ mutable struct ExpertOffload <: OffloadHost
     busy::Threads.Atomic{Int}
     freed::Bool
     backend::Any
+    uses::Vector{Int32}
+    tally::Vector{Int32}
+    misses::Vector{Int32}
 end
 
 # Ends the upload task after its queued uploads and frees what the offload holds on the host and
@@ -403,19 +437,7 @@ function acquire!(layer::ExpertLayer, e::Integer, demand::Bool)
     key = layer.base + Int(e)
     s = off.slot_of[key + 1]
     if s > 0
-        touch!(pool, s)
-        pool.stamp[s] = off.epoch
-        if demand
-            off.stats.demand_hits += 1
-            if pool.prefetched[s]
-                off.stats.prefetch_used += 1
-                pool.prefetched[s] = false
-            end
-            if slot_pending(pool, s)
-                promote!(off.uploader, pool, s)
-                push!(off.waiting, (pool, Int(s)))
-            end
-        end
+        hit!(off, pool, s, demand)
         return s
     end
     demand ? (off.stats.demand_misses += 1) : (off.stats.prefetch_issued += 1)
@@ -425,13 +447,40 @@ function acquire!(layer::ExpertLayer, e::Integer, demand::Bool)
         v, filling = victim(pool, off.epoch)
     end
     iszero(v) && throw(ArgumentError(lazy"the expert cache holds $(pool.nslots) slots, too few for the experts one step needs"))
+    return fill_slot!(off, layer, e, v, demand, true)
+end
+
+# Marks slot `s`, which holds an expert asked for, as used by the current break; a demanded
+# one still being filled is added to the uploads the break waits for (`wait_slots!`).
+function hit!(off::ExpertOffload, pool::ExpertPool, s::Integer, demand::Bool)
+    touch!(pool, s)
+    pool.stamp[s] = off.epoch
+    demand || return nothing
+    off.stats.demand_hits += 1
+    if pool.prefetched[s]
+        off.stats.prefetch_used += 1
+        pool.prefetched[s] = false
+    end
+    if slot_pending(pool, s)
+        promote!(off.uploader, pool, s)
+        push!(off.waiting, (pool, Int(s)))
+    end
+    return nothing
+end
+
+# Requests the upload of expert `e` of `layer` into slot `v` of its pool, which stops holding
+# its expert; `recent` puts the slot at the most recently used end of the pool's list, else at
+# the least recently used.
+function fill_slot!(off::ExpertOffload, layer::ExpertLayer, e::Integer, v::Integer, demand::Bool, recent::Bool)
+    pool = layer.pool
+    key = layer.base + Int(e)
     old = pool.key_of[v]
     old >= 0 && (off.slot_of[old + 1] = 0)
     pool.key_of[v] = key
     off.slot_of[key + 1] = v
     pool.stamp[v] = off.epoch
     pool.prefetched[v] = !demand
-    touch!(pool, v)
+    recent ? touch!(pool, v) : cool!(pool, v)
     pool.pending[v] = 1
     demand && push!(off.waiting, (pool, Int(v)))
     submit!(
@@ -441,6 +490,92 @@ function acquire!(layer::ExpertLayer, e::Integer, demand::Bool)
         ), demand,
     )
     return v
+end
+
+# Ranks the slots of every pool by the use counts of their experts, after halving the counts so
+# that older uses weigh less, and restarts the scratch ring and the resident cursor.
+function begin_chunk!(off::ExpertOffload)
+    uses = off.uses
+    uses .>>= 1
+    for pool in off.pools
+        score = [k < 0 ? Int32(-1) : uses[k + 1] for k in pool.key_of]
+        pool.rank = sortperm(score; alg = MergeSort)
+        pool.cursor = pool.nscratch + 1
+        pool.ring = 0
+    end
+    return nothing
+end
+
+# The slot of the least used resident expert of `pool` if it is used less than `count`, else 0;
+# slots the break uses or is filling are passed over.
+function next_resident!(off::ExpertOffload, pool::ExpertPool, count)
+    while pool.cursor <= pool.nslots
+        v = pool.rank[pool.cursor]
+        if pool.stamp[v] != off.epoch && !slot_pending(pool, v)
+            old = pool.key_of[v]
+            (old < 0 || off.uses[old + 1] < count) || return Int32(0)
+            pool.cursor += 1
+            return v
+        end
+        pool.cursor += 1
+    end
+    return Int32(0)
+end
+
+# The next slot of the scratch ring not used by the break and not being filled.
+function next_scratch!(off::ExpertOffload, pool::ExpertPool)
+    for attempt in 1:2
+        for _ in 1:(pool.nscratch)
+            pool.ring = pool.ring % pool.nscratch + 1
+            v = pool.rank[pool.ring]
+            pool.stamp[v] != off.epoch && !slot_pending(pool, v) && return v
+        end
+        attempt == 1 && wait_idle!(off.uploader)
+    end
+    throw(ArgumentError(lazy"the scratch ring of $(pool.nscratch) slots is too small for the experts one layer needs"))
+end
+
+# Fills `e2s[e + 1]` with the slot (0-based) of each expert `e` among the `n` ids `hids` of a prompt
+# chunk's layer. Those in a slot are used from it. The others are taken in order of the positions
+# routed to them: one used more than the least used resident expert takes that one's slot, the
+# rest are uploaded into the scratch ring and leave the resident experts where they are.
+function claim_chunk!(off::ExpertOffload, layer::ExpertLayer, hids, n, e2s)
+    pool = layer.pool
+    tally = off.tally
+    fill!(tally, 0)
+    for i in 1:n
+        e = hids[i]
+        0 <= e < off.E || throw(ArgumentError(lazy"the device chose expert $e of 0:$(off.E - 1)"))
+        tally[e + 1] += 1
+    end
+    misses = off.misses
+    empty!(misses)
+    fill!(e2s, -1)
+    for e in 0:(off.E - 1)
+        c = tally[e + 1]
+        iszero(c) && continue
+        key = layer.base + e
+        off.uses[key + 1] += c
+        s = off.slot_of[key + 1]
+        if s > 0
+            hit!(off, pool, s, true)
+            e2s[e + 1] = s - 1
+        else
+            push!(misses, e)
+        end
+    end
+    sort!(misses; by = e -> -tally[e + 1], alg = MergeSort)
+    for e in misses
+        off.stats.demand_misses += 1
+        v = next_resident!(off, pool, off.uses[layer.base + e + 1])
+        resident = !iszero(v)
+        if !resident
+            v = next_scratch!(off, pool)
+            off.stats.streamed += 1
+        end
+        e2s[e + 1] = fill_slot!(off, layer, e, v, true, resident) - 1
+    end
+    return nothing
 end
 
 # Waits until the uploads of the slots `acquire!` returned for demanded experts have finished.
@@ -484,6 +619,7 @@ end
 function claim_slots!(off::ExpertOffload, layer::ExpertLayer, hids, hsids, n)
     for i in 1:n
         hsids[i] = acquire!(layer, hids[i], true) - 1
+        off.uses[layer.base + hids[i] + 1] += 1
         isnothing(off.trace) || push!(off.trace, layer.base + hids[i])
     end
     return nothing
@@ -530,12 +666,8 @@ function run_break!(layer::ExpertLayer, buf, T::Integer)
     by_expert = T > COLS_MAX
     if by_expert
         he2s = host_vector!(off, :he2s, off.E)
-        fill!(view(he2s, 1:(off.E)), -1)
-        for i in 1:n
-            e = hids[i]
-            he2s[e + 1] >= 0 && continue
-            he2s[e + 1] = acquire!(layer, e, true) - 1
-        end
+        iszero(layer.index) && begin_chunk!(off)
+        claim_chunk!(off, layer, hids, n, view(he2s, 1:(off.E)))
     else
         claim_slots!(off, layer, hids, host_vector!(off, :hsids, n), n)
     end
@@ -883,7 +1015,7 @@ function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; t
         gu_T, down_T = weight_eltype(g[3]), weight_eltype(d[3])
         gu = similar(to_device(gu_T[]), (gate_len + up_len) * nslots ÷ sizeof(gu_T))
         down = similar(to_device(down_T[]), down_len * nslots ÷ sizeof(down_T))
-        pool = ExpertPool(gu, down, gate_len + up_len, down_len, nslots)
+        pool = ExpertPool(gu, down, gate_len + up_len, down_len, nslots, E)
         push!(pools, pool)
         for i in members
             layers[i] = (layers[i]..., pool)
@@ -894,7 +1026,7 @@ function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; t
             pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, maximum(l -> sum(t -> length(t[1]) ÷ E, l[1:3]), layers)),
             host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, 64), host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, E),
             -1, zeros(Int32, 64), Mailbox(backend, to_device), 0, nothing, OffloadStats(), trace ? Int32[] : nothing, Int(prefetch), Any[],
-            MAIL_SPINS, nothing, Threads.Atomic{Int}(0), false, backend,
+            MAIL_SPINS, nothing, Threads.Atomic{Int}(0), false, backend, zeros(Int32, length(layers) * E), zeros(Int32, E), Int32[],
         )
     catch
         foreach(p -> (free_arrays!(p.gu); free_arrays!(p.down)), pools)
@@ -937,7 +1069,8 @@ Counts since the last `reset_offload_stats!`: experts demanded that were in a sl
 (`demand_hits`) or had to be uploaded (`demand_misses`), uploads started ahead
 (`prefetch_issued`) and those later demanded (`prefetch_used`), experts predicted for the next
 layer (`predicted`) and those it then chose (`predicted_right`), breaks, and the time in
-nanoseconds the host waited for uploads (`wait_ns`), for the device to reach the break (`sync_ns`) and spent in breaks (`break_ns`, which includes both).
+nanoseconds the host waited for uploads (`wait_ns`), for the device to reach the break (`sync_ns`) and spent in breaks (`break_ns`, which includes both). `streamed` counts the demanded
+experts of prompt chunks uploaded into a scratch ring rather than kept.
 """
 offload_stats(m::Model) = (; (f => getfield(m.offload.stats, f) for f in fieldnames(OffloadStats))...)
 
@@ -968,3 +1101,6 @@ end
 @strict_exempt :typestable note_prediction! reason = "counts over host vectors of the offload"
 @strict_exempt :typestable wait_slots! reason = "waits on pools of different concrete types"
 @strict_exempt :typestable next_request! reason = "returns a request, `nothing` or `:closed`"
+@strict_exempt :typestable claim_chunk! reason = "reads the layer's untyped host-side tensors"
+@strict_exempt :typestable fill_slot! reason = "reads the layer's untyped host-side tensors"
+@strict_exempt :typestable begin_chunk! reason = "reads the pools' host-side lists"
