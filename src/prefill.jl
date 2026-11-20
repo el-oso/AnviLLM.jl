@@ -243,6 +243,9 @@ function chunk_moe!(out, moe::MoE, st, m, T)
     b = pre.buf
     E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
     hcopy(j) = view(pre.h, ((j - 1) * n * T + 1):(j * n * T))
+    if T > COLS_MAX && !mma_products(get_backend(out)) && !isnothing(moe.offload)
+        throw(ArgumentError("prompt chunks of more than $COLS_MAX positions with offloaded experts need the tile multiplies"))
+    end
     if T <= COLS_MAX || !mma_products(get_backend(out))
         isnothing(moe.offload) || return moe_offloaded!(out, moe, (t, j) -> view(hcopy(j), ((t - 1) * n + 1):(t * n)), b, m, T, pre.x)
         for t in 0:(T - 1)
@@ -356,7 +359,7 @@ function prefill_chunk!(st::ModelState, m::Model, tokens, p::Integer; logits = n
     view(pre.pos, 1:T) .= Int32(p):Int32(p + T - 1)
     # With a few positions' logits wanted, the product with every position's output gives the last one too.
     head = isnothing(logits) || T > COLS_MAX
-    launch_chunk!(st.graphs, st, m, p, T, head)
+    stepping(() -> launch_chunk!(st.graphs, st, m, p, T, head), m.offload)
     isnothing(logits) || all_logits!(logits, st, m, T, head)
     return nothing
 end
@@ -373,6 +376,7 @@ function launch_chunk!(g::StepGraphs, st, m, p, T, head)
     key = (Int(head), map(k -> grid_key(k, p + T - 1), g.keys)...)
     if isnothing(c.exec) || key != c.key
         chunk_launches!(st, m, p, T, head)
+        c.key = map(_ -> -1, key)
         c.exec = record_step(() -> chunk_launches!(st, m, p, T, head), backend, m.offload, c.exec)
         c.key = key
     else

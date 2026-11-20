@@ -420,8 +420,20 @@ function forward!(st::ModelState, m::Model, pos::Integer; observe = no_observe)
     0 <= pos < st.nctx || throw(ArgumentError(lazy"position $pos outside the state's 0:$(st.nctx - 1)"))
     check_sync!(st.sync)
     fill!(st.pos, pos)
-    launch_step!(st.graphs, observe, st, m, pos)
+    stepping(() -> launch_step!(st.graphs, observe, st, m, pos), m.offload)
     return st.logits
+end
+
+# Runs `f`, a step of a model with offloaded experts only if no other step of it is running: the
+# offload's state is not shared between tasks.
+stepping(f, ::Nothing) = f()
+function stepping(f, off)
+    Threads.atomic_cas!(off.busy, 0, 1) == 0 || throw(ConcurrencyViolationError("steps of a model with offloaded experts do not run concurrently"))
+    try
+        return f()
+    finally
+        off.busy[] = 0
+    end
 end
 
 # The step's launches: recorded and replayed (see `StepGraphs`), or made directly. A new
@@ -433,6 +445,8 @@ function launch_step!(g::StepGraphs, ::typeof(no_observe), st, m, pos)
     key = map(k -> grid_key(k, pos), g.keys)
     if isnothing(g.exec) || key != g.key
         launch_step!(st, m, pos, no_observe)
+        # A recording that fails leaves the executable graph half updated: no key names it.
+        g.key = map(_ -> -1, key)
         g.exec = record_step(() -> launch_step!(st, m, pos, no_observe), backend, m.offload, g.exec)
         g.key = key
     else
@@ -516,10 +530,16 @@ function load_model(
     check_fits(f, get_backend(to_device(UInt8[])); cache_bytes)
     offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch)
     loader = WeightLoader(to_device; deferred = warm, offload)
-    m = recipe(Val(Symbol(arch)), f, loader)
-    isnothing(offload) || !isempty(offload[1].layers) ||
-        throw(ArgumentError(lazy"the recipe for $arch does not offload experts"))
-    isnothing(offload) || warm_mailbox!(offload[1], to_device)
+    m = try
+        m = recipe(Val(Symbol(arch)), f, loader)
+        isnothing(offload) || !isempty(offload[1].layers) ||
+            throw(ArgumentError(lazy"the recipe for $arch does not offload experts"))
+        isnothing(offload) || warm_mailbox!(offload[1], to_device)
+        m
+    catch
+        isnothing(offload) || release_offload!(offload[1])
+        rethrow()
+    end
     warm || return m
     backend = get_backend(m.ids0)
     for (dst, _) in loader.copies

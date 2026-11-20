@@ -1551,3 +1551,74 @@ end
     release!(m)
     GC.gc(true)
 end
+
+@testitem "expert offload (Ornith-1.5-35B): a failed or abandoned step leaves the offload usable, release! ends the upload task" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge, Random
+
+    f = read_gguf(joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf"))
+    m = load_model(f, DevArray; nctx = 256, expert_cache_mib = 3000)
+    off = m.offload
+    ctr() = Int(Array(off.mail.ctr)[1])
+
+    # A prompt, then decoded steps: the first is direct and records, the next ones replay.
+    function run(m; steps = 12)
+        st = ModelState(m, DevArray; nctx = 256, chunk = 512, prefill_parts = 1)
+        h = UInt[]
+        prefill!(st, m, Int32.(rand(MersenneTwister(1), 100:50000, 20)))
+        push!(h, hash(reinterpret(UInt32, Array(st.logits))))
+        greedy!(st)
+        for p in 20:(20 + steps - 1)
+            forward!(st, m, p)
+            push!(h, hash(reinterpret(UInt32, Array(st.logits))))
+            greedy!(st)
+        end
+        release!(st)
+        return h
+    end
+    expected = run(m)
+    @test off.served == ctr()
+
+    # An exception on the host in the middle of a replayed step: the error reaches the caller, the host's
+    # count and the device's agree again, and the next sequence is computed as before.
+    st = ModelState(m, DevArray; nctx = 256)
+    for p in 0:3
+        forward!(st, m, Int32(100 + p), p)
+    end
+    n = Ref(0)
+    off.fault = (_, _) -> (n[] += 1) == 7 && error("injected failure")
+    @test_throws "injected failure" forward!(st, m, 4)
+    off.fault = nothing
+    @test off.served == ctr()
+    @test !isone(AnviLLM.host_flag(off.mail, AnviLLM.MAIL_ERR))
+    release!(st)
+    @test run(m) == expected
+
+    # A device that gives up waiting: the step throws, with no output taken from it.
+    off.spin_limit = 1 << 15
+    st = ModelState(m, DevArray; nctx = 256)
+    for p in 0:3
+        forward!(st, m, Int32(100 + p), p)
+    end
+    off.fault = (_, _) -> sleep(1.0)
+    @test_throws "gave up waiting" forward!(st, m, 4)
+    off.fault = nothing
+    off.spin_limit = AnviLLM.MAIL_SPINS
+    @test off.served == ctr()
+    release!(st)
+    @test run(m) == expected
+
+    @test_throws "the device chose expert" AnviLLM.acquire!(off.layers[1], 256, true)
+    @test_throws "the device chose expert" AnviLLM.acquire!(off.layers[1], -1, true)
+
+    # Uploads under way when the model is released finish first, and the task ends.
+    st = ModelState(m, DevArray; nctx = 256)
+    for p in 0:5
+        forward!(st, m, Int32(200 + p), p)
+    end
+    task = off.uploader.task
+    release!(st)
+    release!(m)
+    @test istaskdone(task)
+    @test !istaskfailed(task)
+    GC.gc(true)
+end

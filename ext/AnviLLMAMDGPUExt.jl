@@ -169,7 +169,14 @@ function AnviLLM.copy_to_host_async!(dst::AbstractVector, src::AbstractArray, nb
 end
 
 AnviLLM.stream_sync!(::ROCBackend) = (HIP.hipStreamSynchronize(AMDGPU.stream()); nothing)
-AnviLLM.stream_done(::ROCBackend) = HIP.unchecked_hipStreamQuery(AMDGPU.stream()) == HIP.hipSuccess
+function AnviLLM.stream_done(::ROCBackend)
+    st = HIP.unchecked_hipStreamQuery(AMDGPU.stream())
+    st == HIP.hipSuccess && return true
+    st == HIP.hipErrorNotReady && return false
+    throw(HIP.HIPError(st))
+end
+
+AnviLLM.host_free(::ROCBackend, v::Vector) = (HIP.hipHostFree(pointer(v)); nothing)
 
 # Launches between `capture_begin!` and `capture_end!` are recorded in relaxed mode, so that
 # copies other threads make meanwhile are allowed. The garbage collector stays off while a
@@ -298,7 +305,7 @@ end
 # Publishes the wave's writes (device-scope release, executed by every lane) and counts one
 # completed item on counter `i`.
 @inline function AnviLLM.complete_item!(ctr, i, lane, ::ROCBackend)
-    UA.fence(UA.release, UA.system)
+    UA.fence(UA.release, UA.device)
     iszero(lane) && UA.modify!(counter(ctr, i), +, UInt32(1), UA.monotonic, UA.device)
     return nothing
 end
@@ -319,7 +326,7 @@ end
             end
         end
     end
-    UA.fence(UA.acquire, UA.system)
+    UA.fence(UA.acquire, UA.device)
     return isone(AMDGPU.Device.readfirstlane(ok))
 end
 
