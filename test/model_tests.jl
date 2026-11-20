@@ -1503,3 +1503,51 @@ end
     @test_throws "chunk = 64 needs has_chunk_matmul" ModelState(m, Array; nctx = 128, chunk = 64)
     @test ModelState(m, Array; nctx = 128, chunk = AnviLLM.COLS_MAX).pre.chunk == AnviLLM.COLS_MAX
 end
+
+@testitem "expert offload (Ornith-1.5-35B, real GGUF): prefill and decode logits equal the all-on-device model's bit for bit" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge, Random
+
+    f = read_gguf(joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf"))
+    @test_throws "a prompt chunk needs at least" load_model(f, DevArray; warm = false, expert_cache_mib = 1)
+
+    # The hash of every step's logits: a chunk of 512 positions and one of 88 (routed by expert),
+    # 5 positions three times (routed by position; recorded after the first, replayed after) and 1, then
+    # 256 greedy tokens, crossing the positions at which attention records a new step.
+    function run(m)
+        st = ModelState(m, DevArray; nctx = 1024, chunk = 512, prefill_parts = 1)
+        h = UInt[]
+        logits_hash() = push!(h, hash(reinterpret(UInt32, Array(st.logits))))
+        prefill!(st, m, Int32.(rand(MersenneTwister(9), 100:50000, 600)))
+        logits_hash()
+        for r in 0:2
+            prefill!(st, m, Int32.(rand(MersenneTwister(3 + r), 100:50000, 5)), 600 + 5r)
+            logits_hash()
+        end
+        prefill!(st, m, Int32.(rand(MersenneTwister(4), 100:50000, 1)), 615)
+        logits_hash()
+        greedy!(st)
+        tokens = Int[]
+        for p in 616:871
+            forward!(st, m, p)
+            logits_hash()
+            greedy!(st)
+            push!(tokens, only(Array(st.row)))
+        end
+        release!(st)
+        return h, tokens
+    end
+
+    m = load_model(f, DevArray; nctx = 1024)
+    expected = run(m)
+    release!(m)
+    # 3000 MiB hold about a fifth of the experts: the decode evicts and reloads throughout.
+    m = load_model(f, DevArray; nctx = 1024, expert_cache_mib = 3000, expert_prefetch = 12)
+    got = run(m)
+    s = offload_stats(m)
+    @test got[2] == expected[2]
+    @test got[1] == expected[1]
+    @test s.demand_misses > 1000
+    @test s.prefetch_used > 0
+    release!(m)
+    GC.gc(true)
+end

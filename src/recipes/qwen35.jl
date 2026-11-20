@@ -55,12 +55,17 @@ function qwen35_parts(f::GGUFForge.GGUFFile, to_device)
     # queries come first, then all gates.
     qrows = [h * 2hd + g * hd + r for g in 0:1 for h in 0:(nh - 1) for r in 0:(hd - 1)]
     recurrent = qwen35_recurrent(md)
-    function ffn(p)
+    function ffn(p, L, prenorm)
         haskey(f.index, p * "ffn_gate_inp.weight") || return GLU(q(p * "ffn_gate.weight"), q(p * "ffn_up.weight"), q(p * "ffn_down.weight"), silu_glu)
-        experts = MoE(
-            q(p * "ffn_gate_inp.weight"), q([p * "ffn_gate_exps.weight", p * "ffn_up_exps.weight"]), q(p * "ffn_down_exps.weight"),
-            nothing, silu_glu, Int(key("expert_used_count")), 1, 1,
-        )
+        router = q(p * "ffn_gate_inp.weight")
+        k = Int(key("expert_used_count"))
+        offload = offload_of(to_device)
+        experts = if isnothing(offload)
+            MoE(router, q([p * "ffn_gate_exps.weight", p * "ffn_up_exps.weight"]), q(p * "ffn_down_exps.weight"), nothing, silu_glu, k, 1, 1)
+        else
+            layer, gate_up, down = expert_layer!(first(offload), last(offload), L, router, prenorm, nothing, k)
+            MoE(router, gate_up, down, nothing, silu_glu, k, 1, 1; offload = layer)
+        end
         shared = GLU(q(p * "ffn_gate_shexp.weight"), q(p * "ffn_up_shexp.weight"), q(p * "ffn_down_shexp.weight"), silu_glu)
         gate = v32(p * "ffn_gate_inp_shexp.weight")
         return Parallel(shared, experts, NoNorm(), NoNorm(); gate = QWeight(gate, F32Format(), length(gate), 1))
@@ -78,7 +83,8 @@ function qwen35_parts(f::GGUFForge.GGUFFile, to_device)
                 q(p * "attn_output.weight"), v32(p * "attn_q_norm.weight"), v32(p * "attn_k_norm.weight"), nothing,
             )
         end
-        return (Sublayer(mixer, v32(p * "attn_norm.weight"), NoNorm(), 1.0f0), Sublayer(ffn(p), v32(p * "post_attention_norm.weight"), NoNorm(), 1.0f0))
+        prenorm = v32(p * "post_attention_norm.weight")
+        return (Sublayer(mixer, v32(p * "attn_norm.weight"), NoNorm(), 1.0f0), Sublayer(ffn(p, L, prenorm), prenorm, NoNorm(), 1.0f0))
     end
     return (; key, v32, q, layer, eps = Float32(key("attention.layer_norm_rms_epsilon")))
 end
@@ -87,9 +93,14 @@ function recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device)
     (; key, v32, q, layer, eps) = qwen35_parts(f, to_device)
     nlayers = Int(key("block_count")) - Int(qwen35_key(f.metadata, "nextn_predict_layers", 0))
     layers = map(layer, 0:(nlayers - 1))
+    offload = offload_of(to_device)
+    isnothing(offload) || link_layers!(first(offload))
     embd = q("token_embd.weight")
     out = haskey(f.index, "output.weight") ? q("output.weight") : embd
-    return Model(layers; embed = embd, embed_scale = 1, output = OutputHead(out, v32("output_norm.weight"), 0.0f0), eps, ids0 = to_device(Int32[0]))
+    return Model(
+        layers; embed = embd, embed_scale = 1, output = OutputHead(out, v32("output_norm.weight"), 0.0f0), eps, ids0 = to_device(Int32[0]),
+        offload = isnothing(offload) ? nothing : first(offload),
+    )
 end
 recipe(::Val{:qwen35moe}, f::GGUFForge.GGUFFile, to_device) = recipe(Val(:qwen35), f, to_device)
 

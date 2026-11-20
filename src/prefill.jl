@@ -65,7 +65,9 @@ chunk_packed(moe::MoE, chunk, parts) = max(
 )
 function chunk_buffers(moe::MoE, chunk)
     E, n, F, S = moe.router.M, moe.router.K, moe.down.K, moe.k * chunk
-    return (logits = E * chunk, ids = (Int32, S), rw = S, gu = 2F * S, act = F * S, stage = n * S)
+    base = (logits = E * chunk, ids = (Int32, S), rw = S, gu = 2F * S, act = F * S, stage = n * S)
+    isnothing(moe.offload) && return base
+    return merge(base, (sids = (Int32, S), e2s = (Int32, E), pred = (Int32, moe.offload.npred), pred_rw = moe.offload.npred, pred_x = n))
 end
 
 chunk_rows(d::GatedDeltaNet) = projection_rows(spec(d))
@@ -242,6 +244,7 @@ function chunk_moe!(out, moe::MoE, st, m, T)
     E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
     hcopy(j) = view(pre.h, ((j - 1) * n * T + 1):(j * n * T))
     if T <= COLS_MAX || !mma_products(get_backend(out))
+        isnothing(moe.offload) || return moe_offloaded!(out, moe, (t, j) -> view(hcopy(j), ((t - 1) * n + 1):(t * n)), b, m, T, pre.x)
         for t in 0:(T - 1)
             col = (t * n + 1):((t + 1) * n)
             moe_column!(view(out, col), moe, j -> view(hcopy(j), col), b, m.ids0)
@@ -254,7 +257,9 @@ function chunk_moe!(out, moe::MoE, st, m, T)
     ids = view(b.ids, 1:S)
     rw = view(b.rw, 1:S)
     route_topk!(ids, rw, logits, moe.escale; n = E)
+    isnothing(moe.offload) || offload_break!(moe.offload, b, T)
     slots = expert_slots!(pre.slots, ids, E, k, T)
+    isnothing(moe.offload) || remap_tiles!(slots, b.e2s)
     gu = view(b.gu, 1:(2F * S))
     matmul_experts!(gu, moe.gate_up.data, hcopy(moe.x_copy), moe.gate_up.fmt, n, 2F, slots; gather = true, pre.parts, pre.packed)
     a = view(b.act, 1:(F * S))
@@ -368,10 +373,10 @@ function launch_chunk!(g::StepGraphs, st, m, p, T, head)
     key = (Int(head), map(k -> grid_key(k, p + T - 1), g.keys)...)
     if isnothing(c.exec) || key != c.key
         chunk_launches!(st, m, p, T, head)
-        c.exec = record_launches(() -> chunk_launches!(st, m, p, T, head), backend, c.exec)
+        c.exec = record_step(() -> chunk_launches!(st, m, p, T, head), backend, m.offload, c.exec)
         c.key = key
     else
-        replay!(c.exec, backend)
+        replay_step!(c.exec, backend, m.offload, T)
     end
     return nothing
 end

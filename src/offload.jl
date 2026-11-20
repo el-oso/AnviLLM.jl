@@ -1,0 +1,858 @@
+# Expert offload: the experts of a mixture-of-experts model stay in host memory (the GGUF's
+# mapped file) and the device holds a fixed number of expert slots (`ExpertPool`), filled by use.
+# A step is split at every MoE block, between the router and the experts: the host learns which
+# experts the router chose, uploads those not in a slot, and gives the experts' kernels slot
+# numbers in place of expert numbers (`ExpertLayer`). Between two breaks the launches are recorded
+# and replayed as usual (`Segments`); a recorded step learns of the choices and answers them
+# through pinned host memory (`Mailbox`), a direct one through device-to-host copies
+# (`run_break!`).
+#
+# At each break the experts the next layer will probably choose (its router applied to this
+# layer's input) start uploading at once, on the upload task (`Uploader`), while this layer
+# computes.
+
+# --- Backend operations ------------------------------------------------------------------
+
+# Pinned host memory: a vector of `n` `T`s that device copies read or write directly.
+function host_alloc end   # host_alloc(backend, T, n, coherent = false)
+# Starts a copy of `nbytes` bytes from host memory `src` to byte offset `offset` of device
+# array `dst`, on the calling task's stream.
+function copy_to_device_async! end
+# Starts a copy of `nbytes` bytes of device array `src` to host memory `dst`, on the calling
+# task's stream.
+function copy_to_host_async! end
+# Waits for the calling task's stream.
+function stream_sync! end
+# Whether the calling task's stream has finished its work.
+function stream_done end
+# Starts recording the launches the calling task makes into a graph; ends the recording and
+# returns the executable graph (`old` updated in place where the backend can, else a new
+# one); stops a recording without keeping it.
+function capture_begin! end
+function capture_end! end
+function capture_abort! end
+
+offload_backend_error(backend) = throw(ArgumentError(lazy"expert offload needs a backend with pinned host memory and recorded launches (AMDGPU); $backend has none"))
+host_alloc(backend::KernelAbstractions.Backend, ::Type, n, coherent::Bool = false) = offload_backend_error(backend)
+
+# --- Slots -------------------------------------------------------------------------------
+
+abstract type OffloadHost end
+
+"""
+    ExpertPool
+
+`nslots` slots of device memory, each holding one expert of the layers that share the pool
+(the same formats and sizes): `gu` its gate and up matrices, `down` its down matrix. The
+slots form a list from least to most recently used (`head` to `tail`); a slot is not
+evicted while it holds an expert the current break asked for (`stamp`) or is still being
+filled (`pending`: 1 until the upload task reports it done).
+"""
+mutable struct ExpertPool{G, D}
+    gu::G
+    down::D
+    gu_bytes::Int
+    down_bytes::Int
+    nslots::Int
+    key_of::Vector{Int32}
+    prev::Vector{Int32}
+    next::Vector{Int32}
+    head::Int32
+    tail::Int32
+    stamp::Vector{Int}
+    pending::Vector{Int8}
+    prefetched::Vector{Bool}
+end
+
+function ExpertPool(gu, down, gu_bytes, down_bytes, nslots)
+    nslots >= 1 || throw(ArgumentError("an expert pool needs at least one slot"))
+    prev = Int32.(0:(nslots - 1))
+    next = Int32.(2:(nslots + 1))
+    next[end] = 0
+    return ExpertPool(
+        gu, down, Int(gu_bytes), Int(down_bytes), Int(nslots), fill(Int32(-1), nslots), prev, next, Int32(1), Int32(nslots),
+        zeros(Int, nslots), zeros(Int8, nslots), fill(false, nslots),
+    )
+end
+
+free_arrays!(p::ExpertPool) = (free_arrays!(p.gu); free_arrays!(p.down))
+
+# Moves slot `s` to the most recently used end.
+function touch!(p::ExpertPool, s::Integer)
+    p.tail == s && return nothing
+    a, b = p.prev[s], p.next[s]
+    iszero(a) ? (p.head = b) : (p.next[a] = b)
+    p.prev[b] = a
+    p.prev[s] = p.tail
+    p.next[s] = 0
+    p.next[p.tail] = s
+    p.tail = s
+    return nothing
+end
+
+# --- Layers ------------------------------------------------------------------------------
+
+"""
+    ExpertLayer
+
+What `MoE` holds when its experts are offloaded: the layer's place in the model, its pool,
+and where each expert's bytes are in host memory (`gate`, `up`, `down`: the file's tensors
+of all experts, `*_len` bytes per expert). `router`, `prenorm` and `escale` are the router
+of the layer and the norm weight of its input; those of the following layer (`next_*`, set by
+`link_layers!` when `has_next`) predict which experts it will choose, the `npred` best of its router.
+"""
+mutable struct ExpertLayer{P <: ExpertPool, R, V, S, A <: AbstractVector{UInt8}}
+    off::OffloadHost
+    index::Int
+    base::Int
+    pool::P
+    gate::A
+    up::A
+    down::A
+    gate_len::Int
+    up_len::Int
+    down_len::Int
+    router::R
+    prenorm::V
+    escale::S
+    npred::Int
+    has_next::Bool
+    next_router::R
+    next_prenorm::V
+    next_escale::S
+    function ExpertLayer(off, index, base, pool::P, gate::A, up::A, down::A, gate_len, up_len, down_len, router::R, prenorm::V, escale::S, npred) where {P, A, R, V, S}
+        return new{P, R, V, S, A}(off, index, base, pool, gate, up, down, gate_len, up_len, down_len, router, prenorm, escale, npred, false)
+    end
+end
+
+# --- Uploads -----------------------------------------------------------------------------
+
+# One expert's upload into `slot` of `pool`: `gate`, `up` and `down` are its bytes in host memory.
+struct UploadRequest{P}
+    pool::P
+    slot::Int
+    gate::Ptr{UInt8}
+    up::Ptr{UInt8}
+    src_down::Ptr{UInt8}
+    gate_len::Int
+    up_len::Int
+    down_len::Int
+end
+
+# Whether the upload filling slot `s` of `pool` is still under way, and the upload task's
+# report that it has finished.
+slot_pending(pool::ExpertPool, s::Integer) = !iszero(Core.Intrinsics.atomic_pointerref(Ptr{Int8}(pointer(pool.pending, s)), :acquire))
+finish_slot!(pool::ExpertPool, s::Integer) = Core.Intrinsics.atomic_pointerset(Ptr{Int8}(pointer(pool.pending, s)), Int8(0), :release)
+
+# Number of pinned staging slots, each holding one expert's bytes. A slot is refilled only after
+# the stream has been synchronized since its last copy was started, which happens at least every
+# `SYNC_EVERY` requests.
+const STAGE_SLOTS = 8
+const SYNC_EVERY = 4
+
+# The upload task's requests: `hi` for experts a break waits for, `lo` for those fetched ahead.
+mutable struct Uploader
+    lock::ReentrantLock
+    cond::Threads.Condition
+    hi::Vector{Any}
+    lo::Vector{Any}
+    closed::Bool
+    queued::Threads.Atomic{Int}
+    outstanding::Threads.Atomic{Int}
+    task::Task
+    staging::Vector{UInt8}
+    times::Vector{Int}   # nanoseconds the upload task spent copying to staging and issuing copies, nanoseconds waiting for them, and the number of requests
+end
+
+take_queued!(u::Uploader, q) = (Threads.atomic_sub!(u.queued, 1); popfirst!(q))
+
+# Nanoseconds the upload task polls for a request before it sleeps.
+const SPIN_NS = 2_000_000
+
+# The next request, the demanded ones first: `nothing` when none is waiting and `may_block` is
+# false, `:closed` once the uploader is closed and drained.
+function next_request!(u::Uploader, may_block::Bool)
+    if may_block
+        t0 = time_ns()
+        while iszero(u.queued[]) && !u.closed && time_ns() - t0 < SPIN_NS
+            GC.safepoint()
+        end
+    end
+    lock(u.lock)
+    return try
+        while true
+            isempty(u.hi) || return take_queued!(u, u.hi)
+            isempty(u.lo) || return take_queued!(u, u.lo)
+            u.closed && return :closed
+            may_block || return nothing
+            wait(u.cond)
+        end
+    finally
+        unlock(u.lock)
+    end
+end
+
+# Copies each request's expert bytes through pinned staging slots to the device on this task's
+# own stream, a piece's copy under way while the next piece is copied to staging, and reports
+# each slot filled once the stream has been synchronized: when no request is waiting, or after
+# `SYNC_EVERY`.
+function upload_loop(u::Uploader, backend, slot_bytes::Int)
+    staging = u.staging
+    times = u.times
+    inflight = Tuple{Any, Int}[]
+    n = 0
+    sync_all() = begin
+        t = time_ns()
+        while !stream_done(backend)
+            GC.safepoint()
+        end
+        times[2] += time_ns() - t
+        for (pool, s) in inflight
+            finish_slot!(pool, s)
+        end
+        Threads.atomic_sub!(u.outstanding, length(inflight))
+        empty!(inflight)
+    end
+    while true
+        r = next_request!(u, isempty(inflight))
+        if isnothing(r)
+            sync_all()
+            continue
+        end
+        r === :closed && break
+        t0 = time_ns()
+        pool = r.pool
+        base = pointer(staging) + (n % STAGE_SLOTS) * slot_bytes
+        gu0 = (r.slot - 1) * pool.gu_bytes
+        down0 = (r.slot - 1) * pool.down_bytes
+        GC.@preserve staging begin
+            unsafe_copyto!(base, r.gate, r.gate_len)
+            copy_to_device_async!(pool.gu, gu0, base, r.gate_len)
+            unsafe_copyto!(base + r.gate_len, r.up, r.up_len)
+            copy_to_device_async!(pool.gu, gu0 + r.gate_len, base + r.gate_len, r.up_len)
+            unsafe_copyto!(base + r.gate_len + r.up_len, r.src_down, r.down_len)
+            copy_to_device_async!(pool.down, down0, base + r.gate_len + r.up_len, r.down_len)
+        end
+        times[1] += time_ns() - t0
+        times[3] += 1
+        n += 1
+        push!(inflight, (pool, r.slot))
+        length(inflight) >= SYNC_EVERY && sync_all()
+    end
+    return nothing
+end
+
+function Uploader(backend, slot_bytes::Integer)
+    Threads.nthreads() >= 2 ||
+        throw(ArgumentError("expert offload uploads on a second thread: start Julia with at least 2 threads (-t 2)"))
+    lck = ReentrantLock()
+    staging = host_alloc(backend, UInt8, STAGE_SLOTS * slot_bytes)
+    u = Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), staging, zeros(Int, 3))
+    u.task = spawn_on_device(() -> upload_loop(u, backend, Int(slot_bytes)), backend)
+    return u
+end
+
+# Queues an upload; a demanded one goes ahead of those fetched ahead.
+function submit!(u::Uploader, r::UploadRequest, demand::Bool)
+    Threads.atomic_add!(u.outstanding, 1)
+    Threads.atomic_add!(u.queued, 1)
+    lock(u.lock) do
+        push!(demand ? u.hi : u.lo, r)
+        notify(u.cond)
+    end
+    return nothing
+end
+
+# Moves the queued upload into `slot` of `pool`, if one is waiting among those fetched ahead, to
+# the demanded ones.
+function promote!(u::Uploader, pool, slot::Integer)
+    lock(u.lock) do
+        i = findfirst(r -> r.pool === pool && r.slot == slot, u.lo)
+        isnothing(i) || push!(u.hi, popat!(u.lo, i))
+    end
+    return nothing
+end
+
+function close_uploader!(u::Uploader)
+    lock(u.lock) do
+        u.closed = true
+        notify(u.cond)
+    end
+    return nothing
+end
+
+# Waits until every upload requested so far has finished.
+function wait_idle!(u::Uploader)
+    while u.outstanding[] > 0
+        istaskfailed(u.task) && fetch(u.task)
+        yield()
+    end
+    return nothing
+end
+
+# --- The offload of one model ------------------------------------------------------------
+
+mutable struct OffloadStats
+    demand_hits::Int
+    demand_misses::Int
+    prefetch_issued::Int
+    prefetch_used::Int
+    predicted::Int
+    predicted_right::Int
+    breaks::Int
+    wait_ns::Int
+    break_ns::Int
+    sync_ns::Int
+end
+OffloadStats() = OffloadStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+"""
+    ExpertOffload
+
+The device slots and the host side of one model's expert offload: `pools` (layers whose
+experts have the same formats share one), `layers` in model order, `slot_of[key + 1]` the
+slot holding expert `key % E` of layer `key ÷ E` (`0` if none). `epoch` counts breaks;
+`prev_pred` holds the experts last predicted, for layer `predicted_for`. With `trace` a
+vector, every demanded `key` is appended to it.
+"""
+mutable struct ExpertOffload <: OffloadHost
+    pools::Vector{ExpertPool}
+    layers::Vector{ExpertLayer}
+    slot_of::Vector{Int32}
+    E::Int
+    k::Int
+    epoch::Int
+    uploader::Uploader
+    hids::Vector{Int32}
+    hpred::Vector{Int32}
+    hsids::Vector{Int32}
+    he2s::Vector{Int32}
+    predicted_for::Int
+    prev_pred::Vector{Int32}
+    mail::Any
+    served::Int
+    recorder::Union{Nothing, Tuple{Vector{Any}, Any}}
+    stats::OffloadStats
+    trace::Union{Nothing, Vector{Int32}}
+    prefetch::Int
+    waiting::Vector{Any}
+    backend::Any
+end
+
+free_arrays!(o::ExpertOffload) = foreach(free_arrays!, o.pools)
+
+# The pool slot of expert `e` of `layer`. When no slot holds the expert, the least recently used
+# slot not protected from eviction (touched since the last break, or still being filled) is given
+# to it and an upload is requested. A demanded expert whose slot is still being filled is added
+# to the uploads the break waits for (`wait_slots!`).
+function acquire!(layer::ExpertLayer, e::Integer, demand::Bool)
+    off = layer.off::ExpertOffload
+    pool = layer.pool
+    key = layer.base + Int(e)
+    s = off.slot_of[key + 1]
+    if s > 0
+        touch!(pool, s)
+        pool.stamp[s] = off.epoch
+        if demand
+            off.stats.demand_hits += 1
+            if pool.prefetched[s]
+                off.stats.prefetch_used += 1
+                pool.prefetched[s] = false
+            end
+            if slot_pending(pool, s)
+                promote!(off.uploader, pool, s)
+                push!(off.waiting, (pool, Int(s)))
+            end
+        end
+        return s
+    end
+    demand ? (off.stats.demand_misses += 1) : (off.stats.prefetch_issued += 1)
+    v = pool.head
+    while !iszero(v) && (pool.stamp[v] == off.epoch || slot_pending(pool, v))
+        v = pool.next[v]
+    end
+    iszero(v) && throw(ArgumentError(lazy"the expert cache holds $(pool.nslots) slots, too few for the experts one step needs"))
+    old = pool.key_of[v]
+    old >= 0 && (off.slot_of[old + 1] = 0)
+    pool.key_of[v] = key
+    off.slot_of[key + 1] = v
+    pool.stamp[v] = off.epoch
+    pool.prefetched[v] = !demand
+    touch!(pool, v)
+    pool.pending[v] = 1
+    demand && push!(off.waiting, (pool, Int(v)))
+    submit!(
+        off.uploader, UploadRequest(
+            pool, Int(v), pointer(layer.gate) + Int(e) * layer.gate_len, pointer(layer.up) + Int(e) * layer.up_len,
+            pointer(layer.down) + Int(e) * layer.down_len, layer.gate_len, layer.up_len, layer.down_len,
+        ), demand,
+    )
+    return v
+end
+
+# Waits until the uploads of the slots `acquire!` returned for demanded experts have finished.
+function wait_slots!(off::ExpertOffload)
+    u = off.uploader
+    for (pool, s) in off.waiting
+        while slot_pending(pool, s)
+            istaskfailed(u.task) && fetch(u.task)
+            yield()
+        end
+    end
+    empty!(off.waiting)
+    return nothing
+end
+
+# Whether a break of `layer` over `T` positions also predicts the next layer's experts.
+predicts(layer::ExpertLayer, T::Integer) = isone(T) && layer.has_next
+
+# The host vector `field` of `off`, grown to hold `n` values.
+function host_vector!(off::ExpertOffload, field::Symbol, n::Integer)
+    v = getfield(off, field)
+    length(v) >= n && return v
+    v = host_alloc(off.backend, Int32, n)
+    setfield!(off, field, v)
+    return v
+end
+
+# Counts how many of the experts `layer` chose first (`hids[1:k]`) were among those predicted for
+# it (`off.prev_pred`).
+function note_prediction!(off::ExpertOffload, layer::ExpertLayer, hids)
+    off.predicted_for == layer.index || return nothing
+    for i in 1:(off.k)
+        off.stats.predicted_right += any(j -> hids[i] == off.prev_pred[j], 1:(layer.npred))
+    end
+    off.stats.predicted += off.k
+    return nothing
+end
+
+# Gives each of the `n` experts `hids` of `layer` a slot (`hsids`, 0-based).
+function claim_slots!(off::ExpertOffload, layer::ExpertLayer, hids, hsids, n)
+    for i in 1:n
+        hsids[i] = acquire!(layer, hids[i], true) - 1
+        isnothing(off.trace) || push!(off.trace, layer.base + hids[i])
+    end
+    return nothing
+end
+
+# Starts the uploads of the experts `hpred` predicted for the layer after `layer`.
+function prefetch_ahead!(off::ExpertOffload, layer::ExpertLayer, hpred)
+    nxt = off.layers[layer.index + 2]
+    for j in 1:(layer.npred)
+        acquire!(nxt, hpred[j], false)
+    end
+    off.predicted_for = nxt.index
+    copyto!(off.prev_pred, 1, hpred, 1, layer.npred)
+    return nothing
+end
+
+"""
+    run_break!(layer::ExpertLayer, buf, T)
+
+The host's part of one MoE block over `T` positions, after the router has written the
+experts' ids to `buf.ids`: reads them back, makes sure every one is in a slot of the
+layer's pool (waiting for uploads), writes the slots' numbers to `buf.sids` (for a chunk of
+more than `COLS_MAX` positions, the slot of each expert, to `buf.e2s`), and starts uploading
+the experts predicted for the next layer (`buf.pred`, when `predicts(layer, T)`).
+"""
+function run_break!(layer::ExpertLayer, buf, T::Integer)
+    off = layer.off::ExpertOffload
+    predicted = predicts(layer, T)
+    t0 = time_ns()
+    n = off.k * T
+    hids = host_vector!(off, :hids, n)
+    copy_to_host_async!(hids, view(buf.ids, 1:n), 4n)
+    if predicted
+        hpred = host_vector!(off, :hpred, layer.npred)
+        copy_to_host_async!(hpred, view(buf.pred, 1:(layer.npred)), 4 * layer.npred)
+    end
+    t_sync = time_ns()
+    stream_sync!(off.backend)
+    off.stats.sync_ns += time_ns() - t_sync
+    off.epoch += 1
+    off.stats.breaks += 1
+    isone(T) && note_prediction!(off, layer, hids)
+    by_expert = T > COLS_MAX
+    if by_expert
+        he2s = host_vector!(off, :he2s, off.E)
+        fill!(view(he2s, 1:(off.E)), -1)
+        for i in 1:n
+            e = hids[i]
+            he2s[e + 1] >= 0 && continue
+            he2s[e + 1] = acquire!(layer, e, true) - 1
+        end
+    else
+        claim_slots!(off, layer, hids, host_vector!(off, :hsids, n), n)
+    end
+    t1 = time_ns()
+    wait_slots!(off)
+    off.stats.wait_ns += time_ns() - t1
+    by_expert ? copy_to_device_async!(buf.e2s, 0, pointer(off.he2s), 4 * off.E) : copy_to_device_async!(buf.sids, 0, pointer(off.hsids), 4n)
+    predicted && prefetch_ahead!(off, layer, off.hpred)
+    off.stats.break_ns += time_ns() - t0
+    return nothing
+end
+
+# --- Breaks through pinned host memory ---------------------------------------------------
+#
+# In a recorded step a segment ends with a kernel that writes the ids of the experts chosen (and
+# those predicted for the next layer) to a mailbox in pinned host memory and then the number of the
+# break (`publish_kernel!`); the next segment begins with one that waits until the host has written
+# the same number to the acknowledgement word, after the slot numbers (`await_kernel!`). The
+# host polls for the break number and needs no stream synchronization. The numbers count breaks over
+# the model's life: the device keeps its count in `ctr`, the host in `served`.
+
+# Words of the mailbox (each of the three flags on a cache line of its own): the break
+# number published by the device, the one acknowledged by the host, whether the device gave up
+# waiting, the ids and prediction the device wrote, the slot numbers the host wrote.
+const MAIL_SEQ, MAIL_ACK, MAIL_ERR, MAIL_IDS, MAIL_SIDS, MAIL_WORDS = 0, 32, 64, 96, 96 + 512, 96 + 512 + 256
+const MAIL_WG = 128
+# Polls of the acknowledgement before the device gives up (each after a short sleep).
+const MAIL_SPINS = 1 << 22
+
+# Hooks a backend provides, on the mailbox `mail` (an `Int32` vector the device and the host both
+# see; word `i` is `mail[i]`): system-scope atomics, and a short sleep between polls.
+function store_release_system! end
+function load_acquire_system end
+function fence_release_system! end
+function fence_acquire_system! end
+function pause! end
+# A device array aliasing the pinned host vector.
+function device_alias end
+
+@kernel function publish_kernel!(mail, ctr, ids, pred, nids, npred, backend)
+    i = @index(Local, Linear)
+    for j in i:MAIL_WG:(nids + npred)
+        mail[MAIL_IDS + j] = j <= nids ? ids[j] : pred[j - nids]
+    end
+    fence_release_system!(backend)
+    @synchronize
+    if isone(i)
+        seq = ctr[1] + UInt32(1)
+        ctr[1] = seq
+        store_release_system!(mail, MAIL_SEQ + 1, reinterpret(Int32, seq), backend)
+    end
+end
+
+@kernel function await_kernel!(sids, mail, ctr, nids, backend)
+    i = @index(Local, Linear)
+    gave_up = @localmem Int32 (1,)
+    if isone(i)
+        want = reinterpret(Int32, ctr[1])
+        spins = 0
+        gave_up[1] = 0
+        while load_acquire_system(mail, MAIL_ACK + 1, backend) != want
+            pause!(backend)
+            spins += 1
+            if spins > MAIL_SPINS
+                store_release_system!(mail, MAIL_ERR + 1, Int32(1), backend)
+                gave_up[1] = 1
+                break
+            end
+        end
+    end
+    @synchronize
+    fence_acquire_system!(backend)
+    for j in i:MAIL_WG:nids
+        sids[j] = isone(gave_up[1]) ? Int32(0) : mail[MAIL_SIDS + j]
+    end
+end
+
+# The mailbox, with the device's break count.
+struct Mailbox{D, C}
+    host::Vector{Int32}
+    dev::D
+    ctr::C
+end
+
+function Mailbox(backend, to_device)
+    host = host_alloc(backend, Int32, MAIL_WORDS, true)
+    fill!(host, 0)
+    return Mailbox(host, device_alias(backend, host), to_device(UInt32[0]))
+end
+
+host_flag(mail::Mailbox, word) = Core.Intrinsics.atomic_pointerref(Ptr{Int32}(pointer(mail.host, word + 1)), :acquire)
+set_host_flag!(mail::Mailbox, word, v::Int32) = Core.Intrinsics.atomic_pointerset(Ptr{Int32}(pointer(mail.host, word + 1)), v, :release)
+
+# Whether a break over `T` positions of a layer of `off` goes through the mailbox.
+mailed(off::ExpertOffload, T::Integer) = !isnothing(off.recorder) && T <= COLS_MAX
+
+function launch_publish!(off::ExpertOffload, layer::ExpertLayer, buf, T::Integer)
+    predicted = predicts(layer, T)
+    publish_kernel!(off.backend, MAIL_WG)(
+        off.mail.dev, off.mail.ctr, buf.ids, predicted ? buf.pred : buf.ids, off.k * T, predicted ? layer.npred : 0, off.backend; ndrange = MAIL_WG,
+    )
+    return nothing
+end
+
+function launch_await!(off::ExpertOffload, buf, T::Integer)
+    await_kernel!(off.backend, MAIL_WG)(buf.sids, off.mail.dev, off.mail.ctr, off.k * T, off.backend; ndrange = MAIL_WG)
+    return nothing
+end
+
+# Waits for the device to publish its next break and answers it: the host's part of a break
+# of `layer` over `T <= COLS_MAX` positions, as `run_break!` does it.
+function service_break!(layer::ExpertLayer, T::Integer, launch_next)
+    off = layer.off::ExpertOffload
+    mail = off.mail
+    predicted = predicts(layer, T)
+    n = off.k * T
+    want = (off.served += 1) % Int32
+    t0 = time_ns()
+    while host_flag(mail, MAIL_SEQ) != want
+        GC.safepoint()
+        time_ns() - t0 > 10^10 && throw(ErrorException("the device did not reach break $(off.served) in 10 s"))
+    end
+    off.stats.sync_ns += time_ns() - t0
+    off.epoch += 1
+    off.stats.breaks += 1
+    hids = view(mail.host, (MAIL_IDS + 1):(MAIL_IDS + n))
+    hsids = view(mail.host, (MAIL_SIDS + 1):(MAIL_SIDS + n))
+    isone(T) && note_prediction!(off, layer, hids)
+    claim_slots!(off, layer, hids, hsids, n)
+    t1 = time_ns()
+    wait_slots!(off)
+    off.stats.wait_ns += time_ns() - t1
+    launch_next()
+    set_host_flag!(mail, MAIL_ACK, want)
+    predicted && prefetch_ahead!(off, layer, view(mail.host, (MAIL_IDS + n + 1):(MAIL_IDS + n + layer.npred)))
+    off.stats.break_ns += time_ns() - t0
+    return nothing
+end
+
+# Called where a step reaches a MoE block's break (after the router). While launches are being
+# recorded, it ends the graph recorded so far with the device's side of a break through the
+# mailbox and starts the next with its other side; otherwise it runs the host's part.
+function offload_break!(layer::ExpertLayer, buf, T::Integer)
+    off = layer.off::ExpertOffload
+    if mailed(off, T)
+        segs, old = off.recorder
+        launch_publish!(off, layer, buf, T)
+        push!(segs, capture_end!(off.backend, segment_of(old, length(segs) + 1)))
+        capture_begin!(off.backend)
+        launch_await!(off, buf, T)
+    elseif isnothing(off.recorder)
+        run_break!(layer, buf, T)
+    else
+        throw(ArgumentError("a step of more than $COLS_MAX positions cannot be recorded with offloaded experts"))
+    end
+    return nothing
+end
+
+# --- Recorded steps with breaks ----------------------------------------------------------
+
+"""
+    Segments(execs)
+
+A recorded step with breaks: the executable graphs between them, in order.
+"""
+struct Segments{H}
+    execs::Vector{H}
+end
+
+segment_of(::Nothing, j) = nothing
+segment_of(old::Segments, j) = j <= length(old.execs) ? old.execs[j] : nothing
+
+# Runs a break through the mailbox once, so that its kernels and the host code that answers it are
+# compiled before any recording is open and before a device waits for the host, then restores the
+# mailbox, the counts and the statistics.
+function warm_mailbox!(off::ExpertOffload, to_device)
+    mail = off.mail
+    layer = first(off.layers)
+    ids = to_device(zeros(Int32, off.k))
+    pred = to_device(zeros(Int32, layer.npred))
+    sids = to_device(zeros(Int32, off.k))
+    publish_kernel!(off.backend, MAIL_WG)(mail.dev, mail.ctr, ids, pred, off.k, layer.npred, off.backend; ndrange = MAIL_WG)
+    service_break!(layer, 1, () -> nothing)
+    await_kernel!(off.backend, MAIL_WG)(sids, mail.dev, mail.ctr, off.k, off.backend; ndrange = MAIL_WG)
+    KernelAbstractions.synchronize(off.backend)
+    fill!(mail.ctr, UInt32(0))
+    fill!(mail.host, 0)
+    off.served = 0
+    off.predicted_for = 0
+    off.stats = OffloadStats()
+    KernelAbstractions.synchronize(off.backend)
+    return nothing
+end
+
+function record_segments(f, backend, old, off::ExpertOffload)
+    wait_idle!(off.uploader)
+    segs = Any[]
+    off.recorder = (segs, old)
+    capture_begin!(backend)
+    try
+        f()
+        push!(segs, capture_end!(backend, segment_of(old, length(segs) + 1)))
+    catch
+        capture_abort!(backend)
+        rethrow()
+    finally
+        off.recorder = nothing
+    end
+    return Segments(identity.(segs))
+end
+
+# Replays a recorded step: its graphs, each launched once the host has the experts of the break
+# before it uploaded. A copy the host starts while a launched graph waits for its answer can block
+# until that wait times out, so no graph is launched ahead of the uploads its answer depends on.
+function replay_segments!(s::Segments, backend, off::ExpertOffload, T::Integer)
+    n = length(s.execs)
+    n == length(off.layers) + 1 ||
+        throw(ArgumentError(lazy"a recorded step has $(n - 1) breaks; the model has $(length(off.layers)) MoE blocks"))
+    replay!(s.execs[1], backend)
+    for j in 1:(n - 1)
+        service_break!(off.layers[j], T, () -> replay!(s.execs[j + 1], backend))
+    end
+    isone(host_flag(off.mail, MAIL_ERR)) && throw(ErrorException("the device gave up waiting for the host at a break"))
+    return nothing
+end
+
+# --- Setting up --------------------------------------------------------------------------
+
+# The layers of an offloaded model, each linked to the one after it.
+function link_layers!(off::ExpertOffload)
+    for (a, b) in zip(off.layers, Iterators.drop(off.layers, 1))
+        (typeof(a.router), typeof(a.prenorm), typeof(a.escale)) == (typeof(b.router), typeof(b.prenorm), typeof(b.escale)) || throw(ArgumentError("consecutive offloaded layers differ in the types of their routers or norms"))
+        a.next_router = b.router
+        a.next_prenorm = b.prenorm
+        a.next_escale = b.escale
+        a.has_next = true
+    end
+    return off
+end
+
+# Maps the pages of `bytes` (a view of the mapped file) into this process now, so that copying an
+# expert out of it takes no page faults: the first touch of a page costs more than twice the copy
+# of its bytes. Pages the kernel evicts later fault in again. A kernel without `MADV_POPULATE_READ`
+# (before Linux 5.14) leaves the pages to fault in on use.
+function prefault!(bytes::AbstractVector{UInt8})
+    page = 4096
+    p = UInt(pointer(bytes))
+    first = p - p % page
+    len = cld(p + length(bytes) - first, page) * page
+    r = ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), Ptr{Cvoid}(first), len, 22)
+    r == 0 || @warn "madvise(MADV_POPULATE_READ) failed; expert pages fault in on first use" maxlog = 1
+    return nothing
+end
+
+# The (gate, up, down) tensors of layer `L` of `f` as `tensor_layout` returns them, or `nothing`.
+function expert_tensors(f::GGUFForge.GGUFFile, L::Integer)
+    p = "blk.$L."
+    names = (p * "ffn_gate_exps.weight", p * "ffn_up_exps.weight", p * "ffn_down_exps.weight")
+    all(n -> haskey(f.index, n), names) || return nothing
+    return map(n -> tensor_layout(f, n), names)
+end
+
+"""
+    ExpertOffload(f, to_device, cache_bytes; trace = false, prefetch = 0) -> (offload, plan)
+
+The offload of the experts of GGUF file `f` (layers `blk.L.ffn_{gate,up,down}_exps.weight`)
+with `cache_bytes` of device slots, shared among the layers whose experts have the same
+formats and sizes in proportion to their number. Each layer predicts the `prefetch` best experts of the next (at
+least the number it routes to; `0`: that number). `plan` lists each layer's tensors and pool,
+for `expert_layer!`.
+"""
+function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; trace::Bool = false, prefetch::Integer = 0)
+    backend = get_backend(to_device(UInt8[]))
+    layers = Tuple[]
+    while true
+        t = expert_tensors(f, length(layers))
+        isnothing(t) && break
+        push!(layers, t)
+    end
+    isempty(layers) && throw(ArgumentError("the file has no expert tensors (blk.N.ffn_gate_exps.weight, ffn_up_exps, ffn_down_exps) to offload"))
+    foreach(l -> foreach(t -> prefault!(t[1]), l), layers)
+    g1 = layers[1][1]
+    E = n_experts(g1[3], g1[1], g1[4], g1[5])
+    classes = Dict{Any, Vector{Int}}()
+    for (i, (g, u, d)) in enumerate(layers)
+        push!(get!(classes, (g[3], u[3], d[3], g[4], g[5], d[4], d[5]), Int[]), i)
+    end
+    pools = ExpertPool[]
+    for (_, members) in sort(collect(classes); by = x -> first(x[2]))
+        g, u, d = layers[first(members)]
+        gate_len = length(g[1]) ÷ E
+        up_len = length(u[1]) ÷ E
+        down_len = length(d[1]) ÷ E
+        slot_bytes = gate_len + up_len + down_len
+        nslots = Int(cache_bytes * length(members) ÷ length(layers) ÷ slot_bytes)
+        nslots >= E + 8 ||
+            throw(ArgumentError(lazy"a cache of $(cache_bytes >> 20) MiB gives $nslots slots to layers whose experts take $slot_bytes bytes; a prompt chunk needs at least $(E + 8)"))
+        gu_T, down_T = weight_eltype(g[3]), weight_eltype(d[3])
+        gu = similar(to_device(gu_T[]), (gate_len + up_len) * nslots ÷ sizeof(gu_T))
+        down = similar(to_device(down_T[]), down_len * nslots ÷ sizeof(down_T))
+        pool = ExpertPool(gu, down, gate_len + up_len, down_len, nslots)
+        push!(pools, pool)
+        for i in members
+            layers[i] = (layers[i]..., pool)
+        end
+    end
+    off = ExpertOffload(
+        pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, maximum(l -> sum(t -> length(t[1]) ÷ E, l[1:3]), layers)),
+        host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, 64), host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, E),
+        0, zeros(Int32, 64), Mailbox(backend, to_device), 0, nothing, OffloadStats(), trace ? Int32[] : nothing, Int(prefetch), Any[], backend,
+    )
+    return off, layers
+end
+
+"""
+    expert_layer!(off, plan, L, router, prenorm, escale, k) -> (layer, gate_up, down)
+
+Adds layer `L` (0-based) to `off`, which routes each position to `k` experts, and returns its
+`ExpertLayer` and the `QWeight`s `gate_up` and `down` that read from its pool's slots.
+"""
+function expert_layer!(off::ExpertOffload, plan, L::Integer, router, prenorm, escale, k::Integer)
+    g, u, d, pool = plan[L + 1]
+    gate_up = QWeight(pool.gu, g[3], g[4], g[5] + u[5])
+    down = QWeight(pool.down, d[3], d[4], d[5])
+    off.k in (0, k) || throw(ArgumentError(lazy"layers route to $(off.k) and $k experts"))
+    off.k = k
+    npred = max(off.prefetch, k)
+    k * COLS_MAX + npred <= MAIL_SIDS - MAIL_IDS && k * COLS_MAX <= MAIL_WORDS - MAIL_SIDS ||
+        throw(ArgumentError(lazy"routing to $k experts and predicting $npred do not fit the mailbox"))
+    length(off.prev_pred) >= npred || resize!(off.prev_pred, npred)
+    layer = ExpertLayer(
+        off, L, L * off.E, pool, g[1], u[1], d[1], length(g[1]) ÷ off.E, length(u[1]) ÷ off.E, length(d[1]) ÷ off.E,
+        router, prenorm, escale, npred,
+    )
+    push!(off.layers, layer)
+    return layer, gate_up, down
+end
+
+free_reachable!(o::ExpertOffload, seen) = (close_uploader!(o.uploader); free_arrays!(o); nothing)
+free_reachable!(::ExpertLayer, seen) = nothing
+
+"""
+    offload_stats(m::Model) -> NamedTuple
+
+Counts since the last `reset_offload_stats!`: experts demanded that were in a slot
+(`demand_hits`) or had to be uploaded (`demand_misses`), uploads started ahead
+(`prefetch_issued`) and those later demanded (`prefetch_used`), experts predicted for the next
+layer (`predicted`) and those it then chose (`predicted_right`), breaks, and the time in
+nanoseconds the host waited for uploads (`wait_ns`), for the device to reach the break (`sync_ns`) and spent in breaks (`break_ns`, which includes both).
+"""
+offload_stats(m::Model) = (; (f => getfield(m.offload.stats, f) for f in fieldnames(OffloadStats))...)
+
+function reset_offload_stats!(m::Model)
+    m.offload.stats = OffloadStats()
+    return nothing
+end
+
+# The host's bookkeeping handles layers whose types differ in their weights' types, and the
+# vectors it reads back are sized on first use.
+@strict_exempt :typestable run_break! reason = "indexes layers of different concrete types"
+@strict_exempt :typestable acquire! reason = "reads the layer's untyped host-side tensors"
+@strict_exempt :typestable link_layers! reason = "links layers of different concrete types"
+@strict_exempt :typestable replay_segments! reason = "runs the break of each layer of a different concrete type"
+@strict_exempt :typestable host_vector! reason = "replaces a field with a vector of another size"
+@strict_exempt :typestable ExpertOffload reason = "builds the pools from the file's tensors"
+@strict_exempt :typestable expert_layer! reason = "reads the file's tensors"
+@strict_exempt :typestable record_segments reason = "collects graphs of one backend-specific type"
+@strict_exempt :typestable offload_break! reason = "runs the break of a layer of any concrete type"
+@strict_exempt :typestable upload_loop reason = "receives requests of the pools' array types"
+@strict_exempt :typestable service_break! reason = "runs the break of a layer of any concrete type"
+@strict_exempt :typestable claim_slots! reason = "reads the layer's untyped host-side tensors"
+@strict_exempt :typestable prefetch_ahead! reason = "indexes layers of different concrete types"
+@strict_exempt :typestable note_prediction! reason = "counts over host vectors of the offload"
+@strict_exempt :typestable wait_slots! reason = "waits on pools of different concrete types"
+@strict_exempt :typestable next_request! reason = "returns a request, `nothing` or `:closed`"

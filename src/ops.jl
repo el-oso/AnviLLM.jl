@@ -550,6 +550,25 @@ function expert_slots!(s::ExpertSlots, ids::DenseVector{Int32}, E::Integer, k::I
     return ExpertSlots(s.tok, s.slot, s.tiles, s.counts, Int(E), Int(k), Int(n))
 end
 
+@kernel function remap_tiles_kernel!(tiles, e2s)
+    i = @index(Global, Linear) - 1
+    if i < tiles[1]
+        tiles[3i + 2] = e2s[tiles[3i + 2] + 1]
+    end
+end
+
+"""
+    remap_tiles!(s::ExpertSlots, e2s) -> s
+
+Renumbers the experts of `s`'s tiles: tile expert `e` becomes `e2s[e + 1]`, for weights that
+hold the experts in another order (the slots of an expert cache).
+"""
+function remap_tiles!(s::ExpertSlots, e2s::DenseVector{Int32})
+    length(e2s) >= s.E || throw(DimensionMismatch(lazy"e2s has $(length(e2s)) values for $(s.E) experts"))
+    remap_tiles_kernel!(get_backend(s.tiles), 64)(s.tiles, e2s; ndrange = max_tiles(s))
+    return s
+end
+
 @kernel function moe_combine_kernel!(out, ys, rw, slot, ::Val{N}, ::Val{K}) where {N, K}
     g = @index(Global, Linear) - 1
     if g < length(out)

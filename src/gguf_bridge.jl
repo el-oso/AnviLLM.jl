@@ -77,23 +77,29 @@ function host_weights(::Type{T}, pieces) where {T}
 end
 
 """
-    WeightLoader(to_device; deferred = false, staging = STAGING_BYTES)
+    WeightLoader(to_device; deferred = false, staging = STAGING_BYTES, offload = nothing)
 
 What a recipe moves weights to the device with: called as `to_device` for small arrays,
 and given to `upload` for the weights. `upload` allocates each weight on the device and
 copies it from the file through two reused host buffers of `staging` bytes, a multiple of
 the weights' element sizes. The file's mapped pages are never the source of a device copy:
 such copies stalled processes that loaded models one after another (DESIGN.md, "Startup").
-With `deferred`, it only allocates and records the copy, for `copy_weights!`.
+With `deferred`, it only allocates and records the copy, for `copy_weights!`. With `offload` (an
+[`ExpertOffload`](@ref) and its plan), a recipe that supports it keeps the experts in host memory.
 """
 struct WeightLoader{D}
     to_device::D
     staging::NTuple{2, Vector{UInt8}}
     copies::Vector{Any}
     deferred::Bool
+    offload::Any
 end
-WeightLoader(to_device; deferred::Bool = false, staging::Integer = STAGING_BYTES) =
-    WeightLoader(to_device, (Vector{UInt8}(undef, staging), Vector{UInt8}(undef, staging)), Any[], deferred)
+WeightLoader(to_device; deferred::Bool = false, staging::Integer = STAGING_BYTES, offload = nothing) =
+    WeightLoader(to_device, (Vector{UInt8}(undef, staging), Vector{UInt8}(undef, staging)), Any[], deferred, offload)
+
+# The offload a loader (or other `to_device`) carries, as `(offload, plan)`, or `nothing`.
+offload_of(l::WeightLoader) = l.offload
+offload_of(::Any) = nothing
 
 (l::WeightLoader)(x) = l.to_device(x)
 

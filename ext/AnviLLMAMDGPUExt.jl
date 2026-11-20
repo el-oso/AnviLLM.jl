@@ -150,6 +150,55 @@ end
 
 AnviLLM.replay!(exec::HIP.HIPGraphExec, ::ROCBackend) = (HIP.launch(exec); nothing)
 
+# --- Expert offload (src/offload.jl) ---------------------------------------------------------
+
+function AnviLLM.host_alloc(::ROCBackend, ::Type{T}, n::Integer, coherent::Bool = false) where {T}
+    p = Ref{Ptr{Cvoid}}()
+    HIP.hipHostMalloc(p, n * sizeof(T), coherent ? HIP.hipHostMallocCoherent : HIP.hipHostMallocDefault)
+    return unsafe_wrap(Array, Ptr{T}(p[]), n)
+end
+
+function AnviLLM.copy_to_device_async!(dst::AbstractArray, offset::Integer, src::Ptr, nbytes::Integer)
+    HIP.hipMemcpyAsync(Ptr{Cvoid}(pointer(dst)) + offset, Ptr{Cvoid}(src), nbytes, HIP.hipMemcpyHostToDevice, AMDGPU.stream())
+    return nothing
+end
+
+function AnviLLM.copy_to_host_async!(dst::AbstractVector, src::AbstractArray, nbytes::Integer)
+    HIP.hipMemcpyAsync(Ptr{Cvoid}(pointer(dst)), Ptr{Cvoid}(pointer(src)), nbytes, HIP.hipMemcpyDeviceToHost, AMDGPU.stream())
+    return nothing
+end
+
+AnviLLM.stream_sync!(::ROCBackend) = (HIP.hipStreamSynchronize(AMDGPU.stream()); nothing)
+AnviLLM.stream_done(::ROCBackend) = HIP.unchecked_hipStreamQuery(AMDGPU.stream()) == HIP.hipSuccess
+
+# Launches between `capture_begin!` and `capture_end!` are recorded in relaxed mode, so that
+# copies other threads make meanwhile are allowed. The garbage collector stays off while a
+# recording is open.
+function AnviLLM.capture_begin!(::ROCBackend)
+    GC.enable(false)
+    HIP.hipStreamBeginCapture(AMDGPU.stream(), HIP.hipStreamCaptureModeRelaxed)
+    return nothing
+end
+
+function AnviLLM.capture_end!(::ROCBackend, old)
+    ref = Ref{HIP.hipGraph_t}()
+    st = HIP.unchecked_hipStreamEndCapture(AMDGPU.stream(), ref)
+    GC.enable(true)
+    st == HIP.hipSuccess || throw(HIP.HIPError(st))
+    graph = HIP.HIPGraph()
+    HIP.hipGraphDestroy(graph.handle)
+    graph.handle = ref[]
+    !isnothing(old) && updated!(old, graph) && return old
+    return HIP.instantiate(graph)
+end
+
+function AnviLLM.capture_abort!(::ROCBackend)
+    ref = Ref{HIP.hipGraph_t}()
+    HIP.unchecked_hipStreamEndCapture(AMDGPU.stream(), ref)
+    GC.enable(true)
+    return nothing
+end
+
 # A new task starts on the default device; this one takes the caller's.
 function AnviLLM.spawn_on_device(f, ::ROCBackend)
     dev = AMDGPU.device()
@@ -174,6 +223,16 @@ function AnviLLM.settle_frees!(::ROCBackend)
     HIP.hipHostFree(p[])
     return nothing
 end
+
+# System-scope atomics on the mailbox, host memory the device reads and writes in place
+# (src/offload.jl).
+@inline mail_word(mail, i) = pointer(mail) + 4 * (i - 1)
+AnviLLM.store_release_system!(mail, i, v::Int32, ::ROCBackend) = UA.store!(mail_word(mail, i), v, UA.release, UA.system)
+AnviLLM.load_acquire_system(mail, i, ::ROCBackend) = UA.load(mail_word(mail, i), UA.acquire, UA.system)
+AnviLLM.fence_release_system!(::ROCBackend) = UA.fence(UA.release, UA.system)
+AnviLLM.fence_acquire_system!(::ROCBackend) = UA.fence(UA.acquire, UA.system)
+AnviLLM.pause!(::ROCBackend) = AMDGPU.Device.device_sleep(Int32(1))
+AnviLLM.device_alias(::ROCBackend, host::Vector) = unsafe_wrap(AMDGPU.ROCArray, pointer(host), (length(host),))
 
 # --- Work counters for the persistent junction kernel (src/junction.jl) -------------------
 
@@ -239,7 +298,7 @@ end
 # Publishes the wave's writes (device-scope release, executed by every lane) and counts one
 # completed item on counter `i`.
 @inline function AnviLLM.complete_item!(ctr, i, lane, ::ROCBackend)
-    UA.fence(UA.release, UA.device)
+    UA.fence(UA.release, UA.system)
     iszero(lane) && UA.modify!(counter(ctr, i), +, UInt32(1), UA.monotonic, UA.device)
     return nothing
 end
@@ -260,7 +319,7 @@ end
             end
         end
     end
-    UA.fence(UA.acquire, UA.device)
+    UA.fence(UA.acquire, UA.system)
     return isone(AMDGPU.Device.readfirstlane(ok))
 end
 

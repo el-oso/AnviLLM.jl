@@ -144,14 +144,16 @@ head(s::Sublayer) = head(s.block)
 head(o::OutputHead) = Matvec(o.w)
 
 """
-    Model(layers; embed, embed_scale, output, eps, ids0, embed_norm = false)
+    Model(layers; embed, embed_scale, output, eps, ids0, embed_norm = false, offload = nothing)
 
 A loaded model. Each layer is a tuple of [`Sublayer`](@ref)s; layers of the same concrete
 type form a kind, stored together in `kinds` (a tuple of vectors), and `order` lists each
 layer's `(kind, index)`. A token's embedding row is RMS-normalized without a weight
-when `embed_norm`, then multiplied by `embed_scale`. Built by [`load_model`](@ref) from a recipe.
+when `embed_norm`, then multiplied by `embed_scale`. With `offload` (an `ExpertOffload`), the
+model's experts live in host memory and are uploaded to device slots as the tokens choose them.
+Built by [`load_model`](@ref) from a recipe.
 """
-struct Model{K <: Tuple, E <: QWeight, O <: OutputHead, I}
+struct Model{K <: Tuple, E <: QWeight, O <: OutputHead, I, X}
     kinds::K
     order::Vector{Tuple{Int, Int}}
     embed::E
@@ -161,9 +163,10 @@ struct Model{K <: Tuple, E <: QWeight, O <: OutputHead, I}
     nembd::Int
     eps::Float32
     ids0::I                 # [0]: the expert id of a dense weight
+    offload::X              # the experts' `ExpertOffload`, or `nothing` when they are all on the device
 end
 
-function Model(layers::AbstractVector; embed::QWeight, embed_scale::Real, output::OutputHead, eps::Real, ids0, embed_norm::Bool = false)
+function Model(layers::AbstractVector; embed::QWeight, embed_scale::Real, output::OutputHead, eps::Real, ids0, embed_norm::Bool = false, offload = nothing)
     isempty(layers) && throw(ArgumentError("a model needs at least one layer"))
     types = unique(map(typeof, layers))
     kinds = Tuple(collect(T, filter(l -> typeof(l) === T, layers)) for T in types)
@@ -173,7 +176,7 @@ function Model(layers::AbstractVector; embed::QWeight, embed_scale::Real, output
         counts[k] += 1
         (k, counts[k])
     end
-    return Model(kinds, collect(Tuple{Int, Int}, order), embed, Float32(embed_scale), embed_norm, output, embed.K, Float32(eps), ids0)
+    return Model(kinds, collect(Tuple{Int, Int}, order), embed, Float32(embed_scale), embed_norm, output, embed.K, Float32(eps), ids0, offload)
 end
 
 nlayers(m::Model) = length(m.order)
@@ -254,6 +257,12 @@ AMDGPU), for `ModelState`'s `graphs`.
 """
 has_graphs(::KernelAbstractions.Backend) = false
 
+# Recorded steps of a model with offloaded experts are `Segments` (src/offload.jl).
+record_step(f, backend, ::Nothing, old) = record_launches(f, backend, old)
+record_step(f, backend, off, old) = record_segments(f, backend, old, off)
+replay_step!(exec, backend, ::Nothing, T) = replay!(exec, backend)
+replay_step!(exec, backend, off, T) = replay_segments!(exec, backend, off, T)
+
 # record_launches(f, backend, old) -> handle: the launches `f()` makes, recorded without
 # running them (reusing `old`, a handle or `nothing`, where the backend can);
 # replay!(handle, backend) runs them; graph_handle(backend) is the handles' type.
@@ -284,7 +293,8 @@ StepGraphs{H}(keys::Tuple) where {H} =
 
 function StepGraphs(m::Model, backend)
     keys = unique(k for kind in m.kinds for layer in kind for s in layer for k in grid_keys(s.block))
-    return StepGraphs{graph_handle(backend)}(Tuple(keys))
+    H = graph_handle(backend)
+    return StepGraphs{isnothing(m.offload) ? H : Segments{H}}(Tuple(keys))
 end
 
 function ModelState(
@@ -423,10 +433,10 @@ function launch_step!(g::StepGraphs, ::typeof(no_observe), st, m, pos)
     key = map(k -> grid_key(k, pos), g.keys)
     if isnothing(g.exec) || key != g.key
         launch_step!(st, m, pos, no_observe)
-        g.exec = record_launches(() -> launch_step!(st, m, pos, no_observe), backend, g.exec)
+        g.exec = record_step(() -> launch_step!(st, m, pos, no_observe), backend, m.offload, g.exec)
         g.key = key
     else
-        replay!(g.exec, backend)
+        replay_step!(g.exec, backend, m.offload, 1)
     end
     return nothing
 end
@@ -467,7 +477,8 @@ greedy!(st::ModelState) = greedy!(st.row, st.logits, st.bestv, st.besti)
 
 """
     load_model(f::GGUFForge.GGUFFile, to_device; warm = true, nctx = 4096, cache_k = F16Format(),
-               cache_v = F16Format()) -> Model
+               cache_v = F16Format(),
+               expert_cache_mib = nothing, trace_experts = false, expert_prefetch = 0) -> Model
 
 The model in GGUF file `f`, its weights moved to the device by `to_device` (e.g.
 `ROCArray`), built by the recipe registered for its `general.architecture`. Throws
@@ -483,18 +494,32 @@ the state records steps). A state made with the same `nctx` and cache formats th
 compiled (attention kernels are specialized on the cache size). The weights are zeroed
 first, so that the step beside the copies reads zeros and copied values only. Attention for the throwaway
 state's caches is tuned (`tune_attention!`) once the copies are done.
+
+With `expert_cache_mib`, the experts of a mixture-of-experts model (recipe `qwen35moe`) stay in host
+memory, in the mapped file, and the device holds that many MiB of expert slots filled as tokens
+choose experts (src/offload.jl); the results are those of a model with every expert on the device.
+It needs Julia to run with at least two threads. With `trace_experts`, the offload records every
+expert a break demanded (`m.offload.trace`). Each layer starts uploading the
+`expert_prefetch` experts its router ranks best for the next layer (at least the number the model
+routes to; 0: that number).
 """
 function load_model(
         f::GGUFForge.GGUFFile, to_device; warm::Bool = true, nctx::Integer = 4096,
         cache_k::AbstractQuantFormat = F16Format(), cache_v::AbstractQuantFormat = F16Format(),
+        expert_cache_mib::Union{Nothing, Integer} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0,
     )
     arch = get(f.metadata, "general.architecture", nothing)
     arch isa AbstractString || throw(ArgumentError(lazy"the GGUF has no general.architecture: $(repr(arch))"))
     check_formats(f)
     settle_frees!(get_backend(to_device(UInt8[])))
-    check_fits(f, get_backend(to_device(UInt8[])))
-    loader = WeightLoader(to_device; deferred = warm)
+    cache_bytes = isnothing(expert_cache_mib) ? nothing : Int(expert_cache_mib) << 20
+    check_fits(f, get_backend(to_device(UInt8[])); cache_bytes)
+    offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch)
+    loader = WeightLoader(to_device; deferred = warm, offload)
     m = recipe(Val(Symbol(arch)), f, loader)
+    isnothing(offload) || !isempty(offload[1].layers) ||
+        throw(ArgumentError(lazy"the recipe for $arch does not offload experts"))
+    isnothing(offload) || warm_mailbox!(offload[1], to_device)
     warm || return m
     backend = get_backend(m.ids0)
     for (dst, _) in loader.copies
@@ -593,8 +618,10 @@ reclaim_device_memory!(::KernelAbstractions.Backend) = nothing
 # memory left, after collecting garbage and reclaiming what the backend keeps. An
 # allocation that fails at full device memory is not safe to recover from on every driver.
 # The file's size is an upper bound: a recipe may leave some of its tensors out.
-function check_fits(f::GGUFForge.GGUFFile, backend)
-    need = sum(t -> length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos; init = 0)
+function check_fits(f::GGUFForge.GGUFFile, backend; cache_bytes = nothing)
+    # With offloaded experts the device holds the cache in place of the expert tensors.
+    held(t) = isnothing(cache_bytes) || !contains(t.name, "_exps.weight")
+    need = sum(t -> held(t) ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos; init = something(cache_bytes, 0))
     free = free_device_memory(backend)
     (isnothing(free) || free >= need) && return nothing
     GC.gc(true)

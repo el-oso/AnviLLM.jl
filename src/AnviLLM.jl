@@ -16,6 +16,7 @@ include("gguf_bridge.jl")
 include("ops.jl")
 include("quant/matmul.jl")
 include("model.jl")
+include("offload.jl")
 include("quant/cols.jl")
 include("synthetic.jl")
 include("blocks.jl")
@@ -43,6 +44,7 @@ export F16Format, Q4_1Format, Q5_0Format, Q5_1Format, Q2KFormat, Q3KFormat, IQ4_
 export IQ2_XXSFormat, IQ2_XSFormat, IQ2_SFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat, IQ1_MFormat
 export block_bytes, block_elems, matvec_cols!, matvec_gather!, matvec_gather_routed!, matvec_gather2!
 export n_experts, check_expert_ids
+export offload_stats, reset_offload_stats!
 export AbstractTokenizer, GGUFTokenizer, tokenize, tokenize!, detokenize, detokenize!, is_eog, release!
 
 @strict_policy :default

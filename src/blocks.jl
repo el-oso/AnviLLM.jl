@@ -201,16 +201,18 @@ end
 @inline gelu_glu(g, u) = gelu_tanh(g) * u
 
 """
-    MoE(router, gate_up, down, escale, act, k, x_copy, r_copy)
+    MoE(router, gate_up, down, escale, act, k, x_copy, r_copy; offload = nothing)
 
 A mixture of experts on one position. The router (`router.M` experts) maps the sublayer's
 normalized copy `r_copy` to logits; the `k` largest are taken, weighted by their softmax
 renormalized over those `k` (`route_topk!`). Each selected expert `e` computes
 `escale[e] * down_e(act.(g, u))` where `[g; u] = gate_up_e h` (`h` the normalized copy
 `x_copy`; `escale` may be `nothing`), and the weighted outputs are summed. `gate_up` and
-`down` hold every expert's matrix one after another; they may differ in format.
+`down` hold every expert's matrix one after another; they may differ in format. With `offload` (an
+[`ExpertLayer`](@ref)), they are the slots of the layer's pool instead, and the block gives the
+experts' kernels slot numbers after a break (`moe_offloaded!`).
 """
-struct MoE{R <: QWeight, G <: QWeight, D <: QWeight, S, A}
+struct MoE{R <: QWeight, G <: QWeight, D <: QWeight, S, A, O}
     router::R
     gate_up::G
     down::D
@@ -219,7 +221,8 @@ struct MoE{R <: QWeight, G <: QWeight, D <: QWeight, S, A}
     k::Int
     x_copy::Int
     r_copy::Int
-    function MoE(router::R, gate_up::G, down::D, escale::S, act::A, k::Integer, x_copy::Integer, r_copy::Integer) where {R <: QWeight, G <: QWeight, D <: QWeight, S, A}
+    offload::O
+    function MoE(router::R, gate_up::G, down::D, escale::S, act::A, k::Integer, x_copy::Integer, r_copy::Integer; offload = nothing) where {R <: QWeight, G <: QWeight, D <: QWeight, S, A}
         E = router.M
         n = router.K
         gate_up.K == n && down.M == n ||
@@ -227,11 +230,12 @@ struct MoE{R <: QWeight, G <: QWeight, D <: QWeight, S, A}
         gate_up.M == 2 * down.K || throw(DimensionMismatch(lazy"gate_up gives $(gate_up.M) values per expert, down takes 2 × $(down.K)"))
         for (name, w) in (("gate_up", gate_up), ("down", down))
             ne = n_experts(w.fmt, w.data, w.K, w.M)
-            ne == E || throw(DimensionMismatch(lazy"$name holds $ne experts, the router scores $E"))
+            ne == E || !isnothing(offload) && ne >= E ||
+                throw(DimensionMismatch(lazy"$name holds $ne experts, the router scores $E"))
         end
         isnothing(escale) || length(escale) == E || throw(DimensionMismatch(lazy"escale has $(length(escale)) values for $E experts"))
         1 <= k <= E || throw(ArgumentError(lazy"cannot route to $k of $E experts"))
-        return new{R, G, D, S, A}(router, gate_up, down, escale, act, k, x_copy, r_copy)
+        return new{R, G, D, S, A, typeof(offload)}(router, gate_up, down, escale, act, k, x_copy, r_copy, offload)
     end
 end
 
@@ -243,11 +247,18 @@ state_for(::MoE, nctx::Int, cache, to_device, chunk::Int = 1) = nothing
 
 function buffers(moe::MoE, ::Nothing)
     E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
-    return (logits = E, ids = (Int32, k), rw = k, gu = 2F * k, act = F * k, stage = n * k)
+    base = (logits = E, ids = (Int32, k), rw = k, gu = 2F * k, act = F * k, stage = n * k)
+    isnothing(moe.offload) && return base
+    return merge(base, (sids = (Int32, k), pred = (Int32, moe.offload.npred), pred_rw = moe.offload.npred, pred_x = n))
 end
 
 # The block's output into `out`.
-moe!(out, moe::MoE, st, m) = moe_column!(out, moe, j -> view(st.h, ((j - 1) * moe.router.K + 1):(j * moe.router.K)), st.buf, m.ids0)
+moe!(out, moe::MoE, st, m) = moe!(out, moe, st, m, moe.offload)
+moe!(out, moe::MoE, st, m, ::Nothing) = moe_column!(out, moe, j -> view(st.h, ((j - 1) * moe.router.K + 1):(j * moe.router.K)), st.buf, m.ids0)
+function moe!(out, moe::MoE, st, m, ::ExpertLayer)
+    n = moe.router.K
+    return moe_offloaded!(out, moe, (_, j) -> view(st.h, ((j - 1) * n + 1):(j * n)), st.buf, m, 1, st.x)
+end
 
 # The block's output for one position into `out`, its `j`-th normalized copy `copy_view(j)`,
 # with the scratch vectors of `buf` (as `buffers` names them).
@@ -261,6 +272,36 @@ function moe_column!(out, moe::MoE, copy_view, buf, ids0)
     a = view(buf.act, 1:(F * k))
     glu_gather!(a, moe.gate_up, copy_view(moe.x_copy), ids, moe.act)
     matvec_gather_routed!(moe.down.fmt, view(buf.stage, 1:(n * k)), out, moe.down.data, a, ids, rw, F, n, F)
+    return out
+end
+
+# The output of a block with offloaded experts for `T` positions (at most `COLS_MAX`) into `out`,
+# column `t`'s `j`-th normalized copy `copy_view(t, j)`, as `moe_column!` computes each: the
+# routers first, then the break (src/offload.jl), which leaves the experts' slot numbers in
+# `buf.sids`, then each position's experts. For one position, `x` is the residual stream
+# entering the block, to which the next layer's router is applied to predict its experts.
+function moe_offloaded!(out, moe::MoE, copy_view, buf, m, T, x)
+    E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
+    layer = moe.offload
+    logits = view(buf.logits, 1:E)
+    columns(v, t) = view(v, ((t - 1) * k + 1):(t * k))
+    for t in 1:T
+        matvec!(logits, moe.router, copy_view(t, moe.r_copy), m.ids0)
+        route_topk!(columns(buf.ids, t), columns(buf.rw, t), logits, moe.escale)
+    end
+    if predicts(layer, T)
+        xn = view(buf.pred_x, 1:n)
+        rmsnorm!(xn, view(x, 1:n), layer.next_prenorm, m.eps, n)
+        matvec!(logits, layer.next_router, xn, m.ids0)
+        route_topk!(view(buf.pred, 1:(layer.npred)), view(buf.pred_rw, 1:(layer.npred)), logits, layer.next_escale)
+    end
+    offload_break!(layer, buf, T)
+    for t in 1:T
+        a = view(buf.act, 1:(F * k))
+        sids = columns(buf.sids, t)
+        glu_gather!(a, moe.gate_up, copy_view(t, moe.x_copy), sids, moe.act)
+        matvec_gather_routed!(moe.down.fmt, view(buf.stage, 1:(n * k)), view(out, ((t - 1) * n + 1):(t * n)), moe.down.data, a, sids, columns(buf.rw, t), F, n, F)
+    end
     return out
 end
 
