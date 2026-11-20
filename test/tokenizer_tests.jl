@@ -325,3 +325,19 @@ end
         @test tokenize(tok, big)[2:end] == serial
     end
 end
+
+@testitem "tokenizer parallel workers: the busy flag is cleared when taking them throws" begin
+    using AnviLLM, GGUFForge
+
+    tok = GGUFTokenizer(read_gguf("/home/el_oso/Documents/claude/ornith15/models/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"))
+    # A count `<` cannot compare throws after the flag is set.
+    @test_throws MethodError AnviLLM.take_workers!(tok, nothing)
+    @test !tok.workers_busy[]
+    @test AnviLLM.take_workers!(tok, 2) === tok.workers
+    @test tok.workers_busy[]
+    # Held: a second caller gets none.
+    @test isnothing(AnviLLM.take_workers!(tok, 2))
+    @lock tok.lock (tok.workers_busy[] = false)
+    @test AnviLLM.tokenize_parallel!(Int32[tok.bos], tok, codeunits(repeat("hello world, ", 20000)), false) == AnviLLM.tokenize(tok, repeat("hello world, ", 20000))
+    @test !tok.workers_busy[]
+end

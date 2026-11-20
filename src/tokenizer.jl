@@ -710,7 +710,7 @@ function tokenize_parallel!(out, tok, s, parse_special)
             end
         end
     finally
-        isnothing(workers) || (tok.workers_busy[] = false)
+        isnothing(workers) || @lock tok.lock (tok.workers_busy[] = false)
     end
     n = length(out)
     resize!(out, n + sum(length, parts))
@@ -728,8 +728,14 @@ function take_workers!(tok::GGUFTokenizer, n)
         tok.workers_busy[] && return nothing
         tok.workers_busy[] = true
     end
-    while length(tok.workers) < n
-        push!(tok.workers, worker_workspace(tok, n))
+    try
+        while length(tok.workers) < n
+            push!(tok.workers, worker_workspace(tok, n))
+        end
+    catch
+        # The caller gets no workers and so never clears the flag.
+        @lock tok.lock (tok.workers_busy[] = false)
+        rethrow()
     end
     return tok.workers
 end
