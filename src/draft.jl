@@ -32,7 +32,10 @@ when it has them, else from the `Model` `target`; with `shared` (`f` is the file
 loaded from), always from `target`, so they are on the device once. With `vocab`, a
 collection of 0-based token ids ([`read_draft_vocab`](@ref)), the head's output weight is only
 those tokens' rows, copied from the output weight it would otherwise use, in that weight's
-format: the head then proposes only those tokens. Throws `ArgumentError` for an architecture
+format: the head then proposes only those tokens. The head's own experts (a mixture-of-experts
+architecture) are always on the device, whether or not `target`'s are offloaded: one block's experts
+take about 0.5 GiB.
+Throws `ArgumentError` for an architecture
 without a `draft_recipe`, a file without such a block, the file without the weights `target`
 should supply when none is given, and a `vocab` that is empty, repeats an id or holds one
 outside the vocabulary.
