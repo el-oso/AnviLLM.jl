@@ -1569,9 +1569,24 @@ end
     using AnviLLM, GGUFForge, Random
 
     f = read_gguf(joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf"))
-    m = load_model(f, DevArray; nctx = 256, expert_cache_mib = 3000)
+    m = load_model(f, DevArray; nctx = 256, expert_cache_mib = 6000)
     off = m.offload
     ctr() = Int(Array(off.mail.ctr)[1])
+
+    # The slot table says where each expert is exactly when it is in a slot whose upload has finished,
+    # and a slot waiting in `limbo` holds no expert.
+    function table_consistent()
+        AnviLLM.wait_idle!(off.uploader)
+        ok = true
+        for key in 0:(length(off.slot_of) - 1)
+            s = off.slot_of[key + 1]
+            ok &= AnviLLM.table_get(off.mail.tab, key) == (s > 0 ? s - 1 : -1)
+        end
+        for pool in off.pools, (v, _) in pool.limbo
+            ok &= pool.key_of[v] < 0 && pool.pending[v] == 1
+        end
+        return ok
+    end
 
     # A prompt, then decoded steps: the first is direct and records, the next ones replay.
     function run(m; steps = 12)
@@ -1590,6 +1605,24 @@ end
     end
     expected = run(m)
     @test off.served == ctr()
+    @test table_consistent()
+
+    # With every expert a step asks for in a slot the device does not wait: the host is not asked to
+    # answer a break (the hook runs only when an expert asked for is not in the table).
+    st = ModelState(m, DevArray; nctx = 256)
+    decode3(st) = for p in 0:2
+        forward!(st, m, Int32(300 + p), p)
+    end
+    decode3(st)
+    calls = Ref(0)
+    off.fault = (event, _) -> event === :before_ack && (calls[] += 1)
+    reset!(st)
+    reset_offload_stats!(m)
+    decode3(st)
+    off.fault = nothing
+    @test calls[] == 0
+    @test offload_stats(m).demand_misses == 0
+    release!(st)
 
     # An exception on the host in the middle of a replayed step: the error reaches the caller, the host's
     # count and the device's agree again, and the next sequence is computed as before.
@@ -1598,13 +1631,15 @@ end
         forward!(st, m, Int32(100 + p), p)
     end
     n = Ref(0)
-    off.fault = (_, _) -> (n[] += 1) == 7 && error("injected failure")
+    off.fault = (event, _) -> event === :before_ack && (n[] += 1) == 7 && error("injected failure")
     @test_throws "injected failure" forward!(st, m, 4)
     off.fault = nothing
     @test off.served == ctr()
     @test !isone(AnviLLM.host_flag(off.mail, AnviLLM.MAIL_ERR))
+    @test !isone(AnviLLM.host_flag(off.mail, AnviLLM.MAIL_ABORT))
     release!(st)
     @test run(m) == expected
+    @test table_consistent()
 
     # A device that gives up waiting: the step throws, with no output taken from it.
     off.spin_limit = 1 << 15
@@ -1612,13 +1647,36 @@ end
     for p in 0:3
         forward!(st, m, Int32(100 + p), p)
     end
-    off.fault = (_, _) -> sleep(1.0)
+    off.fault = (event, _) -> event === :before_ack && sleep(1.0)
     @test_throws "gave up waiting" forward!(st, m, 4)
     off.fault = nothing
     off.spin_limit = AnviLLM.MAIL_SPINS
     @test off.served == ctr()
     release!(st)
     @test run(m) == expected
+    @test table_consistent()
+
+    # An expert dropped from the table while the device has already looked up a later break than the one
+    # served leaves its slot out of use until the device reports that break done; with the device at the break
+    # being served the slot is free at once.
+    AnviLLM.reclaim!(off, true)
+    pool = first(off.pools)
+    held = findall(>=(0), pool.key_of)
+    v, w = held[1], held[2]
+    served = off.served
+    flags(seq, done) = (AnviLLM.set_host_flag!(off.mail, AnviLLM.MAIL_SEQ, Int32(seq)); AnviLLM.set_host_flag!(off.mail, AnviLLM.MAIL_DONE, Int32(done)))
+    @test AnviLLM.drop!(off, pool, w)
+    @test pool.key_of[w] < 0 && isempty(pool.limbo)
+    flags(served + 1, served)
+    @test !AnviLLM.drop!(off, pool, v)
+    @test pool.limbo == [(Int32(v), Int32(served + 1))] && pool.pending[v] == 1
+    AnviLLM.reclaim!(off, false)
+    @test length(pool.limbo) == 1
+    flags(served + 1, served + 1)
+    AnviLLM.reclaim!(off, false)
+    @test isempty(pool.limbo) && pool.pending[v] == 0 && pool.head == v
+    flags(served, served)
+    @test table_consistent()
 
     @test_throws "the device chose expert" AnviLLM.acquire!(off.layers[1], 256, true)
     @test_throws "the device chose expert" AnviLLM.acquire!(off.layers[1], -1, true)

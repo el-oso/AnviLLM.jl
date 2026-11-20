@@ -238,6 +238,9 @@ AnviLLM.store_release_system!(mail, i, v::Int32, ::ROCBackend) = UA.store!(mail_
 AnviLLM.load_acquire_system(mail, i, ::ROCBackend) = UA.load(mail_word(mail, i), UA.acquire, UA.system)
 AnviLLM.fence_release_system!(::ROCBackend) = UA.fence(UA.release, UA.system)
 AnviLLM.fence_acquire_system!(::ROCBackend) = UA.fence(UA.acquire, UA.system)
+AnviLLM.fence_seq_cst_system!(::ROCBackend) = UA.fence(UA.seq_cst, UA.system)
+# The constant 100 MHz counter (`s_memrealtime` does not exist on gfx12).
+AnviLLM.clock_us(::ROCBackend) = ccall("llvm.readsteadycounter", llvmcall, UInt64, ()) ÷ 100
 AnviLLM.pause!(::ROCBackend) = AMDGPU.Device.device_sleep(Int32(1))
 AnviLLM.device_alias(::ROCBackend, host::Vector) = unsafe_wrap(AMDGPU.ROCArray, pointer(host), (length(host),))
 

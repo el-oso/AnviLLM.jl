@@ -257,11 +257,11 @@ AMDGPU), for `ModelState`'s `graphs`.
 """
 has_graphs(::KernelAbstractions.Backend) = false
 
-# Recorded steps of a model with offloaded experts are `Segments` (src/offload.jl).
+# A model with offloaded experts serves the breaks of a recorded step as it runs (src/offload.jl).
 record_step(f, backend, ::Nothing, old) = record_launches(f, backend, old)
-record_step(f, backend, off, old) = record_segments(f, backend, old, off)
+record_step(f, backend, off, old) = record_offloaded(f, backend, old, off)
 replay_step!(exec, backend, ::Nothing, T) = replay!(exec, backend)
-replay_step!(exec, backend, off, T) = replay_segments!(exec, backend, off, T)
+replay_step!(exec, backend, off, T) = replay_offloaded!(exec, backend, off, T)
 
 # record_launches(f, backend, old) -> handle: the launches `f()` makes, recorded without
 # running them (reusing `old`, a handle or `nothing`, where the backend can);
@@ -294,7 +294,7 @@ StepGraphs{H}(keys::Tuple) where {H} =
 function StepGraphs(m::Model, backend)
     keys = unique(k for kind in m.kinds for layer in kind for s in layer for k in grid_keys(s.block))
     H = graph_handle(backend)
-    return StepGraphs{isnothing(m.offload) ? H : Segments{H}}(Tuple(keys))
+    return StepGraphs{H}(Tuple(keys))
 end
 
 function ModelState(

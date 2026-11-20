@@ -1,11 +1,14 @@
 # Expert offload: the experts of a mixture-of-experts model stay in host memory (the GGUF's
 # mapped file) and the device holds a fixed number of expert slots (`ExpertPool`), filled by use.
-# A step is split at every MoE block, between the router and the experts: the host learns which
-# experts the router chose, uploads those not in a slot, and gives the experts' kernels slot
-# numbers in place of expert numbers (`ExpertLayer`). Between two breaks the launches are recorded
-# and replayed as usual (`Segments`); a recorded step learns of the choices and answers them
-# through pinned host memory (`Mailbox`), a direct one through device-to-host copies
-# (`run_break!`).
+# At every MoE block, between the router and the experts, the experts the router chose must be
+# in slots, and the experts' kernels are given slot numbers in place of expert numbers
+# (`ExpertLayer`). A recorded step does this on the device: a slot table in pinned host memory
+# (`Mailbox`) says where each expert is, the device looks its experts up and goes on when all are
+# there, and waits only for an expert that is missing or still uploading. It also hands the ids to
+# the host through a ring in the same memory; the host, serving the ring while the step runs
+# (`serve_step!`), keeps the least-recently-used lists, uploads the missing experts and fills the
+# table in when an upload has finished. A direct step has the host answer each break after
+# reading the ids back (`run_break!`).
 #
 # At each break the experts the next layer will probably choose (its router applied to this
 # layer's input) start uploading at once, on the upload task (`Uploader`), while this layer
@@ -53,7 +56,10 @@ abstract type OffloadHost end
 (the same formats and sizes): `gu` its gate and up matrices, `down` its down matrix. The
 slots form a list from least to most recently used (`head` to `tail`); a slot is not
 evicted while it holds an expert the current break asked for (`stamp`) or is still being
-filled (`pending`: 1 until the upload task reports it done).
+filled (`pending`: 1 until the upload task reports it done). While steps run on the device, a slot whose
+expert was dropped from the table may still be read by the layer the device is in: it waits in
+`limbo` (with the number of the break that may read it, `pending` 1) until the device reports
+that break done, and then goes to the least recently used end, empty.
 
 A prompt chunk of more than `COLS_MAX` positions does not go through the list: it ranks the slots
 by the use counts of their experts (`rank`, least used first). The first `nscratch` of them form the
@@ -79,6 +85,7 @@ mutable struct ExpertPool{G, D}
     nscratch::Int
     cursor::Int
     ring::Int
+    limbo::Vector{Tuple{Int32, Int32}}
 end
 
 function ExpertPool(gu, down, gu_bytes, down_bytes, nslots, nscratch)
@@ -89,7 +96,7 @@ function ExpertPool(gu, down, gu_bytes, down_bytes, nslots, nscratch)
     next[end] = 0
     return ExpertPool(
         gu, down, Int(gu_bytes), Int(down_bytes), Int(nslots), fill(Int32(-1), nslots), prev, next, Int32(1), Int32(nslots),
-        zeros(Int, nslots), zeros(Int8, nslots), fill(false, nslots), Int32.(1:nslots), Int(nscratch), nscratch + 1, 0,
+        zeros(Int, nslots), zeros(Int8, nslots), fill(false, nslots), Int32.(1:nslots), Int(nscratch), nscratch + 1, 0, Tuple{Int32, Int32}[],
     )
 end
 
@@ -158,22 +165,37 @@ end
 
 # --- Uploads -----------------------------------------------------------------------------
 
-# One expert's upload into `slot` of `pool`: `gate`, `up` and `down` are its bytes in host memory.
+# One expert's upload into `slot` of `pool`: `gate`, `up` and `down` are its bytes in host memory,
+# `key` the expert's index in the slot table.
 struct UploadRequest{P}
     pool::P
     slot::Int
+    key::Int
     gate::Ptr{UInt8}
     up::Ptr{UInt8}
     src_down::Ptr{UInt8}
     gate_len::Int
     up_len::Int
     down_len::Int
+    demand::Bool
 end
 
-# Whether the upload filling slot `s` of `pool` is still under way, and the upload task's
-# report that it has finished.
+# The slot table: `tab[key + 1]` is the 0-based slot holding expert `key` once its upload has finished,
+# else -1; the device reads it in place.
+table_set!(tab::Vector{Int32}, key::Integer, v::Int32) = Core.Intrinsics.atomic_pointerset(Ptr{Int32}(pointer(tab, key + 1)), v, :release)
+table_get(tab::Vector{Int32}, key::Integer) = Core.Intrinsics.atomic_pointerref(Ptr{Int32}(pointer(tab, key + 1)), :acquire)
+
+# Whether the upload filling slot `s` of `pool` is still under way.
 slot_pending(pool::ExpertPool, s::Integer) = !iszero(Core.Intrinsics.atomic_pointerref(Ptr{Int8}(pointer(pool.pending, s)), :acquire))
-finish_slot!(pool::ExpertPool, s::Integer) = Core.Intrinsics.atomic_pointerset(Ptr{Int8}(pointer(pool.pending, s)), Int8(0), :release)
+
+# The upload task's report that the expert `key` is in slot `s` of `pool`: the slot table says so,
+# then the slot is no longer pending.
+function finish_slot!(tab::Vector{Int32}, pool::ExpertPool, s::Integer, key::Integer)
+    s > pool.nslots && return nothing
+    table_set!(tab, key, Int32(s - 1))
+    Core.Intrinsics.atomic_pointerset(Ptr{Int8}(pointer(pool.pending, s)), Int8(0), :release)
+    return nothing
+end
 
 # Number of pinned staging slots, each holding one expert's bytes. A slot is refilled only after
 # the stream has been synchronized since its last copy was started, which happens at least every
@@ -196,6 +218,7 @@ mutable struct Uploader
     outstanding::Threads.Atomic{Int}
     task::Task
     staging::Vector{UInt8}
+    tab::Vector{Int32}
 end
 
 take_queued!(u::Uploader, q) = (Threads.atomic_sub!(u.queued, 1); popfirst!(q))
@@ -203,9 +226,9 @@ take_queued!(u::Uploader, q) = (Threads.atomic_sub!(u.queued, 1); popfirst!(q))
 # Nanoseconds the upload task polls for a request before it sleeps.
 const SPIN_NS = 2_000_000
 
-# The next request, the demanded ones first: `nothing` when none is waiting and `may_block` is
-# false, `:closed` once none is waiting and the uploader is closed.
-function next_request!(u::Uploader, may_block::Bool)
+# The next request, the demanded ones first: `nothing` when none is waiting (none demanded, with
+# `demanded_only`) and `may_block` is false, `:closed` once none is waiting and the uploader is closed.
+function next_request!(u::Uploader, may_block::Bool, demanded_only::Bool)
     if may_block
         t0 = time_ns()
         while iszero(u.queued[]) && !u.closed && time_ns() - t0 < SPIN_NS
@@ -216,7 +239,7 @@ function next_request!(u::Uploader, may_block::Bool)
     return try
         while true
             isempty(u.hi) || return take_queued!(u, u.hi)
-            isempty(u.lo) || return take_queued!(u, u.lo)
+            isempty(u.lo) || demanded_only || return take_queued!(u, u.lo)
             may_block || return nothing
             u.closed && return :closed
             wait(u.cond)
@@ -229,25 +252,28 @@ end
 # Copies each request's expert bytes through pinned staging slots to the device on this task's
 # own stream, a piece's copy under way while the next piece is copied to staging, and reports
 # each slot filled once the stream has been synchronized: when no request is waiting, or after
-# `SYNC_EVERY`.
+# `SYNC_EVERY`, or, when a demanded piece is under way, as soon as no demanded request is waiting,
+# so that a device waiting for it is not held up by pieces fetched ahead.
 function upload_loop(u::Uploader, backend, slot_bytes::Int)
     staging = u.staging
-    inflight = Tuple{Any, Int}[]
+    inflight = Tuple{Any, Int, Int}[]
     n = 0
+    demanded = false
     sync_all() = begin
         t = time_ns()
         while !stream_done(backend)
             time_ns() - t > WAIT_NS && throw(ErrorException("the upload stream did not finish in $(WAIT_NS ÷ 10^9) s"))
             GC.safepoint()
         end
-        for (pool, s) in inflight
-            finish_slot!(pool, s)
+        for (pool, s, key) in inflight
+            finish_slot!(u.tab, pool, s, key)
         end
         Threads.atomic_sub!(u.outstanding, length(inflight))
         empty!(inflight)
+        demanded = false
     end
     while true
-        r = next_request!(u, isempty(inflight))
+        r = next_request!(u, isempty(inflight), demanded)
         if isnothing(r)
             sync_all()
             continue
@@ -260,24 +286,27 @@ function upload_loop(u::Uploader, backend, slot_bytes::Int)
         GC.@preserve staging begin
             unsafe_copyto!(base, r.gate, r.gate_len)
             copy_to_device_async!(pool.gu, gu0, base, r.gate_len)
-            unsafe_copyto!(base + r.gate_len, r.up, r.up_len)
-            copy_to_device_async!(pool.gu, gu0 + r.gate_len, base + r.gate_len, r.up_len)
+            if r.up_len > 0
+                unsafe_copyto!(base + r.gate_len, r.up, r.up_len)
+                copy_to_device_async!(pool.gu, gu0 + r.gate_len, base + r.gate_len, r.up_len)
+            end
             unsafe_copyto!(base + r.gate_len + r.up_len, r.src_down, r.down_len)
             copy_to_device_async!(pool.down, down0, base + r.gate_len + r.up_len, r.down_len)
         end
         n += 1
-        push!(inflight, (pool, r.slot))
+        push!(inflight, (pool, r.slot, r.key))
+        demanded |= r.demand
         length(inflight) >= SYNC_EVERY && sync_all()
     end
     return nothing
 end
 
-function Uploader(backend, slot_bytes::Integer)
+function Uploader(backend, slot_bytes::Integer, tab::Vector{Int32})
     Threads.nthreads() >= 2 ||
         throw(ArgumentError("expert offload uploads on a second thread: start Julia with at least 2 threads (-t 2)"))
     lck = ReentrantLock()
     staging = host_alloc(backend, UInt8, STAGE_SLOTS * slot_bytes)
-    u = Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), staging)
+    u = Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), staging, tab)
     u.task = spawn_on_device(() -> upload_loop(u, backend, Int(slot_bytes)), backend)
     return u
 end
@@ -353,11 +382,15 @@ experts have the same formats share one), `layers` in model order, `slot_of[key 
 slot holding expert `key % E` of layer `key ÷ E` (`0` if none). `epoch` counts breaks;
 `prev_pred` holds the experts last predicted, for layer `predicted_for` (`-1`: none). With `trace` a
 vector, every demanded `key` is appended to it. `spin_limit` is the number of polls after which
-a device gives up waiting for the host. `fault`, when not `nothing`, is called as
-`fault(:before_ack, break_number)` before the host answers a break through the mailbox, to test
+a device gives up waiting for an expert. `fault`, when not `nothing`, is called as
+`fault(:serve, break_number)` as the host starts to serve a break of a recorded step and
+`fault(:before_ack, break_number)` before it requests the experts that break found missing, to test
 recovery. `busy` is 1 while a step runs: steps of one model do not run concurrently. `uses[key + 1]`
 counts the positions routed to the expert `key` (halved at each prompt chunk), which decides which
-experts a prompt chunk keeps resident (`ExpertPool`).
+experts a prompt chunk keeps resident (`ExpertPool`). `live` is true while the host serves the breaks of a
+recorded step, `recording` while one is recorded, `recorded_breaks` the number of breaks recorded so far,
+`marked` whether a kernel has read the pools' arrays since a copy last was made into them
+(`prime_pools!`), and `wait_base` the device's time in lookups when the statistics were last reset.
 """
 mutable struct ExpertOffload <: OffloadHost
     pools::Vector{ExpertPool}
@@ -375,7 +408,7 @@ mutable struct ExpertOffload <: OffloadHost
     prev_pred::Vector{Int32}
     mail::Any
     served::Int
-    recorder::Union{Nothing, Tuple{Vector{Any}, Any}}
+    recording::Bool
     stats::OffloadStats
     trace::Union{Nothing, Vector{Int32}}
     prefetch::Int
@@ -388,6 +421,10 @@ mutable struct ExpertOffload <: OffloadHost
     uses::Vector{Int32}
     tally::Vector{Int32}
     misses::Vector{Int32}
+    live::Bool
+    recorded_breaks::Int
+    wait_base::Int
+    marked::Bool
 end
 
 # Ends the upload task after its queued uploads and frees what the offload holds on the host and
@@ -405,7 +442,7 @@ function release_offload!(o::ExpertOffload, seen = IdSet{Any}())
             free_arrays!(a)
         end
         host_free(o.backend, o.uploader.staging)
-        foreach(v -> host_free(o.backend, v), (o.hids, o.hpred, o.hsids, o.he2s, o.mail.host))
+        foreach(v -> host_free(o.backend, v), (o.hids, o.hpred, o.hsids, o.he2s, o.mail.host, o.mail.tab))
         free_arrays!(o.mail.ctr)
     end
     return nothing
@@ -426,10 +463,10 @@ function victim(pool::ExpertPool, epoch)
     return Int32(0), filling
 end
 
-# The pool slot of expert `e` of `layer`. When no slot holds the expert, the least recently used
-# slot not protected from eviction (touched since the last break, or still being filled) is given
-# to it and an upload is requested. A demanded expert whose slot is still being filled is added
-# to the uploads the break waits for (`wait_slots!`).
+# The pool slot of expert `e` of `layer`, or 0 when none can be had now (while the device runs: a
+# prefetch with no empty slot, a demanded expert the device has already gone past). When no slot
+# holds the expert, a slot is taken (`take_slot!`) and an upload requested. A demanded expert whose
+# slot is still being filled is added to the uploads a direct break waits for (`wait_slots!`).
 function acquire!(layer::ExpertLayer, e::Integer, demand::Bool)
     off = layer.off::ExpertOffload
     pool = layer.pool
@@ -440,18 +477,113 @@ function acquire!(layer::ExpertLayer, e::Integer, demand::Bool)
         hit!(off, pool, s, demand)
         return s
     end
-    demand ? (off.stats.demand_misses += 1) : (off.stats.prefetch_issued += 1)
-    v, filling = victim(pool, off.epoch)
-    if iszero(v) && filling
-        wait_idle!(off.uploader)
-        v, filling = victim(pool, off.epoch)
-    end
-    iszero(v) && throw(ArgumentError(lazy"the expert cache holds $(pool.nslots) slots, too few for the experts one step needs"))
+    demand && (off.stats.demand_misses += 1)
+    v = take_slot!(off, pool, demand)
+    iszero(v) && return v
+    demand || (off.stats.prefetch_issued += 1)
     return fill_slot!(off, layer, e, v, demand, true)
 end
 
+# The slot an expert to be uploaded goes to, or 0. While the device runs, an expert is never
+# evicted from under it (`drop!`), and a prefetch takes only an empty slot, so that it never has
+# to wait for the device.
+function take_slot!(off::ExpertOffload, pool::ExpertPool, demand::Bool)
+    v, filling = victim(pool, off.epoch)
+    if iszero(v) && filling
+        off.live && !demand && return v
+        wait_idle!(off.uploader)
+        v, filling = victim(pool, off.epoch)
+    end
+    if iszero(v)
+        off.live && !demand && return v
+        throw(ArgumentError(lazy"the expert cache holds $(pool.nslots) slots, too few for the experts one step needs"))
+    end
+    (!off.live || pool.key_of[v] < 0) && return v
+    demand || return Int32(0)
+    return drop!(off, pool, v) ? v : Int32(0)
+end
+
+# Marks slot `v` of `pool` empty: its expert leaves the slot table and the host's maps.
+function empty_slot!(off::ExpertOffload, pool::ExpertPool, v::Integer)
+    old = pool.key_of[v]
+    table_set!(off.mail.tab, old, Int32(-1))
+    off.slot_of[old + 1] = 0
+    pool.key_of[v] = -1
+    return nothing
+end
+
+# The break the device published last, read after a fence that orders it after the host's earlier
+# stores to the slot table: a device that read the table before one of them has published a break
+# by now (the fence on the device's side is in `lookup_kernel!`).
+function published_break(off::ExpertOffload)
+    Threads.atomic_fence()
+    return host_flag(off.mail, MAIL_SEQ)
+end
+
+# Empties slot `v` of `pool` while the device runs. Whether it may be filled at once: that holds
+# if the device has published no break after the one being served, since its lookup of
+# that break reads only the experts the break asked for, none of which is `v`'s (`stamp`), and
+# nothing later has been looked up. Otherwise the device may have looked `v`'s expert up already,
+# and the slot waits in `limbo` for the break that was published to be done.
+function drop!(off::ExpertOffload, pool::ExpertPool, v::Integer)
+    empty_slot!(off, pool, v)
+    published = published_break(off)
+    published == off.served % Int32 && return true
+    pool.pending[v] = 1
+    push!(pool.limbo, (Int32(v), published))
+    return false
+end
+
+# Slots to keep empty at the head of each pool's list while the device runs, for the prefetches
+# and the demanded experts of the next break.
+const RESERVE = 24
+
+# Empties the least recently used slots of `pool` not used by the break being served, until
+# `RESERVE` slots at the head of its list are empty or waiting to be. They go to `limbo` with the
+# break the device has published once they are all out of the table.
+function refill!(off::ExpertOffload, pool::ExpertPool)
+    have = 0
+    first = length(pool.limbo) + 1
+    v = pool.head
+    while !iszero(v) && have < RESERVE
+        if pool.key_of[v] < 0
+            have += 1
+        elseif pool.stamp[v] != off.epoch && !slot_pending(pool, v)
+            empty_slot!(off, pool, v)
+            pool.pending[v] = 1
+            push!(pool.limbo, (Int32(v), Int32(0)))
+            have += 1
+        end
+        v = pool.next[v]
+    end
+    length(pool.limbo) < first && return nothing
+    published = published_break(off)
+    for i in first:length(pool.limbo)
+        pool.limbo[i] = (pool.limbo[i][1], published)
+    end
+    return nothing
+end
+
+# Returns to the pools' lists the slots whose experts the device is done with: those of breaks up
+# to the one it reports finished, or all of them if the device is idle.
+function reclaim!(off::ExpertOffload, idle::Bool)
+    done = idle ? Int32(0) : host_flag(off.mail, MAIL_DONE)
+    for pool in off.pools
+        lim = pool.limbo
+        n = 0
+        while n < length(lim) && (idle || done - lim[n + 1][2] >= 0)
+            v = lim[n + 1][1]
+            pool.pending[v] = 0
+            cool!(pool, v)
+            n += 1
+        end
+        n > 0 && deleteat!(lim, 1:n)
+    end
+    return nothing
+end
+
 # Marks slot `s`, which holds an expert asked for, as used by the current break; a demanded
-# one still being filled is added to the uploads the break waits for (`wait_slots!`).
+# one still being filled is added to the uploads a direct break waits for (`wait_slots!`).
 function hit!(off::ExpertOffload, pool::ExpertPool, s::Integer, demand::Bool)
     touch!(pool, s)
     pool.stamp[s] = off.epoch
@@ -463,7 +595,7 @@ function hit!(off::ExpertOffload, pool::ExpertPool, s::Integer, demand::Bool)
     end
     if slot_pending(pool, s)
         promote!(off.uploader, pool, s)
-        push!(off.waiting, (pool, Int(s)))
+        off.live || push!(off.waiting, (pool, Int(s)))
     end
     return nothing
 end
@@ -474,19 +606,18 @@ end
 function fill_slot!(off::ExpertOffload, layer::ExpertLayer, e::Integer, v::Integer, demand::Bool, recent::Bool)
     pool = layer.pool
     key = layer.base + Int(e)
-    old = pool.key_of[v]
-    old >= 0 && (off.slot_of[old + 1] = 0)
+    pool.key_of[v] < 0 || empty_slot!(off, pool, v)
     pool.key_of[v] = key
     off.slot_of[key + 1] = v
     pool.stamp[v] = off.epoch
     pool.prefetched[v] = !demand
     recent ? touch!(pool, v) : cool!(pool, v)
     pool.pending[v] = 1
-    demand && push!(off.waiting, (pool, Int(v)))
+    demand && !off.live && push!(off.waiting, (pool, Int(v)))
     submit!(
         off.uploader, UploadRequest(
-            pool, Int(v), pointer(layer.gate) + Int(e) * layer.gate_len, pointer(layer.up) + Int(e) * layer.up_len,
-            pointer(layer.down) + Int(e) * layer.down_len, layer.gate_len, layer.up_len, layer.down_len,
+            pool, Int(v), key, pointer(layer.gate) + Int(e) * layer.gate_len, pointer(layer.up) + Int(e) * layer.up_len,
+            pointer(layer.down) + Int(e) * layer.down_len, layer.gate_len, layer.up_len, layer.down_len, demand,
         ), demand,
     )
     return v
@@ -659,6 +790,7 @@ function run_break!(layer::ExpertLayer, buf, T::Integer)
     end
     t_sync = time_ns()
     stream_sync!(off.backend)
+    reclaim!(off, true)
     off.stats.sync_ns += time_ns() - t_sync
     off.epoch += 1
     off.stats.breaks += 1
@@ -680,22 +812,42 @@ function run_break!(layer::ExpertLayer, buf, T::Integer)
     return nothing
 end
 
-# --- Breaks through pinned host memory ---------------------------------------------------
+# --- Breaks on the device ----------------------------------------------------------------
 #
-# In a recorded step a segment ends with a kernel that writes the ids of the experts chosen (and
-# those predicted for the next layer) to a mailbox in pinned host memory and then the number of the
-# break (`publish_kernel!`); the next segment begins with one that waits until the host has written
-# the same number to the acknowledgement word, after the slot numbers (`await_kernel!`). The
-# host polls for the break number and needs no stream synchronization. The numbers count breaks over
-# the model's life: the device keeps its count in `ctr`, the host in `served`.
+# In a recorded step each MoE block's break is one kernel, `lookup_kernel!`. It writes the ids of
+# the experts the router chose (and those predicted for the next layer) to the next entry of a ring
+# in pinned host memory and publishes the break's number (`MAIL_SEQ`); it then reads the slot of each
+# expert from the slot table, also in pinned host memory, waiting for an entry that is not yet a
+# slot (the expert is missing or still uploading), and writes the slot numbers to `buf.sids`. Before
+# publishing, it reports in `MAIL_DONE` that the experts of every earlier break have finished. The
+# numbers count breaks over the model's life: the device keeps its count in `ctr`, the host in `served`.
+#
+# The host reads the ring in order while the step runs (`serve_step!`). It never answers a break:
+# the table entry of an expert becomes a slot number when the upload task has seen the expert's
+# upload finish (`finish_slot!`), and the device goes on once it reads that.
+#
+# What keeps the device from reading a slot while it is filled: a slot's expert leaves the table
+# before the slot is reused. The device looks up the experts of one break at a time and reads
+# their slots in the kernels that follow, before it looks anything up for the next break. So at
+# the time the host empties a slot, the device may read it only if it looked the expert up for the
+# break `MAIL_SEQ` shows (the one it reads or waits in). The host fences after emptying and reads
+# `MAIL_SEQ` (`published_break`); the device fences after publishing and before reading the table
+# (`lookup_kernel!`). Of the two, at least one sees the other's store: the host sees the break that is
+# looking the expert up, or the device sees the empty entry. A slot emptied for the break being
+# served may be filled at once, since that break does not ask for the expert (`drop!`); one emptied
+# otherwise waits in `limbo` until `MAIL_DONE` passes the break the device had published (`reclaim!`).
 
-# Words of the mailbox (each of the three flags on a cache line of its own): the break
-# number published by the device, the one acknowledged by the host, whether the device gave up
-# waiting, the ids and prediction the device wrote, the slot numbers the host wrote.
-const MAIL_SEQ, MAIL_ACK, MAIL_ERR, MAIL_IDS, MAIL_SIDS, MAIL_WORDS = 0, 32, 64, 96, 96 + 512, 96 + 512 + 256
+# Words of the mailbox (each of the flags on a line of its own): the number of the last break the
+# device published, the last it reports done, whether the device gave up waiting, whether the host
+# tells it to (`recover_mailbox!`), the time the device has spent in lookups in microseconds, and
+# the ring: `MAIL_ENTRIES` entries of `MAIL_ENTRY` words holding the ids and the prediction.
+const MAIL_SEQ, MAIL_DONE, MAIL_ERR, MAIL_ABORT, MAIL_WAIT, MAIL_RING = 0, 32, 64, 96, 128, 160
+const MAIL_ENTRY = 128
+const MAIL_ENTRIES = 64
+const MAIL_WORDS = MAIL_RING + MAIL_ENTRIES * MAIL_ENTRY
 const MAIL_WG = 128
-# Default polls of the acknowledgement before the device gives up (each after a short sleep; about
-# 1.3 µs each on the R9700, `WAIT_NS` of host waiting being shorter).
+# Default polls of the table before the device gives up (each after a short sleep; about 2.3 µs
+# each on the R9700, so about 39 s, `WAIT_NS` of host waiting being shorter).
 const MAIL_SPINS = 1 << 24
 
 # Hooks a backend provides, on the mailbox `mail` (an `Int32` vector the device and the host both
@@ -704,133 +856,174 @@ function store_release_system! end
 function load_acquire_system end
 function fence_release_system! end
 function fence_acquire_system! end
+function fence_seq_cst_system! end
 function pause! end
+# The device's clock in microseconds.
+function clock_us end
 # A device array aliasing the pinned host vector.
 function device_alias end
 
-@kernel function publish_kernel!(mail, ctr, ids, pred, nids, npred, backend)
+@kernel function lookup_kernel!(mail, tab, ctr, ids, pred, sids, base, nids, npred, limit, backend)
     i = @index(Local, Linear)
+    t0 = @localmem UInt64 (1,)
+    seq = ctr[1] + UInt32(1)
+    entry = MAIL_RING + Int(seq % UInt32(MAIL_ENTRIES)) * MAIL_ENTRY
+    isone(i) && store_release_system!(mail, MAIL_DONE + 1, reinterpret(Int32, seq - UInt32(1)), backend)
     for j in i:MAIL_WG:(nids + npred)
-        mail[MAIL_IDS + j] = j <= nids ? ids[j] : pred[j - nids]
+        mail[entry + j] = j <= nids ? ids[j] : pred[j - nids]
     end
     fence_release_system!(backend)
     @synchronize
     if isone(i)
-        seq = ctr[1] + UInt32(1)
-        ctr[1] = seq
         store_release_system!(mail, MAIL_SEQ + 1, reinterpret(Int32, seq), backend)
-    end
-end
-
-@kernel function await_kernel!(sids, mail, ctr, nids, limit, backend)
-    i = @index(Local, Linear)
-    gave_up = @localmem Int32 (1,)
-    if isone(i)
-        want = reinterpret(Int32, ctr[1])
-        spins = 0
-        gave_up[1] = 0
-        while load_acquire_system(mail, MAIL_ACK + 1, backend) != want
-            pause!(backend)
-            spins += 1
-            if spins > limit
-                store_release_system!(mail, MAIL_ERR + 1, Int32(1), backend)
-                gave_up[1] = 1
-                break
-            end
-        end
+        t0[1] = clock_us(backend)
     end
     @synchronize
-    fence_acquire_system!(backend)
+    fence_seq_cst_system!(backend)
     for j in i:MAIL_WG:nids
-        sids[j] = isone(gave_up[1]) ? Int32(0) : mail[MAIL_SIDS + j]
+        slot = load_acquire_system(tab, base + ids[j] + 1, backend)
+        spins = 0
+        while slot < 0
+            pause!(backend)
+            spins += 1
+            if spins > limit || load_acquire_system(mail, MAIL_ABORT + 1, backend) != 0
+                store_release_system!(mail, MAIL_ERR + 1, Int32(1), backend)
+                slot = Int32(0)
+            else
+                slot = load_acquire_system(tab, base + ids[j] + 1, backend)
+            end
+        end
+        sids[j] = slot
+    end
+    @synchronize
+    if isone(i)
+        ctr[2] += (clock_us(backend) - t0[1]) % UInt32
+        store_release_system!(mail, MAIL_WAIT + 1, reinterpret(Int32, ctr[2]), backend)
+        ctr[1] = seq
     end
 end
 
-# The mailbox, with the device's break count.
-struct Mailbox{D, C}
+# The mailbox, with the device's break count and the time it has spent in lookups (`ctr`), and the
+# slot table: `tab[key + 1]` is the 0-based slot of expert `key` once its upload has finished, else -1.
+struct Mailbox{D, C, T}
     host::Vector{Int32}
     dev::D
     ctr::C
+    tab::Vector{Int32}
+    tab_dev::T
 end
 
-function Mailbox(backend, to_device)
+function Mailbox(backend, to_device, nkeys::Integer)
     host = host_alloc(backend, Int32, MAIL_WORDS, true)
     fill!(host, 0)
-    return Mailbox(host, device_alias(backend, host), to_device(UInt32[0]))
+    tab = host_alloc(backend, Int32, nkeys, true)
+    fill!(tab, -1)
+    return Mailbox(host, device_alias(backend, host), to_device(UInt32[0, 0]), tab, device_alias(backend, tab))
 end
 
 host_flag(mail::Mailbox, word) = Core.Intrinsics.atomic_pointerref(Ptr{Int32}(pointer(mail.host, word + 1)), :acquire)
 set_host_flag!(mail::Mailbox, word, v::Int32) = Core.Intrinsics.atomic_pointerset(Ptr{Int32}(pointer(mail.host, word + 1)), v, :release)
 
-# Whether a break over `T` positions of a layer of `off` goes through the mailbox.
-mailed(off::ExpertOffload, T::Integer) = !isnothing(off.recorder) && T <= COLS_MAX
+# Microseconds the device has spent in lookups.
+device_wait_us(off::ExpertOffload) = Int(reinterpret(UInt32, host_flag(off.mail, MAIL_WAIT)))
 
-function launch_publish!(off::ExpertOffload, layer::ExpertLayer, buf, T::Integer)
+# Whether a break over `T` positions of a layer of `off` goes through the device's lookup.
+mailed(off::ExpertOffload, T::Integer) = off.recording && T <= COLS_MAX
+
+function launch_lookup!(off::ExpertOffload, layer::ExpertLayer, buf, T::Integer)
     predicted = predicts(layer, T)
-    publish_kernel!(off.backend, MAIL_WG)(
-        off.mail.dev, off.mail.ctr, buf.ids, predicted ? buf.pred : buf.ids, off.k * T, predicted ? layer.npred : 0, off.backend; ndrange = MAIL_WG,
+    mail = off.mail
+    lookup_kernel!(off.backend, MAIL_WG)(
+        mail.dev, mail.tab_dev, mail.ctr, buf.ids, predicted ? buf.pred : buf.ids, buf.sids, layer.base, off.k * T, predicted ? layer.npred : 0,
+        off.spin_limit, off.backend; ndrange = MAIL_WG,
     )
     return nothing
 end
 
-function launch_await!(off::ExpertOffload, buf, T::Integer)
-    await_kernel!(off.backend, MAIL_WG)(buf.sids, off.mail.dev, off.mail.ctr, off.k * T, off.spin_limit, off.backend; ndrange = MAIL_WG)
-    return nothing
-end
-
-# Throws when a device gave up waiting for the host: the experts it computed with were not the
+# Throws when a device gave up waiting for an expert: the experts it computed with were not the
 # ones asked for.
 check_gave_up(mail::Mailbox) =
-    isone(host_flag(mail, MAIL_ERR)) && throw(ErrorException("the device gave up waiting for the host's answer to a break"))
+    isone(host_flag(mail, MAIL_ERR)) && throw(ErrorException("the device gave up waiting for an expert"))
 
-# Waits for the device to publish its next break and answers it: the host's part of a break
-# of `layer` over `T <= COLS_MAX` positions, as `run_break!` does it.
-function service_break!(layer::ExpertLayer, T::Integer, launch_next)
+# Reads the ids of break number `off.served` (the entry the device writes for it) and does the
+# host's part of it as `run_break!` does, except that nothing waits: the experts not yet in slots
+# are requested, the next layer's predicted ones too if the device has not gone on, and the slots of
+# experts that are not the most recently used are emptied ahead for later breaks.
+function process_break!(layer::ExpertLayer, T::Integer)
     off = layer.off::ExpertOffload
     mail = off.mail
     predicted = predicts(layer, T)
     n = off.k * T
-    want = (off.served += 1) % Int32
     t0 = time_ns()
-    empty!(off.waiting)
-    while host_flag(mail, MAIL_SEQ) != want
-        GC.safepoint()
-        time_ns() - t0 > 10^10 && throw(ErrorException("the device did not reach break $(off.served) in 10 s"))
-    end
-    check_gave_up(mail)
-    off.stats.sync_ns += time_ns() - t0
+    entry = MAIL_RING + off.served % MAIL_ENTRIES * MAIL_ENTRY
+    hids = view(mail.host, (entry + 1):(entry + n))
+    isnothing(off.fault) || off.fault(:serve, off.served)
     off.epoch += 1
     off.stats.breaks += 1
-    hids = view(mail.host, (MAIL_IDS + 1):(MAIL_IDS + n))
-    hsids = view(mail.host, (MAIL_SIDS + 1):(MAIL_SIDS + n))
+    reclaim!(off, false)
     isone(T) && note_prediction!(off, layer, hids)
-    claim_slots!(off, layer, hids, hsids, n)
-    t1 = time_ns()
-    wait_slots!(off)
-    off.stats.wait_ns += time_ns() - t1
-    hpred = host_vector!(off, :hpred, layer.npred)
-    predicted && copyto!(hpred, 1, mail.host, MAIL_IDS + n + 1, layer.npred)
-    launch_next()
-    isnothing(off.fault) || off.fault(:before_ack, off.served)
-    check_gave_up(mail)
-    set_host_flag!(mail, MAIL_ACK, want)
-    predicted && prefetch_ahead!(off, layer, hpred)
+    pool = layer.pool
+    missing_expert = false
+    for i in 1:n
+        e = hids[i]
+        0 <= e < off.E || throw(ArgumentError(lazy"the device chose expert $e of 0:$(off.E - 1)"))
+        s = off.slot_of[layer.base + e + 1]
+        s > 0 && (pool.stamp[s] = off.epoch)
+        missing_expert |= table_get(mail.tab, layer.base + e) < 0
+    end
+    missing_expert && !isnothing(off.fault) && off.fault(:before_ack, off.served)
+    for i in 1:n
+        acquire!(layer, hids[i], true)
+        off.uses[layer.base + hids[i] + 1] += 1
+        isnothing(off.trace) || push!(off.trace, layer.base + hids[i])
+    end
+    if predicted
+        hpred = host_vector!(off, :hpred, layer.npred)
+        copyto!(hpred, 1, mail.host, entry + n + 1, layer.npred)
+        host_flag(mail, MAIL_SEQ) == off.served % Int32 && prefetch_ahead!(off, layer, hpred)
+    end
+    refill!(off, pool)
+    predicted && off.layers[layer.index + 2].pool !== pool && refill!(off, off.layers[layer.index + 2].pool)
     off.stats.break_ns += time_ns() - t0
     return nothing
 end
 
+# Serves the breaks of one step of `T` positions as the device publishes them.
+function serve_step!(off::ExpertOffload, T::Integer)
+    mail = off.mail
+    off.live = true
+    try
+        for layer in off.layers
+            off.served += 1
+            t0 = time_ns()
+            while host_flag(mail, MAIL_SEQ) - off.served % Int32 < 0
+                check_gave_up(mail)
+                GC.safepoint()
+                time_ns() - t0 > 10^10 && throw(ErrorException("the device did not reach break $(off.served) in 10 s"))
+            end
+            off.stats.sync_ns += time_ns() - t0
+            check_gave_up(mail)
+            process_break!(layer, T)
+        end
+        check_gave_up(mail)
+    catch
+        recover_mailbox!(off)
+        rethrow()
+    finally
+        off.live = false
+    end
+    return nothing
+end
+
 # Called where a step reaches a MoE block's break (after the router). While launches are being
-# recorded, it ends the graph recorded so far with the device's side of a break through the
-# mailbox and starts the next with its other side; otherwise it runs the host's part.
+# recorded, it records the device's lookup; otherwise it runs the host's part.
 function offload_break!(layer::ExpertLayer, buf, T::Integer)
     off = layer.off::ExpertOffload
     if mailed(off, T)
-        segs, old = off.recorder
-        launch_publish!(off, layer, buf, T)
-        push!(segs, capture_end!(off.backend, segment_of(old, length(segs) + 1)))
-        capture_begin!(off.backend)
-        launch_await!(off, buf, T)
-    elseif isnothing(off.recorder)
+        launch_lookup!(off, layer, buf, T)
+        off.recorded_breaks += 1
+    elseif !off.recording
+        off.marked = true
         run_break!(layer, buf, T)
     else
         throw(ArgumentError("a step of more than $COLS_MAX positions cannot be recorded with offloaded experts"))
@@ -840,97 +1033,109 @@ end
 
 # --- Recorded steps with breaks ----------------------------------------------------------
 
-"""
-    Segments(execs)
-
-A recorded step with breaks: the executable graphs between them, in order.
-"""
-struct Segments{H}
-    execs::Vector{H}
-end
-
-segment_of(::Nothing, j) = nothing
-segment_of(old::Segments, j) = j <= length(old.execs) ? old.execs[j] : nothing
-
-# Runs a break through the mailbox once, so that its kernels and the host code that answers it are
-# compiled before any recording is open and before a device waits for the host, then restores the
-# mailbox, the counts and the statistics.
+# Runs one break through the device's lookup once, so that its kernel and the host code that
+# serves it are compiled before any recording is open and before a device waits for the host,
+# then restores the mailbox, the counts and the statistics.
 function warm_mailbox!(off::ExpertOffload, to_device)
     mail = off.mail
     layer = first(off.layers)
     ids = to_device(zeros(Int32, off.k))
     pred = to_device(zeros(Int32, layer.npred))
     sids = to_device(zeros(Int32, off.k))
-    publish_kernel!(off.backend, MAIL_WG)(mail.dev, mail.ctr, ids, pred, off.k, layer.npred, off.backend; ndrange = MAIL_WG)
-    service_break!(layer, 1, () -> nothing)
-    await_kernel!(off.backend, MAIL_WG)(sids, mail.dev, mail.ctr, off.k, off.spin_limit, off.backend; ndrange = MAIL_WG)
+    lookup_kernel!(off.backend, MAIL_WG)(
+        mail.dev, mail.tab_dev, mail.ctr, ids, pred, sids, layer.base, off.k, layer.npred, off.spin_limit, off.backend; ndrange = MAIL_WG,
+    )
+    off.live = true
+    try
+        off.served += 1
+        while host_flag(mail, MAIL_SEQ) != off.served % Int32
+            GC.safepoint()
+        end
+        process_break!(layer, 1)
+    finally
+        off.live = false
+    end
     KernelAbstractions.synchronize(off.backend)
+    wait_idle!(off.uploader)
+    reclaim!(off, true)
     fill!(mail.ctr, UInt32(0))
     fill!(mail.host, 0)
     off.served = 0
     off.predicted_for = -1
     off.stats = OffloadStats()
+    off.wait_base = 0
     isnothing(off.trace) || empty!(off.trace)
     KernelAbstractions.synchronize(off.backend)
     return nothing
 end
 
-function record_segments(f, backend, old, off::ExpertOffload)
+# Copies into a pool's arrays must not be the first since a kernel read them: the runtime then makes
+# the copy wait for the stream's work to finish, which a device waiting for that very copy never
+# does. A kernel launched directly reads the arrays (`marked`), and so does a recording, after
+# which the first copy is made here, into the spare slot after each pool's last (the device never
+# looks one up), with no device waiting.
+function prime_pools!(off::ExpertOffload)
     wait_idle!(off.uploader)
-    segs = Any[]
-    off.recorder = (segs, old)
+    src = Ptr{UInt8}(pointer(off.hids))
+    for pool in off.pools
+        submit!(off.uploader, UploadRequest(pool, pool.nslots + 1, -1, src, src, src, 16, 0, 16, true), true)
+    end
+    wait_idle!(off.uploader)
+    off.marked = false
+    return nothing
+end
+
+# Records the launches `f` makes, a step whose breaks are `lookup_kernel!`s, as `record_launches` does.
+function record_offloaded(f, backend, old, off::ExpertOffload)
+    wait_idle!(off.uploader)
+    off.recording = true
+    off.recorded_breaks = 0
     capture_begin!(backend)
-    try
+    exec = try
         f()
-        push!(segs, capture_end!(backend, segment_of(old, length(segs) + 1)))
+        capture_end!(backend, old)
     catch
         capture_abort!(backend)
         rethrow()
     finally
-        off.recorder = nothing
+        off.recording = false
     end
-    return Segments(identity.(segs))
+    off.recorded_breaks == length(off.layers) ||
+        throw(ArgumentError(lazy"a recorded step has $(off.recorded_breaks) breaks; the model has $(length(off.layers)) MoE blocks"))
+    prime_pools!(off)
+    return exec
 end
 
-# Replays a recorded step: its graphs, each launched once the host has the experts of the break
-# before it uploaded. A copy the host starts while a launched graph waits for its answer can block
-# until that wait times out, so no graph is launched ahead of the uploads its answer depends on.
-function replay_segments!(s::Segments, backend, off::ExpertOffload, T::Integer)
-    n = length(s.execs)
-    n == length(off.layers) + 1 ||
-        throw(ArgumentError(lazy"a recorded step has $(n - 1) breaks; the model has $(length(off.layers)) MoE blocks"))
-    try
-        replay!(s.execs[1], backend)
-        for j in 1:(n - 1)
-            service_break!(off.layers[j], T, () -> replay!(s.execs[j + 1], backend))
-        end
-        check_gave_up(off.mail)
-    catch
-        recover_mailbox!(off)
-        rethrow()
-    end
+# Launches a recorded step and serves its breaks.
+function replay_offloaded!(exec, backend, off::ExpertOffload, T::Integer)
+    off.marked && prime_pools!(off)
+    replay!(exec, backend)
+    serve_step!(off, T)
     return nothing
 end
 
-# Brings the mailbox back in step after a recorded step failed on the host or the device: lets a
-# device that waits at a break go on (with whatever slots it finds, the step's results being
+# Brings the mailbox back in step after a recorded step failed on the host or the device: tells a
+# device that waits for an expert to stop (with whatever slots it finds, the step's results being
 # void), waits for the stream, and sets the host's count and the flags to the device's. The
 # sequence the step was computing has partial state afterwards and must not be continued.
 function recover_mailbox!(off::ExpertOffload)
     mail = off.mail
     empty!(off.waiting)
-    set_host_flag!(mail, MAIL_ACK, host_flag(mail, MAIL_SEQ))
+    set_host_flag!(mail, MAIL_ABORT, Int32(1))
     t0 = time_ns()
     while !stream_done(off.backend)
         time_ns() - t0 > WAIT_NS && throw(ErrorException("the device did not finish a failed step in $(WAIT_NS ÷ 10^9) s"))
         GC.safepoint()
     end
     off.served = Int(Array(mail.ctr)[1])
-    for w in (MAIL_SEQ, MAIL_ACK)
+    for w in (MAIL_SEQ, MAIL_DONE)
         set_host_flag!(mail, w, off.served % Int32)
     end
     set_host_flag!(mail, MAIL_ERR, Int32(0))
+    set_host_flag!(mail, MAIL_ABORT, Int32(0))
+    off.live = false
     off.predicted_for = -1
+    reclaim!(off, true)
     return nothing
 end
 
@@ -1013,23 +1218,26 @@ function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; t
         nslots >= E + 8 ||
             throw(ArgumentError(lazy"a cache of $(cache_bytes >> 20) MiB gives $nslots slots to layers whose experts take $slot_bytes bytes; a prompt chunk needs at least $(E + 8)"))
         gu_T, down_T = weight_eltype(g[3]), weight_eltype(d[3])
-        gu = similar(to_device(gu_T[]), (gate_len + up_len) * nslots ÷ sizeof(gu_T))
-        down = similar(to_device(down_T[]), down_len * nslots ÷ sizeof(down_T))
+        gu = similar(to_device(gu_T[]), (gate_len + up_len) * (nslots + 1) ÷ sizeof(gu_T))
+        down = similar(to_device(down_T[]), down_len * (nslots + 1) ÷ sizeof(down_T))
         pool = ExpertPool(gu, down, gate_len + up_len, down_len, nslots, E)
         push!(pools, pool)
         for i in members
             layers[i] = (layers[i]..., pool)
         end
     end
+    mail = Mailbox(backend, to_device, length(layers) * E)
     off = try
         ExpertOffload(
-            pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, maximum(l -> sum(t -> length(t[1]) ÷ E, l[1:3]), layers)),
+            pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, maximum(l -> sum(t -> length(t[1]) ÷ E, l[1:3]), layers), mail.tab),
             host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, 64), host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, E),
-            -1, zeros(Int32, 64), Mailbox(backend, to_device), 0, nothing, OffloadStats(), trace ? Int32[] : nothing, Int(prefetch), Any[],
-            MAIL_SPINS, nothing, Threads.Atomic{Int}(0), false, backend, zeros(Int32, length(layers) * E), zeros(Int32, E), Int32[],
+            -1, zeros(Int32, 64), mail, 0, false, OffloadStats(), trace ? Int32[] : nothing, Int(prefetch), Any[],
+            MAIL_SPINS, nothing, Threads.Atomic{Int}(0), false, backend, zeros(Int32, length(layers) * E), zeros(Int32, E), Int32[], false, 0, 0, true,
         )
     catch
         foreach(p -> (free_arrays!(p.gu); free_arrays!(p.down)), pools)
+        host_free(backend, mail.host)
+        host_free(backend, mail.tab)
         rethrow()
     end
     return off, layers
@@ -1048,8 +1256,9 @@ function expert_layer!(off::ExpertOffload, plan, L::Integer, router, prenorm, es
     off.k in (0, k) || throw(ArgumentError(lazy"layers route to $(off.k) and $k experts"))
     off.k = k
     npred = max(off.prefetch, k)
-    k * COLS_MAX + npred <= MAIL_SIDS - MAIL_IDS && k * COLS_MAX <= MAIL_WORDS - MAIL_SIDS ||
+    k * COLS_MAX + npred <= MAIL_ENTRY ||
         throw(ArgumentError(lazy"routing to $k experts and predicting $npred do not fit the mailbox"))
+    length(off.layers) < MAIL_ENTRIES || throw(ArgumentError(lazy"more than $MAIL_ENTRIES offloaded layers do not fit the mailbox"))
     length(off.prev_pred) >= npred || resize!(off.prev_pred, npred)
     layer = ExpertLayer(
         off, L, L * off.E, pool, g[1], u[1], d[1], length(g[1]) ÷ off.E, length(u[1]) ÷ off.E, length(d[1]) ÷ off.E,
@@ -1068,14 +1277,21 @@ free_reachable!(::ExpertLayer, seen) = nothing
 Counts since the last `reset_offload_stats!`: experts demanded that were in a slot
 (`demand_hits`) or had to be uploaded (`demand_misses`), uploads started ahead
 (`prefetch_issued`) and those later demanded (`prefetch_used`), experts predicted for the next
-layer (`predicted`) and those it then chose (`predicted_right`), breaks, and the time in
-nanoseconds the host waited for uploads (`wait_ns`), for the device to reach the break (`sync_ns`) and spent in breaks (`break_ns`, which includes both). `streamed` counts the demanded
+layer (`predicted`) and those it then chose (`predicted_right`), breaks, and times in nanoseconds:
+the host waited for uploads in direct breaks, plus the device spent in the lookups of recorded ones, which
+wait for missing experts (`wait_ns`); the host waited for the device to reach a break (`sync_ns`); the
+host spent in the work of breaks, including waiting (`break_ns`). `streamed` counts the demanded
 experts of prompt chunks uploaded into a scratch ring rather than kept.
 """
-offload_stats(m::Model) = (; (f => getfield(m.offload.stats, f) for f in fieldnames(OffloadStats))...)
+function offload_stats(m::Model)
+    off = m.offload
+    s = off.stats
+    return merge((; (f => getfield(s, f) for f in fieldnames(OffloadStats))...), (; wait_ns = s.wait_ns + 1000 * (device_wait_us(off) - off.wait_base)))
+end
 
 function reset_offload_stats!(m::Model)
     m.offload.stats = OffloadStats()
+    m.offload.wait_base = device_wait_us(m.offload)
     return nothing
 end
 
@@ -1088,14 +1304,14 @@ end
 @strict_exempt :typestable run_break! reason = "indexes layers of different concrete types"
 @strict_exempt :typestable acquire! reason = "reads the layer's untyped host-side tensors"
 @strict_exempt :typestable link_layers! reason = "links layers of different concrete types"
-@strict_exempt :typestable replay_segments! reason = "runs the break of each layer of a different concrete type"
 @strict_exempt :typestable host_vector! reason = "replaces a field with a vector of another size"
 @strict_exempt :typestable ExpertOffload reason = "builds the pools from the file's tensors"
 @strict_exempt :typestable expert_layer! reason = "reads the file's tensors"
-@strict_exempt :typestable record_segments reason = "collects graphs of one backend-specific type"
+@strict_exempt :typestable record_offloaded reason = "returns a graph of one backend-specific type"
 @strict_exempt :typestable offload_break! reason = "runs the break of a layer of any concrete type"
 @strict_exempt :typestable upload_loop reason = "receives requests of the pools' array types"
-@strict_exempt :typestable service_break! reason = "runs the break of a layer of any concrete type"
+@strict_exempt :typestable process_break! reason = "indexes layers of different concrete types"
+@strict_exempt :typestable serve_step! reason = "serves the break of each layer of a different concrete type"
 @strict_exempt :typestable claim_slots! reason = "reads the layer's untyped host-side tensors"
 @strict_exempt :typestable prefetch_ahead! reason = "indexes layers of different concrete types"
 @strict_exempt :typestable note_prediction! reason = "counts over host vectors of the offload"
@@ -1104,3 +1320,9 @@ end
 @strict_exempt :typestable claim_chunk! reason = "reads the layer's untyped host-side tensors"
 @strict_exempt :typestable fill_slot! reason = "reads the layer's untyped host-side tensors"
 @strict_exempt :typestable begin_chunk! reason = "reads the pools' host-side lists"
+@strict_exempt :typestable reclaim! reason = "reads the mailbox, whose type depends on the backend"
+@strict_exempt :typestable empty_slot! reason = "reads the mailbox, whose type depends on the backend"
+@strict_exempt :typestable published_break reason = "reads the mailbox, whose type depends on the backend"
+@strict_exempt :typestable device_wait_us reason = "reads the mailbox, whose type depends on the backend"
+@strict_exempt :typestable launch_lookup! reason = "reads the mailbox, whose type depends on the backend"
+@strict_exempt :typestable prime_pools! reason = "submits a request for each pool, of different array types"
