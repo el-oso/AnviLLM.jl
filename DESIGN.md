@@ -1487,6 +1487,18 @@ A `GatedDeltaNet` runs a chunk with its projections as `matmul!`, then:
   ms against 2.13 (before they were computed once per position): the remaining time is
   neither. Its multiply-adds come to about 2 TFLOP/s.
 
+  The kernel in use drops the local-memory staging. A first kernel (`delta_gates_kernel!`)
+  converts every position's `alpha` and `beta` into the decay and `sigmoid(beta)`; then a
+  workgroup takes 32 value columns of one head, 8 lanes per column with 16 rows of state each
+  (rows `lane`, `lane + 8`, ...), and each lane reads its rows of the position's queries and
+  keys straight from device memory, with no barrier; the dot products are chains of fused
+  multiply-adds. 0.47 ms per layer on the same shapes (1.17 ms for the staged kernel), the
+  chunk's outputs within 1.5e-8 of it. The reads are unchecked (`@inbounds`): with the
+  bounds checks the same kernel took 1.59 ms, each read a branch of its own. A 512-token chunk
+  on Qwen3.8-27B went from 467 to 434 ms, on Ornith-1.5-35B-A3B from 148 to 134. llama.cpp's
+  Vulkan `gated_delta_net` does the same per-position structure (8 lanes per column, inputs
+  read per position, no local memory) in 0.27 ms per layer.
+
   The block form: per block of 16 positions, a workgroup builds `β_t e^{c_t - c_i} k_t·k_i` and
   `e^{c_t - c_i} q_t·k_i` (16 × 16), the state's products `S₀ᵀk_t` and `S₀ᵀq_t`, solves the
   triangular system for the block's updates one lane per column, then forms the outputs and

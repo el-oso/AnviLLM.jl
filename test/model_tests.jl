@@ -822,7 +822,7 @@ end
         end
     end
 
-    # 37 positions (two blocks of 16 and a partial one), 2 key heads shared by 6 value heads.
+    # 37 positions, 2 key heads shared by 6 value heads.
     nk, nv, dk, dv, T = 2, 6, 128, 32, 37
     nq, nvd = nk * dk, nv * dv
     st0 = randn(rng, Float32, nv * dk * dv) .* 0.1f0
@@ -857,6 +857,11 @@ end
         @test host[(j * length(st0) + 1):((j + 1) * length(st0))] == Array(sj)
     end
     @test_throws "too short" delta_chunk!(oa, sa, DevArray(qk), DevArray(v), DevArray(y), T + 1, ldy, ao, bo, dt, a, nk, nv, dk, dv)
+    @test_throws "gates has" delta_chunk!(oa, sa, DevArray(qk), DevArray(v), DevArray(y), T, ldy, ao, bo, dt, a, nk, nv, dk, dv; gates = devzeros(Float32, 2nv * T - 1))
+    gates = devzeros(Float32, 2nv * T)
+    sg = DevArray(st0)
+    delta_chunk!(devzeros(Float32, nvd * T), sg, DevArray(qk), DevArray(v), DevArray(y), T, ldy, ao, bo, dt, a, nk, nv, dk, dv; gates)
+    @test Array(sg) == Array(sa)
 end
 # The reference data is for ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf; the item is skipped when that
 # file is not in ANVILLM_TEST_MODELS.

@@ -73,7 +73,7 @@ chunk_att(d::GatedDeltaNet) = spec(d).nv * spec(d).dv
 chunk_weights(d::GatedDeltaNet) = (d.proj..., d.out)
 chunk_buffers(d::GatedDeltaNet, chunk) =
 let S = spec(d)
-    (qk = 2 * S.nk * S.dk * chunk, mixv = S.nv * S.dv * chunk)
+    (qk = 2 * S.nk * S.dk * chunk, mixv = S.nv * S.dv * chunk, gates = 2 * S.nv * chunk)
 end
 
 chunk_rows(p::Parallel) = max(chunk_rows(p.a), chunk_rows(p.b))
@@ -219,7 +219,7 @@ function chunk_middle!(d::GatedDeltaNet, r::RecurrentState, st, m, p, T)
     conv_chunk!(qk, v, y, r.conv, d.conv, S.kw, silu, T; ldx = R, nqk = 2nq, trail = trail_or(r.conv_trail, r.conv))
     l2norm!(qk, qk, m.eps, S.dk)
     att = view(pre.att, 1:(nvd * T))
-    delta_chunk!(att, r.s, qk, v, y, T, R, C + nvd + S.nv, C + nvd, d.dt_bias, d.a, S.nk, S.nv, S.dk, S.dv; trail = trail_or(r.s_trail, r.s))
+    delta_chunk!(att, r.s, qk, v, y, T, R, C + nvd + S.nv, C + nvd, d.dt_bias, d.a, S.nk, S.nv, S.dk, S.dv; trail = trail_or(r.s_trail, r.s), gates = view(pre.buf.gates, 1:(2S.nv * T)))
     rmsnorm!(att, att, d.norm, m.eps, S.dv; gate = y, act = silu, gate_cols = (R, C, S.nv))
     return att
 end

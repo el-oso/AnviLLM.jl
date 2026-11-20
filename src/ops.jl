@@ -2927,11 +2927,11 @@ function conv_chunk!(
 end
 
 # A workgroup takes `JB` value columns of head `h`, `IC` adjacent lanes per column, each lane
-# holding `DK ÷ IC` of its column's rows of state in registers from the chunk's first
-# position to its last. The workgroup stages `TB` positions at a time in local memory: their
-# queries, keys and values, and the head's decay and `sigmoid(beta)`, each computed once;
-# within a block no lane waits on a barrier or a load from device memory, the partial dot
-# products of a column's lanes meeting by lane exchanges.
+# holding `DK ÷ IC` of its column's rows of state (rows `lane`, `lane + IC`, ...) in registers
+# from the chunk's first position to its last. Each position's decay and `sigmoid(beta)` come
+# ready from `delta_gates_kernel!`; a lane reads its rows of the position's queries and keys
+# straight from device memory, and the partial dot products of a column's lanes meet by lane
+# exchanges. No lane waits on a barrier.
 @inline scale_state(s::NTuple{N}, c) where {N} = ntuple(i -> s[i] * c, Val(N))
 @inline update_state(s::NTuple{N}, k::NTuple{N}, d) where {N} = ntuple(i -> muladd(k[i], d, s[i]), Val(N))
 @inline dot_state(s::NTuple{N}, x::NTuple{N}) where {N} = pairwise_sum(ntuple(i -> s[i] * x[i], Val(N)))
@@ -2941,10 +2941,17 @@ end
     h = N ÷ 2
     return pairwise_sum(ntuple(i -> t[i], Val(h))) + pairwise_sum(ntuple(i -> t[h + i], Val(N - h)))
 end
-# Unchecked: `delta_chunk_kernel!` reads only inside its staged block (`tt < TB`,
-# `i0 + DK ÷ IC <= DK`); the checks took 10% of the kernel (1.36 against 1.22 ms per layer
-# on Qwen3.8-27B), each read a branch of its own.
+# The sum of the products of `s` and `x`, one fused multiply-add after another.
+@inline fma_dot(acc, ::Tuple{}, ::Tuple{}) = acc
+@inline fma_dot(acc, s::Tuple, x::Tuple) = fma_dot(muladd(first(s), first(x), acc), Base.tail(s), Base.tail(x))
+# Unchecked: the reads are `R` values `stride` apart from a base inside the arrays, whose
+# lengths `delta_chunk!` checks against the positions, heads and rows it covers.
 @inline rows_at(x, off, ::Val{N}) where {N} = ntuple(i -> @inbounds(x[off + i]), Val(N))
+@inline rows_strided(x, base, ::Val{S}, ::Val{R}) where {S, R} = ntuple(r -> @inbounds(x[base + (r - 1) * S]), Val(R))
+@inline function store_strided!(x, base, s::NTuple{R}, ::Val{S}) where {R, S}
+    ntuple(r -> (@inbounds(x[base + (r - 1) * S] = s[r]); nothing), Val(R))
+    return nothing
+end
 # The sum over `IC` adjacent lanes (a power of two), exchanging over masks 1, 2, ..., `IC ÷ 2`.
 @inline xor_sum(v, ::Val{1}, backend) = v
 @inline function xor_sum(v, ::Val{IC}, backend) where {IC}
@@ -2952,59 +2959,44 @@ end
     return s + lane_xor(s, Val(IC ÷ 2), backend)
 end
 
+# `gates[(t * NV + h) + 1]` is position `t`'s decay of head `h`, `gates[T * NV + t * NV + h + 1]` its `sigmoid(beta)`.
+@kernel function delta_gates_kernel!(gates, y, ldy, ao, bo, dt_bias, a, T, ::Val{NV}) where {NV}
+    g = @index(Global, Linear) - 1
+    if g < T * NV
+        t, h = divrem(g, NV)
+        yt = t * ldy + h + 1
+        gates[g + 1] = exp(softplus(y[yt + ao] + dt_bias[h + 1]) * a[h + 1])
+        gates[T * NV + g + 1] = sigmoid(y[yt + bo])
+    end
+end
+
 @kernel function delta_chunk_kernel!(
-        o, state, trail, nsave, qk, v, y, T, ldy, ao, bo, dt_bias, a, ::Val{NK}, ::Val{NV}, ::Val{DK}, ::Val{DV}, ::Val{JB}, ::Val{IC}, ::Val{TB}, backend
-    ) where {NK, NV, DK, DV, JB, IC, TB}
+        o, state, trail, nsave, qk, v, gates, T, ::Val{NK}, ::Val{NV}, ::Val{DK}, ::Val{DV}, ::Val{JB}, ::Val{IC}, ::Val{TR}, backend
+    ) where {NK, NV, DK, DV, JB, IC, TR}
     li = @index(Local, Linear)
     g = @index(Group, Linear) - 1
-    WG = JB * IC
-    qks = @localmem Float32 (TB * 2DK,)
-    gates = @localmem Float32 (2TB,)
-    vs = @localmem Float32 (TB * JB,)
     h, jb = divrem(g, DV ÷ JB)
-    jl, ic = divrem(li - 1, IC)
+    jl, lane = divrem(li - 1, IC)
     j = jb * JB + jl + 1
-    R = DK ÷ IC
-    i0 = ic * R
-    sb = h * DK * DV + j
-    qb = (h % NK) * DK
-    s = load_rows(state, sb, i0, 1.0f0, Val(DV), Val(DK ÷ IC))
-    for t0 in 0:TB:(T - 1)
-        n = min(TB, T - t0)
-        # Position `t0 + tt`'s queries then keys at `tt * 2DK`, its decay and `sigmoid(beta)` at
-        # `2tt`, its values at `tt * JB`.
-        for e in (li - 1):WG:(n * 2DK - 1)
-            tt, r = divrem(e, 2DK)
-            half, i = divrem(r, DK)
-            qks[e + 1] = qk[(t0 + tt) * 2NK * DK + half * NK * DK + qb + i + 1]
+    sb = h * DK * DV + j + lane * DV
+    qb = (h % NK) * DK + lane
+    s = rows_strided(state, sb, Val(IC * DV), Val(DK ÷ IC))
+    for t in 0:(T - 1)
+        TR && t < nsave && store_strided!(trail, sb + t * NV * DK * DV, s, Val(IC * DV))
+        gb = t * NV + h + 1
+        qo = t * 2NK * DK + qb + 1
+        k = rows_strided(qk, qo + NK * DK, Val(IC), Val(DK ÷ IC))
+        q = rows_strided(qk, qo, Val(IC), Val(DK ÷ IC))
+        s = scale_state(s, @inbounds(gates[gb]))
+        sk = xor_sum(fma_dot(0.0f0, s, k), Val(IC), backend)
+        d = (@inbounds(v[t * NV * DV + h * DV + j]) - sk) * @inbounds(gates[T * NV + gb])
+        s = update_state(s, k, d)
+        acc = xor_sum(fma_dot(0.0f0, s, q), Val(IC), backend)
+        if iszero(lane)
+            @inbounds o[t * NV * DV + h * DV + j] = acc / sqrt(Float32(DK))
         end
-        for e in (li - 1):WG:(2n - 1)
-            tt, which = divrem(e, 2)
-            yt = (t0 + tt) * ldy + h + 1
-            gates[e + 1] = iszero(which) ? exp(softplus(y[yt + ao] + dt_bias[h + 1]) * a[h + 1]) : sigmoid(y[yt + bo])
-        end
-        for e in (li - 1):WG:(n * JB - 1)
-            tt, c = divrem(e, JB)
-            vs[e + 1] = v[(t0 + tt) * NV * DV + h * DV + jb * JB + c + 1]
-        end
-        @synchronize
-        for tt in 0:(n - 1)
-            t = t0 + tt
-            t < nsave && store_rows!(trail, sb + t * NV * DK * DV, i0, s, Val(DV))
-            qv = rows_at(qks, tt * 2DK + i0, Val(DK ÷ IC))
-            kv = rows_at(qks, tt * 2DK + DK + i0, Val(DK ÷ IC))
-            s = scale_state(s, gates[2tt + 1])
-            sk = xor_sum(dot_state(s, kv), Val(IC), backend)
-            d = (vs[tt * JB + jl + 1] - sk) * gates[2tt + 2]
-            s = update_state(s, kv, d)
-            acc = xor_sum(dot_state(s, qv), Val(IC), backend)
-            if iszero(ic)
-                o[t * NV * DV + h * DV + j] = acc / sqrt(Float32(DK))
-            end
-        end
-        @synchronize
     end
-    store_rows!(state, sb, i0, s, Val(DV))
+    store_strided!(state, sb, s, Val(IC * DV))
 end
 
 """
@@ -3015,13 +3007,15 @@ receives the state after the first `j` positions, for each of its first `min(T, 
 Position `t` reads its queries and keys from
 `qk[t * 2nk * dk .+ (1:2nk * dk)]` (queries first), its values from `v[t * nv * dv .+ (1:nv * dv)]`,
 and its per-head `alpha` and `beta` from `y[t * ldy + ao .+ (1:nv)]` and `y[t * ldy + bo .+ (1:nv)]`;
-its output goes to `o[t * nv * dv .+ (1:nv * dv)]`. On a backend without lane exchanges
+its output goes to `o[t * nv * dv .+ (1:nv * dv)]`. `gates`, a device vector of `2nv * T` values, holds the
+converted `alpha` and `beta` (without it each call allocates one). On a backend without lane exchanges
 (`has_lane_xor`) it runs `delta_step!` once per position.
 """
 function delta_chunk!(
         o::DenseVector{Float32}, state::DenseVector{Float32}, qk::DenseVector{Float32}, v::DenseVector{Float32}, y::DenseVector{Float32},
         T::Integer, ldy::Integer, ao::Integer, bo::Integer, dt_bias::DenseVector{Float32}, a::DenseVector{Float32},
         nk::Integer, nv::Integer, dk::Integer, dv::Integer; trail::DenseVector{Float32} = state,
+        gates::Union{Nothing, DenseVector{Float32}} = nothing,
     )
     iszero(nv % nk) || throw(ArgumentError(lazy"$nv value heads do not share $nk key heads evenly"))
     length(qk) >= T * 2nk * dk && length(v) >= T * nv * dv && length(o) >= T * nv * dv ||
@@ -3047,8 +3041,11 @@ function delta_chunk!(
         end
         return o
     end
+    isnothing(gates) || length(gates) >= 2nv * T || throw(DimensionMismatch(lazy"gates has $(length(gates)) values, $T positions of $nv heads need $(2nv * T)"))
+    g = isnothing(gates) ? similar(o, 2nv * T) : gates
+    delta_gates_kernel!(backend, 256)(g, y, Int(ldy), Int(ao), Int(bo), dt_bias, a, Int(T), Val(Int(nv)); ndrange = nv * T)
     delta_chunk_kernel!(backend, jb * ic)(
-        o, state, trail, nsave, qk, v, y, Int(T), Int(ldy), Int(ao), Int(bo), dt_bias, a, Val(Int(nk)), Val(Int(nv)), Val(Int(dk)), Val(Int(dv)), Val(jb), Val(ic), Val(16), backend;
+        o, state, trail, nsave, qk, v, g, Int(T), Val(Int(nk)), Val(Int(nv)), Val(Int(dk)), Val(Int(dv)), Val(jb), Val(ic), Val(nsave > 0), backend;
         ndrange = nv * dv * ic
     )
     return o
