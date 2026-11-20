@@ -81,6 +81,18 @@ end
 @inline mm_value(x, ::Nothing, i) = x[i]
 @inline mm_value(x, (u, f), i) = f(x[i], u[i])
 
+# The activations `act.(gate, up)` of a fused gate/up projection's output `x`, which holds `2F`
+# values per column (its `F` gate values, then its `F` up values), as the `F`-value columns' flat
+# index `i`.
+struct GLUHalves{F, A}
+    act::A
+end
+GLUHalves{F}(act::A) where {F, A} = GLUHalves{F, A}(act)
+@inline function mm_value(x, g::GLUHalves{F}, i) where {F}
+    s, j = divrem(i - 1, F)
+    return g.act(x[2F * s + j + 1], x[2F * s + F + j + 1])
+end
+
 # `xp[(q * T + t) * KT + i]`: part `q` of column `t`'s value `i` (1-based) in pass order, `KT`
 # values per column, zero past the row's last chunk; column `t` is `x`'s column `mm_col(cols, t)`.
 # With a pair `(u, f)` the activations are `f.(x, u)`.
@@ -345,22 +357,25 @@ function matmul!(
 end
 
 """
-    matmul_experts!(y, w, x, fmt, K, M, slots; gather = false, parts = 2, packed) -> y
+    matmul_experts!(y, w, x, fmt, K, M, slots; gather = false, glu = nothing, parts = 2, packed) -> y
 
 The products of a chunk's slots with their experts' matrices: for each of the `S` slots of
 `slots` (an [`ExpertSlots`](@ref) from `expert_slots!`), `y[s * M .+ (1:M)] = W_e * x[:, c + 1]`,
 where `W_e` is the `M × K` matrix of the slot's expert `e` (rows `e * M .+ (0:M-1)` of `w`,
 stored as for `matmul!`), and `c` is the slot's token `slots.tok[s + 1]` with `gather`, else `s`.
+With `glu = act`, column `c` of `x` holds `2K` values, `K` of a gate and then `K` of an up
+projection, and the activations are `act.(gate, up)`.
 `packed` holds at least `matmul_scratch_length(fmt, K, S; parts)` values. Needs `mma_tile`.
 """
 function matmul_experts!(
         y::DenseVector{Float32}, w::DenseVector, x::DenseVector{Float32}, fmt::AbstractQuantFormat, K::Integer, M::Integer,
-        slots::ExpertSlots; gather::Bool = false, parts::Integer = 2, packed::DenseVector{Float16},
+        slots::ExpertSlots; gather::Bool = false, glu = nothing, parts::Integer = 2, packed::DenseVector{Float16},
     )
     S = slots.n
     K > 0 && iszero(K % block_elems(fmt)) || throw(ArgumentError(lazy"K = $K is not a positive multiple of $(block_elems(fmt))"))
     ncols = gather ? S ÷ slots.k : S
-    length(x) >= ncols * K || throw(ArgumentError(lazy"x has $(length(x)) values, $ncols columns of K = $K need $(ncols * K)"))
+    xk = isnothing(glu) ? K : 2K
+    length(x) >= ncols * xk || throw(ArgumentError(lazy"x has $(length(x)) values, $ncols columns of $xk need $(ncols * xk)"))
     length(y) >= S * M || throw(ArgumentError(lazy"y has $(length(y)) values but $S slots of M = $M need $(S * M)"))
     sizeof(w) >= slots.E * M * (K ÷ block_elems(fmt)) * block_bytes(fmt) ||
         throw(ArgumentError(lazy"w has $(sizeof(w)) bytes, too few for $(slots.E) experts of $M rows"))
@@ -371,7 +386,8 @@ function matmul_experts!(
     has_mma_tile(backend) && default_reduction_width(backend) == 32 ||
         throw(ArgumentError(lazy"matmul_experts! needs mma_tile, which $backend does not provide"))
     KT = mm_packed_length(fmt, K, parts)
-    mm_pack_kernel!(backend, 256)(packed, x, nothing, nothing, ncols, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = ncols * KT)
+    pair = isnothing(glu) ? nothing : GLUHalves{Int(K)}(glu)
+    mm_pack_kernel!(backend, 256)(packed, x, pair, nothing, ncols, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = ncols * KT)
     WG = mm_workgroup(MM_TM, slots.tn, MM_NTW_E)
     mm_experts_kernel!(backend, (WG, 1))(
         y, w, packed, gather ? slots.tok : nothing, slots.tiles, fmt, S, ncols, Int(M), 0, Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(slots.tn), Val(MM_NTW_E), backend;

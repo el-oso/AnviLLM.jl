@@ -382,27 +382,6 @@ function route_topk!(ids::DenseVector{Int32}, rw::DenseVector{Float32}, logits::
     return ids
 end
 
-@kernel function glu_split_kernel!(out, gu, act, ::Val{F}) where {F}
-    g = @index(Global, Linear) - 1
-    if g < length(out)
-        s, j = divrem(g, F)
-        out[g + 1] = act(gu[2F * s + j + 1], gu[2F * s + F + j + 1])
-    end
-end
-
-"""
-    glu_split!(out, gu, F, act) -> out
-
-For each slot `s`, `out[s*F .+ (1:F)] .= act.(g, u)` where `g` and `u` are the first and
-second halves of `gu[s*2F .+ (1:2F)]` (a fused gate/up projection's output).
-"""
-function glu_split!(out::DenseVector{Float32}, gu::DenseVector{Float32}, F::Integer, act)
-    F > 0 && iszero(length(out) % F) || throw(ArgumentError(lazy"length(out) = $(length(out)) is not a multiple of F = $F"))
-    length(gu) >= 2 * length(out) || throw(DimensionMismatch(lazy"gu has $(length(gu)) values, $(length(out) ÷ F) slots need $(2 * length(out))"))
-    glu_split_kernel!(get_backend(out), 256)(out, gu, act, Val(Int(F)); ndrange = length(out))
-    return out
-end
-
 """
     ExpertSlots(to_device, E, k, chunk)
 

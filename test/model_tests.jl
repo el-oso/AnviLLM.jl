@@ -482,9 +482,9 @@ end
     @test_throws "no logits" greedy!(out, devzeros(Float32, 0), bestv, besti)
 end
 
-@testitem "residual_norm! with several weights, norm_add!, route_topk!, glu_split!, expert_slots! and moe_combine! equal plain CPU versions" setup = [Dev] begin
+@testitem "residual_norm! with several weights, norm_add!, route_topk!, expert_slots! and moe_combine! equal plain CPU versions" setup = [Dev] begin
     using AnviLLM, Random
-    using AnviLLM: norm_add!, route_topk!, glu_split!, gelu_glu, ExpertSlots, expert_slots!, moe_combine!
+    using AnviLLM: norm_add!, route_topk!, ExpertSlots, expert_slots!, moe_combine!
 
     rng = MersenneTwister(11)
     rms(v, eps) = v ./ sqrt(sum(abs2, v) / length(v) + eps)
@@ -576,12 +576,6 @@ end
     moe_combine!(out, DevArray(ys), rw, s, N)
     rwh = Array(rw)
     @test Array(out) ≈ reduce(vcat, [sum(rwh[a + 1] .* ys[slot[a + 1] * N .+ (1:N)] for a in (t * k):(t * k + k - 1)) for t in 0:(T - 1)]) rtol = 1.0e-5
-
-    F, slots = 704, 8
-    gu = randn(rng, Float32, 2F * slots)
-    out = devzeros(Float32, F * slots)
-    glu_split!(out, DevArray(gu), F, gelu_glu)
-    @test Array(out) ≈ reduce(vcat, [gelu_glu.(gu[2F * s .+ (1:F)], gu[2F * s .+ ((F + 1):2F)]) for s in 0:(slots - 1)]) rtol = 1.0e-6
 end
 
 @testitem "gemma-4-26B-A4B forward pass matches the Float64 reference (real GGUF)" setup = [Dev] begin

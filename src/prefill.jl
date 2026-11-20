@@ -266,10 +266,8 @@ function chunk_moe!(out, moe::MoE, st, m, T)
     isnothing(moe.offload) || remap_tiles!(slots, b.e2s)
     gu = view(b.gu, 1:(2F * S))
     matmul_experts!(gu, moe.gate_up.data, hcopy(moe.x_copy), moe.gate_up.fmt, n, 2F, slots; gather = true, pre.parts, pre.packed)
-    a = view(b.act, 1:(F * S))
-    glu_split!(a, gu, F, moe.act)
     ys = view(b.stage, 1:(n * S))
-    matmul_experts!(ys, moe.down.data, a, moe.down.fmt, F, n, slots; pre.parts, pre.packed)
+    matmul_experts!(ys, moe.down.data, gu, moe.down.fmt, F, n, slots; glu = moe.act, pre.parts, pre.packed)
     moe_combine!(out, ys, rw, slots, n)
     return out
 end
