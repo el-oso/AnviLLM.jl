@@ -1317,6 +1317,26 @@ end
     GC.gc(true)
 end
 
+@testitem "load_model frees what it allocated when the warm step throws" setup = [Dev] begin
+    using AnviLLM
+
+    # A cache format with no methods: the throwaway state fails after the weights are on the device.
+    struct NoCacheFormat <: AnviLLM.AbstractQuantFormat end
+    g = AnviLLM.synthetic_ggufs(Val(:gemma4))[2]
+    @test_throws TaskFailedException load_model(g, DevArray; nctx = 128, cache_k = NoCacheFormat())
+    release!(load_model(g, DevArray; nctx = 128))
+    if !isnothing(AnviLLM.free_device_memory(DEV_BACKEND))
+        free() = (devsync(); AnviLLM.reclaim_device_memory!(DEV_BACKEND); AnviLLM.free_device_memory(DEV_BACKEND))
+        GC.gc(true)
+        before = free()
+        for _ in 1:3
+            @test_throws TaskFailedException load_model(g, DevArray; nctx = 128, cache_k = NoCacheFormat())
+        end
+        # No garbage collection before this: an unreachable, unfreed weight array would still count.
+        @test before - free() < 3 * length(g.data) ÷ 2
+    end
+end
+
 @testitem "small uploads after a large free keep their data (settle_frees!)" setup = [Dev] begin
     using AnviLLM
 

@@ -533,17 +533,30 @@ function load_model(
     check_fits(f, get_backend(to_device(UInt8[])); cache_bytes)
     offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch)
     loader = WeightLoader(to_device; deferred = warm, offload)
-    m = try
+    m = nothing
+    try
         m = recipe(Val(Symbol(arch)), f, loader)
         isnothing(offload) || !isempty(offload[1].layers) ||
             throw(ArgumentError(lazy"the recipe for $arch does not offload experts"))
         isnothing(offload) || warm_mailbox!(offload[1], to_device)
-        m
+        warm && warm_up!(m, loader, to_device; nctx, cache_k, cache_v)
+        return m
     catch
-        isnothing(offload) || release_offload!(offload[1])
+        # The caller gets nothing to free, so everything allocated is freed here.
+        if isnothing(m)
+            foreach(c -> free_arrays!(first(c)), loader.copies)
+            isnothing(offload) || release_offload!(offload[1])
+        else
+            release!(m)
+        end
         rethrow()
     end
-    warm || return m
+end
+
+# The warm step of `load_model`: runs one token step of a throwaway state beside the weight
+# copies, then once more as `forward!` runs it. A failure frees the state, after the step's
+# launches (which use its buffers) have finished.
+function warm_up!(m, loader, to_device; nctx, cache_k, cache_v)
     backend = get_backend(m.ids0)
     for (dst, _) in loader.copies
         fill!(dst, zero(eltype(dst)))
@@ -552,26 +565,38 @@ function load_model(
     # The step's launches run directly beside the copies, and are recorded (`forward!`) only
     # after them: a HIP stream capture forbids other threads' copies and synchronizations.
     # Attention is tuned after the copies too (`deferring_tuning`), with the step's caches.
-    st = (
-        deferring_tuning() do
-            step = spawn_on_device(backend) do
-                st = ModelState(m, to_device; nctx, cache_k, cache_v)
-                fill!(st.row, 0)
-                fill!(st.pos, 0)
-                launch_step!(st, m, 0, no_observe)
-                greedy!(st)
-                KernelAbstractions.synchronize(backend)
-                st
+    step = nothing
+    st = nothing
+    try
+        st = (
+            deferring_tuning() do
+                step = spawn_on_device(backend) do
+                    ws = ModelState(m, to_device; nctx, cache_k, cache_v)
+                    fill!(ws.row, 0)
+                    fill!(ws.pos, 0)
+                    launch_step!(ws, m, 0, no_observe)
+                    greedy!(ws)
+                    KernelAbstractions.synchronize(backend)
+                    ws
+                end
+                copy_weights!(loader)
+                fetch(step)::ModelState
             end
-            copy_weights!(loader)
-            fetch(step)::ModelState
-        end
-    )::ModelState
-    forward!(st, m, Int32(0), 0)
-    greedy!(st)
-    KernelAbstractions.synchronize(backend)
+        )::ModelState
+        forward!(st, m, Int32(0), 0)
+        greedy!(st)
+        KernelAbstractions.synchronize(backend)
+    catch
+        isnothing(st) && !isnothing(step) && (
+            st = try
+                fetch(step)
+            catch end
+        )
+        isnothing(st) || release!(st)
+        rethrow()
+    end
     release!(st)
-    return m
+    return nothing
 end
 
 """
