@@ -1656,7 +1656,8 @@ end
     @test run(m) == expected
     @test table_consistent()
 
-    # An expert dropped from the table while the device has already looked up a later break than the one
+    # Bookkeeping only (the flags are set by hand on an idle device; the device side is covered by the bitwise
+    # runs): an expert dropped from the table while the device has already looked up a later break than the one
     # served leaves its slot out of use until the device reports that break done; with the device at the break
     # being served the slot is free at once.
     AnviLLM.reclaim!(off, true)

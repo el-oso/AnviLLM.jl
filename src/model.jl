@@ -425,11 +425,14 @@ function forward!(st::ModelState, m::Model, pos::Integer; observe = no_observe)
 end
 
 # Runs `f`, a step of a model with offloaded experts only if no other step of it is running: the
-# offload's state is not shared between tasks.
+# offload's state is not shared between tasks. The offload takes the stream of the task that runs a step
+# to be idle after it syncs it, so when a step runs on another task than the one before, the device
+# is synchronized first.
 stepping(f, ::Nothing) = f()
 function stepping(f, off)
     Threads.atomic_cas!(off.busy, 0, 1) == 0 || throw(ConcurrencyViolationError("steps of a model with offloaded experts do not run concurrently"))
     try
+        off.owner === current_task() || (device_sync!(off.backend); off.owner = current_task())
         return f()
     finally
         off.busy[] = 0
