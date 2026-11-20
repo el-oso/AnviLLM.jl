@@ -470,45 +470,49 @@ free_arrays!(s::ExpertSlots) = (free_arrays!(s.tok); free_arrays!(s.slot); free_
     end
 end
 
-# One workgroup; lane `e + 1` owns expert `e`: its counts become the first slot of each batch's
-# run of its assignments (`counts`), and lane 1 lists the tiles.
-@kernel function expert_tiles_kernel!(tiles, counts, n, ::Val{E}, ::Val{TN}, ::Val{B}) where {E, TN, B}
+# One workgroup of `WG >= E` lanes; lane `e + 1` owns expert `e`: its counts become the first
+# slot of each batch's run of its assignments (`counts`), and it lists its own tiles. The first
+# slot and first tile of each expert are prefix sums over the lanes.
+@kernel function expert_tiles_kernel!(tiles, counts, n, ::Val{E}, ::Val{TN}, ::Val{B}, ::Val{WG}) where {E, TN, B, WG}
     li = @index(Local, Linear)
-    start = @localmem Int32 (E,)
+    slots = @localmem Int32 (WG,)
+    runs = @localmem Int32 (WG,)
     nb = cld(n, B)
+    total = Int32(0)
     if li <= E
-        c = Int32(0)
         for b in 0:(nb - 1)
             h = counts[b * E + li]
-            counts[b * E + li] = c
-            c += h
+            counts[b * E + li] = total
+            total += h
         end
-        start[li] = c
     end
+    nt = cld(total, Int32(TN))
+    slots[li] = total
+    runs[li] = nt
     @synchronize
-    if li == 1
-        off = 0
-        nt = 0
-        for x in 1:E
-            cnt = Int(start[x])
-            start[x] = off
-            for s0 in off:TN:(off + cnt - 1)
-                tiles[3nt + 2] = x - 1
-                tiles[3nt + 3] = s0
-                tiles[3nt + 4] = min(s0 + TN, off + cnt)
-                nt += 1
-            end
-            off += cnt
-        end
-        tiles[1] = nt
+    d = 1
+    while d < WG
+        a = li > d ? slots[li - d] : Int32(0)
+        r = li > d ? runs[li - d] : Int32(0)
+        @synchronize
+        slots[li] += a
+        runs[li] += r
+        @synchronize
+        d *= 2
     end
-    @synchronize
+    first_slot = slots[li] - total
+    first_tile = runs[li] - nt
     if li <= E
-        s = start[li]
+        for q in 0:(nt - 1)
+            tiles[3 * (first_tile + q) + 2] = li - 1
+            tiles[3 * (first_tile + q) + 3] = first_slot + q * TN
+            tiles[3 * (first_tile + q) + 4] = min(first_slot + (q + 1) * TN, first_slot + total)
+        end
         for b in 0:(nb - 1)
-            counts[b * E + li] += s
+            counts[b * E + li] += first_slot
         end
     end
+    li == WG && (tiles[1] = runs[WG])
 end
 
 # Each assignment's slot: its batch's first slot of its expert plus its rank in the batch.
@@ -541,7 +545,7 @@ function expert_slots!(s::ExpertSlots, ids::DenseVector{Int32}, E::Integer, k::I
     nb = cld(n, SLOT_BATCH)
     expert_count_kernel!(backend, SLOT_BATCH)(s.slot, s.counts, ids, Int(n), Val(Int(E)), Val(SLOT_BATCH); ndrange = nb * SLOT_BATCH)
     wg = clamp(nextpow(2, E), 256, 1024)
-    expert_tiles_kernel!(backend, wg)(s.tiles, s.counts, Int(n), Val(Int(E)), Val(MM_TN_E), Val(SLOT_BATCH); ndrange = wg)
+    expert_tiles_kernel!(backend, wg)(s.tiles, s.counts, Int(n), Val(Int(E)), Val(MM_TN_E), Val(SLOT_BATCH), Val(wg); ndrange = wg)
     expert_place_kernel!(backend, SLOT_BATCH)(s.tok, s.slot, s.counts, ids, Int(n), Val(Int(E)), Val(Int(k)), Val(SLOT_BATCH); ndrange = nb * SLOT_BATCH)
     return ExpertSlots(s.tok, s.slot, s.tiles, s.counts, Int(E), Int(k), Int(n))
 end

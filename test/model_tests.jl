@@ -553,6 +553,23 @@ end
     @test sum(((e, a, b),) -> b - a, runs) == k * T
     @test tiles[1] > count(>(0), [count(==(e), idh) for e in 0:(E - 1)])
     @test_throws "do not fit" expert_slots!(s, ids, E, k, 513)
+    # Slots, assignments' slots and tiles against a host grouping, for expert counts that are
+    # not a power of two or that exceed a workgroup's 256 lanes, and for batches of assignments
+    # that do not fill the last workgroup.
+    for (E, k, T) in ((100, 3, 70), (256, 8, 512), (300, 5, 201), (16, 16, 33))
+        idh = reduce(vcat, [sortperm(rand(rng, E))[1:k] .- 1 for _ in 1:T])
+        n = k * T
+        s = expert_slots!(ExpertSlots(DevArray, E, k, T), DevArray(Int32.(idh)), E, k, T)
+        src = sortperm(collect(zip(idh, 0:(n - 1))))
+        @test Array(s.tok)[1:n] == (src .- 1) .÷ k
+        @test Array(s.slot)[1:n] == invperm(src) .- 1
+        counts = [count(==(e), idh) for e in 0:(E - 1)]
+        starts = cumsum(counts) .- counts
+        host_tiles = [(e, f + q * MM_TN_E, min(f + (q + 1) * MM_TN_E, f + c)) for (e, (f, c)) in enumerate(zip(starts, counts)) for q in 0:(cld(c, MM_TN_E) - 1)]
+        tl = Array(s.tiles)
+        @test tl[1] == length(host_tiles)
+        @test [(Int(tl[3j + 2]) + 1, Int(tl[3j + 3]), Int(tl[3j + 4])) for j in 0:(tl[1] - 1)] == host_tiles
+    end
     N = 40
     ys = randn(rng, Float32, N * k * T)
     out = devzeros(Float32, N * T)
