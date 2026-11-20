@@ -411,47 +411,80 @@ for `chunk` tokens routed to `k` of `E` experts each (or to fewer, of fewer).
 [`expert_slots!`](@ref) fills it for `T` tokens: the `n = k * T` slots hold the assignments ordered by expert, then token
 (assignment `a` is token `a ÷ k`'s `a % k`-th expert); `tok[s + 1]` is the token of slot
 `s`, `slot[a + 1]` the slot of assignment `a`, and `tiles` lists runs of at most `MM_TN_E`
-slots of one expert as `[count; expert; first slot; last slot + 1; …]`.
+slots of one expert as `[count; expert; first slot; last slot + 1; …]`. `counts` is the
+grouping's scratch.
 """
 struct ExpertSlots{I}
     tok::I
     slot::I
     tiles::I
+    counts::I
     E::Int
     k::Int
     n::Int
 end
 
+# Assignments per workgroup of the grouping's first and last kernels.
+const SLOT_BATCH = 256
+
 ExpertSlots(to_device, E::Integer, k::Integer, chunk::Integer) =
     ExpertSlots(
     to_device(zeros(Int32, k * chunk)), to_device(zeros(Int32, k * chunk)),
-    to_device(zeros(Int32, 1 + 3 * slot_tiles(E, k * chunk))), Int(E), Int(k), 0,
+    to_device(zeros(Int32, 1 + 3 * slot_tiles(E, k * chunk))), to_device(zeros(Int32, E * cld(k * chunk, SLOT_BATCH))), Int(E), Int(k), 0,
 )
 
 # The most tiles `n` slots over `E` experts can need.
 slot_tiles(E, n) = min(E, n) + cld(n, MM_TN_E)
 max_tiles(s::ExpertSlots) = slot_tiles(s.E, s.n)
 
-free_arrays!(s::ExpertSlots) = (free_arrays!(s.tok); free_arrays!(s.slot); free_arrays!(s.tiles))
+free_arrays!(s::ExpertSlots) = (free_arrays!(s.tok); free_arrays!(s.slot); free_arrays!(s.tiles); free_arrays!(s.counts))
 
-# One workgroup; lane `e + 1` owns expert `e`. The assignments pass through local memory
-# `WG` at a time, twice: each lane counts its expert's, lane 1 turns the counts into first
-# slots and tiles, then each lane places its expert's assignments in token order.
-@kernel function expert_slots_kernel!(tok, slot, tiles, ids, n, ::Val{E}, ::Val{K}, ::Val{TN}, ::Val{WG}) where {E, K, TN, WG}
+# Grouping the assignments by expert takes three kernels. Each workgroup takes a batch of
+# `B` consecutive assignments: it counts the batch's assignments per expert into
+# `counts[batch * E + expert + 1]` and writes each assignment's rank among its batch's
+# assignments of the same expert into `slot`.
+@kernel function expert_count_kernel!(slot, counts, ids, n, ::Val{E}, ::Val{B}) where {E, B}
     li = @index(Local, Linear)
-    stage = @localmem Int32 (WG,)
-    start = @localmem Int32 (E,)
-    e = (li - 1) % Int32
-    c = 0
-    for b in 0:WG:(n - 1)
-        stage[li] = b + li <= n ? ids[b + li] : -one(Int32)
-        @synchronize
-        for i in 1:WG
-            c += stage[i] == e
-        end
-        @synchronize
+    b = @index(Group, Linear)
+    stage = @localmem Int32 (B,)
+    hist = @localmem Int32 (E,)
+    a = (b - 1) * B + li
+    x = a <= n ? ids[a] : -one(Int32)
+    x = 0 <= x < E ? x : -one(Int32)
+    stage[li] = x
+    for e in li:B:E
+        hist[e] = 0
     end
-    li <= E && (start[li] = c)
+    @synchronize
+    if x >= 0
+        r = Int32(0)
+        for i in 1:(li - 1)
+            r += stage[i] == x
+        end
+        slot[a] = r
+        KernelAbstractions.@atomic hist[x + 1] += Int32(1)
+    end
+    @synchronize
+    for e in li:B:E
+        counts[(b - 1) * E + e] = hist[e]
+    end
+end
+
+# One workgroup; lane `e + 1` owns expert `e`: its counts become the first slot of each batch's
+# run of its assignments (`counts`), and lane 1 lists the tiles.
+@kernel function expert_tiles_kernel!(tiles, counts, n, ::Val{E}, ::Val{TN}, ::Val{B}) where {E, TN, B}
+    li = @index(Local, Linear)
+    start = @localmem Int32 (E,)
+    nb = cld(n, B)
+    if li <= E
+        c = Int32(0)
+        for b in 0:(nb - 1)
+            h = counts[b * E + li]
+            counts[b * E + li] = c
+            c += h
+        end
+        start[li] = c
+    end
     @synchronize
     if li == 1
         off = 0
@@ -470,21 +503,24 @@ free_arrays!(s::ExpertSlots) = (free_arrays!(s.tok); free_arrays!(s.slot); free_
         tiles[1] = nt
     end
     @synchronize
-    pos = li <= E ? Int(start[li]) : 0
-    for b in 0:WG:(n - 1)
-        stage[li] = b + li <= n ? ids[b + li] : -one(Int32)
-        @synchronize
-        if li <= E
-            for i in 1:WG
-                if stage[i] == e
-                    a = b + i - 1
-                    tok[pos + 1] = a ÷ K
-                    slot[a + 1] = pos
-                    pos += 1
-                end
-            end
+    if li <= E
+        s = start[li]
+        for b in 0:(nb - 1)
+            counts[b * E + li] += s
         end
-        @synchronize
+    end
+end
+
+# Each assignment's slot: its batch's first slot of its expert plus its rank in the batch.
+@kernel function expert_place_kernel!(tok, slot, counts, ids, n, ::Val{E}, ::Val{K}, ::Val{B}) where {E, K, B}
+    a = @index(Global, Linear)
+    if a <= n
+        x = ids[a]
+        if 0 <= x < E
+            pos = Int(counts[((a - 1) ÷ B) * E + x + 1]) + Int(slot[a])
+            tok[pos + 1] = (a - 1) ÷ K
+            slot[a] = pos
+        end
     end
 end
 
@@ -497,14 +533,17 @@ Groups the assignments of `T` tokens to `k` of `E` experts each, `ids[t * k + j 
 """
 function expert_slots!(s::ExpertSlots, ids::DenseVector{Int32}, E::Integer, k::Integer, T::Integer)
     n = k * T
-    n <= length(s.slot) && 1 + 3 * slot_tiles(E, n) <= length(s.tiles) ||
+    n <= length(s.slot) && 1 + 3 * slot_tiles(E, n) <= length(s.tiles) && E * cld(n, SLOT_BATCH) <= length(s.counts) ||
         throw(ArgumentError(lazy"$T tokens of $k of $E experts do not fit slots made for $(s.k) of $(s.E) experts and $(length(s.slot) ÷ s.k) tokens"))
     length(ids) >= n || throw(DimensionMismatch(lazy"ids has $(length(ids)) values, $T tokens need $n"))
     E <= 1024 || throw(ArgumentError(lazy"$E experts; expert_slots! takes at most 1024"))
     backend = get_backend(ids)
+    nb = cld(n, SLOT_BATCH)
+    expert_count_kernel!(backend, SLOT_BATCH)(s.slot, s.counts, ids, Int(n), Val(Int(E)), Val(SLOT_BATCH); ndrange = nb * SLOT_BATCH)
     wg = clamp(nextpow(2, E), 256, 1024)
-    expert_slots_kernel!(backend, wg)(s.tok, s.slot, s.tiles, ids, Int(n), Val(Int(E)), Val(Int(k)), Val(MM_TN_E), Val(wg); ndrange = wg)
-    return ExpertSlots(s.tok, s.slot, s.tiles, Int(E), Int(k), Int(n))
+    expert_tiles_kernel!(backend, wg)(s.tiles, s.counts, Int(n), Val(Int(E)), Val(MM_TN_E), Val(SLOT_BATCH); ndrange = wg)
+    expert_place_kernel!(backend, SLOT_BATCH)(s.tok, s.slot, s.counts, ids, Int(n), Val(Int(E)), Val(Int(k)), Val(SLOT_BATCH); ndrange = nb * SLOT_BATCH)
+    return ExpertSlots(s.tok, s.slot, s.tiles, s.counts, Int(E), Int(k), Int(n))
 end
 
 @kernel function moe_combine_kernel!(out, ys, rw, slot, ::Val{N}, ::Val{K}) where {N, K}
