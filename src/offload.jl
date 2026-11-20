@@ -834,11 +834,10 @@ end
 # their slots in the kernels that follow, before it looks anything up for the next break. So at
 # the time the host empties a slot, the device may read it only if it looked the expert up for the
 # break `MAIL_SEQ` shows (the one it reads or waits in). The host fences after emptying and reads
-# `MAIL_SEQ` (`published_break`). On the device the lane that stores `MAIL_SEQ` fences (seq_cst, system
-# scope) right after the store, which completes before it reaches the workgroup barrier, and every lane
-# fences again after the barrier and before its table loads, so that the loads of every wave follow the
-# store by the barrier and the fences, not by anything the loads of other waves share with the store.
-# Of host and device, at least one sees the other's store: the host sees the break that is looking the
+# `MAIL_SEQ` (`published_break`). On the device every lane stores the same `MAIL_SEQ` value (the host only
+# reads it), executes a seq_cst fence at system scope, and then loads its table entries, so each lane
+# pairs its own store, fence and loads with the host's store, fence and load and no barrier is part of
+# the argument. Of host and device, at least one sees the other's store: the host sees the break that is looking the
 # expert up, or the device sees the empty entry. A slot emptied for the break being
 # served may be filled at once, since that break does not ask for the expert (`drop!`); one emptied
 # otherwise waits in `limbo` until `MAIL_DONE` passes the break the device had published (`reclaim!`).
@@ -882,13 +881,9 @@ function device_sync! end
     end
     fence_release_system!(backend)
     @synchronize
-    if isone(i)
-        store_release_system!(mail, MAIL_SEQ + 1, reinterpret(Int32, seq), backend)
-        fence_seq_cst_system!(backend)
-        t0[1] = clock_us(backend)
-    end
-    @synchronize
+    store_release_system!(mail, MAIL_SEQ + 1, reinterpret(Int32, seq), backend)
     fence_seq_cst_system!(backend)
+    isone(i) && (t0[1] = clock_us(backend))
     for j in i:MAIL_WG:nids
         slot = load_acquire_system(tab, base + ids[j] + 1, backend)
         spins = 0
