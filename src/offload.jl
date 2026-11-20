@@ -181,7 +181,9 @@ struct UploadRequest{P}
 end
 
 # The slot table: `tab[key + 1]` is the 0-based slot holding expert `key` once its upload has finished,
-# else -1; the device reads it in place.
+# else -1; the device reads it in place. It lives in host memory so that the host is its only
+# writer and an entry is set by a plain store after the upload completes; a device-memory copy
+# would need its own queued copy ordered after each upload, for at most one PCIe read per lookup.
 table_set!(tab::Vector{Int32}, key::Integer, v::Int32) = Core.Intrinsics.atomic_pointerset(Ptr{Int32}(pointer(tab, key + 1)), v, :release)
 table_get(tab::Vector{Int32}, key::Integer) = Core.Intrinsics.atomic_pointerref(Ptr{Int32}(pointer(tab, key + 1)), :acquire)
 
