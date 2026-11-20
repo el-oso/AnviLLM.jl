@@ -1585,6 +1585,58 @@ end
     GC.gc(true)
 end
 
+@testitem "expert offload (Ornith-1.5-35B): speculative cycles, rejected drafts included, equal the all-on-device model's bit for bit" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge, Random
+
+    f = read_gguf(joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf"))
+    tok = GGUFTokenizer(f)
+    chat = tokenize(tok, "<|im_start|>user\nWrite a Julia function that computes the n-th Fibonacci number iteratively, and explain how it works.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"; parse_special = true)
+    # Random tokens: the draft head's proposals are mostly rejected, each rejection rolling the
+    # recurrent state back to the last position kept.
+    prompts = [Int32.(rand(MersenneTwister(9), 100:50000, 100)), chat]
+
+    # The hash of the target's chunk logits of every cycle (3 positions: the last token and 2 drafts, a
+    # recorded step after the first of its size) and the tokens chosen. The draft head's experts stay on
+    # the device when the target's are offloaded.
+    function run(m)
+        head = load_draft_head(f, DevArray, m; shared = true)
+        st = ModelState(m, DevArray; nctx = 512, chunk = 512, prefill_parts = 1)
+        ds = DraftState(head, DevArray; nctx = 512, chunk = 512)
+        sp = Speculator(m, head, st, ds; nmax = 2)
+        h = UInt[]
+        tokens = Int[]
+        accepted = rejected = 0
+        for prompt in prompts
+            push!(tokens, AnviLLM.start!(sp, prompt))
+            push!(h, hash(reinterpret(UInt32, Array(st.logits))))
+            for _ in 1:30
+                append!(tokens, AnviLLM.cycle!(sp))
+                push!(h, hash(reinterpret(UInt32, Array(sp.logits))))
+            end
+            accepted += sp.accepted
+            rejected += sp.drafted - sp.accepted
+        end
+        release!(sp)
+        foreach(release!, (st, ds))
+        release!(head)
+        return h, tokens, accepted, rejected
+    end
+
+    m = load_model(f, DevArray; nctx = 512)
+    expected = run(m)
+    release!(m)
+    @test expected[3] > 0 && expected[4] > 0
+    m = load_model(f, DevArray; nctx = 512, expert_cache_mib = 3000)
+    got = run(m)
+    s = offload_stats(m)
+    @test got[2] == expected[2]
+    @test got[1] == expected[1]
+    @test got[3:4] == expected[3:4]
+    @test s.demand_misses > 100
+    release!(m)
+    GC.gc(true)
+end
+
 @testitem "expert offload (Ornith-1.5-35B): a failed or abandoned step leaves the offload usable, release! ends the upload task" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
     using AnviLLM, GGUFForge, Random
 
@@ -1674,6 +1726,37 @@ end
     @test off.served == ctr()
     release!(st)
     @test run(m) == expected
+    @test table_consistent()
+
+    # The same for a verify batch: the host fails while it serves a recorded step of 3 positions.
+    st = ModelState(m, DevArray; nctx = 256, chunk = 8)
+    batch(p) = Int32.(rand(MersenneTwister(77 + p), 100:50000, 3))
+    prefill!(st, m, batch(0), 0)
+    prefill!(st, m, batch(3), 3)
+    n[] = 0
+    off.fault = (event, _) -> event === :before_ack && (n[] += 1) == 2 && error("injected failure")
+    @test_throws "injected failure" prefill!(st, m, batch(6), 6)
+    off.fault = nothing
+    @test off.served == ctr()
+    release!(st)
+    @test run(m) == expected
+    @test table_consistent()
+
+    # An expert several positions of a break chose is looked up once: the slot it gets is the one
+    # every such position uses.
+    AnviLLM.reclaim!(off, true)
+    layer = off.layers[1]
+    hids = Int32[5, 9, 5, 5, 9, 17, 17, 200]
+    hsids = zeros(Int32, length(hids))
+    uses = off.uses[layer.base .+ hids .+ 1]
+    reset_offload_stats!(m)
+    AnviLLM.claim_slots!(off, layer, hids, hsids, length(hids))
+    AnviLLM.wait_slots!(off)
+    s = offload_stats(m)
+    @test s.demand_hits + s.demand_misses == 4
+    @test hsids[1] == hsids[3] == hsids[4] && hsids[2] == hsids[5] && hsids[6] == hsids[7]
+    @test length(unique(hsids)) == 4
+    @test off.uses[layer.base .+ hids .+ 1] == uses .+ [3, 2, 3, 3, 2, 2, 2, 1]
     @test table_consistent()
 
     # Bookkeeping only (the flags are set by hand on an idle device; the device side is covered by the bitwise

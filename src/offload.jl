@@ -137,7 +137,8 @@ What `MoE` holds when its experts are offloaded: the layer's place in the model,
 and where each expert's bytes are in host memory (`gate`, `up`, `down`: the file's tensors
 of all experts, `*_len` bytes per expert). `router`, `prenorm` and `escale` are the router
 of the layer and the norm weight of its input; those of the following layer (`next_*`, set by
-`link_layers!` when `has_next`) predict which experts it will choose, the `npred` best of its router.
+`link_layers!` when `has_next`) predict which experts it will choose, the `npred` best of its router,
+for each position of a break that the mailbox entry has room for (`predicted_positions`).
 """
 mutable struct ExpertLayer{P <: ExpertPool, R, V, S, A <: AbstractVector{UInt8}}
     off::OffloadHost
@@ -726,8 +727,17 @@ function wait_slots!(off::ExpertOffload)
     return nothing
 end
 
+# The positions of a break of `layer` over `T` positions (at most `COLS_MAX`) whose next-layer
+# experts are predicted, `layer.npred` each: all of them, or as many as the mailbox entry holds
+# beside the ids; and the number of experts predicted.
+function predicted_positions(layer::ExpertLayer, T::Integer)
+    (layer.has_next && T <= COLS_MAX) || return 0
+    return min(T, (MAIL_ENTRY - (layer.off::ExpertOffload).k * T) ÷ layer.npred)
+end
+npredicted(layer::ExpertLayer, T::Integer) = layer.npred * predicted_positions(layer, T)
+
 # Whether a break of `layer` over `T` positions also predicts the next layer's experts.
-predicts(layer::ExpertLayer, T::Integer) = isone(T) && layer.has_next
+predicts(layer::ExpertLayer, T::Integer) = predicted_positions(layer, T) > 0
 
 # The host vector `field` of `off`, grown to hold `n` values.
 function host_vector!(off::ExpertOffload, field::Symbol, n::Integer)
@@ -750,24 +760,34 @@ function note_prediction!(off::ExpertOffload, layer::ExpertLayer, hids)
     return nothing
 end
 
-# Gives each of the `n` experts `hids` of `layer` a slot (`hsids`, 0-based).
+# Gives each of the `n` experts `hids` of `layer` a slot (`hsids`, 0-based). An expert that
+# several positions chose is acquired once, for the first of them (`off.tally[e + 1]` holds its
+# slot, 1-based, from then on).
 function claim_slots!(off::ExpertOffload, layer::ExpertLayer, hids, hsids, n)
+    tally = off.tally
+    fill!(tally, 0)
     for i in 1:n
-        hsids[i] = acquire!(layer, hids[i], true) - 1
-        off.uses[layer.base + hids[i] + 1] += 1
-        isnothing(off.trace) || push!(off.trace, layer.base + hids[i])
+        e = hids[i]
+        0 <= e < off.E || throw(ArgumentError(lazy"the device chose expert $e of 0:$(off.E - 1)"))
+        off.uses[layer.base + e + 1] += 1
+        if iszero(tally[e + 1])
+            tally[e + 1] = acquire!(layer, e, true)
+            isnothing(off.trace) || push!(off.trace, layer.base + e)
+        end
+        hsids[i] = tally[e + 1] - 1
     end
     return nothing
 end
 
-# Starts the uploads of the experts `hpred` predicted for the layer after `layer`.
-function prefetch_ahead!(off::ExpertOffload, layer::ExpertLayer, hpred)
+# Starts the uploads of the experts `hpred` predicted for the layer after `layer` by a break over
+# `T` positions. The statistics of predictions (`prev_pred`) follow the steps of one position only.
+function prefetch_ahead!(off::ExpertOffload, layer::ExpertLayer, hpred, T::Integer)
     nxt = off.layers[layer.index + 2]
-    for j in 1:(layer.npred)
+    for j in 1:npredicted(layer, T)
         acquire!(nxt, hpred[j], false)
     end
-    off.predicted_for = nxt.index
-    copyto!(off.prev_pred, 1, hpred, 1, layer.npred)
+    off.predicted_for = isone(T) ? nxt.index : -1
+    isone(T) && copyto!(off.prev_pred, 1, hpred, 1, layer.npred)
     return nothing
 end
 
@@ -790,8 +810,9 @@ function run_break!(layer::ExpertLayer, buf, T::Integer)
     hids = host_vector!(off, :hids, n)
     copy_to_host_async!(hids, view(buf.ids, 1:n), 4n)
     if predicted
-        hpred = host_vector!(off, :hpred, layer.npred)
-        copy_to_host_async!(hpred, view(buf.pred, 1:(layer.npred)), 4 * layer.npred)
+        np = npredicted(layer, T)
+        hpred = host_vector!(off, :hpred, np)
+        copy_to_host_async!(hpred, view(buf.pred, 1:np), 4np)
     end
     t_sync = time_ns()
     stream_sync!(off.backend)
@@ -812,7 +833,7 @@ function run_break!(layer::ExpertLayer, buf, T::Integer)
     wait_slots!(off)
     off.stats.wait_ns += time_ns() - t1
     by_expert ? copy_to_device_async!(buf.e2s, 0, pointer(off.he2s), 4 * off.E) : copy_to_device_async!(buf.sids, 0, pointer(off.hsids), 4n)
-    predicted && prefetch_ahead!(off, layer, off.hpred)
+    predicted && prefetch_ahead!(off, layer, off.hpred, T)
     off.stats.break_ns += time_ns() - t0
     return nothing
 end
@@ -940,7 +961,7 @@ function launch_lookup!(off::ExpertOffload, layer::ExpertLayer, buf, T::Integer)
     predicted = predicts(layer, T)
     mail = off.mail
     lookup_kernel!(off.backend, MAIL_WG)(
-        mail.dev, mail.tab_dev, mail.ctr, buf.ids, predicted ? buf.pred : buf.ids, buf.sids, layer.base, off.k * T, predicted ? layer.npred : 0,
+        mail.dev, mail.tab_dev, mail.ctr, buf.ids, predicted ? buf.pred : buf.ids, buf.sids, layer.base, off.k * T, npredicted(layer, T),
         off.spin_limit, off.backend; ndrange = MAIL_WG,
     )
     return nothing
@@ -978,17 +999,24 @@ function process_break!(layer::ExpertLayer, T::Integer)
         missing_expert |= table_get(mail.tab, layer.base + e) < 0
     end
     missing_expert && !isnothing(off.fault) && off.fault(:before_ack, off.served)
+    # An expert several positions chose is acquired once (`tally` marks it).
+    tally = off.tally
+    fill!(tally, 0)
     for i in 1:n
-        if iszero(acquire!(layer, hids[i], true)) && host_flag(mail, MAIL_SEQ) == off.served % Int32
-            throw(ErrorException(lazy"no slot for expert $(hids[i]) that break $(off.served) waits for"))
+        e = hids[i]
+        off.uses[layer.base + e + 1] += 1
+        iszero(tally[e + 1]) || continue
+        tally[e + 1] = 1
+        if iszero(acquire!(layer, e, true)) && host_flag(mail, MAIL_SEQ) == off.served % Int32
+            throw(ErrorException(lazy"no slot for expert $e that break $(off.served) waits for"))
         end
-        off.uses[layer.base + hids[i] + 1] += 1
-        isnothing(off.trace) || push!(off.trace, layer.base + hids[i])
+        isnothing(off.trace) || push!(off.trace, layer.base + e)
     end
     if predicted
-        hpred = host_vector!(off, :hpred, layer.npred)
-        copyto!(hpred, 1, mail.host, entry + n + 1, layer.npred)
-        host_flag(mail, MAIL_SEQ) == off.served % Int32 && prefetch_ahead!(off, layer, hpred)
+        np = npredicted(layer, T)
+        hpred = host_vector!(off, :hpred, np)
+        copyto!(hpred, 1, mail.host, entry + n + 1, np)
+        host_flag(mail, MAIL_SEQ) == off.served % Int32 && prefetch_ahead!(off, layer, hpred, T)
     end
     refill!(off, pool)
     predicted && off.layers[layer.index + 2].pool !== pool && refill!(off, off.layers[layer.index + 2].pool)

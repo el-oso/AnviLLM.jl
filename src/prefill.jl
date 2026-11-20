@@ -67,7 +67,8 @@ function chunk_buffers(moe::MoE, chunk)
     E, n, F, S = moe.router.M, moe.router.K, moe.down.K, moe.k * chunk
     base = (logits = E * chunk, ids = (Int32, S), rw = S, gu = 2F * S, act = F * S, stage = n * S)
     isnothing(moe.offload) && return base
-    return merge(base, (sids = (Int32, S), e2s = (Int32, E), pred = (Int32, moe.offload.npred), pred_rw = moe.offload.npred, pred_x = n))
+    np = moe.offload.npred * min(chunk, COLS_MAX)
+    return merge(base, (sids = (Int32, S), e2s = (Int32, E), pred = (Int32, np), pred_rw = np, pred_x = n))
 end
 
 chunk_rows(d::GatedDeltaNet) = projection_rows(spec(d))

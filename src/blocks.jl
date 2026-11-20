@@ -278,8 +278,8 @@ end
 # The output of a block with offloaded experts for `T` positions (at most `COLS_MAX`) into `out`,
 # column `t`'s `j`-th normalized copy `copy_view(t, j)`, as `moe_column!` computes each: the
 # routers first, then the break (src/offload.jl), which leaves the experts' slot numbers in
-# `buf.sids`, then each position's experts. For one position, `x` is the residual stream
-# entering the block, to which the next layer's router is applied to predict its experts.
+# `buf.sids`, then each position's experts. `x` holds the residual stream entering the block, `n`
+# values per position, to which the next layer's router is applied to predict its experts.
 function moe_offloaded!(out, moe::MoE, copy_view, buf, m, T, x)
     E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
     layer = moe.offload
@@ -289,11 +289,11 @@ function moe_offloaded!(out, moe::MoE, copy_view, buf, m, T, x)
         matvec!(logits, moe.router, copy_view(t, moe.r_copy), m.ids0)
         route_topk!(columns(buf.ids, t), columns(buf.rw, t), logits, moe.escale)
     end
-    if predicts(layer, T)
+    for t in 1:predicted_positions(layer, T)
         xn = view(buf.pred_x, 1:n)
-        rmsnorm!(xn, view(x, 1:n), layer.next_prenorm, m.eps, n)
+        rmsnorm!(xn, view(x, ((t - 1) * n + 1):(t * n)), layer.next_prenorm, m.eps, n)
         matvec!(logits, layer.next_router, xn, m.ids0)
-        route_topk!(view(buf.pred, 1:(layer.npred)), view(buf.pred_rw, 1:(layer.npred)), logits, layer.next_escale)
+        route_topk!(view(buf.pred, ((t - 1) * layer.npred + 1):(t * layer.npred)), view(buf.pred_rw, ((t - 1) * layer.npred + 1):(t * layer.npred)), logits, layer.next_escale)
     end
     offload_break!(layer, buf, T)
     for t in 1:T
