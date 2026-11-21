@@ -11,12 +11,19 @@
 # tokens, reading the tokens' parts straight from the packed activations.
 #
 # `matmul_experts!` runs the same kernel over a list of tiles, each one expert's matrix by a
-# run of that expert's slots (`expert_slots!`), with `MM_TN_E` slots per tile. Activations shared by
+# run of that expert's slots (`expert_slots!`), with `tn` slots per tile. Activations shared by
 # a token's slots (`gather`) are packed once per token, and each slot reads its token's column.
 
 const MM_TM = 64
 const MM_TN = 128
+# Slots per expert tile: narrow when an expert averages at most 16 slots, wide otherwise (measured
+# faster at 16 and 32 slots per expert in the chunk's 4096 slots). A tile's wavefronts take one
+# 16-token tile each (`MM_NTW_E`): a wavefront whose tokens all lie past the tile's last slot
+# runs nothing, so narrower wavefronts skip more of a mostly empty tile.
+const MM_TN_E_NARROW = 32
 const MM_TN_E = 64
+const MM_NTW_E = 1
+expert_tn(E, n) = n <= 16 * E ? MM_TN_E_NARROW : MM_TN_E
 # 16-token tiles per wavefront: a wavefront takes 32 rows by `16 * MM_NTW` tokens.
 const MM_NTW = 2
 mm_workgroup(TM, TN, NTW) = TM ÷ 32 * (TN ÷ (16 * NTW)) * 32
@@ -122,10 +129,10 @@ end
     end
 end
 
-# One pass: `acc` plus the products of the pass's 4 slices of 16 values. The wavefront's
+# One pass: `acc` plus the products of the pass's first `NK` slices of 16 values. The wavefront's
 # first A row tile starts at `ws` index `wa`, its tokens' values at packed offset `xo`.
-@inline function mm_pass(acc, ws, wa, xp, toks, T, KT, xo, ::Val{P}, backend) where {P}
-    for k0 in 0:16:(mm_kp(P) - 1)
+@inline function mm_pass(acc, ws, wa, xp, toks, T, KT, xo, ::Val{P}, ::Val{NK}, backend) where {P, NK}
+    for k0 in 0:16:(16NK - 1)
         a1 = frag(ws, wa + k0)
         a2 = frag(ws, wa + 16 * mm_kpad(P) + k0)
         acc = mm_step(acc, a1, a2, mm_bfrags(xp, toks, T, KT, xo + k0, Val(P)), backend)
@@ -172,7 +179,9 @@ end
     return nothing
 end
 
-@kernel function mm_kernel!(y, w, xp, cols, tiles, fmt, T, NC, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{P}, ::Val{TM}, ::Val{TN}, ::Val{NTW}, backend) where {K, M, KT, P, TM, TN, NTW}
+# The kernel's two parts, written once for `mm_kernel!` and `mm_experts_kernel!`: a tile's setup, and
+# its passes and stores.
+const MM_SETUP = quote
     li = @index(Local, Linear)
     gm, gt = @index(Group, NTuple)
     e0, t0, tend, live = mm_tile(tiles, gt, T, M, TN)
@@ -195,10 +204,14 @@ end
     bcols = map(t -> mm_col(cols, t), toks)
     acc = ntuple(_ -> zero8(), Val(2 * NTW))
     active = mm_active(tiles, t0 + wn * 16 * NTW, tend)
-    # Workgroups past the last tile run no passes and store nothing (the whole workgroup together).
+end
+
+const MM_PASSES = quote
     # The weights of the next pass are loaded before this pass's multiplies, which hide the
     # loads' latency, and written to local memory after them.
     NP = live ? KT ÷ KP : 0
+    # The last pass holds only `K % KP` real values (the rest are zeros): it multiplies just their slices.
+    tail = cld(mm_chunks(fmt, K) * mm_chunk_values(fmt) % KP, 16)
     loads = mm_loads(fmt, w, 0, li, r0, e0, M, Val(K), Val(P), Val(TM), Val(WG))
     for p in 0:(NP - 1)
         mm_stores!(ws, fmt, loads, li, Val(P), Val(TM), Val(WG))
@@ -206,8 +219,10 @@ end
         p + 1 < NP && (loads = mm_loads(fmt, w, p + 1, li, r0, e0, M, Val(K), Val(P), Val(TM), Val(WG)))
         # A sum restarted every pass: `mma_tile`'s own accumulation loses accuracy over long
         # chains (measured: error growing with K, 9e-5 at K = 17408 against 3e-6 this way).
-        pass = if active
-            mm_pass(ntuple(_ -> zero8(), Val(2 * NTW)), ws, (wm * 32 + r) * KPAD + 8 * half, xp, bcols, NC, KT, p * KP + 8 * half, Val(P), backend)
+        pass = if active && !iszero(tail) && p == NP - 1
+            mm_pass(ntuple(_ -> zero8(), Val(2 * NTW)), ws, (wm * 32 + r) * KPAD + 8 * half, xp, bcols, NC, KT, p * KP + 8 * half, Val(P), Val(tail), backend)
+        elseif active
+            mm_pass(ntuple(_ -> zero8(), Val(2 * NTW)), ws, (wm * 32 + r) * KPAD + 8 * half, xp, bcols, NC, KT, p * KP + 8 * half, Val(P), Val(KP ÷ 16), backend)
         else
             ntuple(_ -> zero8(), Val(2 * NTW))
         end
@@ -223,6 +238,21 @@ end
                 y[tok * ldy + yoff + row + 1] = c[k]
             end
         end
+    end
+end
+
+# `mm_kernel!` multiplies one matrix. `mm_experts_kernel!` multiplies a list of tiles; its workgroups
+# past the last tile run nothing, not even the first weight loads (the whole workgroup together).
+# `mm_kernel!` has no branch for them: its register allocation is sensitive to the shape of the code.
+@eval @kernel function mm_kernel!(y, w, xp, cols, tiles, fmt, T, NC, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{P}, ::Val{TM}, ::Val{TN}, ::Val{NTW}, backend) where {K, M, KT, P, TM, TN, NTW}
+    $MM_SETUP
+    $MM_PASSES
+end
+
+@eval @kernel function mm_experts_kernel!(y, w, xp, cols, tiles, fmt, T, NC, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{P}, ::Val{TM}, ::Val{TN}, ::Val{NTW}, backend) where {K, M, KT, P, TM, TN, NTW}
+    $MM_SETUP
+    if live
+        $MM_PASSES
     end
 end
 
@@ -342,9 +372,9 @@ function matmul_experts!(
         throw(ArgumentError(lazy"matmul_experts! needs mma_tile, which $backend does not provide"))
     KT = mm_packed_length(fmt, K, parts)
     mm_pack_kernel!(backend, 256)(packed, x, nothing, nothing, ncols, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = ncols * KT)
-    WG = mm_workgroup(MM_TM, MM_TN_E, MM_NTW)
-    mm_kernel!(backend, (WG, 1))(
-        y, w, packed, gather ? slots.tok : nothing, slots.tiles, fmt, S, ncols, Int(M), 0, Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN_E), Val(MM_NTW), backend;
+    WG = mm_workgroup(MM_TM, slots.tn, MM_NTW_E)
+    mm_experts_kernel!(backend, (WG, 1))(
+        y, w, packed, gather ? slots.tok : nothing, slots.tiles, fmt, S, ncols, Int(M), 0, Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(slots.tn), Val(MM_NTW_E), backend;
         ndrange = (cld(M, MM_TM) * WG, max_tiles(slots)),
     )
     return y

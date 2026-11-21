@@ -410,7 +410,7 @@ A chunk's expert assignments grouped by expert, for [`matmul_experts!`](@ref), w
 for `chunk` tokens routed to `k` of `E` experts each (or to fewer, of fewer).
 [`expert_slots!`](@ref) fills it for `T` tokens: the `n = k * T` slots hold the assignments ordered by expert, then token
 (assignment `a` is token `a ÷ k`'s `a % k`-th expert); `tok[s + 1]` is the token of slot
-`s`, `slot[a + 1]` the slot of assignment `a`, and `tiles` lists runs of at most `MM_TN_E`
+`s`, `slot[a + 1]` the slot of assignment `a`, and `tiles` lists runs of at most `tn`
 slots of one expert as `[count; expert; first slot; last slot + 1; …]`. `counts` is the
 grouping's scratch.
 """
@@ -422,6 +422,7 @@ struct ExpertSlots{I}
     E::Int
     k::Int
     n::Int
+    tn::Int
 end
 
 # Assignments per workgroup of the grouping's first and last kernels.
@@ -430,12 +431,12 @@ const SLOT_BATCH = 256
 ExpertSlots(to_device, E::Integer, k::Integer, chunk::Integer) =
     ExpertSlots(
     to_device(zeros(Int32, k * chunk)), to_device(zeros(Int32, k * chunk)),
-    to_device(zeros(Int32, 1 + 3 * slot_tiles(E, k * chunk))), to_device(zeros(Int32, E * cld(k * chunk, SLOT_BATCH))), Int(E), Int(k), 0,
+    to_device(zeros(Int32, 1 + 3 * slot_tiles(E, k * chunk, MM_TN_E_NARROW))), to_device(zeros(Int32, E * cld(k * chunk, SLOT_BATCH))), Int(E), Int(k), 0, MM_TN_E,
 )
 
-# The most tiles `n` slots over `E` experts can need.
-slot_tiles(E, n) = min(E, n) + cld(n, MM_TN_E)
-max_tiles(s::ExpertSlots) = slot_tiles(s.E, s.n)
+# The most tiles `n` slots over `E` experts can need, `tn` slots to a tile.
+slot_tiles(E, n, tn) = min(E, n) + cld(n, tn)
+max_tiles(s::ExpertSlots) = slot_tiles(s.E, s.n, s.tn)
 
 free_arrays!(s::ExpertSlots) = (free_arrays!(s.tok); free_arrays!(s.slot); free_arrays!(s.tiles); free_arrays!(s.counts))
 
@@ -537,7 +538,8 @@ Groups the assignments of `T` tokens to `k` of `E` experts each, `ids[t * k + j 
 """
 function expert_slots!(s::ExpertSlots, ids::DenseVector{Int32}, E::Integer, k::Integer, T::Integer)
     n = k * T
-    n <= length(s.slot) && 1 + 3 * slot_tiles(E, n) <= length(s.tiles) && E * cld(n, SLOT_BATCH) <= length(s.counts) ||
+    tn = expert_tn(E, n)
+    n <= length(s.slot) && 1 + 3 * slot_tiles(E, n, tn) <= length(s.tiles) && E * cld(n, SLOT_BATCH) <= length(s.counts) ||
         throw(ArgumentError(lazy"$T tokens of $k of $E experts do not fit slots made for $(s.k) of $(s.E) experts and $(length(s.slot) ÷ s.k) tokens"))
     length(ids) >= n || throw(DimensionMismatch(lazy"ids has $(length(ids)) values, $T tokens need $n"))
     E <= 1024 || throw(ArgumentError(lazy"$E experts; expert_slots! takes at most 1024"))
@@ -545,9 +547,9 @@ function expert_slots!(s::ExpertSlots, ids::DenseVector{Int32}, E::Integer, k::I
     nb = cld(n, SLOT_BATCH)
     expert_count_kernel!(backend, SLOT_BATCH)(s.slot, s.counts, ids, Int(n), Val(Int(E)), Val(SLOT_BATCH); ndrange = nb * SLOT_BATCH)
     wg = clamp(nextpow(2, E), 256, 1024)
-    expert_tiles_kernel!(backend, wg)(s.tiles, s.counts, Int(n), Val(Int(E)), Val(MM_TN_E), Val(SLOT_BATCH), Val(wg); ndrange = wg)
+    expert_tiles_kernel!(backend, wg)(s.tiles, s.counts, Int(n), Val(Int(E)), Val(tn), Val(SLOT_BATCH), Val(wg); ndrange = wg)
     expert_place_kernel!(backend, SLOT_BATCH)(s.tok, s.slot, s.counts, ids, Int(n), Val(Int(E)), Val(Int(k)), Val(SLOT_BATCH); ndrange = nb * SLOT_BATCH)
-    return ExpertSlots(s.tok, s.slot, s.tiles, s.counts, Int(E), Int(k), Int(n))
+    return ExpertSlots(s.tok, s.slot, s.tiles, s.counts, Int(E), Int(k), Int(n), tn)
 end
 
 @kernel function remap_tiles_kernel!(tiles, e2s)

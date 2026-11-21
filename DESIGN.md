@@ -1420,8 +1420,9 @@ prompt's logits or states with `forward!` or a reference (about 1e-4 from `forwa
 A `MoE` block runs a chunk as: the router's products for every token (`matmul!`, always 2
 parts, since they choose the experts), `route_topk!` per column, then `expert_slots!` (one
 workgroup) groups the `k × T` assignments by expert, in token order within an expert, and
-lists runs of at most `MM_TN_E = 64` slots of one expert. `matmul_experts!` is `mm_kernel!`
-over that list: each workgroup column takes one run, reads its expert's rows (`e × M` rows
+lists runs of at most `tn` slots of one expert (32 when an expert averages at most 16 slots, else
+`MM_TN_E = 64`). `matmul_experts!` is `mm_kernel!` over that list, with one 16-token tile per
+wavefront (`MM_NTW_E = 1`): each workgroup column takes one run, reads its expert's rows (`e × M` rows
 into the stacked weights) and its tokens' packed activations (gathered by token for the
 first product, in slot order for the second). `moe_combine!` sums each token's `k` outputs
 with their routing weights. `Parallel` runs both branches over the chunk and `norm_add!`

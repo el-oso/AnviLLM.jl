@@ -484,7 +484,7 @@ end
 
 @testitem "residual_norm! with several weights, norm_add!, route_topk!, glu_split!, expert_slots! and moe_combine! equal plain CPU versions" setup = [Dev] begin
     using AnviLLM, Random
-    using AnviLLM: norm_add!, route_topk!, glu_split!, gelu_glu, ExpertSlots, expert_slots!, moe_combine!, MM_TN_E
+    using AnviLLM: norm_add!, route_topk!, glu_split!, gelu_glu, ExpertSlots, expert_slots!, moe_combine!
 
     rng = MersenneTwister(11)
     rms(v, eps) = v ./ sqrt(sum(abs2, v) / length(v) + eps)
@@ -549,7 +549,7 @@ end
     @test tok == src .÷ k
     @test issorted(collect(zip(Array(ids)[src .+ 1], src)))   # by expert, then token
     runs = [(Int(tiles[3j + 2]), Int(tiles[3j + 3]), Int(tiles[3j + 4])) for j in 0:(tiles[1] - 1)]
-    @test all(((e, a, b),) -> 0 < b - a <= MM_TN_E && all(==(e), Array(ids)[src[(a + 1):b] .+ 1]), runs)
+    @test all(((e, a, b),) -> 0 < b - a <= s.tn && all(==(e), Array(ids)[src[(a + 1):b] .+ 1]), runs)
     @test sum(((e, a, b),) -> b - a, runs) == k * T
     @test tiles[1] > count(>(0), [count(==(e), idh) for e in 0:(E - 1)])
     @test_throws "do not fit" expert_slots!(s, ids, E, k, 513)
@@ -565,7 +565,7 @@ end
         @test Array(s.slot)[1:n] == invperm(src) .- 1
         counts = [count(==(e), idh) for e in 0:(E - 1)]
         starts = cumsum(counts) .- counts
-        host_tiles = [(e, f + q * MM_TN_E, min(f + (q + 1) * MM_TN_E, f + c)) for (e, (f, c)) in enumerate(zip(starts, counts)) for q in 0:(cld(c, MM_TN_E) - 1)]
+        host_tiles = [(e, f + q * s.tn, min(f + (q + 1) * s.tn, f + c)) for (e, (f, c)) in enumerate(zip(starts, counts)) for q in 0:(cld(c, s.tn) - 1)]
         tl = Array(s.tiles)
         @test tl[1] == length(host_tiles)
         @test [(Int(tl[3j + 2]) + 1, Int(tl[3j + 3]), Int(tl[3j + 4])) for j in 0:(tl[1] - 1)] == host_tiles
