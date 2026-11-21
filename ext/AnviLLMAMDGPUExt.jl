@@ -218,6 +218,16 @@ function AnviLLM.stream_done(::ROCBackend)
     throw(HIP.HIPError(st))
 end
 
+AnviLLM.event_create(::ROCBackend) = (r = Ref{HIP.hipEvent_t}(); HIP.hipEventCreateWithFlags(r, HIP.hipEventDisableTiming); r[])
+AnviLLM.event_record!(::ROCBackend, ev) = (HIP.hipEventRecord(ev, AMDGPU.stream()); nothing)
+function AnviLLM.event_done(::ROCBackend, ev)
+    st = HIP.unchecked_hipEventQuery(ev)
+    st == HIP.hipSuccess && return true
+    st == HIP.hipErrorNotReady && return false
+    throw(HIP.HIPError(st))
+end
+AnviLLM.event_destroy!(::ROCBackend, ev) = (HIP.hipEventDestroy(ev); nothing)
+
 AnviLLM.host_free(::ROCBackend, v::Vector) = (HIP.hipHostFree(pointer(v)); nothing)
 
 # Launches between `capture_begin!` and `capture_end!` are recorded in relaxed mode, so that

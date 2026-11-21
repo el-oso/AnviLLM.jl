@@ -1757,11 +1757,13 @@ end
     @test table_consistent()
 
     # A break over 3 positions that predicts 3 sets of experts for the next layer starts one upload
-    # for each distinct predicted expert that is in no slot.
+    # for each distinct expert in no slot that one of them predicts in the first three quarters of its ranks.
     nxt = off.layers[2]
     hpred = Int32[10:17; 14:21; 20:27]
     AnviLLM.reclaim!(off, true)
-    absent = count(e -> off.slot_of[nxt.base + e + 1] == 0, 10:27)
+    best = unique(hpred[(mod.(eachindex(hpred) .- 1, layer.npred) .+ 1) .<= AnviLLM.ahead_ranks(layer)])
+    @test length(best) < length(unique(hpred))
+    absent = count(e -> off.slot_of[nxt.base + e + 1] == 0, best)
     reset_offload_stats!(m)
     AnviLLM.prefetch_ahead!(off, layer, hpred, 3)
     AnviLLM.wait_idle!(off.uploader)

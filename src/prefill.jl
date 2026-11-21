@@ -187,10 +187,26 @@ function chunk_middle!(par::Parallel, (sa, sb), st, m, p, T)
     n = par.n
     ya = view(pre.buf.branch_a, 1:(n * T))
     yb = view(pre.buf.branch_b, 1:(n * T))
-    chunk_branch!(ya, par.a, sa, st, m, p, T)
-    chunk_branch!(yb, par.b, sb, st, m, p, T)
+    chunk_branches!(ya, yb, par.a, sa, par.b, sb, st, m, p, T)
     gate = chunk_gate_logits!(pre, par.gate, T)
     norm_add!(view(pre.o, 1:(n * T)), ya, par.post_a, yb, par.post_b, m.eps; n, gate)
+    return nothing
+end
+
+# Both branches' outputs over the chunk; as for one position (`branches!`), the first overlaps the wait
+# for offloaded experts.
+function chunk_branches!(ya, yb, a, sa, b, sb, st, m, p, T)
+    chunk_branch!(ya, a, sa, st, m, p, T)
+    chunk_branch!(yb, b, sb, st, m, p, T)
+    return nothing
+end
+function chunk_branches!(ya, yb, a, sa, moe::MoE{<:Any, <:Any, <:Any, <:Any, <:Any, <:ExpertLayer}, ::Nothing, st, m, p, T)
+    if T <= COLS_MAX
+        chunk_moe!(yb, moe, st, m, T, () -> chunk_branch!(ya, a, sa, st, m, p, T))
+    else
+        chunk_branch!(ya, a, sa, st, m, p, T)
+        chunk_branch!(yb, moe, nothing, st, m, p, T)
+    end
     return nothing
 end
 
@@ -239,7 +255,7 @@ mma_products(backend) = has_mma_tile(backend) && default_reduction_width(backend
 # (`matmul_experts!`); without the tile multiplies, or for at most `COLS_MAX` positions, one
 # position at a time as `forward!` does. The latter keeps a few positions' choice of experts
 # the one `forward!` makes, where `matmul_experts!`'s `Float16` parts could flip a near tie.
-function chunk_moe!(out, moe::MoE, st, m, T)
+function chunk_moe!(out, moe::MoE, st, m, T, overlap = Returns(nothing))
     pre = st.pre
     b = pre.buf
     E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
@@ -248,7 +264,7 @@ function chunk_moe!(out, moe::MoE, st, m, T)
         throw(ArgumentError("prompt chunks of more than $COLS_MAX positions with offloaded experts need the tile multiplies"))
     end
     if T <= COLS_MAX || !mma_products(get_backend(out))
-        isnothing(moe.offload) || return moe_offloaded!(out, moe, (t, j) -> view(hcopy(j), ((t - 1) * n + 1):(t * n)), b, m, T, pre.x)
+        isnothing(moe.offload) || return moe_offloaded!(out, moe, (t, j) -> view(hcopy(j), ((t - 1) * n + 1):(t * n)), b, m, T, pre.x, overlap)
         for t in 0:(T - 1)
             col = (t * n + 1):((t + 1) * n)
             moe_column!(view(out, col), moe, j -> view(hcopy(j), col), b, m.ids0)

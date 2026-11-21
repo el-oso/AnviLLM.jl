@@ -280,7 +280,10 @@ end
 # routers first, then the break (src/offload.jl), which leaves the experts' slot numbers in
 # `buf.sids`, then each position's experts. `x` holds the residual stream entering the block, `n`
 # values per position, to which the next layer's router is applied to predict its experts.
-function moe_offloaded!(out, moe::MoE, copy_view, buf, m, T, x)
+# `overlap()` runs between the point a recorded step publishes the router's choice and the point it
+# waits for the experts, when the device would otherwise wait for uploads: it may compute whatever
+# does not use this block's `buf` entries.
+function moe_offloaded!(out, moe::MoE, copy_view, buf, m, T, x, overlap = Returns(nothing))
     E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
     layer = moe.offload
     logits = view(buf.logits, 1:E)
@@ -289,12 +292,14 @@ function moe_offloaded!(out, moe::MoE, copy_view, buf, m, T, x)
         matvec!(logits, moe.router, copy_view(t, moe.r_copy), m.ids0)
         route_topk!(columns(buf.ids, t), columns(buf.rw, t), logits, moe.escale)
     end
+    offload_publish!(layer, buf, T)
     for t in 1:predicted_positions(layer, T)
         xn = view(buf.pred_x, 1:n)
         rmsnorm!(xn, view(x, ((t - 1) * n + 1):(t * n)), layer.next_prenorm, m.eps, n)
         matvec!(logits, layer.next_router, xn, m.ids0)
         route_topk!(view(buf.pred, ((t - 1) * layer.npred + 1):(t * layer.npred)), view(buf.pred_rw, ((t - 1) * layer.npred + 1):(t * layer.npred)), logits, layer.next_escale)
     end
+    overlap()
     offload_break!(layer, buf, T)
     for t in 1:T
         a = view(buf.act, 1:(F * k))
@@ -368,6 +373,19 @@ function merge_buffers(x::NamedTuple, y::NamedTuple)
     return NamedTuple{names}(vals)
 end
 
+# Both branches' outputs into `ya` and `yb`. With offloaded experts the first branch, which does not
+# need them, is computed while the device waits for them (`moe_offloaded!`).
+function branches!(ya, yb, a, sa, b, sb, st, m, pos)
+    branch!(ya, a, sa, st, m, pos)
+    branch!(yb, b, sb, st, m, pos)
+    return nothing
+end
+function branches!(ya, yb, a, sa, moe::MoE{<:Any, <:Any, <:Any, <:Any, <:Any, <:ExpertLayer}, ::Nothing, st, m, pos)
+    n = moe.router.K
+    moe_offloaded!(yb, moe, (_, j) -> view(st.h, ((j - 1) * n + 1):(j * n)), st.buf, m, 1, st.x, () -> branch!(ya, a, sa, st, m, pos))
+    return nothing
+end
+
 # A branch's output into `y`: its middle, then its last matvec.
 function branch!(y, blk, s, st, m, pos)
     a = middle!(blk, s, st, m, pos)
@@ -382,8 +400,7 @@ function middle!(p::Parallel, (sa, sb), st, m, pos)
     n = p.n
     ya = view(st.buf.branch_a, 1:n)
     yb = view(st.buf.branch_b, 1:n)
-    branch!(ya, p.a, sa, st, m, pos)
-    branch!(yb, p.b, sb, st, m, pos)
+    branches!(ya, yb, p.a, sa, p.b, sb, st, m, pos)
     return BranchSum(ya, p.post_a, yb, p.post_b, gate_logit!(p.gate, st, m))
 end
 
