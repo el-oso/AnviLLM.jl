@@ -281,8 +281,9 @@ end
 # `buf.sids`, then each position's experts. `x` holds the residual stream entering the block, `n`
 # values per position, to which the next layer's router is applied to predict its experts.
 # `overlap()` runs between the point a recorded step publishes the router's choice and the point it
-# waits for the experts, when the device would otherwise wait for uploads: it may compute whatever
-# does not use this block's `buf` entries.
+# waits for the experts, when the device would otherwise wait for uploads (in a direct step, before
+# `run_break!`): it may compute whatever does not use this block's `buf` entries
+# (`OFFLOAD_BUFFERS`, which `buffers` of a `Parallel` checks).
 function moe_offloaded!(out, moe::MoE, copy_view, buf, m, T, x, overlap = Returns(nothing))
     E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
     layer = moe.offload
@@ -353,8 +354,16 @@ residual_name(::Parallel) = "l_out"
 state_for(p::Parallel, nctx::Int, cache, to_device, chunk::Int = 1) =
     (state_for(p.a, nctx, cache, to_device, chunk), state_for(p.b, nctx, cache, to_device, chunk))
 
+# The `buf` entries of an offloaded `MoE` that its first branch must not use, since that branch runs
+# while the break is under way (`moe_offloaded!`).
+const OFFLOAD_BUFFERS = (:logits, :ids, :rw, :gu, :act, :stage, :sids, :pred, :pred_rw, :pred_x)
+
 function buffers(p::Parallel, (sa, sb))
     n = p.n
+    if p.b isa MoE && !isnothing(p.b.offload)
+        shared = intersect(keys(buffers(p.a, sa)), OFFLOAD_BUFFERS)
+        isempty(shared) || throw(ArgumentError(lazy"the first branch of a Parallel uses buffers $shared of its offloaded experts, which it runs beside"))
+    end
     own = isnothing(p.gate) ? (branch_a = n, branch_b = n) : (branch_a = n, branch_b = n, branch_gate = 1)
     return merge_buffers(merge_buffers(buffers(p.a, sa), buffers(p.b, sb)), own)
 end

@@ -1799,6 +1799,36 @@ end
     @test_throws "the device chose expert" AnviLLM.acquire!(off.layers[1], 256, true)
     @test_throws "the device chose expert" AnviLLM.acquire!(off.layers[1], -1, true)
 
+    # A recorded break publishes the ids of the experts at once (`publish_kernel!`: what runs after it, on the
+    # device or the host, sees the break published), and the prediction for the next layer with the wait
+    # (`wait_kernel!`), which gives each expert its slot.
+    layer = off.layers[1]
+    hids = Int32[3, 9, 17, 18, 40, 41, 77, 200]
+    hsids = zeros(Int32, length(hids))
+    AnviLLM.reclaim!(off, true)
+    AnviLLM.claim_slots!(off, layer, hids, hsids, length(hids))
+    AnviLLM.wait_slots!(off)
+    buf = (ids = DevArray(hids), pred = DevArray(Int32.(1:(layer.npred))), sids = DevArray(zeros(Int32, length(hids))))
+    flag(w) = AnviLLM.host_flag(off.mail, w)
+    before = ctr()
+    off.recording = true
+    try
+        AnviLLM.offload_publish!(layer, buf, 1)
+        devsync()
+        @test flag(AnviLLM.MAIL_SEQ) == before + 1
+        @test flag(AnviLLM.MAIL_PSEQ) - (before + 1) < 0
+        @test Array(view(off.mail.host, (AnviLLM.MAIL_RING + (before + 1) % AnviLLM.MAIL_ENTRIES * AnviLLM.MAIL_ENTRY + 1):(AnviLLM.MAIL_RING + (before + 1) % AnviLLM.MAIL_ENTRIES * AnviLLM.MAIL_ENTRY + length(hids)))) == hids
+        AnviLLM.offload_break!(layer, buf, 1)
+        devsync()
+        @test flag(AnviLLM.MAIL_PSEQ) == before + 1
+        @test Array(buf.sids) == hsids
+    finally
+        off.recording = false
+        AnviLLM.recover_mailbox!(off)
+    end
+    @test off.served == ctr()
+    @test table_consistent()
+
     # Uploads under way when the model is released finish first, and the task ends.
     st = ModelState(m, DevArray; nctx = 256)
     for p in 0:5
@@ -1810,4 +1840,95 @@ end
     @test istaskdone(task)
     @test !istaskfailed(task)
     GC.gc(true)
+end
+
+@testitem "moe_offloaded! publishes the router's choice, then runs what overlaps the wait, then waits" begin
+    using AnviLLM
+
+    function find_def(e, name)
+        e isa Expr || return nothing
+        e.head === :function && e.args[1] isa Expr && (e.args[1].args[1] === name) && return e
+        for a in e.args
+            r = find_def(a, name)
+            isnothing(r) || return r
+        end
+        return nothing
+    end
+    function calls_in_order!(out, e, names)
+        e isa Expr || return out
+        e.head === :call && e.args[1] in names && push!(out, e.args[1])
+        foreach(a -> calls_in_order!(out, a, names), e.args)
+        return out
+    end
+    src = Meta.parseall(read(joinpath(pkgdir(AnviLLM), "src", "blocks.jl"), String))
+    def = find_def(src, :moe_offloaded!)
+    @test !isnothing(def)
+    @test calls_in_order!(Symbol[], def, (:offload_publish!, :overlap, :offload_break!)) == [:offload_publish!, :overlap, :offload_break!]
+end
+
+@testitem "upload task: a slot is reported filled only after its own event completes, and staging is reused only after its copies finish" skip = Threads.nthreads() < 2 begin
+    using AnviLLM
+
+    struct FakeBackend end
+    mutable struct FakeEvent
+        done::Bool
+        records::Int
+    end
+    struct FakeDevice <: AbstractVector{UInt8}
+        copies::Threads.Atomic{Int}
+    end
+    Base.size(::FakeDevice) = (0,)
+    const EVENTS = FakeEvent[]
+    AnviLLM.host_alloc(::FakeBackend, ::Type{T}, n, coherent::Bool = false) where {T} = Vector{T}(undef, n)
+    AnviLLM.host_free(::FakeBackend, v) = nothing
+    AnviLLM.spawn_on_device(f, ::FakeBackend) = Threads.@spawn f()
+    AnviLLM.event_create(::FakeBackend) = (ev = FakeEvent(false, 0); push!(EVENTS, ev); ev)
+    AnviLLM.event_record!(::FakeBackend, ev::FakeEvent) = (ev.records += 1; ev.done = false; nothing)
+    AnviLLM.event_done(::FakeBackend, ev::FakeEvent) = ev.done
+    AnviLLM.event_destroy!(::FakeBackend, ev::FakeEvent) = nothing
+    AnviLLM.copy_to_device_async!(d::FakeDevice, offset::Integer, src::Ptr, nbytes::Integer) = (Threads.atomic_add!(d.copies, 1); nothing)
+
+    nreq = AnviLLM.STAGE_SLOTS + 2
+    copies = Threads.Atomic{Int}(0)
+    pool = AnviLLM.ExpertPool(FakeDevice(copies), FakeDevice(copies), 32, 16, nreq + 2, 1)
+    tab = fill(Int32(-1), nreq)
+    u = AnviLLM.Uploader(FakeBackend(), 48, tab)
+    src = zeros(UInt8, 16)
+    function settle(cond)
+        t0 = time_ns()
+        while !cond() && time_ns() - t0 < 5 * 10^9
+            sleep(0.01)
+        end
+        return cond()
+    end
+    @test settle(() -> length(EVENTS) == AnviLLM.STAGE_SLOTS)
+    for i in 1:nreq
+        pool.pending[i] = 1
+        AnviLLM.submit!(u, AnviLLM.UploadRequest(pool, i, i - 1, pointer(src), pointer(src), pointer(src), 16, 16, 16, true), true)
+    end
+    # Staging holds `STAGE_SLOTS` experts; none is reported filled while its event is pending, and no
+    # further expert is staged.
+    @test settle(() -> copies[] == 3 * AnviLLM.STAGE_SLOTS)
+    sleep(0.2)
+    @test copies[] == 3 * AnviLLM.STAGE_SLOTS
+    @test all(==(-1), tab) && all(==(1), pool.pending[1:nreq])
+    # The first expert's event completes: only that slot is reported, and its staging slot is refilled.
+    EVENTS[1].done = true
+    @test settle(() -> tab[1] == 0)
+    @test tab[2] == -1 && pool.pending[2] == 1
+    @test settle(() -> copies[] == 3 * (AnviLLM.STAGE_SLOTS + 1))
+    # An event completing out of order does not report its slot before the earlier ones.
+    EVENTS[3].done = true
+    sleep(0.2)
+    @test tab[3] == -1
+    t0 = time_ns()
+    while u.outstanding[] > 0 && time_ns() - t0 < 10 * 10^9
+        foreach(ev -> ev.done = true, EVENTS)
+        sleep(0.005)
+    end
+    @test u.outstanding[] == 0
+    @test tab == Int32.(0:(nreq - 1))
+    @test all(==(0), pool.pending[1:nreq])
+    AnviLLM.close_uploader!(u)
+    @test istaskdone(u.task) && !istaskfailed(u.task)
 end
