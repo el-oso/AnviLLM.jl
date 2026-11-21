@@ -239,6 +239,97 @@ gate 3 asks for a type whose purpose is the context it gains.
 Steps 1–3 can be built and tested while the GPU is busy. Steps 4–8 need the device and must
 run through `gpu_safe.sh`, one model at a time.
 
+## FP8 cache (`f8_e4m3`)
+
+llama.cpp v1.0 offers one FP8 cache type, `f8_e4m3` (`GGML_TYPE_F8_E4M3`; no E5M2), for K and
+V. It is OCP E4M3 (bias 7, largest finite value 448, NaN at 0x7F and 0xFF), one byte per
+value with no scale. `ggml_fp32_to_f8_e4m3` rounds to nearest, ties to even, saturates
+magnitudes of 448 and more and infinities to ±448 (0x7E) and stores a NaN as 0x7F. The CPU
+and the HIP device conversions are this algorithm in software (CUDA uses `__nv_cvt_float_to_fp8`
+with saturation). Its flash attention exists in the CUDA/HIP backend
+only, and the HIP build measured here compiles it for K and V both `f8_e4m3`
+(`GGML_CUDA_FA_QUANTS`). Vulkan v1.0 does not accept the type: its flash attention does not
+list it as a cache type and `SET_ROWS` into it is missing; `llama-bench` and
+`llama-perplexity` abort (`pre-allocated tensor (cache_k_l3 (view)) in a buffer (Vulkan0) that cannot run the
+operation (SET_ROWS)`).
+
+`F8E4M3Format` is a `KVBlockFormat` of 32 values in 32 bytes with no fields, so the write in
+`attn_heads!`, the decode, chunk and mma reads and the snapshot copies are those of the other
+block formats. `f8_e4m3_encode` and `f8_e4m3_decode` equal ggml's `quantize_row_f8_e4m3_ref`
+and `dequantize_row_f8_e4m3` bit for bit on all 256 byte values, on every Float16 value, on a
+million random Float32 bit patterns and on every rounding tie and its neighbors
+(`test/kvcache_tests.jl`; a NaN input stores 0x7F as ggml does, and the host row functions
+still refuse a non-finite value). gfx1201 has `v_cvt_pk_f32_fp8` and `v_cvt_f32_fp8`
+(`llvm.amdgcn.cvt.pk.f32.fp8`), which decode all 256 bytes as ggml does apart from the
+payload of a NaN; the extension uses them where the decode reads the cache array or a key
+row's bytes. Its `v_cvt_pk_fp8_f32` encodes like ggml up to 464 but gives NaN (0x7F) above it and for
+infinities, where ggml saturates, so the write keeps the integer encoder. The one-token
+attention kernel over `f8_e4m3` caches (Qwen3.8-27B's 24 heads of 256 over 4 key/value
+heads, position 4000) took 585 µs with the key row decoded in software (and the value reads
+using the hardware instructions) and 566 µs with both in software, against 74 µs with both
+in hardware: the software decode of a key row needs more registers than the device has (1746
+spilled).
+
+Perplexity, `bench/remeasure/ppl.jl` and llama.cpp v1.0 `llama-perplexity` (HIP build,
+`-fa on`), 4 chunks of 8192 tokens of the first 620,000 bytes of Julia 1.13.4's `base/*.jl`
+in sorted order (197,920 tokens by AnviLLM's tokenizer; llama-perplexity tokenizes the text
+itself and its token count was not compared; the f16 perplexities agree to 0.01% on Qwen and
+to 0.06–0.2% on Ornith); K and V of one type:
+
+| model | cache | AnviLLM | llama.cpp HIP |
+|:--|:--|--:|--:|
+| Qwen3.8-27B-pi | f16 | 2.36463 | 2.3648 (Vulkan 2.3643) |
+| | f8_e4m3 | 2.36521 | 2.3657, 2.3653 (two runs) |
+| | q8_0 | 2.36446 | 2.3649 |
+| Ornith-1.5-35B | f16 | 2.58651 | 2.5920 (Vulkan 2.5881) |
+| | f8_e4m3 | 2.58645 | 2.5870 |
+| | q8_0 | 2.58450 | 2.5899 |
+
+The standard error of each is 0.034 (Qwen) and 0.040 (Ornith); llama.cpp's HIP and Vulkan
+f16 differ by 0.02% and 0.15%.
+
+Speed (`bench/remeasure/cache_speed.jl`, Qwen3.8-27B-pi and Ornith-1.5-35B, median of 5 runs
+in one process each, `ModelState` with chunk 512; decode of 64 tokens after the 13-token test
+prompt (positions 12–75) and of 32 after 4000 prompt tokens; `prefill!` of 512 and of 2048
+tokens), K and V of one type, tokens/s:
+
+| model | cache | decode 12–75 | decode 4000 | pp512 | pp2048 |
+|:--|:--|--:|--:|--:|--:|
+| Qwen | f16 (master) | 33.23, 33.11 | 32.74, 32.67 | 1127, 1101 | 1147, 1136 |
+| | f16 (this branch) | 33.21, 33.14 | 32.77, 32.64 | 1162, 1101 | 1149, 1135 |
+| | f8_e4m3 | 33.14 | 32.52 | 1152 | 1141 |
+| | q8_0 | 33.09 | 32.72 | 1101 | 1137 |
+| | q4_0 | 32.99 | 32.77 | 1101 | 1134 |
+| Ornith | f16 (master) | 145.3, 143.7 | 141.8, 141.3 | 4448, 4486 | 4386, 4420 |
+| | f16 (this branch) | 143.3, 145.7 | 142.1, 141.5 | 4443, 4479 | 4398, 4415 |
+| | f8_e4m3 | 142.9 | 133.8 | 4488 | 4408 |
+| | q8_0 | 141.7 | 140.4 | 4455 | 4397 |
+| | q4_0 | 141.9 | 140.0 | 4450 | 4403 |
+
+(The pp512 medians of 1100 are runs whose first repetitions were slow; the fastest of each
+set is 1147–1164.) At 8K and 32K on Qwen3.8-27B-pi (`longctx.jl`, one run each): prompt
+1121 / 970 tokens/s with f16, 1099 / 945 with f8_e4m3, 1094 / 938 with q8_0; decode 32.25 /
+29.80 with f16, 31.93 / 29.70 with f8_e4m3, 32.33 / 30.73 with q8_0; the state takes 18.49 /
+20.81 GB with f16 and 18.13 / 19.47 GB with f8_e4m3.
+
+On Ornith-1.5-35B (16 query heads over 2 key/value heads of 256) the one-token attention
+over `f8_e4m3` block caches (`attention_block_token_kernel!`) takes 92–98 µs at position 4000
+against 69 µs for q8_0 and 58 µs for f16 (the mma path); its code uses all 256 vector
+registers and spills 150 of them. Splitting the queries into groups of 4 heads, loading the
+key row in halves and a scheduling barrier between steps did not reduce the spills or the
+time (the barrier raised them to 1952). Not explained. At Qwen3.8-27B's 6 heads per
+key/value head it spills 21 registers and takes 74 µs against 72 for q8_0.
+
+llama.cpp v1.0 `llama-bench` (K and V of one type, `-fa 1`, Qwen3.8-27B-pi, tokens/s, 3
+repetitions; pp128 is the cold first test): Vulkan f16 pp512 1161, pp2048 1155, tg64 32.1, tg32
+at depth 4000 31.3; Vulkan q8_0 1150, 1143, 31.9, 31.3; Vulkan q4_0 1137, 1122, 31.8, 31.3;
+HIP f16 1194, 1185, 30.4, 29.9; HIP f8_e4m3 1187, 1181, 29.7, 29.4; HIP q8_0 1182, 1175, 29.8,
+28.9; HIP q4_0 1180, 1173, 29.8, 29.3; Vulkan f8_e4m3 aborts. Ornith-1.5-35B: Vulkan f16 pp512 2335
+(2293 and 2676 in a repeat), pp2048 3515 (3491, 3645), tg64 129.2, depth 4000 123.5; Vulkan q8_0
+4337, 4220, 130.1, 123.4; Vulkan q4_0 4307, 4170, 130.1, 123.8; HIP f16 2329, 3742, 91.4, 90.2;
+HIP f8_e4m3 4146, 4080, 92.7, 88.8; HIP q8_0 3929, 4015, 90.1, 84.1; HIP q4_0 3745, 3976, 90.5,
+87.5; Vulkan f8_e4m3 aborts.
+
 ## Risks
 
 - Quantizing at write adds rounding that `Float16` does not have; attention sinks and
