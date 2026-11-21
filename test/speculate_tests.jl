@@ -104,6 +104,40 @@ end
     release!(m)
 end
 
+@testitem "qwen35 speculative decoding over FP8 caches equals decoding without drafts (real GGUF)" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    models = MODELS
+    fm = read_gguf(joinpath(models, "Qwen3.8-27B-pi-Q4_K_M.gguf"))
+    m = load_model(fm, DevArray; nctx = 2048, cache_k = F8E4M3Format(), cache_v = F8E4M3Format())
+    head = load_draft_head(read_gguf(joinpath(models, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")), DevArray, m)
+    tok = GGUFTokenizer(fm)
+    chat(u) = "<|im_start|>user\n$u<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    prompt = tokenize(tok, chat("List the planets of the solar system in order from the sun, with one fact about each."); parse_special = true)
+    caches = (cache_k = F8E4M3Format(), cache_v = F8E4M3Format())
+    st = ModelState(m, DevArray; nctx = 2048, chunk = 64, caches...)
+    ds = DraftState(head, DevArray; nctx = 2048, chunk = 64, caches...)
+    ref_st = ModelState(m, DevArray; nctx = 2048, chunk = 64, caches...)
+
+    prefill!(ref_st, m, prompt, 0)
+    greedy!(ref_st)
+    expected = [Int(only(Array(ref_st.row)))]
+    while length(expected) < 80
+        forward!(ref_st, m, length(prompt) + length(expected) - 1)
+        greedy!(ref_st)
+        push!(expected, Int(only(Array(ref_st.row))))
+    end
+    for nmax in (0, 2, 6)
+        sp = Speculator(m, head, st, ds; nmax)
+        @test generate!(sp, prompt, 80) == expected
+        0 < nmax <= 3 && @test sp.accepted > 0.5 * sp.drafted
+        release!(sp)
+    end
+    foreach(release!, (st, ds, ref_st))
+    release!(head)
+    release!(m)
+end
+
 @testitem "qwen35 speculative decoding with a draft vocabulary: greedy equals decoding without drafts, sampled drafts follow the vocabulary's distribution (real GGUF)" setup = [Dev] begin
     using AnviLLM, GGUFForge, Random
 

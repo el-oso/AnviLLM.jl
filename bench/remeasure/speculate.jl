@@ -40,7 +40,7 @@ fm = read_gguf(joinpath(MODELS, FILES[key]))
 nctx = depth + 512 + ntokens + 64
 const CACHE_NAMES = Dict(
     "f32" => F32Format(), "f16" => F16Format(), "q8_0" => Q8_0Format(), "q4_0" => Q4_0Format(),
-    "q4_1" => Q4_1Format(), "q5_0" => Q5_0Format(), "q5_1" => Q5_1Format(), "iq4_nl" => IQ4_NLFormat(),
+    "q4_1" => Q4_1Format(), "q5_0" => Q5_0Format(), "q5_1" => Q5_1Format(), "iq4_nl" => IQ4_NLFormat(), "f8_e4m3" => F8E4M3Format(),
 )
 cache_names = split(get(ENV, "CACHE", "f16"), ",")
 cache_k, cache_v = CACHE_NAMES[first(cache_names)], CACHE_NAMES[last(cache_names)]

@@ -23,10 +23,11 @@ const CACHE_TYPES = Dict(
     "f32" => AnviLLM.F32Format(), "f16" => AnviLLM.F16Format(), "bf16" => AnviLLM.BF16Format(),
     "q8_0" => AnviLLM.Q8_0Format(), "q4_0" => AnviLLM.Q4_0Format(), "q4_1" => AnviLLM.Q4_1Format(),
     "iq4_nl" => AnviLLM.IQ4_NLFormat(), "q5_0" => AnviLLM.Q5_0Format(), "q5_1" => AnviLLM.Q5_1Format(),
+    "f8_e4m3" => AnviLLM.F8E4M3Format(),
 )
 
 """
-    cache_format(name) -> AbstractQuantFormat
+    cache_format(name) -> AnviLLM.KVFormat
 
 The cache storage format llama.cpp calls `name` (`f16`, `q8_0`, ...). Throws `ArgumentError`
 for other names.
@@ -242,8 +243,8 @@ struct ModelEntry
     layout::MemoryLayout
     sampling::Dict{String, Any}
     error::Union{Nothing, String}
-    cache_k::AnviLLM.AbstractQuantFormat
-    cache_v::AnviLLM.AbstractQuantFormat
+    cache_k::AnviLLM.KVFormat
+    cache_v::AnviLLM.KVFormat
     draft_vocab::Union{Nothing, String}
 end
 

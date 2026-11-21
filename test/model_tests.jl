@@ -1238,7 +1238,7 @@ end
         for f in files
             m = load_model(f, DevArray)
             # Keys and values in different formats, block formats included.
-            for (cache_k, cache_v) in ((F16Format(), F16Format()), (Q8_0Format(), Q4_0Format()), (F32Format(), Q5_1Format()))
+            for (cache_k, cache_v) in ((F16Format(), F16Format()), (Q8_0Format(), Q4_0Format()), (F32Format(), Q5_1Format()), (F8E4M3Format(), F8E4M3Format()))
                 st = ModelState(m, DevArray; nctx = 128, cache_k, cache_v)
                 for p in 0:65
                     forward!(st, m, Int32(1), p)
@@ -1460,7 +1460,7 @@ end
         @test length(tokens) > n + 300
         m = load_model(f, DevArray; nctx = 4096)
         # Keys and values in block formats too: a snapshot copies their bytes.
-        for (cache_k, cache_v) in ((F16Format(), F16Format()), (Q8_0Format(), Q4_0Format()))
+        for (cache_k, cache_v) in ((F16Format(), F16Format()), (Q8_0Format(), Q4_0Format()), (F8E4M3Format(), F8E4M3Format()))
             st = ModelState(m, DevArray; nctx = 4096, chunk = 512, cache_k, cache_v)
             reset!(st)
             fresh = Array(prefill!(st, m, tokens[1:n], 0))

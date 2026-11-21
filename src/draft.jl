@@ -101,8 +101,8 @@ struct DraftState{S <: ModelState, V, P}
 end
 
 function DraftState(
-        head::DraftHead, to_device; nctx::Integer = 4096, cache_k::AbstractQuantFormat = F16Format(),
-        cache_v::AbstractQuantFormat = F16Format(), chunk::Integer = 64,
+        head::DraftHead, to_device; nctx::Integer = 4096, cache_k::KVFormat = F16Format(),
+        cache_v::KVFormat = F16Format(), chunk::Integer = 64,
     )
     st = ModelState(head.model, to_device; nctx, cache_k, cache_v, chunk, graphs = false)
     n = head.model.nembd

@@ -456,10 +456,10 @@ end
     path, o = S.parse_serve_args(["m.gguf", "--cache-type-k", "q8_0", "--cache-type-v=q4_0"])
     @test o == Dict(:cache_type_k => "q8_0", :cache_type_v => "q4_0")
     @test_throws "unknown cache type \"q3\"" S.parse_serve_args(["m.gguf", "--cache-type-k", "q3"])
-    for name in ("f16", "f32", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl")
+    for name in ("f16", "f32", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl", "f8_e4m3")
         @test S.check_cache_format(S.cache_format(name)) === S.cache_format(name)
     end
-    @test_throws "cache type bf16 is not supported (supported: f16, f32, iq4_nl, q4_0, q4_1, q5_0, q5_1, q8_0)" S.check_cache_format(S.cache_format("bf16"))
+    @test_throws "cache type bf16 is not supported (supported: f16, f32, f8_e4m3, iq4_nl, q4_0, q4_1, q5_0, q5_1, q8_0)" S.check_cache_format(S.cache_format("bf16"))
     redirect_stderr(devnull) do
         redirect_stdout(devnull) do
             @test S.run_cli(String[]) == 2
@@ -780,6 +780,10 @@ end
     pq, fq = S.state_layout(attention, recurrent, 512, 5; cache_k = AnviLLM.Q8_0Format(), cache_v = AnviLLM.Q4_0Format())
     @test pq == 2 * (2 * (4 * 34 + 4 * 18)) + cld(scores, 64)
     @test fq == fixed + 2 * 2 * AnviLLM.STAGE_POSITIONS * 2 * 128 + 4 * 512 * 4 * (128 + 2)
+    # FP8 is one byte per value, with no scale.
+    p8, f8 = S.state_layout(attention, recurrent, 512, 5; cache_k = AnviLLM.F8E4M3Format(), cache_v = AnviLLM.F8E4M3Format())
+    @test p8 == 2 * (2 * (128 + 128)) + cld(scores, 64)
+    @test f8 == fq
 
     # With a draft head: one more full-attention layer, its scratch, and a trail of 3 + 1.
     f = (; metadata = md, tensor_infos = [])

@@ -32,7 +32,7 @@ file, ref = MODELS[get(ARGS, 3, "31b")]
 const CACHE_NAMES = Dict(
     "Float32" => F32Format(), "Float16" => F16Format(), "f32" => F32Format(), "f16" => F16Format(),
     "q8_0" => Q8_0Format(), "q4_0" => Q4_0Format(), "q4_1" => Q4_1Format(), "q5_0" => Q5_0Format(),
-    "q5_1" => Q5_1Format(), "iq4_nl" => IQ4_NLFormat(),
+    "q5_1" => Q5_1Format(), "iq4_nl" => IQ4_NLFormat(), "f8_e4m3" => F8E4M3Format(),
 )
 cache = get(ARGS, 1, "Float16")
 names = split(cache, ",")

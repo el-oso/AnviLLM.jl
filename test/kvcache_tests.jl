@@ -1,3 +1,69 @@
+@testitem "FP8 E4M3 cache conversion equals ggml's bit for bit" begin
+    using AnviLLM, Libdl, Random
+    using AnviLLM: f8_e4m3_encode, f8_e4m3_decode, quantize_kv_row!, dequantize_kv_row!, kv_row_bytes
+
+    # ggml's FP8 conversions need llama.cpp v1.0 or later.
+    function ggml_with_f8()
+        for path in (AnviLLM.libggml_base(), joinpath(homedir(), "Documents", "claude", "llama.cpp-v1", "build", "bin", "libggml-base.so"))
+            isfile(path) || continue
+            lib = Libdl.dlopen(path)
+            !isnothing(Libdl.dlsym(lib, :quantize_row_f8_e4m3_ref; throw_error = false)) && return lib
+        end
+        error("no libggml-base with FP8 conversions: set ANVILLM_LIBGGML_BASE to the libggml-base.so of llama.cpp v1.0 or later")
+    end
+    lib = ggml_with_f8()
+    ggml_encode(x::Vector{Float32}) = (
+        y = Vector{UInt8}(undef, length(x));
+        GC.@preserve x y ccall(Libdl.dlsym(lib, :quantize_row_f8_e4m3_ref), Cvoid, (Ptr{Float32}, Ptr{UInt8}, Int64), x, y, length(x)); y
+    )
+    ggml_decode(b::Vector{UInt8}) = (
+        x = Vector{Float32}(undef, length(b));
+        GC.@preserve b x ccall(Libdl.dlsym(lib, :dequantize_row_f8_e4m3), Cvoid, (Ptr{UInt8}, Ptr{Float32}, Int64), b, x, length(b)); x
+    )
+    bitsof(x) = reinterpret(UInt32, x)
+
+    @testset "decode, all 256 byte values" begin
+        all_bytes = collect(UInt8, 0:255)
+        @test bitsof(f8_e4m3_decode.(all_bytes)) == bitsof(ggml_decode(all_bytes))
+        @test count(isnan, f8_e4m3_decode.(all_bytes)) == 2
+        @test maximum(filter(isfinite, f8_e4m3_decode.(all_bytes))) == 448.0f0
+    end
+
+    @testset "encode" begin
+        rng = MersenneTwister(11)
+        finite = filter(isfinite, f8_e4m3_decode.(collect(UInt8, 0:255)))
+        sort!(finite)
+        up(x) = nextfloat(x)
+        down(x) = prevfloat(x)
+        # Every Float16 value; random Float32 bit patterns (NaNs and infinities included); the
+        # midpoints between neighboring FP8 values, which are the ties, and their neighbors;
+        # random values over the range the cache sees.
+        mids = [(a + b) / 2 for (a, b) in zip(finite[1:(end - 1)], finite[2:end])]
+        inputs = vcat(
+            Float32.(reinterpret(Float16, collect(UInt16, 0:65535))),
+            reinterpret(Float32, rand(rng, UInt32, 1_000_000)),
+            mids, up.(mids), down.(mids), -mids, finite, [0.0f0, -0.0f0, Inf32, -Inf32, NaN32, 447.9f0, 448.0f0, 464.0f0, 1.0f30],
+            exp2.(10 .* randn(rng, Float32, 500_000)) .* rand(rng, Float32[-1, 1], 500_000),
+        )
+        mine = f8_e4m3_encode.(inputs)
+        @test mine == ggml_encode(inputs)
+        # Decoding what was encoded is the nearest value: no value of the format is closer.
+        ok = filter(x -> isfinite(x) && abs(x) < 448, inputs)[1:100_000]
+        got = f8_e4m3_decode.(f8_e4m3_encode.(ok))
+        @test all(i -> abs(got[i] - ok[i]) <= minimum(abs.(finite .- ok[i])) + 0.0f0, eachindex(ok))
+    end
+
+    @testset "rows" begin
+        rng = MersenneTwister(5)
+        for x in (randn(rng, Float32, 512), randn(rng, Float32, 512) .* 300, randn(rng, Float32, 512) .^ 3, zeros(Float32, 512))
+            q = quantize_kv_row!(Vector{UInt8}(undef, kv_row_bytes(F8E4M3Format(), 512)), F8E4M3Format(), x)
+            @test q == ggml_encode(x)
+            @test bitsof(dequantize_kv_row!(Vector{Float32}(undef, 512), F8E4M3Format(), q)) == bitsof(ggml_decode(q))
+        end
+        @test kv_row_bytes(F8E4M3Format(), 256) == 256
+    end
+end
+
 @testitem "quantize_kv_row! and dequantize_kv_row! equal ggml's (every cache format)" begin
     using AnviLLM, GGUFForge, Libdl, Random
     using AnviLLM: quantize_kv_row!, dequantize_kv_row!, kv_row_bytes
@@ -77,7 +143,7 @@ end
     want(f, c, slots) = reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, r) for r in eachcol(reshape(Array(c), hd, :)[:, (nkv * first(slots) + 1):(nkv * (last(slots) + 1))])])
     rows(b) = reshape(Array(b.data), :, nkv * ns)
 
-    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat())
+    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat(), F8E4M3Format())
     for (kf, vf) in ((f, f) for f in fmts), y in (randn(rng, Float32, 3R), randn(rng, Float32, 3R) .* 30)
         kc, vc = devzeros(Float32, hd * nkv * ns), devzeros(Float32, hd * nkv * ns)
         yc = DevArray(copy(y))
@@ -145,7 +211,7 @@ end
     r16(x) = Float32.(Float16.(x))
     mma = AnviLLM.has_mma_tile(DEV_BACKEND)
     tensor = AnviLLM.has_chunk_matmul(DEV_BACKEND) && !mma
-    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat())
+    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat(), F8E4M3Format())
     for (kf, vf) in (((f, f) for f in fmts)..., (Q8_0Format(), Q4_0Format()))
         (kb, kv), (vb, vv) = stored(kf), stored(vf)
         scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd; tokens = 3))
@@ -199,7 +265,7 @@ end
         return vec(out)
     end
 
-    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat())
+    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat(), F8E4M3Format())
     # Three tokens take `attention_partials!` (`attention_tensor_kernel!`), sixteen
     # `attention_direct!` (`attention_flash_kernel!`); head sizes 128 and 256 stage 16 and 8
     # positions per tile.
@@ -266,7 +332,7 @@ end
 
     rng = MersenneTwister(37)
     blocks(f, hd, n) = BlockRows(f, DevArray(reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, randn(rng, Float32, hd)) for _ in 1:n])))
-    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat())
+    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat(), F8E4M3Format())
     # The kernel runs on a backend with `mma_tile`. Head sizes 256 and 512; rings smaller and
     # larger than a tile of 256 positions (and one the positions wrap around); a sliding
     # window; Q8_0 keys with Q4_0 values; one split and many.
@@ -300,7 +366,7 @@ end
     if AnviLLM.has_mma_tile(DEV_BACKEND)
         rng = MersenneTwister(29)
         blocks(f, hd, n) = BlockRows(f, DevArray(reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, randn(rng, Float32, hd)) for _ in 1:n])))
-        fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat())
+        fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat(), F8E4M3Format())
         # Against exact attention over the values the caches hold, for each position: head
         # sizes 256 and 512 (one and two wavefronts per head), a sliding window, and Q8_0 keys
         # with Q4_0 values.
@@ -335,7 +401,7 @@ end
         rng = MersenneTwister(31)
         blocks(f, hd, n) = BlockRows(f, DevArray(reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, randn(rng, Float32, hd)) for _ in 1:n])))
         floats(hd, n) = DevArray(Float16.(randn(rng, Float32, hd * n)))
-        caches = ((Q4_0Format(), Q4_0Format()), (Q8_0Format(), Q4_0Format()), (Q5_1Format(), IQ4_NLFormat()), (nothing, Q4_0Format()))
+        caches = ((Q4_0Format(), Q4_0Format()), (Q8_0Format(), Q4_0Format()), (Q5_1Format(), IQ4_NLFormat()), (nothing, Q4_0Format()), (F8E4M3Format(), F8E4M3Format()), (nothing, F8E4M3Format()))
         # Rings of 64 and 96 positions, so that the keys take several launches (and one that
         # holds them all); head sizes 256 and 512 (one wavefront per head, and two); a
         # sliding window over a ring.
@@ -366,5 +432,33 @@ end
         kc = BlockRows(Q4_0Format(), devzeros(UInt8, 18 * 8 * 4 * 64))
         tiny = (k = devzeros(Float16, 16 * 256 * 4), v = devzeros(Float16, 16 * 256 * 4), acc = devzeros(Float32, chunk_acc_length(37, 8, 256)))
         @test_throws "must hold at least" chunk_attention!(devzeros(Float32, 256 * 8 * 37), devzeros(Float32, (256 * 8 + 48) * 37), 256 * 8 + 48, 0, kc, kc, 0, 256, 8, 4; parts = 1, staging = tiny)
+    end
+end
+@testitem "Kernels decode every FP8 byte as ggml does" setup = [Dev] begin
+    using AnviLLM, KernelAbstractions
+    using AnviLLM: BlockRows, f8_e4m3_decode, cache_value, cache_load8
+
+    # Row 1 of `bytes`: the 256 byte values, as 8 blocks of 32; `one` reads them one at a
+    # time, `eight` through `cache_load8`.
+    @kernel function read_values!(one, eight, @Const(c), fmt)
+        i = @index(Global, Linear)
+        one[i] = cache_value(c, fmt, i)
+        if i <= 32
+            v = cache_load8(c, fmt, 8 * (i - 1))
+            for k in 1:8
+                eight[8 * (i - 1) + k] = v[k]
+            end
+        end
+    end
+    fmt = F8E4M3Format()
+    bytes = collect(UInt8, 0:255)
+    c = BlockRows(fmt, DevArray(bytes))
+    one, eight = devzeros(Float32, 256), devzeros(Float32, 256)
+    read_values!(DEV_BACKEND, 64)(one, eight, c.data, fmt; ndrange = 256)
+    devsync()
+    want = f8_e4m3_decode.(bytes)
+    for got in (Array(one), Array(eight))
+        @test isnan.(got) == isnan.(want)
+        @test reinterpret(UInt32, got[.!isnan.(got)]) == reinterpret(UInt32, want[.!isnan.(want)])
     end
 end

@@ -42,7 +42,7 @@ gguf_sampling(md) = Dict{String, Any}(field => md[key] for (key, field) in GGUF_
 `fmt` if key or value caches can be stored in it: any of llama.cpp's cache types but
 `bf16`. Throws `ArgumentError` otherwise.
 """
-check_cache_format(fmt::AnviLLM.AbstractQuantFormat) =
+check_cache_format(fmt::AnviLLM.KVFormat) =
     fmt isa Union{AnviLLM.F16Format, AnviLLM.F32Format, AnviLLM.KVBlockFormat} ? fmt :
     throw(ArgumentError("cache type $(cache_name(fmt)) is not supported (supported: $(join(sort!([k for (k, v) in CACHE_TYPES if v !== AnviLLM.BF16Format()]), ", ")))"))
 
@@ -110,8 +110,8 @@ function Engine(
         path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4,
         draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2, draft_vocab::Union{Nothing, AbstractString} = nothing,
         defaults::AbstractDict = Dict{String, Any}(),
-        fit_ctx = nothing, cache_k::AnviLLM.AbstractQuantFormat = AnviLLM.F16Format(),
-        cache_v::AnviLLM.AbstractQuantFormat = AnviLLM.F16Format(),
+        fit_ctx = nothing, cache_k::AnviLLM.KVFormat = AnviLLM.F16Format(),
+        cache_v::AnviLLM.KVFormat = AnviLLM.F16Format(),
     )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
     draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))

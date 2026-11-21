@@ -109,7 +109,7 @@ kv_array(to_device, ::Type{T}, len) where {T} = cache_array(get_backend(to_devic
 kv_array(to_device, ::F16Format, hd, nrows) = kv_array(to_device, Float16, hd * nrows)
 kv_array(to_device, ::F32Format, hd, nrows) = kv_array(to_device, Float32, hd * nrows)
 kv_array(to_device, fmt::KVBlockFormat, hd, nrows) = BlockRows(fmt, kv_array(to_device, UInt8, kv_row_bytes(fmt, hd) * nrows))
-kv_array(to_device, fmt::AbstractQuantFormat, hd, nrows) =
+kv_array(to_device, fmt::KVFormat, hd, nrows) =
     throw(ArgumentError(lazy"$(typeof(fmt)) is not a cache format: caches hold F16Format, F32Format or one of $KVBlockFormat"))
 
 # Where a cache array starts decides how fast `attention!` reads it on some devices (see the

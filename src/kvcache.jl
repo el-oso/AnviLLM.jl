@@ -1,18 +1,35 @@
 # Quantized key/value cache rows: the stored bytes of one head's row of `hd` values in a
 # 32-value block format (`Q8_0Format`, `Q4_0Format`, `Q4_1Format`, `Q5_0Format`,
-# `Q5_1Format`, `IQ4_NLFormat`), as ggml's `quantize_row_*_ref` writes them and
-# `dequantize_row_*` reads them. IQ4_NL follows the cache copy of llama.cpp's GPU backends
-# (CUDA/HIP `quantize_f32_iq4_nl_block`, Vulkan `copy_to_quant.comp`), which differs from
-# ggml's CPU quantizer for that format. The block functions run on the host and in kernels.
+# `Q5_1Format`, `IQ4_NLFormat`, `F8E4M3Format`), as ggml's `quantize_row_*_ref` writes them
+# and `dequantize_row_*` reads them. IQ4_NL follows the cache copy of llama.cpp's GPU
+# backends (CUDA/HIP `quantize_f32_iq4_nl_block`, Vulkan `copy_to_quant.comp`), which differs
+# from ggml's CPU quantizer for that format. The block functions run on the host and in
+# kernels.
 
-const KVBlockFormat = Union{Q8_0Format, Q4_0Format, Q4_1Format, Q5_0Format, Q5_1Format, IQ4_NLFormat}
+"""
+    F8E4M3Format
+
+OCP FP8 E4M3 (1 sign, 4 exponent and 3 mantissa bits, bias 7, largest finite value 448, NaN
+at 0x7F and 0xFF): one byte per value, no scale, as ggml's `GGML_TYPE_F8_E4M3` stores it. A
+key and value cache format only, in blocks of 32 values and 32 bytes; not an
+[`AbstractQuantFormat`](@ref), which are the formats of weights.
+"""
+struct F8E4M3Format end
+block_elems(::F8E4M3Format) = 32
+block_bytes(::F8E4M3Format) = 32
+
+const KVBlockFormat = Union{Q8_0Format, Q4_0Format, Q4_1Format, Q5_0Format, Q5_1Format, IQ4_NLFormat, F8E4M3Format}
+
+# The formats `cache_k` and `cache_v` take: any `AbstractQuantFormat` that a cache can hold
+# (`F16Format`, `F32Format`) or `KVBlockFormat`; others are refused where the cache is made.
+const KVFormat = Union{AbstractQuantFormat, F8E4M3Format}
 
 """
     kv_row_bytes(fmt, hd) -> Int
 
 Bytes of one `hd`-value row stored in `fmt`. `hd` must be a whole number of blocks.
 """
-function kv_row_bytes(fmt::AbstractQuantFormat, hd::Integer)
+function kv_row_bytes(fmt::KVFormat, hd::Integer)
     iszero(hd % block_elems(fmt)) ||
         throw(ArgumentError(lazy"row of $hd values does not fill blocks of $(block_elems(fmt)) for $(typeof(fmt))"))
     return hd ÷ block_elems(fmt) * block_bytes(fmt)
@@ -204,6 +221,43 @@ function quantize_kv_block!(y, yo, ::Q5_1Format, x, xo)
     return y
 end
 
+# ggml's `ggml_fp32_to_f8_e4m3`: round to nearest, ties to even; magnitudes of 448 and more
+# (and infinities) saturate to ±448 (0x7E); NaN becomes 0x7F; no scale.
+@inline function f8_e4m3_encode(x::Float32)
+    u = reinterpret(UInt32, x)
+    sign = ((u >> 24) & 0x80) % UInt8
+    a = u & 0x7fffffff
+    a > 0x7f800000 && return 0x7f
+    a >= reinterpret(UInt32, 448.0f0) && return sign | 0x7e
+    # Below the smallest normal 2^-6 the code is the count of 2^-9 steps.
+    a < reinterpret(UInt32, 0.015625f0) && return sign | unsafe_trunc(UInt8, round(reinterpret(Float32, a) * 512.0f0, RoundNearest))
+    # Rounding the 23 mantissa bits to 3 at bit 20, a carry reaching the exponent; the
+    # exponent bias changes from 127 to 7.
+    r = a + 0x0007ffff + ((a >> 20) & 0x01)
+    return sign | ((r >> 20) - UInt32(120 << 3)) % UInt8
+end
+
+# ggml's `ggml_f8_e4m3_to_fp32`, exactly: the code's magnitude bits placed as a Float16's
+# exponent and mantissa (bias 15) scale by 2^8 to the bias 7 value, subnormals included.
+@inline function f8_e4m3_decode(b::UInt8)
+    m = UInt16(b & 0x7f)
+    m == 0x7f && return NaN32
+    return Float32(reinterpret(Float16, m << 7 | UInt16(b & 0x80) << 8)) * 256.0f0
+end
+
+# The value of byte `b` of an FP8 cache array `y`, and four values from the bytes of the
+# word `w` (the first in the low byte). `y` is the cache array, or the tuple of bytes of a
+# row loaded into registers. A backend with a hardware conversion adds methods for these.
+@inline f8_e4m3_decode(y, b::UInt8) = f8_e4m3_decode(b)
+@inline f8_e4m3_decode4(y, w::UInt32) = ntuple(k -> f8_e4m3_decode(UInt8((w >> (8 * (k - 1))) & 0xff)), Val(4))
+
+function quantize_kv_block!(y, yo, ::F8E4M3Format, x, xo)
+    for j in 1:32
+        y[yo + j] = f8_e4m3_encode(x[xo + j])
+    end
+    return y
+end
+
 # The codebook entry nearest `x`, 0-based; the lower one when `x` is equally far from two.
 @inline function iq4nl_index(x::Float32)
     v = IQ4NL_VALUES
@@ -250,6 +304,8 @@ end
 
 nan_block!(y, yo, ::Union{Q8_0Format, Q4_0Format, Q5_0Format, IQ4_NLFormat}) = put_bytes!(y, yo, NaN16)
 nan_block!(y, yo, ::Union{Q4_1Format, Q5_1Format}) = (put_bytes!(y, yo, NaN16); put_bytes!(y, yo + 2, NaN16))
+# FP8 has no scale: `f8_e4m3_encode` already stores a NaN as a NaN and saturates infinities.
+nan_block!(y, yo, ::F8E4M3Format) = y
 
 """
     dequantize_kv_row!(x, fmt, src) -> x
@@ -295,6 +351,10 @@ Base.@propagate_inbounds function block_values8(fmt::NibbleFormat, y, yo, j0)
     s = 4 * (j0 ÷ 16) & 7  # 0 or 4; the mask spares the check for shifts of 8 or more
     return Base.Cartesian.@ntuple 8 k -> code_value(fmt, (y[i + k] >> s) & 0x0f, k - 1, p)
 end
+# One block of FP8 values is 32 bytes: 8 values are two words.
+Base.@propagate_inbounds function block_values8(::F8E4M3Format, y, yo, j0)
+    return (f8_e4m3_decode4(y, get_bytes(UInt32, y, yo + j0))..., f8_e4m3_decode4(y, get_bytes(UInt32, y, yo + j0 + 4))...)
+end
 # The fields `p` as `code_value` reads them for values numbered from `j0`: the high bits
 # shifted once, not per value.
 @inline fields_from(fmt, p, j0) = p
@@ -314,8 +374,10 @@ Base.@propagate_inbounds block_fields(::Union{Q8_0Format, Q4_0Format, IQ4_NLForm
 Base.@propagate_inbounds block_fields(::Q4_1Format, y, yo) = (block_scale(y, yo), block_scale(y, yo + 2))
 Base.@propagate_inbounds block_fields(::Q5_0Format, y, yo) = (block_scale(y, yo), get_bytes(UInt32, y, yo + 2))
 Base.@propagate_inbounds block_fields(::Q5_1Format, y, yo) = (block_scale(y, yo), block_scale(y, yo + 2), get_bytes(UInt32, y, yo + 4))
+@inline block_fields(::F8E4M3Format, y, yo) = ()
 
 Base.@propagate_inbounds field_value(::Q8_0Format, y, yo, j, p) = Float32(reinterpret(Int8, y[yo + 3 + j])) * p[1]
+Base.@propagate_inbounds field_value(::F8E4M3Format, y, yo, j, p) = f8_e4m3_decode(y, y[yo + 1 + j])
 Base.@propagate_inbounds field_value(fmt::NibbleFormat, y, yo, j, p) = code_value(fmt, nibble(y, yo + code_offset(fmt), j), j, p)
 
 # A `NibbleFormat` block's codes start after `y[yo + code_offset(fmt)]`; `code_value(fmt, q,

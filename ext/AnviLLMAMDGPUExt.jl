@@ -104,6 +104,37 @@ AnviLLM.multiprocessor_count(::ROCBackend) = Int(AMDGPU.HIP.attribute(AMDGPU.dev
     return map(x -> reinterpret(Float16, x.value), v)
 end
 
+# gfx12's FP8 conversions (`v_cvt_pk_f32_fp8`, `v_cvt_f32_fp8`) decode OCP E4M3 exactly as
+# `AnviLLM.f8_e4m3_decode` does, apart from the payload of a NaN.
+const F8Source = Union{AMDGPU.Device.ROCDeviceArray, NTuple{<:Any, UInt8}}
+
+@inline function AnviLLM.f8_e4m3_decode4(::F8Source, w::UInt32)
+    ir = """
+    declare <2 x float> @llvm.amdgcn.cvt.pk.f32.fp8(i32, i1 immarg)
+    define <4 x float> @entry(i32 %w) #0 {
+      %a = call <2 x float> @llvm.amdgcn.cvt.pk.f32.fp8(i32 %w, i1 false)
+      %b = call <2 x float> @llvm.amdgcn.cvt.pk.f32.fp8(i32 %w, i1 true)
+      %r = shufflevector <2 x float> %a, <2 x float> %b, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+      ret <4 x float> %r
+    }
+    attributes #0 = { alwaysinline }
+    """
+    v = Base.llvmcall((ir, "entry"), NTuple{4, VecElement{Float32}}, Tuple{UInt32}, w)
+    return map(x -> x.value, v)
+end
+
+@inline function AnviLLM.f8_e4m3_decode(::F8Source, b::UInt8)
+    ir = """
+    declare float @llvm.amdgcn.cvt.f32.fp8(i32, i32 immarg)
+    define float @entry(i32 %b) #0 {
+      %r = call float @llvm.amdgcn.cvt.f32.fp8(i32 %b, i32 0)
+      ret float %r
+    }
+    attributes #0 = { alwaysinline }
+    """
+    return Base.llvmcall((ir, "entry"), Float32, Tuple{UInt32}, UInt32(b))
+end
+
 # RDNA4 (gfx12) has the 16×16×16 Float16 → Float32 tile multiply with `mma_tile`'s lane layout.
 AnviLLM.has_mma_tile(::ROCBackend) = startswith(AMDGPU.HIP.gcn_arch(AMDGPU.device()), "gfx12")
 

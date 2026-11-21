@@ -200,7 +200,7 @@ block's per-sequence state (key caches stored in format `cache_k`, value caches 
 `cache_v`: `F16Format()` rounds each value to 11 significant bits, `F32Format()` keeps the
 forward pass within ~1e-5 of a Float64 computation, and a 32-value block format
 (`Q8_0Format()`, `Q4_0Format()`, `Q4_1Format()`, `Q5_0Format()`, `Q5_1Format()`,
-`IQ4_NLFormat()`) stores each head's row as ggml's blocks, quantized when written), and
+`IQ4_NLFormat()`, `F8E4M3Format()`) stores each head's row as ggml's blocks, quantized when written), and
 scratch buffers sized for the largest layer. `row` holds the current token id on the
 device; `greedy!(st)` sets it to the next one.
 
@@ -298,7 +298,7 @@ function StepGraphs(m::Model, backend)
 end
 
 function ModelState(
-        m::Model, to_device; nctx::Integer = 4096, cache_k::AbstractQuantFormat = F16Format(), cache_v::AbstractQuantFormat = F16Format(),
+        m::Model, to_device; nctx::Integer = 4096, cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format(),
         persistent::Bool = false, graphs::Bool = has_graphs(get_backend(m.ids0)) && !persistent,
         chunk::Integer = 0, prefill_parts::Integer = 1,
     )
@@ -522,7 +522,7 @@ routes to; 0: that number).
 """
 function load_model(
         f::GGUFForge.GGUFFile, to_device; warm::Bool = true, nctx::Integer = 4096,
-        cache_k::AbstractQuantFormat = F16Format(), cache_v::AbstractQuantFormat = F16Format(),
+        cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format(),
         expert_cache_mib::Union{Nothing, Integer} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0,
     )
     arch = get(f.metadata, "general.architecture", nothing)
