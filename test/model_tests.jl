@@ -1603,6 +1603,7 @@ end
         st = ModelState(m, DevArray; nctx = 512, chunk = 512, prefill_parts = 1)
         ds = DraftState(head, DevArray; nctx = 512, chunk = 512)
         sp = Speculator(m, head, st, ds; nmax = 2)
+        isnothing(m.offload) || reset_offload_stats!(m)
         h = UInt[]
         tokens = Int[]
         accepted = rejected = 0
@@ -1633,6 +1634,8 @@ end
     @test got[1] == expected[1]
     @test got[3:4] == expected[3:4]
     @test s.demand_misses > 100
+    # Only the verify batches of 3 positions predict (a prompt chunk does not): their prefetches are issued and used.
+    @test s.prefetch_issued > 0 && s.prefetch_used > 0
     release!(m)
     GC.gc(true)
 end
@@ -1757,6 +1760,21 @@ end
     @test hsids[1] == hsids[3] == hsids[4] && hsids[2] == hsids[5] && hsids[6] == hsids[7]
     @test length(unique(hsids)) == 4
     @test off.uses[layer.base .+ hids .+ 1] == uses .+ [3, 2, 3, 3, 2, 2, 2, 1]
+    @test table_consistent()
+
+    # A break over 3 positions that predicts 3 sets of experts for the next layer starts one upload
+    # for each distinct predicted expert that is in no slot.
+    nxt = off.layers[2]
+    hpred = Int32[10:17; 14:21; 20:27]
+    AnviLLM.reclaim!(off, true)
+    absent = count(e -> off.slot_of[nxt.base + e + 1] == 0, 10:27)
+    reset_offload_stats!(m)
+    AnviLLM.prefetch_ahead!(off, layer, hpred, 3)
+    AnviLLM.wait_idle!(off.uploader)
+    s = offload_stats(m)
+    @test s.prefetch_requested == absent
+    @test s.prefetch_issued == absent
+    @test s.prefetch_dropped == 0
     @test table_consistent()
 
     # Bookkeeping only (the flags are set by hand on an idle device; the device side is covered by the bitwise

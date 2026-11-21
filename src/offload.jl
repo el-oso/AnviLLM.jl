@@ -374,8 +374,10 @@ mutable struct OffloadStats
     break_ns::Int
     sync_ns::Int
     streamed::Int
+    prefetch_requested::Int
+    prefetch_dropped::Int
 end
-OffloadStats() = OffloadStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+OffloadStats() = OffloadStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 """
     ExpertOffload
@@ -482,9 +484,12 @@ function acquire!(layer::ExpertLayer, e::Integer, demand::Bool)
         hit!(off, pool, s, demand)
         return s
     end
-    demand && (off.stats.demand_misses += 1)
+    demand ? (off.stats.demand_misses += 1) : (off.stats.prefetch_requested += 1)
     v = take_slot!(off, pool, demand)
-    iszero(v) && return v
+    if iszero(v)
+        demand || (off.stats.prefetch_dropped += 1)
+        return v
+    end
     demand || (off.stats.prefetch_issued += 1)
     return fill_slot!(off, layer, e, v, demand, true)
 end
@@ -1315,9 +1320,12 @@ free_reachable!(::ExpertLayer, seen) = nothing
     offload_stats(m::Model) -> NamedTuple
 
 Counts since the last `reset_offload_stats!`: experts demanded that were in a slot
-(`demand_hits`) or had to be uploaded (`demand_misses`), uploads started ahead
-(`prefetch_issued`) and those later demanded (`prefetch_used`), experts predicted for the next
-layer (`predicted`) and those it then chose (`predicted_right`), breaks, and times in nanoseconds:
+(`demand_hits`) or had to be uploaded (`demand_misses`), each distinct expert once per break however
+many positions chose it; uploads started ahead
+(`prefetch_issued`) and those later demanded (`prefetch_used`), experts a break asked to fetch ahead
+that were in no slot (`prefetch_requested`) and those for which no slot could be had (`prefetch_dropped`);
+experts predicted for the next layer (`predicted`) and those it then chose (`predicted_right`), counted
+for steps of one position only; breaks, and times in nanoseconds:
 the host waited for uploads in direct breaks, plus the device spent in the lookups of recorded ones, which
 wait for missing experts (`wait_ns`); the host waited for the device to reach a break (`sync_ns`); the
 host spent in the work of breaks, including waiting (`break_ns`). `streamed` counts the demanded
