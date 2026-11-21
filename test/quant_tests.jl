@@ -877,14 +877,16 @@ end
         end
         @test all(same)
     end
-    # With `glu`, the activations are formed from each slot's gate and up values as they are packed.
+    # With `glu`, the activations are formed from each slot's gate and up values as they are packed,
+    # bit for bit as when they are computed first (here on the device, as the model does).
     gu = randn(rng, Float32, 2K * k * T)
     act(g, u) = g * u / (1 + exp(-g))
-    a = reduce(vcat, [act.(gu[(2K * c + 1):(2K * c + K)], gu[(2K * c + K + 1):(2K * (c + 1))]) for c in 0:(k * T - 1)])
+    gd = reshape(DevArray(gu), K, 2, k * T)
+    a = vec(act.(gd[:, 1, :], gd[:, 2, :]))
     ya, yg = devzeros(Float32, M * k * T), devzeros(Float32, M * k * T)
-    matmul_experts!(ya, w, DevArray(a), fmt, K, M, s; parts = 2, packed)
+    matmul_experts!(ya, w, a, fmt, K, M, s; parts = 2, packed)
     matmul_experts!(yg, w, DevArray(gu), fmt, K, M, s; glu = act, parts = 2, packed)
-    @test Array(yg) ≈ Array(ya) rtol = 1.0e-4
+    @test Array(yg) == Array(ya)
     @test_throws "packed has 10 values" matmul_experts!(devzeros(Float32, M * k * T), w, devzeros(Float32, K * T), fmt, K, M, s; gather = true, packed = devzeros(Float16, 10))
     @test_throws "x has" matmul_experts!(devzeros(Float32, M * k * T), w, devzeros(Float32, K * T), fmt, K, M, s; packed)
 end

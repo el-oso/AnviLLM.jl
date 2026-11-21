@@ -88,9 +88,12 @@ struct GLUHalves{F, A}
     act::A
 end
 GLUHalves{F}(act::A) where {F, A} = GLUHalves{F, A}(act)
+# Not inlined: in the pack kernel the compiler otherwise contracts the activation's last product
+# into the arithmetic that splits it into Float16 parts, which changes the parts.
+@noinline glu_value(act, g, u) = act(g, u)
 @inline function mm_value(x, g::GLUHalves{F}, i) where {F}
     s, j = divrem(i - 1, F)
-    return g.act(x[2F * s + j + 1], x[2F * s + F + j + 1])
+    return glu_value(g.act, x[2F * s + j + 1], x[2F * s + F + j + 1])
 end
 
 # `xp[(q * T + t) * KT + i]`: part `q` of column `t`'s value `i` (1-based) in pass order, `KT`
