@@ -250,6 +250,10 @@ end
 # row loaded into registers. A backend with a hardware conversion adds methods for these.
 @inline f8_e4m3_decode(y, b::UInt8) = f8_e4m3_decode(b)
 @inline f8_e4m3_decode4(y, w::UInt32) = ntuple(k -> f8_e4m3_decode(UInt8((w >> (8 * (k - 1))) & 0xff)), Val(4))
+# Whether `backend` decodes FP8 with hardware conversions that the methods above are
+# specialized for (the method is defined in the backend's extension, for the device's
+# architecture only).
+has_fp8_decode(::KernelAbstractions.Backend) = false
 
 function quantize_kv_block!(y, yo, ::F8E4M3Format, x, xo)
     for j in 1:32
@@ -290,8 +294,11 @@ function quantize_kv_block!(y, yo, ::IQ4_NLFormat, x, xo)
     return y
 end
 
-# `quantize_kv_block!` for a kernel, which cannot throw on a non-finite value: such a block
-# gets a NaN scale (and minimum), so every value read back from it is NaN.
+# `quantize_kv_block!` for a kernel, which cannot throw on a non-finite value. A Q8_0, Q4_0,
+# Q5_0 or IQ4_NL block then gets a NaN scale and a Q4_1 or Q5_1 block a NaN scale and
+# minimum, so every value read back from it is NaN. FP8 has no scale: a NaN element is stored
+# as 0x7F (reads back NaN) and an infinity saturates to ±448, as in ggml; the block's other
+# values are unaffected.
 @inline function quantize_cache_block!(y, yo, fmt, x, xo)
     quantize_kv_block!(y, yo, fmt, x, xo)
     finite = true

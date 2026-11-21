@@ -1,7 +1,7 @@
 # Plan: quantized KV cache
 
 Implements `INFERENCE_PLAN.md` item 8(a). The caches hold `Float16` today; llama.cpp offers
-`-ctk`/`-ctv` types f32, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0 and q5_1, with K and V chosen
+`-ctk`/`-ctv` types f32, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1 and f8_e4m3, with K and V chosen
 separately. The gain is context: Qwen3.8-27B on the R9700 serves 151552 positions (81920 with a
 draft head); llama.cpp with `-ctk q8_0 -ctv q4_0` serves 262144.
 
@@ -58,7 +58,7 @@ on the same model:
    `tile_load8`; where the transposed load cannot read blocks, the first version dequantizes
    into a `Float16` tile in local memory.
 5. **Order of types.** q8_0 for K and V first (nearest to `Float16`, smallest accuracy risk),
-   then q4_0 (the pair llama.cpp is quoted with), then q4_1, iq4_nl, q5_0, q5_1, and
+   then q4_0 (the pair llama.cpp is quoted with), then q4_1, iq4_nl, q5_0, q5_1, f8_e4m3 (a conversion, no scale), and
    f32/bf16 last because they need no quantizer.
 6. **Interfaces.** Server flags `--cache-type-k` and `--cache-type-v` (llama.cpp's
    `-ctk`/`-ctv`), keys in `NAME.anvillm.toml`, a field for the draft head's cache
@@ -247,8 +247,8 @@ value with no scale. `ggml_fp32_to_f8_e4m3` rounds to nearest, ties to even, sat
 magnitudes of 448 and more and infinities to ±448 (0x7E) and stores a NaN as 0x7F. The CPU
 and the HIP device conversions are this algorithm in software (CUDA uses `__nv_cvt_float_to_fp8`
 with saturation). Its flash attention exists in the CUDA/HIP backend
-only, and the HIP build measured here compiles it for K and V both `f8_e4m3`
-(`GGML_CUDA_FA_QUANTS`). Vulkan v1.0 does not accept the type: its flash attention does not
+only, and the HIP build of llama.cpp at `~/Documents/claude/llama.cpp-v1` compiles it for K and V both
+`f8_e4m3` (`GGML_CUDA_FA_QUANTS`). Vulkan v1.0 does not accept the type: its flash attention does not
 list it as a cache type and `SET_ROWS` into it is missing; `llama-bench` and
 `llama-perplexity` abort (`pre-allocated tensor (cache_k_l3 (view)) in a buffer (Vulkan0) that cannot run the
 operation (SET_ROWS)`).
@@ -261,7 +261,8 @@ million random Float32 bit patterns and on every rounding tie and its neighbors
 (`test/kvcache_tests.jl`; a NaN input stores 0x7F as ggml does, and the host row functions
 still refuse a non-finite value). gfx1201 has `v_cvt_pk_f32_fp8` and `v_cvt_f32_fp8`
 (`llvm.amdgcn.cvt.pk.f32.fp8`), which decode all 256 bytes as ggml does apart from the
-payload of a NaN; the extension uses them where the decode reads the cache array or a key
+payload of a NaN (gfx942's decode FNUZ and gfx11 and gfx90a lack them, so the extension defines
+the methods using them only on gfx12); it uses them where the decode reads the cache array or a key
 row's bytes. Its `v_cvt_pk_fp8_f32` encodes like ggml up to 464 but gives NaN (0x7F) above it and for
 infinities, where ggml saturates, so the write keeps the integer encoder. The one-token
 attention kernel over `f8_e4m3` caches (Qwen3.8-27B's 24 heads of 256 over 4 key/value
@@ -315,9 +316,9 @@ set is 1147–1164.) At 8K and 32K on Qwen3.8-27B-pi (`longctx.jl`, one run each
 On Ornith-1.5-35B (16 query heads over 2 key/value heads of 256) the one-token attention
 over `f8_e4m3` block caches (`attention_block_token_kernel!`) takes 92–98 µs at position 4000
 against 69 µs for q8_0 and 58 µs for f16 (the mma path); its code uses all 256 vector
-registers and spills 150 of them. Splitting the queries into groups of 4 heads, loading the
-key row in halves and a scheduling barrier between steps did not reduce the spills or the
-time (the barrier raised them to 1952). Not explained. At Qwen3.8-27B's 6 heads per
+registers and spills 150 of them. Grouping the queries by 4 heads or loading the key row
+in halves leaves the spills and the time unchanged, and a scheduling barrier between steps
+raises the spills to 1952; the cause is unknown. At Qwen3.8-27B's 6 heads per
 key/value head it spills 21 registers and takes 74 µs against 72 for q8_0.
 
 llama.cpp v1.0 `llama-bench` (K and V of one type, `-fa 1`, Qwen3.8-27B-pi, tokens/s, 3
