@@ -18,11 +18,12 @@
     Base.close(::TokenizerEngine) = nothing
     S.model_info(e::TokenizerEngine) = (; alias = e.alias, path = "/m/$(e.alias).gguf", nctx = 4096, template = e.template.source, bos = e.bos, eos = e.eos, cache_types = ("f16", "f16"), speculative = false, sampling = S.SamplingParams())
 
-    function tokenizer_engine(gguf)
+    function tokenizer_engine(gguf; add_eos = false, template = nothing)
         md = read_gguf(joinpath(MODELS, gguf)).metadata
+        add_eos && (md["tokenizer.ggml.add_eos_token"] = true)
         tokens = md["tokenizer.ggml.tokens"]
         text(key) = haskey(md, key) ? String(tokens[Int(md[key]) + 1]) : ""
-        source = String(md["tokenizer.chat_template"])
+        source = something(template, String(md["tokenizer.chat_template"]))
         return TokenizerEngine(
             AnviLLM.GGUFTokenizer(md), S.ChatTemplate(source), S.reply_format(source),
             text("tokenizer.ggml.bos_token_id"), text("tokenizer.ggml.eos_token_id"), first(splitext(gguf)),
@@ -36,10 +37,11 @@
         return p
     end
 
-    # Runs `f(post)` against a server over `backend`; `post(path, body; query = "")` is the
-    # status and parsed body of the reply.
-    function with_server(f, backend; api_key = "k")
+    # Runs `f(post)` against a server over `backend`; `post(path, body; headers)` is the
+    # status and parsed body of the reply. `worker_ref` receives the server's worker.
+    function with_server(f, backend; api_key = "k", worker_ref = Ref{Any}(nothing))
         worker = S.Worker(backend)
+        worker_ref[] = worker
         port = free_port()
         server = HTTP.serve!(h -> S.handle(worker, api_key, nothing, h), "127.0.0.1", port; stream = true, verbose = -1)
         auth = ["Authorization" => "Bearer $api_key", "Content-Type" => "application/json"]
@@ -60,28 +62,34 @@ end
     # Requests whose bodies llama.cpp accepts although a field has the wrong type or the body
     # is not an object; the server answers them with HTTP 400.
     rejected_here = ["tokenize body array", "tokenize add_special string", "detokenize float"]
-    # Requests this server answers by its own chat path, which differs from llama.cpp's: text parts
-    # are joined with a newline where llama.cpp passes them to a template that takes parts as
-    # they are, a `developer` message becomes `system`, consecutive assistant items of a
-    # Responses input join into one message, and a prompt that ends with a closed Gemma turn
-    # gets the model's turn opened (the tokens a generation prefills). They must still answer 200.
+    # Requests this server answers by its own chat path, which differs from llama.cpp's on every
+    # model: text parts are joined with a newline where llama.cpp passes them to a template that
+    # takes parts as they are (the merged assistant message of the Responses input differs the
+    # same way, "One.\nTwo." against "One.Two."). They must still answer 200.
     other_chat_path = [
         "apply-template content_parts", "chat input_tokens content_parts", "count_tokens system blocks",
-        "chat input_tokens no_generation_prompt", "responses input_tokens developer", "responses input_tokens assistant merge",
+        "responses input_tokens assistant merge",
     ]
+    # Counts on which the Gemma 4 prompt differs from llama.cpp's; they must still answer 200.
+    other_chat_path_for = Dict(
+        "gemma4" => ["chat input_tokens no_generation_prompt", "responses input_tokens developer"],
+        "qwen35" => String[],
+    )
     n_compared = Ref(0)
+    n_models = Ref(0)
     for (name, gguf) in GGUFS
         if !isfile(joinpath(MODELS, gguf))
             @info "skipping token routes for $name: $gguf not found"
             continue
         end
+        n_models[] += 1
         recorded = JSON.parsefile(joinpath(@__DIR__, "tokens", "expected", name * ".json"))
         with_server(tokenizer_engine(gguf)) do post
             for c in recorded
                 status, body = post(c["path"], c["request"])
                 if c["name"] in rejected_here
                     @test status == 400
-                elseif c["name"] in other_chat_path
+                elseif c["name"] in other_chat_path || c["name"] in other_chat_path_for[name]
                     @test (c["name"], status) == (c["name"], 200)
                 elseif c["status"] == 200
                     @test (c["name"], status) == (c["name"], 200)
@@ -98,7 +106,7 @@ end
             @test post("/tokenize", Dict("content" => "x"); headers = ["x-api-key" => "k"])[1] == 200
         end
     end
-    @test n_compared[] > 100
+    n_models[] > 0 && @test n_compared[] > 100
 end
 
 @testitem "token routes: invalid UTF-8 pieces are byte arrays, emoji pieces strings (real GGUF)" setup = [TokenServer] begin
@@ -121,6 +129,7 @@ end
 
 @testitem "token routes: model selection in router mode" setup = [TokenServer, FakeRouter] begin
     using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
+    using AnviLLMServer, AnviLLM
     using .FakeRouter: entry
     const S = AnviLLMServer
 
@@ -181,4 +190,102 @@ end
     @test_throws "'previous_response_id' is not supported" S.responses_to_openai(Dict{String, Any}("input" => "x", "previous_response_id" => "r"))
     @test_throws "'input' must be a string or array of objects" S.responses_to_openai(Dict{String, Any}("input" => 3))
     @test_throws "Cannot determine type of 'item'" S.responses_to_openai(Dict{String, Any}("input" => [Dict("foo" => 1)]))
+end
+
+@testitem "token routes: a router answers for its loaded model while a generation holds it" setup = [TokenServer, FakeRouter] begin
+    using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
+    using AnviLLMServer, AnviLLM
+    using .FakeRouter: entry
+    const S = AnviLLMServer
+
+    gguf = last(first(GGUFS))
+    if isfile(joinpath(MODELS, gguf))
+        r = S.Router([entry("a"), entry("b")], e -> tokenizer_engine(gguf); free = () -> 8 * 2^30, log = devnull)
+        with_server(r) do post
+            @test post("/tokenize", Dict("model" => "a", "content" => "hi"))[1] == 200 # loads a
+            lock(r.lock) do # a generation's hold on the router
+                s, t = post("/tokenize", Dict("model" => "a", "content" => "hi"))
+                @test s == 200 && !isempty(t["tokens"])
+                @test post("/v1/messages/count_tokens", Dict("model" => "a", "messages" => [Dict("role" => "user", "content" => "hi")]))[2]["input_tokens"] > 0
+                # b must load first, which waits for the generation to end.
+                answered = Channel{Any}(1)
+                @async put!(answered, post("/tokenize", Dict("model" => "b", "content" => "hi")))
+                sleep(1)
+                @test !isready(answered) && r.current_id == "a"
+                unlock(r.lock)
+                try
+                    @test take!(answered)[1] == 200
+                finally
+                    lock(r.lock)
+                end
+            end
+            @test r.current_id == "b"
+        end
+    end
+end
+
+@testitem "token routes: a single model answers while a job runs on the worker" setup = [TokenServer] begin
+    using AnviLLMServer, AnviLLM
+    using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
+    const S = AnviLLMServer
+
+    gguf = last(first(GGUFS))
+    if isfile(joinpath(MODELS, gguf))
+        ref = Ref{Any}(nothing)
+        with_server(tokenizer_engine(gguf); worker_ref = ref) do post
+            started, release = Channel{Nothing}(1), Channel{Nothing}(1)
+            S.submit!(ref[], "test job") do _
+                put!(started, nothing)
+                take!(release)
+            end
+            take!(started)
+            try
+                s, t = post("/tokenize", Dict("content" => "hi"))
+                @test s == 200 && !isempty(t["tokens"])
+                @test post("/v1/messages/count_tokens", Dict("messages" => [Dict("role" => "user", "content" => "hi")]))[2]["input_tokens"] > 0
+            finally
+                put!(release, nothing)
+            end
+        end
+    end
+end
+
+@testitem "token routes: malformed system blocks count as empty text" setup = [TokenServer] begin
+    using AnviLLMServer, AnviLLM
+    using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
+    const S = AnviLLMServer
+
+    @test S.system_text([Dict("type" => "text")]) == ""
+    @test S.system_text([Dict("type" => "text", "text" => 5), 3, "x", Dict("type" => "text", "text" => "ok")]) == "ok"
+    @test S.block_text([Dict("type" => "text"), nothing, Dict("type" => "text", "text" => "a")]) == "a"
+    gguf = last(first(GGUFS))
+    if isfile(joinpath(MODELS, gguf))
+        with_server(tokenizer_engine(gguf)) do post
+            msgs = [Dict("role" => "user", "content" => "hi")]
+            none = post("/v1/messages/count_tokens", Dict("messages" => msgs, "system" => ""))
+            for system in ([Dict("type" => "text")], [3, Dict("type" => "text", "text" => 5)], [Dict("type" => "image")])
+                @test post("/v1/messages/count_tokens", Dict("messages" => msgs, "system" => system)) == none
+            end
+        end
+    end
+end
+
+@testitem "token routes: a vocabulary that adds EOS gets the template's trailing EOS once" setup = [TokenServer] begin
+    using AnviLLMServer, AnviLLM
+    using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
+    const S = AnviLLMServer
+
+    gguf = last(first(GGUFS))
+    if isfile(joinpath(MODELS, gguf))
+        template = "{% for m in messages %}{{ m['content'] }}{% endfor %}{{ eos_token }}"
+        engine = tokenizer_engine(gguf; add_eos = true, template)
+        @test engine.tokenizer.add_eos && !isempty(engine.eos)
+        with_server(engine) do post
+            body = Dict("messages" => [Dict("role" => "user", "content" => "hi")])
+            @test post("/apply-template", body)[2] == Dict("prompt" => "hi")
+            ids = AnviLLM.tokenize(engine.tokenizer, "hi"; parse_special = true)
+            @test ids[end] == engine.tokenizer.eos && ids[end - 1] != engine.tokenizer.eos
+            @test post("/v1/chat/completions/input_tokens", body)[2]["input_tokens"] == length(ids)
+        end
+    end
 end

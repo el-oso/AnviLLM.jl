@@ -271,17 +271,23 @@ function render_prompt(e, body::AbstractDict)
     return prompt, genprompt
 end
 
-# `prompt` without the BOS token it starts with, when the tokenizer adds BOS itself.
-strip_bos(e, prompt) = e.tokenizer.add_bos && !isempty(e.bos) && startswith(prompt, e.bos) ? slice(prompt, ncodeunits(e.bos) + 1, ncodeunits(prompt)) : prompt
+# `prompt` without the BOS token it starts with and the EOS token it ends with, for the ones
+# the tokenizer adds itself.
+function strip_specials(e, prompt)
+    first_byte = e.tokenizer.add_bos && !isempty(e.bos) && startswith(prompt, e.bos) ? ncodeunits(e.bos) + 1 : 1
+    last_byte = ncodeunits(prompt)
+    e.tokenizer.add_eos && !isempty(e.eos) && endswith(prompt, e.eos) && (last_byte -= ncodeunits(e.eos))
+    return slice(prompt, first_byte, last_byte)
+end
 
 # The chat template's rendering of a request, as `/apply-template` answers it.
-chat_prompt(e, body::AbstractDict) = strip_bos(e, render(e.template, template_context(body; bos_token = e.bos, eos_token = e.eos)))
+chat_prompt(e, body::AbstractDict) = strip_specials(e, render(e.template, template_context(body; bos_token = e.bos, eos_token = e.eos)))
 
 # The token ids a request's prompt runs as, and the part of its text the template appends to
 # open the reply (see `render_prompt`).
 function prompt_ids(e, body::AbstractDict)
     prompt, genprompt = render_prompt(e, body)
-    return AnviLLM.tokenize(e.tokenizer, strip_bos(e, prompt); parse_special = true), genprompt
+    return AnviLLM.tokenize(e.tokenizer, strip_specials(e, prompt); parse_special = true), genprompt
 end
 
 """

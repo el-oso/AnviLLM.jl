@@ -95,6 +95,7 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | Prefill assistant | `--prefill-assistant` | Missing | n/a | No handling of a trailing assistant message. |
 | Skip chat parsing | `--skip-chat-parsing` | Missing | n/a | |
 | Apply template endpoint | `POST /apply-template` | Has | `tokens.jl` | Prompt equals llama.cpp's on the recorded requests. |
+| Typed message content | per-template content format | Missing | `chat_template.jl:1800` | Text parts of a message are joined with a newline; llama.cpp hands templates that iterate over content parts the parts unjoined (`First part.Second part.`). |
 
 ## Reasoning
 
@@ -165,8 +166,8 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | Props | `GET /props` | Partial | `server.jl:120-153` | Read-only; `POST /props` missing; generation settings for disabled samplers are constants. |
 | Chat completions | `POST /v1/chat/completions` | Partial | `server.jl:38`, `api.jl:53-88` | See the sampling and constrained-output tables for unread fields. |
 | Anthropic messages | `POST /v1/messages` | Has | `server.jl:59`, `api.jl:100-170` | |
-| Token counting | `/v1/messages/count_tokens`, `/v1/*/input_tokens` | Has | `tokens.jl`, `server.jl:287`, `engine.jl:225-236` | Counts the tokens `prompt_ids` gives, which generation also uses. Chat, Anthropic and Responses forms; `previous_response_id` and `input_file` are 400. Router mode picks the model by `model` and honors `autoload`. |
-| Tokenize / detokenize | `/tokenize`, `/detokenize` | Has | `tokens.jl` | `content` (string or array), `add_special`, `parse_special`, `with_pieces`; ids and pieces equal llama.cpp's on qwen35 and gemma4 (`test/tokens/expected`). A wrongly typed field is a 400, where llama.cpp ignores it. Not queued behind generation in single-model mode. |
+| Token counting | `/v1/messages/count_tokens`, `/v1/*/input_tokens` | Has | `tokens.jl`, `server.jl:287`, `engine.jl:225-236` | Counts the tokens `prompt_ids` gives, which generation also uses. Chat, Anthropic and Responses forms; `previous_response_id` and `input_file` are 400. Router mode picks the model by `model` and honors `autoload`. Template rendering joins the text parts of a message with a newline where llama.cpp passes typed-content templates the parts unjoined (see the chat template row), so counts differ for such messages. |
+| Tokenize / detokenize | `/tokenize`, `/detokenize` | Has | `tokens.jl` | `content` (string or array), `add_special`, `parse_special`, `with_pieces`; ids and pieces equal llama.cpp's on qwen35 and gemma4 (`test/tokens/expected`). A wrongly typed field is a 400, where llama.cpp ignores it. Answered in the handler, not queued behind a generation, in single-model mode and in router mode for the loaded model (a model that must be loaded first queues on the worker). |
 | Slots | `GET /slots` | Missing | `server.jl:142` | `/props` reports `endpoint_slots: false`. |
 | Metrics | `--metrics`, `GET /metrics` | Missing | `server.jl:144` | `endpoint_metrics: false`. |
 | Streaming | `stream: true` | Has | `server.jl:38-58`, `api.jl:259-290` | SSE for both APIs; `stream_options.include_usage` honored (`api.jl:86`). |

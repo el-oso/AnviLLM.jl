@@ -745,8 +745,15 @@ end
 
 with_engine(f, r::Router, body, target) = with_model(f, r, get(body, "model", nothing); autoload = autoload_param(target))
 
-# A router loads the request's model first, which only the worker does.
-token_job(f, w::Worker{Router}, r, body, target, what) = run_job!(_ -> with_engine(e -> f(e, body), w.backend, body, target), w, r, what)
+# The loaded model's token routes answer in the handler, even while a generation holds the
+# router; only a request for a model that is not loaded queues on the worker, which loads it.
+function token_job(f, w::Worker{Router}, r, body, target, what)
+    router = w.backend
+    e = find_model(router, get(body, "model", nothing))
+    loaded = lock(() -> router.current_id == e.id ? router.current : nothing, router.status_lock)
+    isnothing(loaded) || return f(loaded, body)
+    return run_job!(_ -> with_engine(e -> f(e, body), router, body, target), w, r, what)
+end
 
 # A query parameter of the request target, or `nothing`.
 function query_param(target, key)

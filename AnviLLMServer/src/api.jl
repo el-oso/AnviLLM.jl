@@ -126,14 +126,19 @@ end
 function system_text(system)
     system isa AbstractString && return normalize_billing_header(String(system))
     system isa AbstractVector || return ""
-    return join((normalize_billing_header(String(b["text"])) for b in system if get(b, "type", nothing) == "text"))
+    return join((normalize_billing_header(text_block(b)) for b in system if is_text_block(b)))
 end
+
+is_text_block(b) = b isa AbstractDict && get(b, "type", nothing) == "text"
+
+# A text block's text; empty when the block has none or it is not a string.
+text_block(b) = (t = get(b, "text", nothing); t isa AbstractString ? String(t) : "")
 
 # Text of an Anthropic content that is a string or an array of text blocks.
 function block_text(content)
     content isa AbstractString && return String(content)
     content isa AbstractVector || return ""
-    return join((String(b["text"]) for b in content if get(b, "type", nothing) == "text"))
+    return join((text_block(b) for b in content if is_text_block(b)))
 end
 
 """
