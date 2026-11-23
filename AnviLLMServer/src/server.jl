@@ -233,6 +233,10 @@ props_body(w::Worker, resp, target, ui) = props_json(model_info(w.backend), ui)
 with_engine(f, e, body, target) = f(e)
 handle_router!(w::Worker, method, path, target, http, resp) = false
 
+# The token routes need the model's tokenizer and template, not the device: a single model's
+# server answers them in the handler, even while another request generates.
+token_job(f, w::Worker, r, body, target, what) = f(w.backend, body)
+
 # How the watchdog's report names a request's job.
 job_name(method, path, body) = (m = get(body, "model", nothing); isnothing(m) ? "$method $path" : "$method $path, model $m")
 
@@ -280,6 +284,9 @@ function handle(w::Worker, api_key, ui, http::HTTP.Stream)
         elseif anthropic && method == "POST"
             body = request_body(http)
             run_job!(relay -> with_engine(e -> messages(e, relay, body), backend, body, target), w, r, job_name(method, path, body))
+        elseif method == "POST" && haskey(TOKEN_ROUTES, path)
+            body = request_body(http)
+            send_json!(r, 200, token_job(TOKEN_ROUTES[path], w, r, body, target, job_name(method, path, body)))
         else
             read(http)
             throw(ApiError(404, "not_found_error", "no endpoint $method $path"))

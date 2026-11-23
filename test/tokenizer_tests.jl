@@ -341,3 +341,18 @@ end
     @test AnviLLM.tokenize_parallel!(Int32[tok.bos], tok, codeunits(repeat("hello world, ", 20000)), false) == AnviLLM.tokenize(tok, repeat("hello world, ", 20000))
     @test !tok.workers_busy[]
 end
+
+@testitem "add_special = false leaves out BOS (gemma-4-31B, real GGUF)" begin
+    using AnviLLM, GGUFForge
+
+    tok = GGUFTokenizer(read_gguf("/home/el_oso/Documents/claude/ornith15/models/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"))
+    @test tok.add_bos
+    for text in ("", "Hello, world!", "  spaced\n\ttext 😀")
+        with = tokenize(tok, text)
+        @test first(with) == tok.bos
+        @test tokenize(tok, text; add_special = false) == with[2:end]
+        @test tokenize!(Int32[7], tok, text; add_special = false) == [Int32(7); with[2:end]]
+    end
+    # A BOS the text spells out is a token whatever `add_special` says.
+    @test tokenize(tok, "<bos>hi"; parse_special = true, add_special = false)[1] == tok.bos
+end

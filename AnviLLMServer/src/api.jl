@@ -106,6 +106,29 @@ function gen_spec(body::AbstractDict)
     return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage, n_keep, n_discard)
 end
 
+const BILLING_HEADER = "x-anthropic-billing-header:"
+
+# A system prompt that starts with Claude Code's billing header has the 5-character `cch=` stamp
+# in it, which changes with every request, set to `fffff`, so that the prompt's tokens stay the
+# same and a request can continue from the previous one's. Any other text is unchanged.
+function normalize_billing_header(text::String)
+    startswith(text, BILLING_HEADER) || return text
+    found = findnext("cch=", text, ncodeunits(BILLING_HEADER) + 1)
+    isnothing(found) && return text
+    stamp = first(found) + 4
+    stamp + 5 <= ncodeunits(text) && codeunit(text, stamp + 5) == UInt8(';') || return text
+    bytes = collect(codeunits(text))
+    bytes[stamp:(stamp + 4)] .= UInt8('f')
+    return String(bytes)
+end
+
+# The text of an Anthropic `system`: a string, or an array whose text blocks are joined.
+function system_text(system)
+    system isa AbstractString && return normalize_billing_header(String(system))
+    system isa AbstractVector || return ""
+    return join((normalize_billing_header(String(b["text"])) for b in system if get(b, "type", nothing) == "text"))
+end
+
 # Text of an Anthropic content that is a string or an array of text blocks.
 function block_text(content)
     content isa AbstractString && return String(content)
@@ -125,7 +148,7 @@ llama.cpp maps it: `system` becomes a system message; `text` blocks become conte
 function anthropic_to_openai(body::AbstractDict)
     messages = Any[]
     system = get(body, "system", nothing)
-    isnothing(system) || push!(messages, obj("role" => "system", "content" => block_text(system)))
+    isnothing(system) || push!(messages, obj("role" => "system", "content" => system_text(system)))
     msgs = get(body, "messages", nothing)
     msgs isa AbstractVector || throw(bad_request("'messages' is required"))
     for msg in msgs

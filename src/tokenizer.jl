@@ -643,20 +643,21 @@ tokens whose text is a known end-of-turn marker.
 is_eog(tok::GGUFTokenizer, t) = insorted(t, tok.eog)
 
 """
-    tokenize(tok::GGUFTokenizer, text::AbstractString; parse_special = false) -> Vector{Int32}
+    tokenize(tok::GGUFTokenizer, text::AbstractString; parse_special = false, add_special = true) -> Vector{Int32}
 
-Token ids of `text`, starting with BOS, as llama.cpp's `llama_tokenize` with
-`add_special = true` returns them. With `parse_special = true`, the text of control
+Token ids of `text`, as llama.cpp's `llama_tokenize` returns them. With `add_special` (the
+default), BOS and EOS are added as the vocabulary says; without it the ids are those of
+the text alone. With `parse_special = true`, the text of control
 tokens (`<|turn>`, `<bos>`, …) becomes those tokens; user-defined tokens are matched
 either way. See [`tokenize!`](@ref) for the form that writes into a caller's vector.
 """
-tokenize(tok::GGUFTokenizer, text::AbstractString; parse_special::Bool = false) =
-    tokenize!(sizehint!(Int32[], ncodeunits(text) < PARALLEL_MIN_BYTES ? ncodeunits(text) ÷ 3 + 16 : 1), tok, String(text); parse_special)
+tokenize(tok::GGUFTokenizer, text::AbstractString; parse_special::Bool = false, add_special::Bool = true) =
+    tokenize!(sizehint!(Int32[], ncodeunits(text) < PARALLEL_MIN_BYTES ? ncodeunits(text) ÷ 3 + 16 : 1), tok, String(text); parse_special, add_special)
 
 """
-    tokenize!(out::Vector{Int32}, tok::GGUFTokenizer, text::String; parse_special = false) -> out
+    tokenize!(out::Vector{Int32}, tok::GGUFTokenizer, text::String; parse_special = false, add_special = true) -> out
 
-Append BOS and the token ids of `text` to `out`, as [`tokenize`](@ref) returns them.
+Append the token ids of `text` to `out`, with BOS and EOS when `add_special`, as [`tokenize`](@ref) returns them.
 
 Texts shorter than 1 MiB are tokenized on the calling task, and the call does not allocate
 once `out` has room for the ids and the tokenizer's caches have seen the text's pieces.
@@ -665,9 +666,9 @@ Longer texts are cut into chunks just after runs of newlines and tokenized on
 repeated or similar texts find their units cached; the chunk buffers are kept too, and a
 warm call that reuses `out` allocates only its tasks.
 """
-function tokenize!(out::Vector{Int32}, tok::GGUFTokenizer, text::String; parse_special::Bool = false)
+function tokenize!(out::Vector{Int32}, tok::GGUFTokenizer, text::String; parse_special::Bool = false, add_special::Bool = true)
     s = codeunits(text)
-    tok.add_bos && push!(out, tok.bos)
+    add_special && tok.add_bos && push!(out, tok.bos)
     if length(s) < PARALLEL_MIN_BYTES || isone(Threads.nthreads())
         ws = take_workspace!(tok)
         try
@@ -678,7 +679,7 @@ function tokenize!(out::Vector{Int32}, tok::GGUFTokenizer, text::String; parse_s
     else
         tokenize_parallel!(out, tok, s, parse_special)
     end
-    tok.add_eos && push!(out, tok.eos)
+    add_special && tok.add_eos && push!(out, tok.eos)
     return out
 end
 

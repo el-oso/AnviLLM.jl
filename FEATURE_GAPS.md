@@ -94,7 +94,7 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | chat_template_kwargs | `--chat-template-kwargs`, request field | Partial | `chat_template.jl:1892` | Request field read; no server-level default. |
 | Prefill assistant | `--prefill-assistant` | Missing | n/a | No handling of a trailing assistant message. |
 | Skip chat parsing | `--skip-chat-parsing` | Missing | n/a | |
-| Apply template endpoint | `POST /apply-template` | Missing | `server.jl:249-282` | |
+| Apply template endpoint | `POST /apply-template` | Has | `tokens.jl` | Prompt equals llama.cpp's on the recorded requests. |
 
 ## Reasoning
 
@@ -165,8 +165,8 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | Props | `GET /props` | Partial | `server.jl:120-153` | Read-only; `POST /props` missing; generation settings for disabled samplers are constants. |
 | Chat completions | `POST /v1/chat/completions` | Partial | `server.jl:38`, `api.jl:53-88` | See the sampling and constrained-output tables for unread fields. |
 | Anthropic messages | `POST /v1/messages` | Has | `server.jl:59`, `api.jl:100-170` | |
-| Token counting | `/v1/messages/count_tokens`, `/v1/*/input_tokens` | Missing | `server.jl:249-282` | |
-| Tokenize / detokenize | `/tokenize`, `/detokenize` | Missing | same | Tokenizer exists in `src/tokenizer.jl` but has no route. |
+| Token counting | `/v1/messages/count_tokens`, `/v1/*/input_tokens` | Has | `tokens.jl`, `server.jl:287`, `engine.jl:225-236` | Counts the tokens `prompt_ids` gives, which generation also uses. Chat, Anthropic and Responses forms; `previous_response_id` and `input_file` are 400. Router mode picks the model by `model` and honors `autoload`. |
+| Tokenize / detokenize | `/tokenize`, `/detokenize` | Has | `tokens.jl` | `content` (string or array), `add_special`, `parse_special`, `with_pieces`; ids and pieces equal llama.cpp's on qwen35 and gemma4 (`test/tokens/expected`). A wrongly typed field is a 400, where llama.cpp ignores it. Not queued behind generation in single-model mode. |
 | Slots | `GET /slots` | Missing | `server.jl:142` | `/props` reports `endpoint_slots: false`. |
 | Metrics | `--metrics`, `GET /metrics` | Missing | `server.jl:144` | `endpoint_metrics: false`. |
 | Streaming | `stream: true` | Has | `server.jl:38-58`, `api.jl:259-290` | SSE for both APIs; `stream_options.include_usage` honored (`api.jl:86`). |
@@ -191,7 +191,7 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 4. Parallel slots (`-np`) and continuous batching: speed under concurrency. One request at a time means an agent plus a title generator, or two clients, serialize; prefix reuse covers only one conversation at a time.
 5. `--cache-reuse` (KV shifting) and multiple cached prompts: speed. Only an exact prefix is reused (four snapshots), so an agent that edits an earlier message or alternates between two conversations re-prefills.
 6. `logprobs`/`top_logprobs`/`n_probs`: API compatibility. Evaluation harnesses and some clients need them; the sampler reads back only the chosen token id.
-7. `/tokenize`, `/detokenize`, token counting (`/v1/messages/count_tokens`, `input_tokens`): API compatibility. Clients such as pi and opencode use token counts to budget context; the tokenizer exists but is not exposed.
+7. (Done) `/tokenize`, `/detokenize`, token counting: clients such as pi and opencode use token counts to budget context.
 8. Tool-call parser coverage and `tool_choice` (`required`, named), `parallel_tool_calls`: API compatibility. Only Qwen, Gemma and Muse formats are parsed, and forced tool use is not enforced.
 9. Sampler gaps (`logit_bias`, `typical_p`, XTC, DRY, Mirostat, `ignore_eos`, `n`, `repeat_last_n` field, sampler order, `top_k` above 2048): accuracy and API compatibility. DRY and `logit_bias` are the ones clients send most; unread fields are dropped without an error.
 10. RoPE scaling (YaRN, linear): context capacity. Contexts past the trained length cannot be used at all with quality, and there is no flag.

@@ -1,0 +1,3858 @@
+[
+  {
+    "name": "tokenize empty",
+    "path": "/tokenize",
+    "request": {
+      "content": "",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": []
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize empty special",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize hello",
+    "path": "/tokenize",
+    "request": {
+      "content": "Hello, world!",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 9259,
+          "piece": "Hello"
+        },
+        {
+          "id": 236764,
+          "piece": ","
+        },
+        {
+          "id": 1902,
+          "piece": " world"
+        },
+        {
+          "id": 236888,
+          "piece": "!"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize hello special",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "Hello, world!",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 9259,
+          "piece": "Hello"
+        },
+        {
+          "id": 236764,
+          "piece": ","
+        },
+        {
+          "id": 1902,
+          "piece": " world"
+        },
+        {
+          "id": 236888,
+          "piece": "!"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize spaces",
+    "path": "/tokenize",
+    "request": {
+      "content": "  leading and trailing  ",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 138,
+          "piece": "  "
+        },
+        {
+          "id": 26016,
+          "piece": "leading"
+        },
+        {
+          "id": 532,
+          "piece": " and"
+        },
+        {
+          "id": 45330,
+          "piece": " trailing"
+        },
+        {
+          "id": 138,
+          "piece": "  "
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize spaces special",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "  leading and trailing  ",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 138,
+          "piece": "  "
+        },
+        {
+          "id": 26016,
+          "piece": "leading"
+        },
+        {
+          "id": 532,
+          "piece": " and"
+        },
+        {
+          "id": 45330,
+          "piece": " trailing"
+        },
+        {
+          "id": 138,
+          "piece": "  "
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize whitespace",
+    "path": "/tokenize",
+    "request": {
+      "content": "a\n\n\nb\r\nc\t d",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 236746,
+          "piece": "a"
+        },
+        {
+          "id": 109,
+          "piece": "\n\n\n"
+        },
+        {
+          "id": 236763,
+          "piece": "b"
+        },
+        {
+          "id": 251,
+          "piece": "\r"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 236755,
+          "piece": "c"
+        },
+        {
+          "id": 255968,
+          "piece": "\t"
+        },
+        {
+          "id": 513,
+          "piece": " d"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize whitespace special",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "a\n\n\nb\r\nc\t d",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 236746,
+          "piece": "a"
+        },
+        {
+          "id": 109,
+          "piece": "\n\n\n"
+        },
+        {
+          "id": 236763,
+          "piece": "b"
+        },
+        {
+          "id": 251,
+          "piece": "\r"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 236755,
+          "piece": "c"
+        },
+        {
+          "id": 255968,
+          "piece": "\t"
+        },
+        {
+          "id": 513,
+          "piece": " d"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize numbers",
+    "path": "/tokenize",
+    "request": {
+      "content": "1234567890 3.14159 x²",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 236770,
+          "piece": "1"
+        },
+        {
+          "id": 236778,
+          "piece": "2"
+        },
+        {
+          "id": 236800,
+          "piece": "3"
+        },
+        {
+          "id": 236812,
+          "piece": "4"
+        },
+        {
+          "id": 236810,
+          "piece": "5"
+        },
+        {
+          "id": 236825,
+          "piece": "6"
+        },
+        {
+          "id": 236832,
+          "piece": "7"
+        },
+        {
+          "id": 236828,
+          "piece": "8"
+        },
+        {
+          "id": 236819,
+          "piece": "9"
+        },
+        {
+          "id": 236771,
+          "piece": "0"
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 236800,
+          "piece": "3"
+        },
+        {
+          "id": 236761,
+          "piece": "."
+        },
+        {
+          "id": 236770,
+          "piece": "1"
+        },
+        {
+          "id": 236812,
+          "piece": "4"
+        },
+        {
+          "id": 236770,
+          "piece": "1"
+        },
+        {
+          "id": 236810,
+          "piece": "5"
+        },
+        {
+          "id": 236819,
+          "piece": "9"
+        },
+        {
+          "id": 1123,
+          "piece": " x"
+        },
+        {
+          "id": 238131,
+          "piece": "²"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize numbers special",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "1234567890 3.14159 x²",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 236770,
+          "piece": "1"
+        },
+        {
+          "id": 236778,
+          "piece": "2"
+        },
+        {
+          "id": 236800,
+          "piece": "3"
+        },
+        {
+          "id": 236812,
+          "piece": "4"
+        },
+        {
+          "id": 236810,
+          "piece": "5"
+        },
+        {
+          "id": 236825,
+          "piece": "6"
+        },
+        {
+          "id": 236832,
+          "piece": "7"
+        },
+        {
+          "id": 236828,
+          "piece": "8"
+        },
+        {
+          "id": 236819,
+          "piece": "9"
+        },
+        {
+          "id": 236771,
+          "piece": "0"
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 236800,
+          "piece": "3"
+        },
+        {
+          "id": 236761,
+          "piece": "."
+        },
+        {
+          "id": 236770,
+          "piece": "1"
+        },
+        {
+          "id": 236812,
+          "piece": "4"
+        },
+        {
+          "id": 236770,
+          "piece": "1"
+        },
+        {
+          "id": 236810,
+          "piece": "5"
+        },
+        {
+          "id": 236819,
+          "piece": "9"
+        },
+        {
+          "id": 1123,
+          "piece": " x"
+        },
+        {
+          "id": 238131,
+          "piece": "²"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize accents",
+    "path": "/tokenize",
+    "request": {
+      "content": "café naïve Ünïcödé",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 123125,
+          "piece": "caf"
+        },
+        {
+          "id": 236859,
+          "piece": "é"
+        },
+        {
+          "id": 120362,
+          "piece": " naïve"
+        },
+        {
+          "id": 15356,
+          "piece": " Ü"
+        },
+        {
+          "id": 236749,
+          "piece": "n"
+        },
+        {
+          "id": 238527,
+          "piece": "ï"
+        },
+        {
+          "id": 236755,
+          "piece": "c"
+        },
+        {
+          "id": 55515,
+          "piece": "öd"
+        },
+        {
+          "id": 236859,
+          "piece": "é"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize accents special",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "café naïve Ünïcödé",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 123125,
+          "piece": "caf"
+        },
+        {
+          "id": 236859,
+          "piece": "é"
+        },
+        {
+          "id": 120362,
+          "piece": " naïve"
+        },
+        {
+          "id": 15356,
+          "piece": " Ü"
+        },
+        {
+          "id": 236749,
+          "piece": "n"
+        },
+        {
+          "id": 238527,
+          "piece": "ï"
+        },
+        {
+          "id": 236755,
+          "piece": "c"
+        },
+        {
+          "id": 55515,
+          "piece": "öd"
+        },
+        {
+          "id": 236859,
+          "piece": "é"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize cjk",
+    "path": "/tokenize",
+    "request": {
+      "content": "你好，世界。こんにちは",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 144626,
+          "piece": "你好"
+        },
+        {
+          "id": 236900,
+          "piece": "，"
+        },
+        {
+          "id": 12811,
+          "piece": "世界"
+        },
+        {
+          "id": 236924,
+          "piece": "。"
+        },
+        {
+          "id": 85141,
+          "piece": "こんにちは"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize cjk special",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "你好，世界。こんにちは",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 144626,
+          "piece": "你好"
+        },
+        {
+          "id": 236900,
+          "piece": "，"
+        },
+        {
+          "id": 12811,
+          "piece": "世界"
+        },
+        {
+          "id": 236924,
+          "piece": "。"
+        },
+        {
+          "id": 85141,
+          "piece": "こんにちは"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize emoji",
+    "path": "/tokenize",
+    "request": {
+      "content": "😀🚀 family 👨‍👩‍👧 flag 🇩🇪 crab 🦀",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 242398,
+          "piece": "😀"
+        },
+        {
+          "id": 242015,
+          "piece": "🚀"
+        },
+        {
+          "id": 2523,
+          "piece": " family"
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 243874,
+          "piece": "👨"
+        },
+        {
+          "id": 237243,
+          "piece": "‍"
+        },
+        {
+          "id": 243767,
+          "piece": "👩"
+        },
+        {
+          "id": 237243,
+          "piece": "‍"
+        },
+        {
+          "id": 244814,
+          "piece": "👧"
+        },
+        {
+          "id": 8134,
+          "piece": " flag"
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 246841,
+          "piece": "🇩"
+        },
+        {
+          "id": 245562,
+          "piece": "🇪"
+        },
+        {
+          "id": 43695,
+          "piece": " crab"
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 248714,
+          "piece": "🦀"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize emoji special",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "😀🚀 family 👨‍👩‍👧 flag 🇩🇪 crab 🦀",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 242398,
+          "piece": "😀"
+        },
+        {
+          "id": 242015,
+          "piece": "🚀"
+        },
+        {
+          "id": 2523,
+          "piece": " family"
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 243874,
+          "piece": "👨"
+        },
+        {
+          "id": 237243,
+          "piece": "‍"
+        },
+        {
+          "id": 243767,
+          "piece": "👩"
+        },
+        {
+          "id": 237243,
+          "piece": "‍"
+        },
+        {
+          "id": 244814,
+          "piece": "👧"
+        },
+        {
+          "id": 8134,
+          "piece": " flag"
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 246841,
+          "piece": "🇩"
+        },
+        {
+          "id": 245562,
+          "piece": "🇪"
+        },
+        {
+          "id": 43695,
+          "piece": " crab"
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 248714,
+          "piece": "🦀"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize rare",
+    "path": "/tokenize",
+    "request": {
+      "content": "𓀀𓀁 ꙮ ︻ 𝕳𝖊𝖑𝖑𝖔 ⠿ 🫠🪿",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 478,
+          "piece": [
+            240
+          ]
+        },
+        {
+          "id": 385,
+          "piece": [
+            147
+          ]
+        },
+        {
+          "id": 366,
+          "piece": [
+            128
+          ]
+        },
+        {
+          "id": 366,
+          "piece": [
+            128
+          ]
+        },
+        {
+          "id": 478,
+          "piece": [
+            240
+          ]
+        },
+        {
+          "id": 385,
+          "piece": [
+            147
+          ]
+        },
+        {
+          "id": 366,
+          "piece": [
+            128
+          ]
+        },
+        {
+          "id": 367,
+          "piece": [
+            129
+          ]
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 472,
+          "piece": [
+            234
+          ]
+        },
+        {
+          "id": 391,
+          "piece": [
+            153
+          ]
+        },
+        {
+          "id": 412,
+          "piece": [
+            174
+          ]
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 477,
+          "piece": [
+            239
+          ]
+        },
+        {
+          "id": 422,
+          "piece": [
+            184
+          ]
+        },
+        {
+          "id": 425,
+          "piece": [
+            187
+          ]
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 478,
+          "piece": [
+            240
+          ]
+        },
+        {
+          "id": 395,
+          "piece": [
+            157
+          ]
+        },
+        {
+          "id": 387,
+          "piece": [
+            149
+          ]
+        },
+        {
+          "id": 417,
+          "piece": [
+            179
+          ]
+        },
+        {
+          "id": 250027,
+          "piece": "𝖊"
+        },
+        {
+          "id": 252773,
+          "piece": "𝖑"
+        },
+        {
+          "id": 252773,
+          "piece": "𝖑"
+        },
+        {
+          "id": 254012,
+          "piece": "𝖔"
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 251120,
+          "piece": "⠿"
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 253547,
+          "piece": "🫠"
+        },
+        {
+          "id": 478,
+          "piece": [
+            240
+          ]
+        },
+        {
+          "id": 397,
+          "piece": [
+            159
+          ]
+        },
+        {
+          "id": 408,
+          "piece": [
+            170
+          ]
+        },
+        {
+          "id": 429,
+          "piece": [
+            191
+          ]
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize rare special",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "𓀀𓀁 ꙮ ︻ 𝕳𝖊𝖑𝖑𝖔 ⠿ 🫠🪿",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 478,
+          "piece": [
+            240
+          ]
+        },
+        {
+          "id": 385,
+          "piece": [
+            147
+          ]
+        },
+        {
+          "id": 366,
+          "piece": [
+            128
+          ]
+        },
+        {
+          "id": 366,
+          "piece": [
+            128
+          ]
+        },
+        {
+          "id": 478,
+          "piece": [
+            240
+          ]
+        },
+        {
+          "id": 385,
+          "piece": [
+            147
+          ]
+        },
+        {
+          "id": 366,
+          "piece": [
+            128
+          ]
+        },
+        {
+          "id": 367,
+          "piece": [
+            129
+          ]
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 472,
+          "piece": [
+            234
+          ]
+        },
+        {
+          "id": 391,
+          "piece": [
+            153
+          ]
+        },
+        {
+          "id": 412,
+          "piece": [
+            174
+          ]
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 477,
+          "piece": [
+            239
+          ]
+        },
+        {
+          "id": 422,
+          "piece": [
+            184
+          ]
+        },
+        {
+          "id": 425,
+          "piece": [
+            187
+          ]
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 478,
+          "piece": [
+            240
+          ]
+        },
+        {
+          "id": 395,
+          "piece": [
+            157
+          ]
+        },
+        {
+          "id": 387,
+          "piece": [
+            149
+          ]
+        },
+        {
+          "id": 417,
+          "piece": [
+            179
+          ]
+        },
+        {
+          "id": 250027,
+          "piece": "𝖊"
+        },
+        {
+          "id": 252773,
+          "piece": "𝖑"
+        },
+        {
+          "id": 252773,
+          "piece": "𝖑"
+        },
+        {
+          "id": 254012,
+          "piece": "𝖔"
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 251120,
+          "piece": "⠿"
+        },
+        {
+          "id": 236743,
+          "piece": " "
+        },
+        {
+          "id": 253547,
+          "piece": "🫠"
+        },
+        {
+          "id": 478,
+          "piece": [
+            240
+          ]
+        },
+        {
+          "id": 397,
+          "piece": [
+            159
+          ]
+        },
+        {
+          "id": 408,
+          "piece": [
+            170
+          ]
+        },
+        {
+          "id": 429,
+          "piece": [
+            191
+          ]
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize code",
+    "path": "/tokenize",
+    "request": {
+      "content": "def f(x):\n    return x**2  # square\n",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2063,
+          "piece": "def"
+        },
+        {
+          "id": 517,
+          "piece": " f"
+        },
+        {
+          "id": 236769,
+          "piece": "("
+        },
+        {
+          "id": 236781,
+          "piece": "x"
+        },
+        {
+          "id": 1473,
+          "piece": "):"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 140,
+          "piece": "    "
+        },
+        {
+          "id": 2060,
+          "piece": "return"
+        },
+        {
+          "id": 1123,
+          "piece": " x"
+        },
+        {
+          "id": 1018,
+          "piece": "**"
+        },
+        {
+          "id": 236778,
+          "piece": "2"
+        },
+        {
+          "id": 138,
+          "piece": "  "
+        },
+        {
+          "id": 236865,
+          "piece": "#"
+        },
+        {
+          "id": 6281,
+          "piece": " square"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize code special",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "def f(x):\n    return x**2  # square\n",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 2063,
+          "piece": "def"
+        },
+        {
+          "id": 517,
+          "piece": " f"
+        },
+        {
+          "id": 236769,
+          "piece": "("
+        },
+        {
+          "id": 236781,
+          "piece": "x"
+        },
+        {
+          "id": 1473,
+          "piece": "):"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 140,
+          "piece": "    "
+        },
+        {
+          "id": 2060,
+          "piece": "return"
+        },
+        {
+          "id": 1123,
+          "piece": " x"
+        },
+        {
+          "id": 1018,
+          "piece": "**"
+        },
+        {
+          "id": 236778,
+          "piece": "2"
+        },
+        {
+          "id": 138,
+          "piece": "  "
+        },
+        {
+          "id": 236865,
+          "piece": "#"
+        },
+        {
+          "id": 6281,
+          "piece": " square"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize angle",
+    "path": "/tokenize",
+    "request": {
+      "content": "a < b > c <notatoken> <|not_a_token|> </s>",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 236746,
+          "piece": "a"
+        },
+        {
+          "id": 655,
+          "piece": " <"
+        },
+        {
+          "id": 518,
+          "piece": " b"
+        },
+        {
+          "id": 1890,
+          "piece": " >"
+        },
+        {
+          "id": 505,
+          "piece": " c"
+        },
+        {
+          "id": 655,
+          "piece": " <"
+        },
+        {
+          "id": 2217,
+          "piece": "not"
+        },
+        {
+          "id": 502,
+          "piece": "at"
+        },
+        {
+          "id": 1065,
+          "piece": "oken"
+        },
+        {
+          "id": 236813,
+          "piece": ">"
+        },
+        {
+          "id": 655,
+          "piece": " <"
+        },
+        {
+          "id": 236909,
+          "piece": "|"
+        },
+        {
+          "id": 2217,
+          "piece": "not"
+        },
+        {
+          "id": 236779,
+          "piece": "_"
+        },
+        {
+          "id": 236746,
+          "piece": "a"
+        },
+        {
+          "id": 236779,
+          "piece": "_"
+        },
+        {
+          "id": 1114,
+          "piece": "token"
+        },
+        {
+          "id": 236909,
+          "piece": "|"
+        },
+        {
+          "id": 107068,
+          "piece": "> </"
+        },
+        {
+          "id": 236751,
+          "piece": "s"
+        },
+        {
+          "id": 236813,
+          "piece": ">"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize angle special",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "a < b > c <notatoken> <|not_a_token|> </s>",
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 236746,
+          "piece": "a"
+        },
+        {
+          "id": 655,
+          "piece": " <"
+        },
+        {
+          "id": 518,
+          "piece": " b"
+        },
+        {
+          "id": 1890,
+          "piece": " >"
+        },
+        {
+          "id": 505,
+          "piece": " c"
+        },
+        {
+          "id": 655,
+          "piece": " <"
+        },
+        {
+          "id": 2217,
+          "piece": "not"
+        },
+        {
+          "id": 502,
+          "piece": "at"
+        },
+        {
+          "id": 1065,
+          "piece": "oken"
+        },
+        {
+          "id": 236813,
+          "piece": ">"
+        },
+        {
+          "id": 655,
+          "piece": " <"
+        },
+        {
+          "id": 236909,
+          "piece": "|"
+        },
+        {
+          "id": 2217,
+          "piece": "not"
+        },
+        {
+          "id": 236779,
+          "piece": "_"
+        },
+        {
+          "id": 236746,
+          "piece": "a"
+        },
+        {
+          "id": 236779,
+          "piece": "_"
+        },
+        {
+          "id": 1114,
+          "piece": "token"
+        },
+        {
+          "id": 236909,
+          "piece": "|"
+        },
+        {
+          "id": 107068,
+          "piece": "> </"
+        },
+        {
+          "id": 236751,
+          "piece": "s"
+        },
+        {
+          "id": 236813,
+          "piece": ">"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize specials parse=true add=true",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<eos>",
+      "parse_special": true,
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 105,
+          "piece": "<|turn>"
+        },
+        {
+          "id": 2364,
+          "piece": "user"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 2202,
+          "piece": "hi"
+        },
+        {
+          "id": 106,
+          "piece": "<turn|>"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 105,
+          "piece": "<|turn>"
+        },
+        {
+          "id": 4368,
+          "piece": "model"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 1,
+          "piece": "<eos>"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize specials parse=true add=false",
+    "path": "/tokenize",
+    "request": {
+      "add_special": false,
+      "content": "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<eos>",
+      "parse_special": true,
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 105,
+          "piece": "<|turn>"
+        },
+        {
+          "id": 2364,
+          "piece": "user"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 2202,
+          "piece": "hi"
+        },
+        {
+          "id": 106,
+          "piece": "<turn|>"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 105,
+          "piece": "<|turn>"
+        },
+        {
+          "id": 4368,
+          "piece": "model"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 1,
+          "piece": "<eos>"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize specials parse=false add=true",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<eos>",
+      "parse_special": false,
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 2,
+          "piece": "<bos>"
+        },
+        {
+          "id": 236820,
+          "piece": "<"
+        },
+        {
+          "id": 46757,
+          "piece": "bos"
+        },
+        {
+          "id": 1798,
+          "piece": "><"
+        },
+        {
+          "id": 236909,
+          "piece": "|"
+        },
+        {
+          "id": 887,
+          "piece": "turn"
+        },
+        {
+          "id": 236813,
+          "piece": ">"
+        },
+        {
+          "id": 2364,
+          "piece": "user"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 2202,
+          "piece": "hi"
+        },
+        {
+          "id": 236820,
+          "piece": "<"
+        },
+        {
+          "id": 887,
+          "piece": "turn"
+        },
+        {
+          "id": 111038,
+          "piece": "|>"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 236820,
+          "piece": "<"
+        },
+        {
+          "id": 236909,
+          "piece": "|"
+        },
+        {
+          "id": 887,
+          "piece": "turn"
+        },
+        {
+          "id": 236813,
+          "piece": ">"
+        },
+        {
+          "id": 4368,
+          "piece": "model"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 236820,
+          "piece": "<"
+        },
+        {
+          "id": 211827,
+          "piece": "eos"
+        },
+        {
+          "id": 236813,
+          "piece": ">"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize specials parse=false add=false",
+    "path": "/tokenize",
+    "request": {
+      "add_special": false,
+      "content": "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<eos>",
+      "parse_special": false,
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 236820,
+          "piece": "<"
+        },
+        {
+          "id": 46757,
+          "piece": "bos"
+        },
+        {
+          "id": 1798,
+          "piece": "><"
+        },
+        {
+          "id": 236909,
+          "piece": "|"
+        },
+        {
+          "id": 887,
+          "piece": "turn"
+        },
+        {
+          "id": 236813,
+          "piece": ">"
+        },
+        {
+          "id": 2364,
+          "piece": "user"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 2202,
+          "piece": "hi"
+        },
+        {
+          "id": 236820,
+          "piece": "<"
+        },
+        {
+          "id": 887,
+          "piece": "turn"
+        },
+        {
+          "id": 111038,
+          "piece": "|>"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 236820,
+          "piece": "<"
+        },
+        {
+          "id": 236909,
+          "piece": "|"
+        },
+        {
+          "id": 887,
+          "piece": "turn"
+        },
+        {
+          "id": 236813,
+          "piece": ">"
+        },
+        {
+          "id": 4368,
+          "piece": "model"
+        },
+        {
+          "id": 107,
+          "piece": "\n"
+        },
+        {
+          "id": 236820,
+          "piece": "<"
+        },
+        {
+          "id": 211827,
+          "piece": "eos"
+        },
+        {
+          "id": 236813,
+          "piece": ">"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize specials defaults",
+    "path": "/tokenize",
+    "request": {
+      "content": "<bos><|turn>user\nhi<turn|>\n<|turn>model\n<eos>"
+    },
+    "response": {
+      "tokens": [
+        2,
+        105,
+        2364,
+        107,
+        2202,
+        106,
+        107,
+        105,
+        4368,
+        107,
+        1
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize plain ids",
+    "path": "/tokenize",
+    "request": {
+      "content": "Hello, world!"
+    },
+    "response": {
+      "tokens": [
+        9259,
+        236764,
+        1902,
+        236888
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize no content",
+    "path": "/tokenize",
+    "request": {},
+    "response": {
+      "tokens": []
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize array",
+    "path": "/tokenize",
+    "request": {
+      "content": [
+        "Hello",
+        12,
+        " world",
+        "!"
+      ],
+      "with_pieces": true
+    },
+    "response": {
+      "tokens": [
+        {
+          "id": 9259,
+          "piece": "Hello"
+        },
+        {
+          "id": 12,
+          "piece": "<unused6>"
+        },
+        {
+          "id": 1902,
+          "piece": " world"
+        },
+        {
+          "id": 236888,
+          "piece": "!"
+        }
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize array first int",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": [
+        5,
+        "abc"
+      ]
+    },
+    "response": {
+      "tokens": [
+        5,
+        28180
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize array first string",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": [
+        "abc",
+        "def"
+      ]
+    },
+    "response": {
+      "tokens": [
+        2,
+        28180,
+        2063
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize empty array",
+    "path": "/tokenize",
+    "request": {
+      "add_special": true,
+      "content": []
+    },
+    "response": {
+      "tokens": []
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize content number",
+    "path": "/tokenize",
+    "request": {
+      "content": 5
+    },
+    "response": {
+      "error": {
+        "code": 400,
+        "message": "[json.exception.type_error.302] type must be string, but is number",
+        "type": "invalid_request_error"
+      }
+    },
+    "status": 400
+  },
+  {
+    "name": "tokenize content object",
+    "path": "/tokenize",
+    "request": {
+      "content": {
+        "a": 1
+      }
+    },
+    "response": {
+      "error": {
+        "code": 400,
+        "message": "[json.exception.type_error.302] type must be string, but is object",
+        "type": "invalid_request_error"
+      }
+    },
+    "status": 400
+  },
+  {
+    "name": "tokenize add_special string",
+    "path": "/tokenize",
+    "request": {
+      "add_special": "yes",
+      "content": "x"
+    },
+    "response": {
+      "tokens": [
+        236781
+      ]
+    },
+    "status": 200
+  },
+  {
+    "name": "tokenize body array",
+    "path": "/tokenize",
+    "request": [
+      1,
+      2
+    ],
+    "response": {
+      "tokens": []
+    },
+    "status": 200
+  },
+  {
+    "name": "detokenize empty",
+    "path": "/detokenize",
+    "request": {
+      "tokens": []
+    },
+    "response": {
+      "content": ""
+    },
+    "status": 200
+  },
+  {
+    "name": "detokenize low",
+    "path": "/detokenize",
+    "request": {
+      "tokens": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ]
+    },
+    "response": {
+      "content": "<pad><eos><bos><unk><mask>[multimodal]<unused0><unused1><unused2><unused3><unused4><unused5><unused6>"
+    },
+    "status": 200
+  },
+  {
+    "name": "detokenize mid",
+    "path": "/detokenize",
+    "request": {
+      "tokens": [
+        100,
+        2000,
+        30000,
+        100000
+      ]
+    },
+    "response": {
+      "content": "<|channel>'] vegetation Reactive"
+    },
+    "status": 200
+  },
+  {
+    "name": "detokenize dup",
+    "path": "/detokenize",
+    "request": {
+      "tokens": [
+        1000,
+        1000,
+        1000
+      ]
+    },
+    "response": {
+      "content": "putputput"
+    },
+    "status": 200
+  },
+  {
+    "name": "detokenize end",
+    "path": "/detokenize",
+    "request": {
+      "tokens": [
+        248000,
+        248044,
+        248045,
+        248046,
+        248070
+      ]
+    },
+    "response": {
+      "content": "喟퓸🍮🏖叻"
+    },
+    "status": 200
+  },
+  {
+    "name": "detokenize no tokens",
+    "path": "/detokenize",
+    "request": {},
+    "response": {
+      "content": ""
+    },
+    "status": 200
+  },
+  {
+    "name": "detokenize negative",
+    "path": "/detokenize",
+    "request": {
+      "tokens": [
+        -1
+      ]
+    },
+    "response": {
+      "error": {
+        "code": 500,
+        "message": "vector::_M_range_check: __n (which is 18446744073709551615) >= this->size() (which is 262144)",
+        "type": "server_error"
+      }
+    },
+    "status": 500
+  },
+  {
+    "name": "detokenize beyond vocabulary",
+    "path": "/detokenize",
+    "request": {
+      "tokens": [
+        100,
+        10000000
+      ]
+    },
+    "response": {
+      "error": {
+        "code": 500,
+        "message": "vector::_M_range_check: __n (which is 10000000) >= this->size() (which is 262144)",
+        "type": "server_error"
+      }
+    },
+    "status": 500
+  },
+  {
+    "name": "detokenize string",
+    "path": "/detokenize",
+    "request": {
+      "tokens": "abc"
+    },
+    "response": {
+      "error": {
+        "code": 400,
+        "message": "[json.exception.type_error.302] type must be array, but is string",
+        "type": "invalid_request_error"
+      }
+    },
+    "status": 400
+  },
+  {
+    "name": "detokenize float",
+    "path": "/detokenize",
+    "request": {
+      "tokens": [
+        1.5
+      ]
+    },
+    "response": {
+      "content": "<eos>"
+    },
+    "status": 200
+  },
+  {
+    "name": "apply-template user_only",
+    "path": "/apply-template",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "  Hello there.\n"
+        }
+      ]
+    },
+    "response": {
+      "prompt": "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHello there.<turn|>\n<|turn>model\n"
+    },
+    "status": 200
+  },
+  {
+    "name": "chat input_tokens user_only",
+    "path": "/v1/chat/completions/input_tokens",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "  Hello there.\n"
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 19,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "apply-template system_user",
+    "path": "/apply-template",
+    "request": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a concise assistant."
+        },
+        {
+          "role": "user",
+          "content": "What is the capital of France?"
+        }
+      ]
+    },
+    "response": {
+      "prompt": "<|turn>system\n<|think|>\nYou are a concise assistant.<turn|>\n<|turn>user\nWhat is the capital of France?<turn|>\n<|turn>model\n"
+    },
+    "status": 200
+  },
+  {
+    "name": "chat input_tokens system_user",
+    "path": "/v1/chat/completions/input_tokens",
+    "request": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a concise assistant."
+        },
+        {
+          "role": "user",
+          "content": "What is the capital of France?"
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 29,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "apply-template multi_turn",
+    "path": "/apply-template",
+    "request": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a helpful assistant."
+        },
+        {
+          "role": "user",
+          "content": "Hi!"
+        },
+        {
+          "role": "assistant",
+          "content": "Hello! How can I help?"
+        },
+        {
+          "role": "user",
+          "content": "Tell me a joke."
+        },
+        {
+          "role": "assistant",
+          "content": "Why did the chicken cross the road?\n\nTo get to the other side."
+        },
+        {
+          "role": "user",
+          "content": "Another one, please. Use unicode: café → 日本語."
+        }
+      ]
+    },
+    "response": {
+      "prompt": "<|turn>system\n<|think|>\nYou are a helpful assistant.<turn|>\n<|turn>user\nHi!<turn|>\n<|turn>model\nHello! How can I help?<turn|>\n<|turn>user\nTell me a joke.<turn|>\n<|turn>model\nWhy did the chicken cross the road?\n\nTo get to the other side.<turn|>\n<|turn>user\nAnother one, please. Use unicode: café → 日本語.<turn|>\n<|turn>model\n"
+    },
+    "status": 200
+  },
+  {
+    "name": "chat input_tokens multi_turn",
+    "path": "/v1/chat/completions/input_tokens",
+    "request": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a helpful assistant."
+        },
+        {
+          "role": "user",
+          "content": "Hi!"
+        },
+        {
+          "role": "assistant",
+          "content": "Hello! How can I help?"
+        },
+        {
+          "role": "user",
+          "content": "Tell me a joke."
+        },
+        {
+          "role": "assistant",
+          "content": "Why did the chicken cross the road?\n\nTo get to the other side."
+        },
+        {
+          "role": "user",
+          "content": "Another one, please. Use unicode: café → 日本語."
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 85,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "apply-template tools_defined",
+    "path": "/apply-template",
+    "request": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "City name, e.g. Paris"
+                },
+                "unit": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ],
+                  "description": "Temperature unit"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search_files",
+            "description": "Search files in the workspace.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string",
+                  "description": "Glob pattern"
+                },
+                "max_results": {
+                  "type": "integer",
+                  "description": "Upper bound on results"
+                },
+                "include_hidden": {
+                  "type": "boolean"
+                },
+                "paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Directories to search"
+                },
+                "options": {
+                  "type": "object",
+                  "description": "Extra options",
+                  "properties": {
+                    "case_sensitive": {
+                      "type": "boolean"
+                    },
+                    "depth": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "depth"
+                  ]
+                }
+              },
+              "required": [
+                "pattern",
+                "paths"
+              ]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "You can call tools."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    "response": {
+      "prompt": "<|turn>system\n<|think|>\nYou can call tools.<|tool>declaration:get_weather{description:<|\"|>Get the current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name, e.g. Paris<|\"|>,type:<|\"|>STRING<|\"|>},unit:{description:<|\"|>Temperature unit<|\"|>,enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:search_files{description:<|\"|>Search files in the workspace.<|\"|>,parameters:{properties:{include_hidden:{type:<|\"|>BOOLEAN<|\"|>},max_results:{description:<|\"|>Upper bound on results<|\"|>,type:<|\"|>INTEGER<|\"|>},options:{description:<|\"|>Extra options<|\"|>,properties:{case_sensitive:{type:<|\"|>BOOLEAN<|\"|>},depth:{type:<|\"|>NUMBER<|\"|>}},required:[<|\"|>depth<|\"|>],type:<|\"|>OBJECT<|\"|>},paths:{description:<|\"|>Directories to search<|\"|>,items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>},pattern:{description:<|\"|>Glob pattern<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>pattern<|\"|>,<|\"|>paths<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat is the weather in Paris?<turn|>\n<|turn>model\n"
+    },
+    "status": 200
+  },
+  {
+    "name": "chat input_tokens tools_defined",
+    "path": "/v1/chat/completions/input_tokens",
+    "request": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "City name, e.g. Paris"
+                },
+                "unit": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ],
+                  "description": "Temperature unit"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "search_files",
+            "description": "Search files in the workspace.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string",
+                  "description": "Glob pattern"
+                },
+                "max_results": {
+                  "type": "integer",
+                  "description": "Upper bound on results"
+                },
+                "include_hidden": {
+                  "type": "boolean"
+                },
+                "paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Directories to search"
+                },
+                "options": {
+                  "type": "object",
+                  "description": "Extra options",
+                  "properties": {
+                    "case_sensitive": {
+                      "type": "boolean"
+                    },
+                    "depth": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "depth"
+                  ]
+                }
+              },
+              "required": [
+                "pattern",
+                "paths"
+              ]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "You can call tools."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 263,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "apply-template tool_call_one",
+    "path": "/apply-template",
+    "request": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "City name"
+                },
+                "unit": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ]
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "You can call tools."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Paris\", \"unit\": \"celsius\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "{\"temperature\": 18, \"conditions\": \"cloudy\"}"
+        },
+        {
+          "role": "assistant",
+          "content": "It is 18 degrees Celsius and cloudy in Paris."
+        },
+        {
+          "role": "user",
+          "content": "Thanks!"
+        }
+      ]
+    },
+    "response": {
+      "prompt": "<|turn>system\n<|think|>\nYou can call tools.<|tool>declaration:get_weather{description:<|\"|>Get the current weather for a city.<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},unit:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat is the weather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,unit:<|\"|>celsius<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"temperature\": 18, \"conditions\": \"cloudy\"}<|\"|>}<tool_response|>It is 18 degrees Celsius and cloudy in Paris.<turn|>\n<|turn>user\nThanks!<turn|>\n<|turn>model\n"
+    },
+    "status": 200
+  },
+  {
+    "name": "chat input_tokens tool_call_one",
+    "path": "/v1/chat/completions/input_tokens",
+    "request": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "City name"
+                },
+                "unit": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ]
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "system",
+          "content": "You can call tools."
+        },
+        {
+          "role": "user",
+          "content": "What is the weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": "{\"city\": \"Paris\", \"unit\": \"celsius\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "{\"temperature\": 18, \"conditions\": \"cloudy\"}"
+        },
+        {
+          "role": "assistant",
+          "content": "It is 18 degrees Celsius and cloudy in Paris."
+        },
+        {
+          "role": "user",
+          "content": "Thanks!"
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 172,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "apply-template reasoning",
+    "path": "/apply-template",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 17 * 23?"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "17 * 23 = 17 * 20 + 17 * 3 = 340 + 51 = 391.",
+          "content": "17 * 23 = 391."
+        },
+        {
+          "role": "user",
+          "content": "And 391 + 9?"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "\n391 + 9 = 400.\n",
+          "content": "400."
+        },
+        {
+          "role": "user",
+          "content": "Thanks."
+        }
+      ]
+    },
+    "response": {
+      "prompt": "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\nWhat is 17 * 23?<turn|>\n<|turn>model\n17 * 23 = 391.<turn|>\n<|turn>user\nAnd 391 + 9?<turn|>\n<|turn>model\n400.<turn|>\n<|turn>user\nThanks.<turn|>\n<|turn>model\n"
+    },
+    "status": 200
+  },
+  {
+    "name": "chat input_tokens reasoning",
+    "path": "/v1/chat/completions/input_tokens",
+    "request": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 17 * 23?"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "17 * 23 = 17 * 20 + 17 * 3 = 340 + 51 = 391.",
+          "content": "17 * 23 = 391."
+        },
+        {
+          "role": "user",
+          "content": "And 391 + 9?"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "\n391 + 9 = 400.\n",
+          "content": "400."
+        },
+        {
+          "role": "user",
+          "content": "Thanks."
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 73,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "apply-template no_thinking_tools",
+    "path": "/apply-template",
+    "request": {
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_time",
+            "description": "Get the current time.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "tz": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": "What time is it in UTC?"
+        }
+      ]
+    },
+    "response": {
+      "prompt": "<|turn>system\n<|tool>declaration:get_time{description:<|\"|>Get the current time.<|\"|>,parameters:{properties:{tz:{type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWhat time is it in UTC?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+    },
+    "status": 200
+  },
+  {
+    "name": "chat input_tokens no_thinking_tools",
+    "path": "/v1/chat/completions/input_tokens",
+    "request": {
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      },
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_time",
+            "description": "Get the current time.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "tz": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": "What time is it in UTC?"
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 61,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "apply-template content_parts",
+    "path": "/apply-template",
+    "request": {
+      "messages": [
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "You are terse."
+            },
+            {
+              "type": "text",
+              "text": "Answer in one line."
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "First part."
+            },
+            {
+              "type": "text",
+              "text": "Second part."
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Noted."
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Go on."
+            }
+          ]
+        }
+      ]
+    },
+    "response": {
+      "prompt": "<|turn>system\n<|think|>\nYou are terse. Answer in one line. <turn|>\n<|turn>user\nFirst part.Second part.<turn|>\n<|turn>model\nNoted.<turn|>\n<|turn>user\nGo on.<turn|>\n<|turn>model\n"
+    },
+    "status": 200
+  },
+  {
+    "name": "chat input_tokens content_parts",
+    "path": "/v1/chat/completions/input_tokens",
+    "request": {
+      "messages": [
+        {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "You are terse."
+            },
+            {
+              "type": "text",
+              "text": "Answer in one line."
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "First part."
+            },
+            {
+              "type": "text",
+              "text": "Second part."
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Noted."
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Go on."
+            }
+          ]
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 48,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "apply-template developer_role",
+    "path": "/apply-template",
+    "request": {
+      "messages": [
+        {
+          "role": "developer",
+          "content": "Follow the style guide."
+        },
+        {
+          "role": "user",
+          "content": "Hello."
+        }
+      ]
+    },
+    "response": {
+      "prompt": "<|turn>system\n<|think|>\nFollow the style guide.<turn|>\n<|turn>user\nHello.<turn|>\n<|turn>model\n"
+    },
+    "status": 200
+  },
+  {
+    "name": "chat input_tokens developer_role",
+    "path": "/v1/chat/completions/input_tokens",
+    "request": {
+      "messages": [
+        {
+          "role": "developer",
+          "content": "Follow the style guide."
+        },
+        {
+          "role": "user",
+          "content": "Hello."
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 23,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "apply-template no_generation_prompt",
+    "path": "/apply-template",
+    "request": {
+      "add_generation_prompt": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a helpful assistant."
+        },
+        {
+          "role": "user",
+          "content": "Hi!"
+        },
+        {
+          "role": "assistant",
+          "content": "Hello!"
+        },
+        {
+          "role": "user",
+          "content": "Bye."
+        }
+      ]
+    },
+    "response": {
+      "prompt": "<|turn>system\n<|think|>\nYou are a helpful assistant.<turn|>\n<|turn>user\nHi!<turn|>\n<|turn>model\nHello!<turn|>\n<|turn>user\nBye.<turn|>\n"
+    },
+    "status": 200
+  },
+  {
+    "name": "chat input_tokens no_generation_prompt",
+    "path": "/v1/chat/completions/input_tokens",
+    "request": {
+      "add_generation_prompt": false,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a helpful assistant."
+        },
+        {
+          "role": "user",
+          "content": "Hi!"
+        },
+        {
+          "role": "assistant",
+          "content": "Hello!"
+        },
+        {
+          "role": "user",
+          "content": "Bye."
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 35,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "apply-template effort_none",
+    "path": "/apply-template",
+    "request": {
+      "reasoning_effort": "none",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hi."
+        }
+      ]
+    },
+    "response": {
+      "prompt": "<|turn>user\nHi.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+    },
+    "status": 200
+  },
+  {
+    "name": "chat input_tokens effort_none",
+    "path": "/v1/chat/completions/input_tokens",
+    "request": {
+      "reasoning_effort": "none",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hi."
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 15,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "chat input_tokens unprefixed",
+    "path": "/chat/completions/input_tokens",
+    "request": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a helpful assistant."
+        },
+        {
+          "role": "user",
+          "content": "Hi!"
+        },
+        {
+          "role": "assistant",
+          "content": "Hello! How can I help?"
+        },
+        {
+          "role": "user",
+          "content": "Tell me a joke."
+        },
+        {
+          "role": "assistant",
+          "content": "Why did the chicken cross the road?\n\nTo get to the other side."
+        },
+        {
+          "role": "user",
+          "content": "Another one, please. Use unicode: café → 日本語."
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 85,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "apply-template no messages",
+    "path": "/apply-template",
+    "request": {
+      "model": "x"
+    },
+    "response": {
+      "error": {
+        "code": 400,
+        "message": "'messages' is required",
+        "type": "invalid_request_error"
+      }
+    },
+    "status": 400
+  },
+  {
+    "name": "chat input_tokens no messages",
+    "path": "/v1/chat/completions/input_tokens",
+    "request": {
+      "model": "x"
+    },
+    "response": {
+      "error": {
+        "code": 400,
+        "message": "'messages' is required",
+        "type": "invalid_request_error"
+      }
+    },
+    "status": 400
+  },
+  {
+    "name": "count_tokens simple",
+    "path": "/v1/messages/count_tokens",
+    "request": {
+      "max_tokens": 16,
+      "messages": [
+        {
+          "content": "Hello",
+          "role": "user"
+        }
+      ],
+      "model": "x"
+    },
+    "response": {
+      "input_tokens": 17
+    },
+    "status": 200
+  },
+  {
+    "name": "count_tokens system string",
+    "path": "/v1/messages/count_tokens",
+    "request": {
+      "max_tokens": 16,
+      "messages": [
+        {
+          "content": "Hello",
+          "role": "user"
+        },
+        {
+          "content": "Hi.",
+          "role": "assistant"
+        },
+        {
+          "content": "Again",
+          "role": "user"
+        }
+      ],
+      "model": "x",
+      "system": "Be brief."
+    },
+    "response": {
+      "input_tokens": 33
+    },
+    "status": 200
+  },
+  {
+    "name": "count_tokens system blocks",
+    "path": "/v1/messages/count_tokens",
+    "request": {
+      "max_tokens": 16,
+      "messages": [
+        {
+          "content": [
+            {
+              "text": "Hello",
+              "type": "text"
+            },
+            {
+              "text": " there",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "x",
+      "system": [
+        {
+          "text": "Be ",
+          "type": "text"
+        },
+        {
+          "text": "brief.",
+          "type": "text"
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 22
+    },
+    "status": 200
+  },
+  {
+    "name": "count_tokens tools",
+    "path": "/v1/messages/count_tokens",
+    "request": {
+      "max_tokens": 16,
+      "messages": [
+        {
+          "content": "Weather in Paris?",
+          "role": "user"
+        }
+      ],
+      "model": "x",
+      "tools": [
+        {
+          "description": "Current weather",
+          "input_schema": {
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ],
+            "type": "object"
+          },
+          "name": "get_weather"
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 59
+    },
+    "status": 200
+  },
+  {
+    "name": "count_tokens tool round trip",
+    "path": "/v1/messages/count_tokens",
+    "request": {
+      "max_tokens": 16,
+      "messages": [
+        {
+          "content": "Weather in Paris?",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "Checking.",
+              "type": "text"
+            },
+            {
+              "id": "toolu_1",
+              "input": {
+                "city": "Paris"
+              },
+              "name": "get_weather",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "content": "Sunny, 21 C",
+              "tool_use_id": "toolu_1",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "x",
+      "tools": [
+        {
+          "description": "Current weather",
+          "input_schema": {
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ],
+            "type": "object"
+          },
+          "name": "get_weather"
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 99
+    },
+    "status": 200
+  },
+  {
+    "name": "count_tokens thinking",
+    "path": "/v1/messages/count_tokens",
+    "request": {
+      "max_tokens": 16,
+      "messages": [
+        {
+          "content": "2+2?",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "signature": "",
+              "thinking": "Add them.",
+              "type": "thinking"
+            },
+            {
+              "text": "4",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": "And 3+3?",
+          "role": "user"
+        }
+      ],
+      "model": "x"
+    },
+    "response": {
+      "input_tokens": 37
+    },
+    "status": 200
+  },
+  {
+    "name": "count_tokens tool_choice any",
+    "path": "/v1/messages/count_tokens",
+    "request": {
+      "max_tokens": 16,
+      "messages": [
+        {
+          "content": "Hi",
+          "role": "user"
+        }
+      ],
+      "model": "x",
+      "tool_choice": {
+        "type": "any"
+      },
+      "tools": [
+        {
+          "description": "Current weather",
+          "input_schema": {
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "city"
+            ],
+            "type": "object"
+          },
+          "name": "get_weather"
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 56
+    },
+    "status": 200
+  },
+  {
+    "name": "count_tokens no max_tokens",
+    "path": "/v1/messages/count_tokens",
+    "request": {
+      "messages": [
+        {
+          "content": "Hello",
+          "role": "user"
+        }
+      ],
+      "model": "x"
+    },
+    "response": {
+      "input_tokens": 17
+    },
+    "status": 200
+  },
+  {
+    "name": "count_tokens billing header",
+    "path": "/v1/messages/count_tokens",
+    "request": {
+      "max_tokens": 16,
+      "messages": [
+        {
+          "content": "Hello",
+          "role": "user"
+        }
+      ],
+      "model": "x",
+      "system": "x-anthropic-billing-header: cc_version=2.1.101.e51; cc_entrypoint=cli; cch=a5145;You are Claude Code, Anthropic's official CLI for Claude."
+    },
+    "response": {
+      "input_tokens": 69
+    },
+    "status": 200
+  },
+  {
+    "name": "count_tokens billing header blocks",
+    "path": "/v1/messages/count_tokens",
+    "request": {
+      "max_tokens": 16,
+      "messages": [
+        {
+          "content": "Hello",
+          "role": "user"
+        }
+      ],
+      "model": "x",
+      "system": [
+        {
+          "text": "x-anthropic-billing-header: cch=0d9f3;",
+          "type": "text"
+        },
+        {
+          "text": "Be brief.",
+          "type": "text"
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 35
+    },
+    "status": 200
+  },
+  {
+    "name": "count_tokens no messages",
+    "path": "/v1/messages/count_tokens",
+    "request": {
+      "model": "x"
+    },
+    "response": {
+      "error": {
+        "code": 500,
+        "message": "'messages' is required",
+        "type": "server_error"
+      }
+    },
+    "status": 500
+  },
+  {
+    "name": "responses input_tokens string",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "input": "Hello there",
+      "model": "x"
+    },
+    "response": {
+      "input_tokens": 18,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "responses input_tokens instructions",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "input": [
+        {
+          "content": "Hello",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "Hi.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "content": [
+            {
+              "text": "Again",
+              "type": "input_text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "instructions": "Be brief.",
+      "model": "x"
+    },
+    "response": {
+      "input_tokens": 33,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "responses input_tokens tools",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "input": [
+        {
+          "content": "Weather in Paris?",
+          "role": "user"
+        },
+        {
+          "arguments": "{\"city\":\"Paris\"}",
+          "call_id": "c1",
+          "name": "get_weather",
+          "type": "function_call"
+        },
+        {
+          "call_id": "c1",
+          "output": "Sunny, 21 C",
+          "type": "function_call_output"
+        }
+      ],
+      "model": "x",
+      "tools": [
+        {
+          "description": "Current weather",
+          "name": "get_weather",
+          "parameters": {
+            "properties": {
+              "city": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "response": {
+      "input_tokens": 89,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "responses input_tokens reasoning",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "input": [
+        {
+          "content": "2+2?",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "Add them.",
+              "type": "reasoning_text"
+            }
+          ],
+          "summary": [],
+          "type": "reasoning"
+        },
+        {
+          "content": "4",
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "content": "And 3+3?",
+          "role": "user"
+        }
+      ],
+      "model": "x",
+      "reasoning": {
+        "effort": "low"
+      }
+    },
+    "response": {
+      "input_tokens": 37,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "responses input_tokens developer",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "input": [
+        {
+          "content": "Be brief.",
+          "role": "developer"
+        },
+        {
+          "content": "Hello",
+          "role": "user"
+        }
+      ],
+      "model": "x"
+    },
+    "response": {
+      "input_tokens": 21,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "responses input_tokens max_output_tokens",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "input": "Hello",
+      "max_output_tokens": 5,
+      "model": "x"
+    },
+    "response": {
+      "input_tokens": 17,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "responses input_tokens assistant merge",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "input": [
+        {
+          "content": "Hi",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "One.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "content": [
+            {
+              "text": "Two.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "content": "Go on",
+          "role": "user"
+        }
+      ],
+      "model": "x"
+    },
+    "response": {
+      "input_tokens": 33,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "responses input_tokens assistant then call",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "input": [
+        {
+          "content": "Hi",
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "Checking.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "arguments": "{}",
+          "call_id": "c1",
+          "name": "f",
+          "type": "function_call"
+        },
+        {
+          "call_id": "c1",
+          "output": "ok",
+          "type": "function_call_output"
+        }
+      ],
+      "model": "x"
+    },
+    "response": {
+      "input_tokens": 42,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "responses input_tokens text format",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "input": "Hi",
+      "model": "x",
+      "text": {
+        "format": {
+          "type": "json_object"
+        }
+      }
+    },
+    "response": {
+      "input_tokens": 17,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "responses input_tokens extra_params",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "extra_params": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "input": "Hi",
+      "model": "x"
+    },
+    "response": {
+      "input_tokens": 14,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "responses input_tokens unprefixed",
+    "path": "/responses/input_tokens",
+    "request": {
+      "input": "Hello there",
+      "model": "x"
+    },
+    "response": {
+      "input_tokens": 18,
+      "object": "response.input_tokens"
+    },
+    "status": 200
+  },
+  {
+    "name": "responses input_tokens no input",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "model": "x"
+    },
+    "response": {
+      "error": {
+        "code": 400,
+        "message": "'input' is required",
+        "type": "invalid_request_error"
+      }
+    },
+    "status": 400
+  },
+  {
+    "name": "responses input_tokens previous_response_id",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "input": "Hi",
+      "model": "x",
+      "previous_response_id": "r1"
+    },
+    "response": {
+      "error": {
+        "code": 400,
+        "message": "llama.cpp does not support 'previous_response_id'.",
+        "type": "invalid_request_error"
+      }
+    },
+    "status": 400
+  },
+  {
+    "name": "responses input_tokens bad item",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "input": [
+        {
+          "foo": 1
+        }
+      ],
+      "model": "x"
+    },
+    "response": {
+      "error": {
+        "code": 400,
+        "message": "Cannot determine type of 'item'",
+        "type": "invalid_request_error"
+      }
+    },
+    "status": 400
+  },
+  {
+    "name": "responses input_tokens input_file",
+    "path": "/v1/responses/input_tokens",
+    "request": {
+      "input": [
+        {
+          "content": [
+            {
+              "file_id": "f",
+              "type": "input_file"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "x"
+    },
+    "response": {
+      "error": {
+        "code": 400,
+        "message": "'input_file' is not supported by llamacpp at this moment",
+        "type": "invalid_request_error"
+      }
+    },
+    "status": 400
+  }
+]

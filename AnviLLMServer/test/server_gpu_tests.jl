@@ -539,3 +539,45 @@ end
         end
     end
 end
+
+@testitem "token counts equal the prompt tokens the generation routes prefill (real GGUF)" begin
+    using AnviLLMServer, HTTP, JSON, AMDGPU, Sockets
+
+    path = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-9B-Q4_K_M.gguf"
+    if !isfile(path)
+        @info "skipping the token count test: $path not found"
+    else
+        port = let l = Sockets.listen(IPv4("127.0.0.1"), 0)
+            p = Int(getsockname(l)[2])
+            close(l)
+            p
+        end
+        server = AnviLLMServer.serve(path; port, ctx = 4096, alias = "test-model")
+        try
+            headers = ["Content-Type" => "application/json"]
+            post(endpoint, body) = (r = HTTP.post("http://127.0.0.1:$port$endpoint", headers, JSON.json(body); status_exception = false); (r.status, JSON.parse(String(r.body))))
+            weather = Dict("name" => "get_weather", "description" => "Current weather", "input_schema" => Dict("type" => "object", "properties" => Dict("city" => Dict("type" => "string"))))
+            messages = [
+                Dict("role" => "user", "content" => "Weather in Paris? 😀"),
+                Dict("role" => "assistant", "content" => [Dict("type" => "text", "text" => "Checking."), Dict("type" => "tool_use", "id" => "t1", "name" => "get_weather", "input" => Dict("city" => "Paris"))]),
+                Dict("role" => "user", "content" => [Dict("type" => "tool_result", "tool_use_id" => "t1", "content" => "Sunny")]),
+            ]
+            system = "x-anthropic-billing-header: cc_version=1; cch=a5145;Be brief."
+            anthropic = Dict("model" => "test-model", "max_tokens" => 1, "system" => system, "tools" => [weather], "messages" => messages)
+            s, counted = post("/v1/messages/count_tokens", Dict(k => v for (k, v) in anthropic if k != "max_tokens"))
+            @test s == 200 && keys(counted) == Set(["input_tokens"])
+            s, reply = post("/v1/messages", anthropic)
+            @test s == 200 && counted["input_tokens"] == reply["usage"]["input_tokens"] > 20
+
+            chat = Dict("model" => "test-model", "max_tokens" => 1, "messages" => [Dict("role" => "system", "content" => "Be brief."), Dict("role" => "user", "content" => "Hello")])
+            s, counted = post("/v1/chat/completions/input_tokens", chat)
+            @test s == 200 && counted["object"] == "response.input_tokens"
+            s, reply = post("/v1/chat/completions", chat)
+            @test counted["input_tokens"] == reply["usage"]["prompt_tokens"]
+            s, viaresponses = post("/v1/responses/input_tokens", Dict("model" => "test-model", "instructions" => "Be brief.", "input" => "Hello"))
+            @test s == 200 && viaresponses["input_tokens"] == counted["input_tokens"]
+        finally
+            close(server)
+        end
+    end
+end

@@ -27,6 +27,7 @@ include("muse_reply.jl")
 include("api.jl")
 include("worker.jl")
 include("engine.jl")
+include("tokens.jl")
 include("server.jl")
 include("router.jl")
 

@@ -255,7 +255,7 @@ end
 
 # The prompt text for a request, and the part of it the template appends to open the reply
 # (`<think>\n`, for instance), which the reply parser needs to see.
-function render_prompt(e::Engine, body::AbstractDict)
+function render_prompt(e, body::AbstractDict)
     now = time() # one instant for both renderings, so that they differ only in the generation prompt
     prompt = render(e.template, template_context(body; bos_token = e.bos, eos_token = e.eos); now)
     e.format isa PlainReply && return prompt, ""
@@ -269,6 +269,19 @@ function render_prompt(e::Engine, body::AbstractDict)
         genprompt = GEMMA_TURN
     end
     return prompt, genprompt
+end
+
+# `prompt` without the BOS token it starts with, when the tokenizer adds BOS itself.
+strip_bos(e, prompt) = e.tokenizer.add_bos && !isempty(e.bos) && startswith(prompt, e.bos) ? slice(prompt, ncodeunits(e.bos) + 1, ncodeunits(prompt)) : prompt
+
+# The chat template's rendering of a request, as `/apply-template` answers it.
+chat_prompt(e, body::AbstractDict) = strip_bos(e, render(e.template, template_context(body; bos_token = e.bos, eos_token = e.eos)))
+
+# The token ids a request's prompt runs as, and the part of its text the template appends to
+# open the reply (see `render_prompt`).
+function prompt_ids(e, body::AbstractDict)
+    prompt, genprompt = render_prompt(e, body)
+    return AnviLLM.tokenize(e.tokenizer, strip_bos(e, prompt); parse_special = true), genprompt
 end
 
 """
@@ -306,10 +319,7 @@ for earlier requests. `on_start(prompt_tokens)` is called once the prompt is rea
 token, and so ends with [`Cancelled`](@ref) once the job is cancelled.
 """
 function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = identity, on_reply = identity)
-    prompt, genprompt = render_prompt(e, body)
-    # The tokenizer adds BOS itself.
-    e.tokenizer.add_bos && !isempty(e.bos) && startswith(prompt, e.bos) && (prompt = slice(prompt, ncodeunits(e.bos) + 1, ncodeunits(prompt)))
-    tokens = AnviLLM.tokenize(e.tokenizer, prompt; parse_special = true)
+    tokens, genprompt = prompt_ids(e, body)
     n = length(tokens)
     # A prompt that fills the context is refused whether or not the context shifts, as in llama.cpp.
     n < e.nctx || throw(

@@ -1,0 +1,184 @@
+@testmodule TokenServer begin
+    using AnviLLMServer, AnviLLM, GGUFForge, HTTP, JSON, Sockets
+    const S = AnviLLMServer
+
+    const MODELS = "/home/el_oso/Documents/claude/ornith15/models"
+    # fixture name => GGUF file; the fixtures are llama.cpp's answers (tokens/generate.jl)
+    const GGUFS = ["qwen35" => "Ornith-1.5-9B-Q4_K_M.gguf", "gemma4" => "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf"]
+
+    # What the token routes use of an engine: a model's tokenizer and chat template, without its weights.
+    struct TokenizerEngine
+        tokenizer::AnviLLM.GGUFTokenizer
+        template::S.ChatTemplate
+        format::Any
+        bos::String
+        eos::String
+        alias::String
+    end
+    Base.close(::TokenizerEngine) = nothing
+    S.model_info(e::TokenizerEngine) = (; alias = e.alias, path = "/m/$(e.alias).gguf", nctx = 4096, template = e.template.source, bos = e.bos, eos = e.eos, cache_types = ("f16", "f16"), speculative = false, sampling = S.SamplingParams())
+
+    function tokenizer_engine(gguf)
+        md = read_gguf(joinpath(MODELS, gguf)).metadata
+        tokens = md["tokenizer.ggml.tokens"]
+        text(key) = haskey(md, key) ? String(tokens[Int(md[key]) + 1]) : ""
+        source = String(md["tokenizer.chat_template"])
+        return TokenizerEngine(
+            AnviLLM.GGUFTokenizer(md), S.ChatTemplate(source), S.reply_format(source),
+            text("tokenizer.ggml.bos_token_id"), text("tokenizer.ggml.eos_token_id"), first(splitext(gguf)),
+        )
+    end
+
+    function free_port()
+        l = Sockets.listen(IPv4("127.0.0.1"), 0)
+        p = Int(getsockname(l)[2])
+        close(l)
+        return p
+    end
+
+    # Runs `f(post)` against a server over `backend`; `post(path, body; query = "")` is the
+    # status and parsed body of the reply.
+    function with_server(f, backend; api_key = "k")
+        worker = S.Worker(backend)
+        port = free_port()
+        server = HTTP.serve!(h -> S.handle(worker, api_key, nothing, h), "127.0.0.1", port; stream = true, verbose = -1)
+        auth = ["Authorization" => "Bearer $api_key", "Content-Type" => "application/json"]
+        post(path, body; headers = auth) = (x = HTTP.post("http://127.0.0.1:$port$path", headers, JSON.json(body); status_exception = false, retry = false); (x.status, JSON.parse(String(x.body))))
+        try
+            return f(post)
+        finally
+            close(server)
+            close(worker.jobs)
+        end
+    end
+end
+
+@testitem "token routes answer as llama.cpp does (tokenizer, template; real GGUFs)" setup = [TokenServer] begin
+    using JSON
+    using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
+
+    # Requests whose bodies llama.cpp accepts although a field has the wrong type or the body
+    # is not an object; the server answers them with HTTP 400.
+    rejected_here = ["tokenize body array", "tokenize add_special string", "detokenize float"]
+    # Requests this server answers by its own chat path, which differs from llama.cpp's: text parts
+    # are joined with a newline where llama.cpp passes them to a template that takes parts as
+    # they are, a `developer` message becomes `system`, consecutive assistant items of a
+    # Responses input join into one message, and a prompt that ends with a closed Gemma turn
+    # gets the model's turn opened (the tokens a generation prefills). They must still answer 200.
+    other_chat_path = [
+        "apply-template content_parts", "chat input_tokens content_parts", "count_tokens system blocks",
+        "chat input_tokens no_generation_prompt", "responses input_tokens developer", "responses input_tokens assistant merge",
+    ]
+    n_compared = Ref(0)
+    for (name, gguf) in GGUFS
+        if !isfile(joinpath(MODELS, gguf))
+            @info "skipping token routes for $name: $gguf not found"
+            continue
+        end
+        recorded = JSON.parsefile(joinpath(@__DIR__, "tokens", "expected", name * ".json"))
+        with_server(tokenizer_engine(gguf)) do post
+            for c in recorded
+                status, body = post(c["path"], c["request"])
+                if c["name"] in rejected_here
+                    @test status == 400
+                elseif c["name"] in other_chat_path
+                    @test (c["name"], status) == (c["name"], 200)
+                elseif c["status"] == 200
+                    @test (c["name"], status) == (c["name"], 200)
+                    @test (c["name"], body) == (c["name"], c["response"])
+                    n_compared[] += 1
+                else
+                    # An error llama.cpp reports as a 400 or a 500 is a 400 here, with a message.
+                    @test (c["name"], status) == (c["name"], 400)
+                    @test !isempty(body["error"]["message"])
+                end
+            end
+            # Authorization is the same as the other routes'.
+            @test post("/tokenize", Dict("content" => "x"); headers = ["Content-Type" => "application/json"])[1] == 401
+            @test post("/tokenize", Dict("content" => "x"); headers = ["x-api-key" => "k"])[1] == 200
+        end
+    end
+    @test n_compared[] > 100
+end
+
+@testitem "token routes: invalid UTF-8 pieces are byte arrays, emoji pieces strings (real GGUF)" setup = [TokenServer] begin
+    using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
+
+    gguf = last(first(GGUFS))
+    if isfile(joinpath(MODELS, gguf))
+        with_server(tokenizer_engine(gguf)) do post
+            _, r = post("/tokenize", Dict("content" => "𓀀 ok", "with_pieces" => true))
+            pieces = [t["piece"] for t in r["tokens"]]
+            @test any(p -> p isa AbstractVector, pieces) && " ok" in pieces
+            # The byte arrays of the pieces that are not valid UTF-8 make the text again.
+            _, tokens = post("/tokenize", Dict("content" => "𓀀 ok"))
+            _, text = post("/detokenize", Dict("tokens" => tokens["tokens"]))
+            @test text["content"] == "𓀀 ok"
+            @test collect(UInt8, Iterators.flatten(p isa AbstractVector ? p : codeunits(p) for p in pieces)) == codeunits("𓀀 ok")
+        end
+    end
+end
+
+@testitem "token routes: model selection in router mode" setup = [TokenServer, FakeRouter] begin
+    using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
+    using .FakeRouter: entry
+    const S = AnviLLMServer
+
+    gguf = last(first(GGUFS))
+    if isfile(joinpath(MODELS, gguf))
+        loads = String[]
+        load(e) = (push!(loads, e.id); tokenizer_engine(gguf))
+        r = S.Router([entry("a"), entry("b")], load; free = () -> 8 * 2^30, log = devnull)
+        with_server(r) do post
+            s, e = post("/tokenize", Dict("content" => "hi"))
+            @test s == 400 && e["error"]["message"] == "model name is missing from the request"
+            s, e = post("/tokenize?autoload=false", Dict("model" => "a", "content" => "hi"))
+            @test s == 400 && e["error"]["message"] == "model is not loaded" && isempty(loads)
+            s, e = post("/tokenize", Dict("model" => "zzz", "content" => "hi"))
+            @test s == 400 && e["error"]["message"] == "model 'zzz' not found"
+            s, t = post("/tokenize", Dict("model" => "a", "content" => "hi"))
+            @test s == 200 && !isempty(t["tokens"]) && loads == ["a"]
+            @test post("/detokenize", Dict("model" => "a", "tokens" => t["tokens"]))[2] == Dict("content" => "hi")
+            @test post("/v1/messages/count_tokens", Dict("model" => "a", "messages" => [Dict("role" => "user", "content" => "hi")]))[2]["input_tokens"] > 0
+            @test post("/apply-template", Dict("model" => "a", "messages" => [Dict("role" => "user", "content" => "hi")]))[1] == 200
+            @test loads == ["a"] # served by the loaded model
+        end
+    end
+end
+
+@testitem "token routes: billing header and Responses requests" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+
+    # The stamp of a billing header is replaced; other system prompts are unchanged.
+    header = "x-anthropic-billing-header: cc_version=2.1.101.e51; cc_entrypoint=cli; cch=a5145;You are Claude Code."
+    @test S.normalize_billing_header(header) == replace(header, "a5145" => "fffff")
+    @test S.normalize_billing_header("x-anthropic-billing-header: cch=a5145") == "x-anthropic-billing-header: cch=a5145"
+    @test S.normalize_billing_header("x-anthropic-billing-header: nothing") == "x-anthropic-billing-header: nothing"
+    @test S.normalize_billing_header("You are Claude. cch=a5145;") == "You are Claude. cch=a5145;"
+    body = Dict{String, Any}("system" => [Dict("type" => "text", "text" => header), Dict("type" => "text", "text" => " More.")], "messages" => [Dict("role" => "user", "content" => "hi")])
+    @test S.anthropic_to_openai(body)["messages"][1]["content"] == replace(header, "a5145" => "fffff") * " More."
+
+    # Responses requests become chat requests.
+    chat = S.responses_to_openai(
+        Dict{String, Any}(
+            "model" => "m", "instructions" => "Be brief.", "max_output_tokens" => 7, "reasoning" => Dict("effort" => "low"),
+            "tools" => [Dict("type" => "function", "name" => "f", "parameters" => Dict()), Dict("type" => "web_search")],
+            "input" => [
+                Dict("role" => "user", "content" => "Hi"),
+                Dict("role" => "assistant", "type" => "message", "content" => [Dict("type" => "output_text", "text" => "Checking.")]),
+                Dict("type" => "function_call", "call_id" => "c1", "name" => "f", "arguments" => "{}"),
+                Dict("type" => "function_call_output", "call_id" => "c1", "output" => "ok"),
+            ],
+        )
+    )
+    @test !haskey(chat, "input") && !haskey(chat, "instructions") && !haskey(chat, "max_output_tokens") && !haskey(chat, "reasoning")
+    @test chat["max_tokens"] == 7 && chat["reasoning_effort"] == "low"
+    @test [m["role"] for m in chat["messages"]] == ["system", "user", "assistant", "tool"]
+    @test chat["messages"][3]["content"] == [Dict("text" => "Checking.", "type" => "text")] && only(chat["messages"][3]["tool_calls"])["id"] == "c1"
+    @test length(chat["tools"]) == 1 && chat["tools"][1]["function"]["strict"] === true && !haskey(chat["tools"][1]["function"], "type")
+    @test_throws "'input' is required" S.responses_to_openai(Dict{String, Any}())
+    @test_throws "'previous_response_id' is not supported" S.responses_to_openai(Dict{String, Any}("input" => "x", "previous_response_id" => "r"))
+    @test_throws "'input' must be a string or array of objects" S.responses_to_openai(Dict{String, Any}("input" => 3))
+    @test_throws "Cannot determine type of 'item'" S.responses_to_openai(Dict{String, Any}("input" => [Dict("foo" => 1)]))
+end

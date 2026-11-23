@@ -745,6 +745,9 @@ end
 
 with_engine(f, r::Router, body, target) = with_model(f, r, get(body, "model", nothing); autoload = autoload_param(target))
 
+# A router loads the request's model first, which only the worker does.
+token_job(f, w::Worker{Router}, r, body, target, what) = run_job!(_ -> with_engine(e -> f(e, body), w.backend, body, target), w, r, what)
+
 # A query parameter of the request target, or `nothing`.
 function query_param(target, key)
     q = HTTP.URIs.queryparams(HTTP.URIs.URI(target))
