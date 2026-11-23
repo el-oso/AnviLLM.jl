@@ -511,7 +511,7 @@ sample!(st::ModelState, s::Sampler, history = ()) = sample!(st.row, st.logits, s
 # The penalties, then the search for the cut of top-k and top-p, for a temperature above
 # zero: returns whether a cut applies and min-p's threshold (a logit difference). The
 # largest logit's index is left in `s.maxi`.
-function sample_filter!(s::Sampler, logits::DenseVector{Float32}, history)
+function sample_filter!(s::Sampler, logits::DenseVector{Float32}, history; top_k = s.params.top_k)
     p = s.params
     backend = get_backend(logits)
     V = length(logits)
@@ -526,7 +526,7 @@ function sample_filter!(s::Sampler, logits::DenseVector{Float32}, history)
         copyto!(s.pcounts, 1, collect(values(counts)), 1, n)
         penalty_kernel!(backend, 64)(logits, s.pids, s.pcounts, n, p.repeat_penalty, p.frequency_penalty, p.presence_penalty; ndrange = n)
     end
-    k = p.top_k > 0 ? min(p.top_k, V) : V
+    k = top_k > 0 ? min(top_k, V) : V
     topk = k < V
     use_cut = topk || p.top_p < 1
     minp_log = p.min_p > 0 ? log(p.min_p) : -Inf32
@@ -636,4 +636,53 @@ function sample_probs!(probs::DenseVector{Float32}, logits::DenseVector{Float32}
     )
     sample_normalize_kernel!(backend, 256)(probs, s.zpart, Val(GREEDY_GROUPS); ndrange = 256 * GREEDY_GROUPS)
     return probs
+end
+
+# Sets the logits of the tokens whose bit in the words of `mask` from `offset + 1` is clear to `-Inf`. Bit
+# `id & 31` of word `offset + (id >> 5) + 1` is the 0-based token `id`.
+@kernel function token_mask_kernel!(logits, mask, offset)
+    i = @index(Global, Linear)
+    if i <= length(logits)
+        id = (i - 1) % UInt32
+        w = mask[offset + (id >> 5) % Int + 1]
+        if iszero((w >> (id & UInt32(31))) & UInt32(1))
+            logits[i] = -Inf32
+        end
+    end
+end
+
+"""
+    apply_token_mask!(logits, mask, offset = 0) -> logits
+
+Sets to `-Inf` the logits of the tokens that the bitset in the `UInt32` device vector
+`mask` does not allow, the `cld(length(logits), 32)` words after the first `offset`: token `id`
+(0-based) is allowed when bit `id & 31` of `mask[offset + (id >> 5) + 1]` is set.
+"""
+function apply_token_mask!(logits::DenseVector{Float32}, mask::DenseVector{UInt32}, offset::Integer = 0)
+    0 <= offset && offset + cld(length(logits), 32) <= length(mask) ||
+        throw(DimensionMismatch(lazy"the $(cld(length(logits), 32)) words of a mask after offset $offset do not fit in the $(length(mask)) words of mask"))
+    token_mask_kernel!(get_backend(logits), 256)(logits, mask, offset; ndrange = length(logits))
+    return logits
+end
+
+"""
+    resample!(out, logits, s::Sampler, mask, offset = 0, allowed = typemax(Int)) -> out
+
+Draws again after a [`sample!`](@ref) whose token was not allowed: the tokens that
+the bitset in `mask` at `offset` leaves out ([`apply_token_mask!`](@ref)) are removed from `logits`, and the
+draw uses the filters of `s.params` and the random noise of that `sample!`. The penalties are
+not applied again: `sample!` already changed `logits` with them. `allowed`, the number of tokens
+the bitset allows, lets top-k keep them all when there are no more than `top_k`.
+"""
+function resample!(
+        out::DenseVector{<:Integer}, logits::DenseVector{Float32}, s::Sampler, mask::DenseVector{UInt32}, offset::Integer = 0,
+        allowed::Integer = typemax(Int),
+    )
+    s.step > 0 || throw(ArgumentError("resample! needs a sample! before it"))
+    apply_token_mask!(logits, mask, offset)
+    s.params.temperature <= 0 && return greedy!(out, logits, s.bestv, s.besti)
+    # Top-k keeps every allowed token when there are no more than k of them; the search for its cut
+    # would otherwise end among the many logits that the mask set to -Inf.
+    use_cut, minp_log = sample_filter!(s, logits, (); top_k = allowed <= s.params.top_k ? 0 : s.params.top_k)
+    return draw!(out, logits, s, use_cut, minp_log, s.step - 1)
 end

@@ -163,3 +163,97 @@ end
     targets!(DEV_BACKEND, 256)(got, DevArray(ps), DevArray(ts), DEV_BACKEND; ndrange = n)
     @test Array(got) == mass_target.(ps, ts, Ref(CPU()))
 end
+
+@testitem "apply_token_mask! and resample! draw only from the allowed tokens" setup = [Dev] begin
+    using AnviLLM, Random
+
+    V = 5000 # more logits than the sampler gathers to sort
+    rng = MersenneTwister(3)
+    x = randn(rng, Float32, V) .* 3
+    nw = cld(V, 32)
+    # The first bitset allows a few tokens, the second only the largest logit's token, the third all.
+    allowed = [7, 42, 43, 500, 999, 4001]
+    words = zeros(UInt32, 3 * nw)
+    for id in allowed
+        words[(id >> 5) + 1] |= UInt32(1) << (id & 31)
+    end
+    best = argmax(x) - 1
+    words[nw + (best >> 5) + 1] |= UInt32(1) << (best & 31)
+    words[(2 * nw + 1):end] .= typemax(UInt32)
+    mask = DevArray(words)
+
+    # The mask removes exactly the disallowed logits.
+    xd = DevArray(copy(x))
+    apply_token_mask!(xd, mask)
+    y = Array(xd)
+    @test all(y[id + 1] == x[id + 1] for id in allowed)
+    @test count(isinf, y) == V - length(allowed) && all(<(0), y[isinf.(y)])
+    xd = DevArray(copy(x))
+    apply_token_mask!(xd, mask, 2 * nw)
+    @test Array(xd) == x
+    @test_throws DimensionMismatch apply_token_mask!(DevArray(zeros(Float32, 1000_000)), mask)
+
+    # Greedy: the largest allowed logit, whatever the first draw was.
+    p = SamplingParams(temperature = 0, top_k = 0, top_p = 1, min_p = 0)
+    out = devzeros(Int32, 1)
+    s = Sampler(p, xd; seed = 1)
+    xd = DevArray(copy(x))
+    sample!(out, xd, s)
+    @test Array(out)[1] == best
+    resample!(out, xd, s, mask)
+    @test Array(out)[1] == allowed[argmax(x[allowed .+ 1])]
+    @test_throws ArgumentError resample!(out, xd, Sampler(p, xd; seed = 1), mask)
+
+    # Sampled: only allowed tokens, in the proportions of the filtered distribution over them.
+    p = SamplingParams(temperature = 1, top_k = 40, top_p = 1, min_p = 0)
+    counts = Dict(id => 0 for id in allowed)
+    n = 4000
+    s = Sampler(p, xd; seed = 5)
+    for _ in 1:n
+        copyto!(xd, x)
+        sample!(out, xd, s)
+        resample!(out, xd, s, mask, 0, length(allowed))
+        counts[Int(Array(out)[1])] += 1
+    end
+    @test sum(values(counts)) == n
+    w = exp.(Float64.(x[allowed .+ 1]) .- maximum(x[allowed .+ 1]))
+    pr = w ./ sum(w)
+    for (i, id) in enumerate(allowed)
+        @test abs(counts[id] / n - pr[i]) < 5 * sqrt(pr[i] * (1 - pr[i]) / n) + 1.0e-3
+    end
+
+    # Top-k below the number of allowed tokens keeps the largest of them; without the count, the
+    # cut would fall among the masked logits, which the sampler cannot sort.
+    p = SamplingParams(temperature = 1, top_k = 3, top_p = 1, min_p = 0)
+    s = Sampler(p, xd; seed = 6)
+    top3 = allowed[sortperm(x[allowed .+ 1]; rev = true)[1:3]]
+    seen = Set{Int}()
+    for _ in 1:300
+        copyto!(xd, x)
+        sample!(out, xd, s)
+        resample!(out, xd, s, mask, 0, length(allowed))
+        push!(seen, Int(Array(out)[1]))
+    end
+    @test issubset(seen, Set(top3)) && top3[1] in seen
+    p = SamplingParams(temperature = 1, top_k = 40, top_p = 1, min_p = 0)
+    s = Sampler(p, xd; seed = 6)
+    copyto!(xd, x)
+    sample!(out, xd, s)
+    @test_throws "equal keys" resample!(out, xd, s, mask)
+
+    # The same seed and step give the same redraw; penalties are not applied twice.
+    p = SamplingParams(temperature = 0.8, top_k = 0, top_p = 1, min_p = 0, repeat_penalty = 2, penalty_last_n = 8)
+    draw_twice() = begin
+        s = Sampler(p, xd; seed = 9)
+        copyto!(xd, x)
+        sample!(out, xd, s, Int32[allowed[1], allowed[2]])
+        after_sample = Array(xd)
+        resample!(out, xd, s, mask)
+        return Array(out)[1], after_sample, Array(xd)
+    end
+    a, b = draw_twice(), draw_twice()
+    @test a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+    @test a[1] in allowed
+    # The penalties changed the logits once, in sample!; resample! only masked them.
+    @test all(a[3][id + 1] == a[2][id + 1] for id in allowed)
+end
