@@ -142,6 +142,9 @@ function define_fp8_decode!()
 end
 
 function __init__()
+    # A package that depends on this extension loads it while it precompiles, when methods
+    # cannot be added to it.
+    Base.generating_output() && return nothing
     AMDGPU.functional() && AnviLLM.has_fp8_decode(ROCBackend()) && define_fp8_decode!()
     return nothing
 end
