@@ -112,11 +112,18 @@ function DraftState(
         cache_v::KVFormat = F16Format(), chunk::Integer = 64,
     )
     st = ModelState(head.model, to_device; nctx, cache_k, cache_v, chunk, graphs = false)
-    n = head.model.nembd
-    z(len) = to_device(zeros(Float32, len))
-    packed = to_device(zeros(Float16, matmul_scratch_length(head.eh.fmt, head.eh.K, chunk; parts = st.pre.parts)))
-    logits = isnothing(head.vocab) ? st.logits : to_device(fill(-Inf32, head.model.embed.M))
-    return DraftState(st, logits, z(n * chunk), z(n * chunk), z(n * chunk), z(2n * chunk), z(n * chunk), packed, Int(chunk))
+    try
+        return freeing_on_error(to_device) do td
+            n = head.model.nembd
+            z(len) = td(zeros(Float32, len))
+            packed = td(zeros(Float16, matmul_scratch_length(head.eh.fmt, head.eh.K, chunk; parts = st.pre.parts)))
+            logits = isnothing(head.vocab) ? st.logits : td(fill(-Inf32, head.model.embed.M))
+            return DraftState(st, logits, z(n * chunk), z(n * chunk), z(n * chunk), z(2n * chunk), z(n * chunk), packed, Int(chunk))
+        end
+    catch
+        release!(st)
+        rethrow()
+    end
 end
 
 """

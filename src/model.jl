@@ -297,7 +297,35 @@ function StepGraphs(m::Model, backend)
     return StepGraphs{H}(Tuple(keys))
 end
 
-function ModelState(
+# `to_device` that keeps what it returns, so a construction that throws part way frees the
+# arrays it had placed. `kv_array` notes a cache array itself (`note!`) and places it with the
+# untracked `to_device`, because the backend's `cache_array` may return a view of an allocation
+# it has already released.
+struct Tracked{D}
+    to_device::D
+    held::Vector{Any}
+end
+(t::Tracked)(x) = note!(t, t.to_device(x))
+untracked(t::Tracked) = t.to_device
+untracked(to_device) = to_device
+note!(t::Tracked, a) = (push!(t.held, a); a)
+note!(_, a) = a
+
+# `f(to_device)`, where an exception frees every array `f` placed with `to_device` first.
+function freeing_on_error(f, to_device)
+    t = Tracked(to_device, Any[])
+    try
+        return f(t)
+    catch
+        foreach(free_arrays!, t.held)
+        isempty(t.held) || settle_frees!(get_backend(first(t.held)))
+        rethrow()
+    end
+end
+
+ModelState(m::Model, to_device; kwargs...) = freeing_on_error(td -> build_state(m, td; kwargs...), to_device)
+
+function build_state(
         m::Model, to_device; nctx::Integer = 4096, cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format(),
         persistent::Bool = false, graphs::Bool = has_graphs(get_backend(m.ids0)) && !persistent,
         chunk::Integer = 0, prefill_parts::Integer = 1,

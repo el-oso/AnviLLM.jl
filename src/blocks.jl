@@ -104,7 +104,8 @@ end
 free_arrays!(c::KVCache) = (free_arrays!(c.k); free_arrays!(c.v))
 
 # `len` zeros of `T` for a cache's keys or values, placed on the device by `cache_array`.
-kv_array(to_device, ::Type{T}, len) where {T} = cache_array(get_backend(to_device(T[])), to_device, T, len)
+kv_array(to_device, ::Type{T}, len) where {T} =
+    note!(to_device, cache_array(get_backend(untracked(to_device)(T[])), untracked(to_device), T, len))
 # `nrows` zero rows of `hd` values stored in `fmt`, for a cache's keys or values.
 kv_array(to_device, ::F16Format, hd, nrows) = kv_array(to_device, Float16, hd * nrows)
 kv_array(to_device, ::F32Format, hd, nrows) = kv_array(to_device, Float32, hd * nrows)

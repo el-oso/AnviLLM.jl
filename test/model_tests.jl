@@ -1378,6 +1378,66 @@ end
     end
 end
 
+@testitem "ModelState and DraftState free every array they allocated before they failed" setup = [Dev] begin
+    using AnviLLM
+
+    struct UnknownFormat <: AnviLLM.AbstractQuantFormat end
+
+    m = load_model(AnviLLM.synthetic_ggufs(Val(:gemma4))[2], DevArray; warm = false, nctx = 128)
+    head = AnviLLM.DraftHead(m, nothing, nothing, m.output.w)
+    calls = Ref(0)
+    limit = Ref(typemax(Int))
+    held = Any[]
+    function to_device(x)
+        (calls[] += 1) > limit[] && error("allocation refused")
+        a = DevArray(x)
+        push!(held, a)
+        return a
+    end
+    # A freed ROCArray's buffer reference throws when read.
+    isfreed(a) = try
+        a.buf[]
+        false
+    catch
+        true
+    end
+    # Fails the `k`th allocation, or runs `build` to its end when `k` is `nothing`.
+    function attempt(build, k)
+        empty!(held)
+        calls[] = 0
+        limit[] = isnothing(k) ? typemax(Int) : k - 1
+        return build()
+    end
+    builds = [
+        "ModelState" => () -> ModelState(m, to_device; nctx = 64, chunk = 4),
+        "DraftState" => () -> DraftState(head, to_device; nctx = 64, chunk = 4),
+    ]
+    for (name, build) in builds
+        st = attempt(build, nothing)
+        total = calls[]
+        release!(st)
+        for k in unique([1, 2, total ÷ 4, total ÷ 2, total - 1, total])
+            @test_throws "allocation refused" attempt(build, k)
+            small = filter(a -> length(a) > 0, held)
+            DevArray === Array || @test all(isfreed, small)
+        end
+    end
+
+    limit[] = typemax(Int)
+    # An unknown value-cache format fails after the key cache of the first attention layer exists.
+    empty!(held)
+    @test_throws "is not a cache format" ModelState(m, to_device; nctx = 64, cache_v = UnknownFormat())
+    small = filter(a -> length(a) > 0, held)
+    @test !isempty(small)
+    DevArray === Array || @test all(isfreed, small)
+
+    # A draft state without prompt-chunk buffers fails after its model state is built.
+    empty!(held)
+    @test_throws FieldError DraftState(head, to_device; nctx = 64, chunk = 0)
+    DevArray === Array || @test all(isfreed, filter(a -> length(a) > 0, held))
+    release!(m)
+end
+
 @testitem "small uploads after a large free keep their data (settle_frees!)" setup = [Dev] begin
     using AnviLLM
 
