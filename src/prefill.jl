@@ -65,7 +65,9 @@ chunk_packed(moe::MoE, chunk, parts) = max(
 )
 function chunk_buffers(moe::MoE, chunk)
     E, n, F, S = moe.router.M, moe.router.K, moe.down.K, moe.k * chunk
-    base = (logits = E * chunk, ids = (Int32, S), rw = S, gu = 2F * S, act = F * S, stage = n * S)
+    # `act` holds one position's activations: only the position-by-position paths use it (the tile path
+    # fuses the activation into `matmul_experts!`).
+    base = (logits = E * chunk, ids = (Int32, S), rw = S, gu = 2F * S, act = F * moe.k, stage = n * S)
     isnothing(moe.offload) && return base
     np = moe.offload.npred * min(chunk, COLS_MAX)
     return merge(base, (sids = (Int32, S), e2s = (Int32, E), pred = (Int32, np), pred_rw = np, pred_x = n))
