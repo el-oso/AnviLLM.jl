@@ -333,11 +333,12 @@ end
     rng = MersenneTwister(37)
     blocks(f, hd, n) = BlockRows(f, DevArray(reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, randn(rng, Float32, hd)) for _ in 1:n])))
     fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat(), F8E4M3Format())
-    # The kernel runs on a backend with `mma_tile`. Head sizes 256 and 512; rings smaller and
-    # larger than a tile of 256 positions (and one the positions wrap around); a sliding
-    # window; Q8_0 keys with Q4_0 values; one split and many.
+    # The kernel runs on a backend with `mma_tile`. Head sizes 256 (6 and 8 query heads per
+    # key/value head) and 512; rings smaller and larger than a tile of 256 positions (and one
+    # the positions wrap around); a sliding window; Q8_0 keys with Q4_0 values; one split and
+    # many.
     AnviLLM.has_mma_tile(DEV_BACKEND) && for (kf, vf) in (((f, f) for f in fmts)..., (Q8_0Format(), Q4_0Format())),
-            (hd, nh, nkv, ns, last, window) in ((256, 24, 4, 71, 70, 0), (256, 24, 4, 1100, 1000, 0), (512, 8, 2, 700, 1300, 512), (256, 24, 4, 300, 2000, 300)),
+            (hd, nh, nkv, ns, last, window) in ((256, 24, 4, 71, 70, 0), (256, 24, 4, 1100, 1000, 0), (256, 16, 2, 1100, 1000, 0), (512, 8, 2, 700, 1300, 512), (256, 24, 4, 300, 2000, 300)),
             groups in (nothing, 8, 1024)
         kc, vc = blocks(kf, hd, nkv * ns), blocks(vf, hd, nkv * ns)
         @test block_token_attention(kc, vc, hd, nh ÷ nkv)

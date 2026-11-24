@@ -69,6 +69,44 @@ for (f, sa) in ((:dot4_us, "false"), (:dot4_ss, "true"))
         Base.llvmcall(($ir, "entry"), Int32, Tuple{UInt32, UInt32, Int32}, a, b, c)
 end
 
+# An empty inline assembly with `w` as an in-out operand and the sums `s` as inputs: no
+# instruction, but `w` is a result of it, so its uses wait for `s`.
+@generated function AnviLLM.order_after(w::UInt32, s::NTuple{N, Float32}, ::ROCBackend) where {N}
+    args = join(("float %s$i" for i in 1:N), ", ")
+    cons = join(fill("v", N), ",")
+    ir = """
+    define i32 @entry(i32 %w, $args) #0 {
+      %r = call i32 asm "", "=v,0,$cons"(i32 %w, $args)
+      ret i32 %r
+    }
+    attributes #0 = { alwaysinline }
+    """
+    return :(Base.llvmcall($((ir, "entry")), UInt32, Tuple{UInt32, $(ntuple(_ -> Float32, N)...)}, w, s...))
+end
+
+# FP8 keys take their queries from global memory with loads that the compiler may issue as
+# scalar loads: the addresses are the same in every lane and the array is not written while
+# the kernel reads it, which `!invariant.load` states. The 8 values of a load are 32 bytes
+# of scalar registers in place of 8 local-memory reads per lane.
+function AnviLLM.uniform_queries(::AnviLLM.F8E4M3Format, qs, q::AMDGPU.Device.ROCDeviceArray, qb, n, ::ROCBackend)
+    checkbounds(q, (qb + 1):(qb + n))
+    return AnviLLM.UniformQueries(q, qb)
+end
+@inline function AnviLLM.queries8(u::AnviLLM.UniformQueries{<:AMDGPU.Device.ROCDeviceArray}, i0)
+    ir = """
+    define <8 x float> @entry(i64 %p) #0 {
+      %a = inttoptr i64 %p to ptr addrspace(1)
+      %v = load <8 x float>, ptr addrspace(1) %a, align 4, !invariant.load !0
+      ret <8 x float> %v
+    }
+    attributes #0 = { alwaysinline }
+    !0 = !{}
+    """
+    p = reinterpret(Int64, pointer(u.q) + 4 * (u.base + i0))
+    v = Base.llvmcall((ir, "entry"), NTuple{8, VecElement{Float32}}, Tuple{Int64}, p)
+    return map(x -> x.value, v)
+end
+
 const WMMA = AMDGPU.Device.WMMA_RDNA4
 
 # gfx12's transposed 16-byte load: within each group of 8 lanes, lane `j` supplies the
