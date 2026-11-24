@@ -2151,3 +2151,26 @@ end
     @test CALLS == [:register, :unregister]
     @test !haskey(AnviLLM.REGISTERED, p)
 end
+
+@testitem "warm_mailbox! frees the arrays it allocates" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM
+
+    m = load_model(first(AnviLLM.synthetic_ggufs(Val(:qwen35moe))), DevArray; warm = false, nctx = 64, expert_cache_mib = 64)
+    held = Any[]
+    function to_device(x)
+        a = DevArray(x)
+        push!(held, a)
+        return a
+    end
+    # A freed ROCArray's buffer reference throws when read.
+    isfreed(a) = try
+        a.buf[]
+        false
+    catch
+        true
+    end
+    AnviLLM.warm_mailbox!(m.offload, to_device)
+    @test !isempty(held)
+    @test all(isfreed, held)
+    release!(m)
+end

@@ -1208,6 +1208,9 @@ function warm_mailbox!(off::ExpertOffload, to_device)
     off.wait_base = 0
     isnothing(off.trace) || empty!(off.trace)
     KernelAbstractions.synchronize(off.backend)
+    # The kernels that read the temporaries have finished.
+    foreach(free_arrays!, (ids, pred, sids))
+    settle_frees!(off.backend)
     return nothing
 end
 
