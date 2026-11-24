@@ -314,3 +314,44 @@ end
     @test_throws "columns are not in" matvec_cols!(devzeros(Float32, 40), w, devzeros(Float32, 256 * 9), 9)
     @test_throws "y has" matvec_cols!(devzeros(Float32, 1), w, devzeros(Float32, 512), 2)
 end
+
+@testitem "load_draft_head frees every array it allocated before it failed (real GGUF)" setup = [Dev] skip = !isfile(joinpath(get(ENV, "ANVILLM_TEST_MODELS", "/home/el_oso/Documents/claude/ornith15/models"), "mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf")) begin
+    using AnviLLM, GGUFForge
+
+    f = read_gguf(joinpath(MODELS, "mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf"))
+    calls = Ref(0)
+    limit = Ref(typemax(Int))
+    held = Any[]
+    function to_device(x)
+        (calls[] += 1) > limit[] && error("allocation refused")
+        a = DevArray(x)
+        push!(held, a)
+        return a
+    end
+    isfreed(a) = try
+        a.buf[]
+        false
+    catch
+        true
+    end
+    free() = (devsync(); AnviLLM.reclaim_device_memory!(DEV_BACKEND); AnviLLM.free_device_memory(DEV_BACKEND))
+    GC.gc(true)
+    before = isnothing(AnviLLM.free_device_memory(DEV_BACKEND)) ? nothing : free()
+    head = load_draft_head(f, to_device)
+    weights = isnothing(before) ? nothing : before - free()
+    release!(head)
+    # Only the last allocation is refused, after the weights are on the device.
+    limit[] = calls[] - 1
+    calls[] = 0
+    empty!(held)
+    GC.gc(true)
+    before = isnothing(weights) ? nothing : free()
+    for _ in 1:2
+        calls[] = 0
+        @test_throws "allocation refused" load_draft_head(f, to_device)
+    end
+    isnothing(before) || @test before - free() < weights ÷ 2
+    small = filter(a -> length(a) > 0, held)
+    @test !isempty(small)
+    DevArray === Array || @test all(isfreed, small)
+end

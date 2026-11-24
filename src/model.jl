@@ -542,9 +542,9 @@ function load_model(
         warm && warm_up!(m, loader, to_device; nctx, cache_k, cache_v)
         return m
     catch
-        # The caller gets nothing to free, so everything allocated is freed here.
+        # The caller gets nothing to free: the arrays the loader handed out and the offload are freed here.
+        foreach(free_arrays!, loader.allocated)
         if isnothing(m)
-            foreach(c -> free_arrays!(first(c)), loader.copies)
             isnothing(offload) || release_offload!(offload[1])
         else
             release!(m)

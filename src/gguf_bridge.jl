@@ -84,24 +84,30 @@ and given to `upload` for the weights. `upload` allocates each weight on the dev
 copies it from the file through two reused host buffers of `staging` bytes, a multiple of
 the weights' element sizes. The file's mapped pages are never the source of a device copy:
 such copies stalled processes that loaded models one after another (DESIGN.md, "Startup").
-With `deferred`, it only allocates and records the copy, for `copy_weights!`. With `offload` (an
+With `deferred`, it only allocates and records the copy, for `copy_weights!`. It keeps every array it
+allocates (`allocated`), so that a failed load can free them. With `offload` (an
 [`ExpertOffload`](@ref) and its plan), a recipe that supports it keeps the experts in host memory.
 """
 struct WeightLoader{D}
     to_device::D
     staging::NTuple{2, Vector{UInt8}}
     copies::Vector{Any}
+    allocated::Vector{Any}
     deferred::Bool
     offload::Any
 end
 WeightLoader(to_device; deferred::Bool = false, staging::Integer = STAGING_BYTES, offload = nothing) =
-    WeightLoader(to_device, (Vector{UInt8}(undef, staging), Vector{UInt8}(undef, staging)), Any[], deferred, offload)
+    WeightLoader(to_device, (Vector{UInt8}(undef, staging), Vector{UInt8}(undef, staging)), Any[], Any[], deferred, offload)
 
 # The offload a loader (or other `to_device`) carries, as `(offload, plan)`, or `nothing`.
 offload_of(l::WeightLoader) = l.offload
 offload_of(::Any) = nothing
 
-(l::WeightLoader)(x) = l.to_device(x)
+function (l::WeightLoader)(x)
+    a = l.to_device(x)
+    push!(l.allocated, a)
+    return a
+end
 
 # A multiple of every weight element size (as is 8, the smallest staging size).
 const STAGING_BYTES = 64 << 20
@@ -117,6 +123,7 @@ function upload(l::WeightLoader, ::Type{T}, pieces) where {T}
         iszero(length(p) % sizeof(T)) || throw(ArgumentError(lazy"a piece of $(length(p)) bytes is not a whole number of $T"))
     end
     dst = similar(l.to_device(T[]), nbytes ÷ sizeof(T))
+    push!(l.allocated, dst)
     l.deferred ? push!(l.copies, (dst, pieces)) : copy_pieces!(l, dst, pieces)
     return dst
 end

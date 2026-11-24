@@ -1331,6 +1331,53 @@ end
     end
 end
 
+
+@testitem "load_model frees every array a recipe allocated before it failed, with and without the warm step" setup = [Dev] begin
+    using AnviLLM
+
+    g = AnviLLM.synthetic_ggufs(Val(:gemma4))[2]
+    calls = Ref(0)
+    limit = Ref(typemax(Int))
+    held = Any[]
+    function to_device(x)
+        (calls[] += 1) > limit[] && error("allocation refused")
+        a = DevArray(x)
+        push!(held, a)
+        return a
+    end
+    # A freed ROCArray's buffer reference throws when read.
+    isfreed(a) = try
+        a.buf[]
+        false
+    catch
+        true
+    end
+    free() = (devsync(); AnviLLM.reclaim_device_memory!(DEV_BACKEND); AnviLLM.free_device_memory(DEV_BACKEND))
+    # A load that succeeds shows how much device memory the weights take, and how many
+    # allocations the recipe makes.
+    GC.gc(true)
+    before = isnothing(AnviLLM.free_device_memory(DEV_BACKEND)) ? nothing : free()
+    m = load_model(g, to_device; warm = false, nctx = 128)
+    weights = isnothing(before) ? nothing : before - free()
+    release!(m)
+    # Every allocation but the last two succeeds, so the recipe fails after uploading its weights.
+    limit[] = calls[] - 2
+    for warm in (false, true)
+        empty!(held)
+        GC.gc(true)
+        used = isnothing(weights) ? nothing : free()
+        for _ in 1:3
+            calls[] = 0
+            @test_throws "allocation refused" load_model(g, to_device; warm, nctx = 128)
+        end
+        # No garbage collection before the checks: an unreachable, unfreed array would still count.
+        isnothing(used) || @test used - free() < weights ÷ 2
+        small = filter(a -> length(a) > 0, held)
+        @test !isempty(small)
+        DevArray === Array || @test all(isfreed, small)
+    end
+end
+
 @testitem "small uploads after a large free keep their data (settle_frees!)" setup = [Dev] begin
     using AnviLLM
 

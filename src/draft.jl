@@ -49,7 +49,14 @@ function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; sha
         allunique(ids) || throw(ArgumentError("the draft vocabulary repeats a token id"))
     end
     settle_frees!(get_backend(to_device(UInt8[])))
-    return draft_recipe(Val(Symbol(arch)), f, to_device, target, shared, ids)
+    loader = WeightLoader(to_device)
+    try
+        return draft_recipe(Val(Symbol(arch)), f, loader, target, shared, ids)
+    catch
+        # What the recipe allocated before it failed. Arrays shared with `target` are not the loader's.
+        foreach(free_arrays!, loader.allocated)
+        rethrow()
+    end
 end
 
 draft_recipe(::Val{A}, f, to_device, target, shared, vocab) where {A} = throw(ArgumentError(lazy"no draft head recipe for architecture $A"))
