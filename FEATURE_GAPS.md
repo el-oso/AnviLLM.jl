@@ -95,7 +95,7 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | Prefill assistant | `--prefill-assistant` | Missing | n/a | No handling of a trailing assistant message. |
 | Skip chat parsing | `--skip-chat-parsing` | Missing | n/a | |
 | Apply template endpoint | `POST /apply-template` | Has | `tokens.jl` | Prompt equals llama.cpp's on the recorded requests. |
-| Typed message content | per-template content format | Missing | `chat_template.jl:1800` | Text parts of a message are joined with a newline; llama.cpp hands templates that iterate over content parts the parts unjoined (`First part.Second part.`). |
+| Typed message content | per-template content format | Partial | `chat_template.jl:1800` | Text parts of a message are joined with a newline, as llama.cpp joins them for a template that takes only string content (`common/chat.cpp`, `concat_content_parts`). llama.cpp probes each template and hands one that iterates over content parts the parts unjoined (`First part.Second part.`); `template_context` supports that (`typed_content = true`), but no caller detects the template's capability. |
 
 ## Reasoning
 
