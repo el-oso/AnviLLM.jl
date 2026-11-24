@@ -60,7 +60,9 @@ function TokenTrie(pieces, eog::AbstractVector{Bool}, nlogits::Integer)
     offsets = Vector{Int32}(undef, nvocab + 1)
     for id in 0:(nvocab - 1)
         offsets[id + 1] = length(bytes) + 1
-        append!(bytes, pieces(id))
+        piece = pieces(id)
+        nul = findfirst(iszero, piece)
+        append!(bytes, isnothing(nul) ? piece : view(piece, 1:(nul - 1))) # a NUL ends the text
     end
     offsets[nvocab + 1] = length(bytes) + 1
     len(id) = Int(offsets[id + 2] - offsets[id + 1])
@@ -288,7 +290,8 @@ function match_char(g::Grammar, p::Int, cp::UInt32)
 end
 
 # Whether some completion of the partial UTF-8 character (`value`, `remain` bytes to go) can
-# satisfy the character class at `p`.
+# satisfy the character class at `p`, as llama.cpp decides it for a token that ends inside a
+# character: a negated class whose ranges merely overlap the completions rejects.
 function match_partial(g::Grammar, p::Int, value::UInt32, remain::Integer)
     positive = g.etype[p] == G_CHAR || g.etype[p] == G_CHAR_ANY
     (remain < 0 || (remain == 1 && value < 2)) && return false
@@ -311,6 +314,39 @@ function match_partial(g::Grammar, p::Int, value::UInt32, remain::Integer)
         g.etype[p] == G_CHAR_ALT || break
     end
     return !positive
+end
+
+# Whether a completion of the partial character can satisfy the class at `p`. It prunes only
+# what no completion can satisfy, so a complete character is decided by `match_char` alone.
+function partial_possible(g::Grammar, p::Int, value::UInt32, remain::Integer)
+    positive = g.etype[p] == G_CHAR || g.etype[p] == G_CHAR_ANY
+    positive && return match_partial(g, p, value, remain)
+    (remain < 0 || (remain == 1 && value < 2)) && return false
+    low = value << (remain * 6)
+    high = low | ((UInt32(1) << (remain * 6)) - UInt32(1))
+    if iszero(low)
+        remain == 2 && (low = UInt32(1) << 11)
+        remain == 3 && (low = UInt32(1) << 16)
+    end
+    while true
+        if g.etype[p + 1] == G_RNG_UPPER
+            g.evalue[p] <= low && high <= g.evalue[p + 1] && return false
+            p += 2
+        else
+            g.evalue[p] == low == high && return false
+            p += 1
+        end
+        g.etype[p] == G_CHAR_ALT || break
+    end
+    return true
+end
+
+# Whether a token may end in `state`: not inside a character that no stack accepts (llama.cpp's rule).
+function ends_ok(g::Grammar, state::Int32)
+    remain = Int(g.state_remain[state])
+    iszero(remain) && return true
+    value = g.state_partial[state]
+    return any(s -> is_char_top(g, s) && match_partial(g, Int(g.top[s]), value, remain), g.state_stacks[state])
 end
 
 @inline function is_char_top(g::Grammar, s::Int32)
@@ -375,7 +411,7 @@ function compute_step(g::Grammar, state::Int32, b::UInt8)
         remain = UTF8_LEN[(b >> 4) + 1] - 1
         value = UInt32(b & ((UInt8(1) << (7 - remain)) - UInt8(1)))
     end
-    kept = Int32[s for s in stacks if is_char_top(g, s) && match_partial(g, Int(g.top[s]), value, remain)]
+    kept = Int32[s for s in stacks if is_char_top(g, s) && partial_possible(g, Int(g.top[s]), value, remain)]
     return intern_state!(g, kept, value, Int8(remain))
 end
 
@@ -407,6 +443,7 @@ function accept_token(g::Grammar, trie::TokenTrie, state::Int32, id::Integer)
         s = step_byte!(g, s, trie.bytes[k])
         s == DEAD && break
     end
+    s != DEAD && !ends_ok(g, s) && (s = DEAD)
     if g.has_tokens
         next = s == DEAD ? Int32[] : copy(g.state_stacks[s])
         partial, remain = s == DEAD ? (UInt32(0), Int8(0)) : (g.state_partial[s], g.state_remain[s])
@@ -428,7 +465,7 @@ end
 # --- masks -----------------------------------------------------------------------------------
 
 function walk_mask!(words, g::Grammar, t::TokenTrie, node::Int32, state::Int32)
-    tok = t.token_head[node]
+    tok = ends_ok(g, state) ? t.token_head[node] : Int32(0)
     while !iszero(tok)
         setbit!(words, tok - 1)
         tok = t.token_next[tok]
@@ -497,7 +534,7 @@ function mask_for!(g::Grammar, t::TokenTrie, state::Int32)
         if isnothing(i)
             all(iszero, words) &&
                 throw(GrammarError("the grammar allows no token here: no token of the vocabulary continues the output"))
-            entry = MaskEntry(Threads.atomic_add!(MASK_SERIAL, 1) + 1, words, sum(count_ones, words), 0)
+            entry = MaskEntry(Threads.atomic_add!(MASK_SERIAL, 1) + 1, words, sum(count_ones, words), g.clock + 1)
             push!(bucket, entry)
             evict_masks!(g)
         else

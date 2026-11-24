@@ -419,9 +419,10 @@ end
     @test rc("{}"; default = d) === d
     @test rc("""{"grammar": "root ::= \\"a\\""}"""; default = d).grammar == "root ::= \"a\""
     @test rc("""{"response_format": {"type": "text"}}"""; default = d) === d
+    # A response_format wins over a grammar, as in llama.cpp.
+    @test rc("""{"response_format": {"type": "json_object"}, "grammar": "root ::= \\"a\\""}""").kind === :json_schema
     # Errors.
     @test throws("Cannot use both json_schema and grammar", () -> rc("""{"json_schema": {}, "grammar": "root ::= \\"a\\""}"""))
-    @test throws("Cannot use both response_format and grammar", () -> rc("""{"response_format": {"type": "json_object"}, "grammar": "root ::= \\"a\\""}"""))
     @test throws("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: xml", () -> rc("""{"response_format": {"type": "xml"}}"""))
     @test throws("'grammar' must be a string", () -> rc("""{"grammar": 3}"""))
     @test throws("'response_format' must be an object", () -> rc("""{"response_format": "json"}"""))
@@ -500,10 +501,14 @@ end
         # The last one wins.
         _, options = S.parse_serve_args(["model.gguf", "--json-schema-file=$sf", "--grammar-file", gf])
         @test options[:constraint].kind === :grammar
+        _, options = S.parse_serve_args(["model.gguf", "-jf=$sf"])
+        @test options[:constraint].schema == JSON.parse("""{"type": "integer"}""")
         @test_throws "no such file" S.parse_serve_args(["model.gguf", "--grammar-file", joinpath(dir, "none")])
     end
     @test_throws "Undefined rule identifier" S.parse_serve_args(["model.gguf", "--grammar", "root ::= x"])
     @test_throws "not valid JSON" S.parse_serve_args(["model.gguf", "-j", "{"])
+    _, options = S.parse_serve_args(["model.gguf", "-j={\"type\": \"integer\"}"])
+    @test options[:constraint].schema == JSON.parse("""{"type": "integer"}""")
     @test_throws "unrecognized type" S.parse_serve_args(["model.gguf", "-j", """{"type": "nope"}"""])
     # A grammar that names tokens by text parses once the vocabulary is there.
     _, options = S.parse_serve_args(["model.gguf", "--grammar", "root ::= <think> \"a\""])
@@ -532,4 +537,62 @@ end
     @test S.constrained_reply(spec, reply, false).content == "{}" && S.constrained_reply(spec, reply, false).reasoning == "thinking"
     @test S.constrained_reply((; constraint = nothing), reply, false) === reply
     @test S.constrained_reply((; constraint = S.Constraint("root ::= \"a\"")), reply, false) === reply
+end
+
+@testitem "grammar: a negated class decides a complete character by its code point" setup = [GrammarFixtures] begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+    const F = GrammarFixtures
+    t = F.trie()
+    euro = F.token_id("€") # U+20AC, bytes E2 82 AC, shares its lead byte with U+20B0-U+2FFF
+    split = F.token_id("â\u0082") # the first two bytes of the character
+    g = F.compile("root ::= [^\\u20b0-\\u2fff]+")
+    @test !iszero(S.accept_token(g, t, g.initial, euro))
+    @test euro in F.allowed_by_mask(g, t, g.initial)
+    # A token that ends inside the character is rejected when the class overlaps its completions, as in llama.cpp.
+    @test iszero(S.accept_token(g, t, g.initial, split))
+    @test !(split in F.allowed_by_mask(g, t, g.initial))
+    @test F.allowed_by_mask(g, t, g.initial) == F.allowed_by_trying(g, t, g.initial)
+    # The excluded characters stay excluded.
+    g2 = F.compile("root ::= [^\\u20ac-\\u2fff]+")
+    @test iszero(S.accept_token(g2, t, g2.initial, euro))
+    # A positive class takes the same character.
+    g3 = F.compile("root ::= [\\u2000-\\u20ff]")
+    @test !iszero(S.accept_token(g3, t, g3.initial, euro))
+end
+
+@testitem "grammar: a token whose text begins with NUL is never allowed" setup = [GrammarFixtures] begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+    const F = GrammarFixtures
+    t = F.trie()
+    g = F.compile("root ::= .+")
+    @test iszero(S.accept_token(g, t, g.initial, 0))
+    @test !(0 in F.allowed_by_mask(g, t, g.initial))
+    # A NUL ends a token's text: the bytes after it do not count.
+    pieces(id) = id == 256 ? UInt8[0x61, 0x00, 0x62] : F.piece_bytes(id)
+    t2 = S.TokenTrie(pieces, F.EOG, F.NVOCAB + 5)
+    @test String(t2.bytes[S.piece_range(t2, 256)]) == "a"
+end
+
+@testitem "grammar: the mask cache stays within its bound and keeps the newest mask" setup = [GrammarFixtures] begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+    const F = GrammarFixtures
+    t = F.trie()
+    classes = String[]
+    for lo in 1:3, hi in 3:127
+        push!(classes, "[\\x0$lo-\\x" * string(hi; base = 16, pad = 2) * "]")
+    end
+    g = F.compile("root ::= " * join(classes, " "))
+    state = Ref(g.initial)
+    for _ in classes
+        entry = S.mask_for!(g, t, state[])
+        @test any(e -> e === entry, g.mask_by_content[S.content_hash(entry.words)])
+        state[] = S.accept_token(g, t, state[], 3)
+        iszero(state[]) && break
+    end
+    @test g.masks_built > S.MAX_MASKS
+    @test sum(length, values(g.mask_by_content)) <= S.MAX_MASKS
+    @test all(e -> any(x -> x === e, g.mask_by_content[S.content_hash(e.words)]), values(g.mask_of))
 end

@@ -27,7 +27,7 @@ The constraint a chat request's `grammar`, `json_schema` and `response_format` a
 `default` when it asks for none. As in llama.cpp, `{"type": "json_object"}` constrains the
 reply to a JSON object, or to the `schema` it carries; `{"type": "json_schema"}` to its
 `json_schema.schema` (or `schema`); an empty schema means any object; `json_schema` with
-`grammar` is an error. A `response_format` with a `grammar` is an error too.
+`grammar` is an error, but a `response_format` wins over a `grammar`.
 """
 function request_constraint(body::AbstractDict, default)
     schema = get(body, "json_schema", nothing)
@@ -58,7 +58,6 @@ function request_constraint(body::AbstractDict, default)
             throw(bad_request("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: $type"))
         end
     end
-    format_schema && !isempty(grammar) && throw(bad_request("Cannot use both response_format and grammar"))
     schema isa AbstractDict && isempty(schema) && (schema = obj("type" => "object"))
     isnothing(schema) || return Constraint(Val(:json_schema), schema)
     isempty(grammar) || return Constraint(grammar)

@@ -410,7 +410,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
             if isnothing(e.draft) || isnothing(active)
                 keep!(e, length(e.held))
             else
-                invalidate!(e)
+                fall_back!(e)
             end
             if !isnothing(active)
                 s = finish_constraint!(active)

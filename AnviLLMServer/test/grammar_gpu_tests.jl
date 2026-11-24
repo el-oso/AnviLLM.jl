@@ -186,8 +186,8 @@ end
             grammar = "root ::= [0-9]{3} \"-\" [a-f]{2}"
             c = run(ask(; grammar))
             @test occursin(r"^[0-9]{3}-[a-f]{2}$", c.reply.content) && c.finish === :stop
-            # The state the constrained request left is not trusted: the next request starts again and agrees with the first.
-            @test isempty(engine.held)
+            # The head is out of sync after the reply: the engine returns to its latest snapshot, so the prefix is kept and the next request agrees with the first.
+            @test !isempty(engine.held)
             @test DraftServer.key(run(ask())) == DraftServer.key(before)
             # Another constrained request, with a schema, then the same again.
             schema = Dict("type" => "object", "properties" => Dict("n" => Dict("type" => "integer", "minimum" => 1, "maximum" => 5)), "required" => ["n"], "additionalProperties" => false)

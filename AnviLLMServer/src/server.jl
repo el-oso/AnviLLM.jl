@@ -521,7 +521,7 @@ function parse_serve_args(args)
     i = firstindex(args)
     while i <= lastindex(args)
         arg = args[i]
-        if startswith(arg, "--") || arg == "-j" || arg == "-jf"
+        if startswith(arg, "--") || arg == "-j" || arg == "-jf" || startswith(arg, "-j=") || startswith(arg, "-jf=")
             parts = split(arg, '='; limit = 2)
             name = parts[1]
             if name in ("--context-shift", "--no-context-shift")
