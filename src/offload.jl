@@ -1314,9 +1314,14 @@ function prefault!(bytes::AbstractVector{UInt8})
     return nothing
 end
 
-# The (gate, up, down) tensors of layer `L` of `f` as `tensor_layout` returns them, or `nothing`.
+# The (gate, up, down) tensors of layer `L` of `f` as `tensor_layout` returns them, or `nothing`. A file
+# with one fused `ffn_gate_up_exps.weight` (gate rows, then up rows, per expert) has an empty `up`.
 function expert_tensors(f::GGUFForge.GGUFFile, L::Integer)
     p = "blk.$L."
+    if haskey(f.index, p * "ffn_gate_up_exps.weight") && haskey(f.index, p * "ffn_down_exps.weight")
+        gu, d = tensor_layout(f, p * "ffn_gate_up_exps.weight"), tensor_layout(f, p * "ffn_down_exps.weight")
+        return (gu, (view(gu[1], 1:0), gu[2], gu[3], gu[4], 0), d)
+    end
     names = (p * "ffn_gate_exps.weight", p * "ffn_up_exps.weight", p * "ffn_down_exps.weight")
     all(n -> haskey(f.index, n), names) || return nothing
     return map(n -> tensor_layout(f, n), names)
@@ -1325,7 +1330,7 @@ end
 """
     ExpertOffload(f, to_device, cache_bytes; trace = false, prefetch = 0) -> (offload, plan)
 
-The offload of the experts of GGUF file `f` (layers `blk.L.ffn_{gate,up,down}_exps.weight`)
+The offload of the experts of GGUF file `f` (layers `blk.L.ffn_{gate,up,down}_exps.weight`, or `ffn_gate_up_exps.weight` and `ffn_down_exps.weight`)
 with `cache_bytes` of device slots, shared among the layers whose experts have the same
 formats and sizes in proportion to their number. Each layer predicts the `prefetch` best experts of the next (at
 least the number it routes to; `0`: that number). `plan` lists each layer's tensors and pool,
@@ -1342,8 +1347,8 @@ function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; t
         isnothing(t) && break
         push!(layers, t)
     end
-    isempty(layers) && throw(ArgumentError("the file has no expert tensors (blk.N.ffn_gate_exps.weight, ffn_up_exps, ffn_down_exps) to offload"))
-    foreach(l -> foreach(t -> prefault!(t[1]), l), layers)
+    isempty(layers) && throw(ArgumentError("the file has no expert tensors (blk.N.ffn_gate_exps.weight, ffn_up_exps, ffn_down_exps, or ffn_gate_up_exps, ffn_down_exps) to offload"))
+    foreach(l -> foreach(t -> isempty(t[1]) || prefault!(t[1]), l), layers)
     g1 = layers[1][1]
     E = n_experts(g1[3], g1[1], g1[4], g1[5])
     classes = Dict{Any, Vector{Int}}()
@@ -1372,6 +1377,7 @@ function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; t
     registered = Ptr{UInt8}[]
     try
         for l in layers, t in l[1:3]
+            isempty(t[1]) && continue
             register_range!(backend, pointer(t[1]), length(t[1]))
             push!(registered, pointer(t[1]))
         end

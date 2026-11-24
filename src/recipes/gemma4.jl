@@ -35,12 +35,18 @@ function recipe(::Val{:gemma4}, f::GGUFForge.GGUFFile, to_device)
         dense = GLU(q(p * "ffn_gate.weight"), q(p * "ffn_up.weight"), q(p * "ffn_down.weight"), gelu_glu)
         out_scale = Float32(only(collect(GGUFForge.tensor_data(f, p * "layer_output_scale.weight"))))
         ffn = if experts
+            router = q(p * "ffn_gate_inp.weight")
             # The router reads rmsnorm(x) / sqrt(n_embd) .* ffn_gate_inp.scale.
-            moe = MoE(
-                q(p * "ffn_gate_inp.weight"), q(p * "ffn_gate_up_exps.weight"), q(p * "ffn_down_exps.weight"),
-                v32(p * "ffn_down_exps.scale"), gelu_glu, Int(md["gemma4.expert_used_count"]), 2, 3,
-            )
             router_in = to_device(Array(v32(p * "ffn_gate_inp.scale")) ./ sqrt(Float32(nembd)))
+            escale = v32(p * "ffn_down_exps.scale")
+            k = Int(md["gemma4.expert_used_count"])
+            offload = offload_of(to_device)
+            moe = if isnothing(offload)
+                MoE(router, q(p * "ffn_gate_up_exps.weight"), q(p * "ffn_down_exps.weight"), escale, gelu_glu, k, 2, 3)
+            else
+                layer, gate_up, down = expert_layer!(first(offload), last(offload), L, router, router_in, escale, k)
+                MoE(router, gate_up, down, escale, gelu_glu, k, 2, 3; offload = layer)
+            end
             Sublayer(
                 Parallel(dense, moe, v32(p * "post_ffw_norm_1.weight"), v32(p * "post_ffw_norm_2.weight")),
                 (v32(p * "ffn_norm.weight"), v32(p * "pre_ffw_norm_2.weight"), router_in), v32(p * "post_ffw_norm.weight"), out_scale,
@@ -50,11 +56,14 @@ function recipe(::Val{:gemma4}, f::GGUFForge.GGUFFile, to_device)
         end
         (Sublayer(attn, v32(p * "attn_norm.weight"), v32(p * "post_attention_norm.weight"), 1.0f0), ffn)
     end
+    offload = offload_of(to_device)
+    isnothing(offload) || link_layers!(first(offload))
     embd = q("token_embd.weight")
     output = OutputHead(embd, v32("output_norm.weight"), Float32(get(md, "gemma4.final_logit_softcapping", 0.0f0)))
     return Model(
         layers; embed = embd, embed_scale = sqrt(Float32(embd.K)), output,
         eps = Float32(md["gemma4.attention.layer_norm_rms_epsilon"]), ids0 = to_device(Int32[0]),
+        offload = isnothing(offload) ? nothing : first(offload),
     )
 end
 

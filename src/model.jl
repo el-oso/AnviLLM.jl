@@ -512,7 +512,7 @@ compiled (attention kernels are specialized on the cache size). The weights are 
 first, so that the step beside the copies reads zeros and copied values only. Attention for the throwaway
 state's caches is tuned (`tune_attention!`) once the copies are done.
 
-With `expert_cache_mib`, the experts of a mixture-of-experts model (recipe `qwen35moe`) stay in host
+With `expert_cache_mib`, the experts of a mixture-of-experts model (recipes `qwen35moe` and `gemma4`) stay in host
 memory, in the mapped file, and the device holds that many MiB of expert slots filled as tokens
 choose experts (src/offload.jl); the results are those of a model with every expert on the device.
 It needs Julia to run with at least two threads. With `trace_experts`, the offload records every
