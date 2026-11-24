@@ -20,7 +20,7 @@
     SlowEngine(id; chunks = 0, delay = 0.002, piece = "word ", stuck = false) =
         SlowEngine(id, Dict{String, Any}(), ReentrantLock(), chunks, delay, piece, stuck, 0, nothing, false)
 
-    S.model_info(e::SlowEngine) = (; alias = e.alias, path = "/m/$(e.alias).gguf", nctx = 4096, template = "", bos = "", eos = "", cache_types = ("f16", "f16"), speculative = false, sampling = S.SamplingParams())
+    S.model_info(e::SlowEngine) = (; keep = 0, alias = e.alias, path = "/m/$(e.alias).gguf", nctx = 4096, template = "", bos = "", eos = "", cache_types = ("f16", "f16"), speculative = false, sampling = S.SamplingParams())
     Base.close(e::SlowEngine) = (@atomic e.closed = true; nothing)
 
     function S.complete(e::SlowEngine, body, spec; on_start = identity, on_reply = identity)
@@ -53,7 +53,7 @@
         end
     end
 
-    entry(id) = S.ModelEntry(id, String[], "/m/$id.gguf", "qwen35", nothing, 0, nothing, 65536, S.MemoryLayout(2^30, 1024, 2^20), Dict{String, Any}(), nothing, S.AnviLLM.F16Format(), S.AnviLLM.F16Format(), nothing)
+    entry(id) = S.ModelEntry(id, String[], "/m/$id.gguf", "qwen35", nothing, 0, nothing, 65536, S.MemoryLayout(2^30, 1024, 2^20), Dict{String, Any}(), nothing, S.AnviLLM.F16Format(), S.AnviLLM.F16Format(), nothing, false, 0)
 
     function free_port()
         l = Sockets.listen(IPv4("127.0.0.1"), 0)

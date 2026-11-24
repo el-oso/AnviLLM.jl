@@ -228,8 +228,9 @@ A model the router serves: its `id` in the API, other `aliases` that select it, 
 `draft_max` proposals per step, a context `ctx` set by its override file (`nothing`: the
 largest that fits), its trained context, the [`MemoryLayout`](@ref), the sampling defaults
 of its override file, `error`, a problem with its override file reported when the model
-is requested, the key and value cache formats, and `draft_vocab`, the token id list the draft
-head is limited to (`nothing`: the whole vocabulary).
+is requested, the key and value cache formats, `draft_vocab`, the token id list the draft
+head is limited to (`nothing`: the whole vocabulary), and the `context_shift` and `keep` settings
+of [`Engine`](@ref).
 """
 struct ModelEntry
     id::String
@@ -246,6 +247,8 @@ struct ModelEntry
     cache_k::AnviLLM.KVFormat
     cache_v::AnviLLM.KVFormat
     draft_vocab::Union{Nothing, String}
+    context_shift::Bool
+    keep::Int
 end
 
 # Proposals per step without an override, by architecture: the fastest measured
@@ -319,7 +322,7 @@ function sidecar_draft(main, drafts)
     return length(matches) == 1 ? only(matches) : nothing
 end
 
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "sampling", "cache_type_k", "cache_type_v")
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep")
 const SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty", "frequency_penalty", "presence_penalty")
 
 """
@@ -329,8 +332,9 @@ The settings in the override file `path`, read with the TOML standard library: `
 (the model's id in the API; the file name stays an alias), `ctx`, `draft` (a GGUF file,
 relative to the override file's directory, or `false` for no drafting), `draft_max`,
 `draft_vocab` (a token id list file for `AnviLLM.read_draft_vocab`, relative to the same
-directory), a `sampling` table of request defaults, and `cache_type_k`/`cache_type_v` (names as
-[`cache_format`](@ref) takes them). Throws `ArgumentError` for other keys, values of the
+directory), a `sampling` table of request defaults, `cache_type_k`/`cache_type_v` (names as
+[`cache_format`](@ref) takes them), and `context_shift` (a boolean) and `keep` (an integer of at
+least -1) as [`Engine`](@ref) takes them. Throws `ArgumentError` for other keys, values of the
 wrong type, unknown cache types, and a `draft` or `draft_vocab` file that does not exist.
 """
 function read_override(path::AbstractString)
@@ -362,6 +366,8 @@ function read_override(path::AbstractString)
         t["draft_vocab"] = d = abspath(dirname(path), t["draft_vocab"])
         isfile(d) || bad("the draft vocabulary file $d does not exist")
     end
+    haskey(t, "context_shift") && !(t["context_shift"] isa Bool) && bad("context_shift must be true or false")
+    haskey(t, "keep") && !(t["keep"] isa Integer && t["keep"] >= -1) && bad("keep must be an integer of at least -1")
     for k in ("cache_type_k", "cache_type_v")
         haskey(t, k) || continue
         t[k] isa String || bad("$k must be a string")
@@ -445,12 +451,16 @@ function discover_models(
             println(log, "skipping $p: ", e.msg)
             continue
         end
+        context_shift = get(o, "context_shift", false)
+        if context_shift && isnothing(err)
+            err = isnothing(draft) ? shift_unsupported(md, get(o, "ctx", nothing), chunk) : "context shift cannot be used with a draft head"
+        end
         alias = get(o, "alias", id)
         push!(
             entries, ModelEntry(
                 alias, alias == id ? String[] : [id], p, arch, draft, draft_max, get(o, "ctx", nothing),
                 Int(arch_key(md, "context_length", 4096)), layout, Dict{String, Any}(get(o, "sampling", Dict())), err,
-                cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing),
+                cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)),
             )
         )
         println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
@@ -695,7 +705,7 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
     end
     return Engine(
         e.path; ctx, chunk, alias = e.id, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
-        e.cache_k, e.cache_v,
+        e.cache_k, e.cache_v, e.context_shift, e.keep,
     )
 end
 

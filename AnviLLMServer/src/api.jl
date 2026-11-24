@@ -2,15 +2,18 @@
 # bodies, and the stream events of both APIs.
 
 """
-    ApiError(status, type, message)
+    ApiError(status, type, message, extra = Pair{String, Any}[])
 
-An error to report to the client as an HTTP `status` with an error body.
+An error to report to the client as an HTTP `status` with an error body. `extra` are further
+fields of the OpenAI error object (`"n_ctx" => 4096`).
 """
 struct ApiError <: Exception
     status::Int
     type::String
     message::String
+    extra::Vector{Pair{String, Any}}
 end
+ApiError(status, type, message) = ApiError(status, type, message, Pair{String, Any}[])
 
 bad_request(message) = ApiError(400, "invalid_request_error", message)
 
@@ -23,7 +26,7 @@ obj(pairs...) = JSON.Object{String, Any}(pairs...)
 
 What a request asks of the generation loop: sampling settings, seed, `max_tokens` (negative:
 until the context is full), stop strings, the tools whose calls are parsed (name to
-parameter schema), and the streaming options.
+parameter schema), the streaming options and the context shift's `n_keep` and `n_discard`.
 """
 struct GenSpec
     sampling::SamplingParams
@@ -33,6 +36,18 @@ struct GenSpec
     tools::Dict{String, Any}
     stream::Bool
     include_usage::Bool
+    n_keep::Union{Nothing, Int} # tokens a context shift keeps (`nothing`: the server's default; -1: the whole prompt)
+    n_discard::Int # tokens a context shift discards after those (0: half of the rest)
+end
+
+# An integer-valued request field of at least `lo`.
+function int_field(body, key, default, lo)
+    v = number_field(body, key, default)
+    isnothing(v) && return v
+    isinteger(v) || throw(bad_request("'$key' must be an integer"))
+    v >= lo || throw(bad_request("'$key' must be at least $lo"))
+    v <= typemax(Int32) || throw(bad_request("'$key' must be at most $(typemax(Int32))"))
+    return Int(v)
 end
 
 function number_field(body, key, default)
@@ -85,7 +100,9 @@ function gen_spec(body::AbstractDict)
     end
     options = get(body, "stream_options", nothing)
     include_usage = options isa AbstractDict && get(options, "include_usage", false) === true
-    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage)
+    n_keep = int_field(body, "n_keep", nothing, -1)
+    n_discard = int_field(body, "n_discard", 0, 0)
+    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage, n_keep, n_discard)
 end
 
 # Text of an Anthropic content that is a string or an array of text blocks.
@@ -287,7 +304,7 @@ usage_chunk_json(id, model, prompt, completion) = obj(
 sse(data) = string("data: ", data isa AbstractString ? data : JSON.json(data), "\n\n")
 sse(event, data) = string("event: ", event, "\ndata: ", JSON.json(data), "\n\n")
 
-openai_error(e::ApiError) = obj("error" => obj("code" => e.status, "message" => e.message, "type" => e.type))
+openai_error(e::ApiError) = obj("error" => obj("code" => e.status, "message" => e.message, "type" => e.type, e.extra...))
 
 # --- Anthropic ----------------------------------------------------------------------------
 

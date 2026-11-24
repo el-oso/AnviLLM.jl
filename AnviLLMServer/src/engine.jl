@@ -49,8 +49,35 @@ check_cache_format(fmt::AnviLLM.KVFormat) =
 cache_name(fmt) = only(k for (k, v) in CACHE_TYPES if v === fmt)
 
 """
+    shift_unsupported(md, ctx, chunk) -> Union{Nothing, String}
+
+Why a model with GGUF metadata `md` cannot use context shift, or `nothing` when it can, as
+llama.cpp decides: llama-server turns the shift off for a model whose KV cache cannot shift.
+qwen35 and qwen35moe use multi-section RoPE (several position components per token), which
+llama.cpp's cache cannot shift, and have recurrent layers. A sliding-window layer shifts only
+when its cache holds every position of the context, which here is a ring of `window + chunk - 1`
+positions at most; llama.cpp has the same condition (its window cache must be as large as the
+full one). `ctx` is `nothing` when the context is not yet known: only the architecture is
+checked.
+"""
+function shift_unsupported(md, ctx, chunk)
+    arch = String(md["general.architecture"])
+    arch in ("qwen35", "qwen35moe") &&
+        return "context shift is not supported for $arch: it uses multi-section RoPE, which llama.cpp's KV cache cannot shift (llama-server turns context shift off for it), and has recurrent layers"
+    isnothing(ctx) && return nothing
+    attention, recurrent = layer_shapes(md)
+    isempty(recurrent) || return "context shift is not supported for $arch: it has recurrent layers"
+    for a in attention
+        a.window > 0 && a.window + chunk - 1 < ctx &&
+            return "context shift is not supported at a context of $ctx for $arch: its sliding-window layers keep a ring of $(a.window + chunk - 1) positions, and a shift needs every layer to keep all positions (a context of at most $(a.window + chunk - 1) does)"
+    end
+    return nothing
+end
+
+"""
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2,
-           draft_vocab = nothing, defaults = Dict(), fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format())
+           draft_vocab = nothing, defaults = Dict(), fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
+           context_shift = false, keep = 0)
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
@@ -72,6 +99,15 @@ memory before the states are allocated ([`check_state_fits`](@ref)), so a contex
 not fit throws instead of over-subscribing the device. A load that fails frees what it had
 allocated. The model's and the draft head's caches hold keys in format `cache_k` and values
 in `cache_v` ([`check_cache_format`](@ref) says which are supported; others throw before loading).
+
+With `context_shift`, a reply that fills the context does not end: when the state holds `ctx - 1`
+tokens, the engine discards half of those after the first `keep` (`-1`: the whole prompt; a
+request's `n_keep` and `n_discard` override) and continues, as llama.cpp's `--context-shift`
+and `--keep` do. The kept keys and values were computed with the discarded tokens in context, so a
+reply after a shift is not the reply to the shortened conversation (the shift is exact only for
+one-layer models; `AnviLLM.shift_context!`). Models whose caches cannot shift, which llama.cpp
+also refuses (`shift_unsupported`), throw `ArgumentError` at construction; so does a draft head.
+Without `context_shift` a reply ends with `finish_reason` `length` when the state holds `ctx - 1` tokens.
 
 The engine remembers the tokens its state holds, and a request whose tokens start with
 some of them continues from there instead of running them again. The caches that hold every
@@ -104,6 +140,8 @@ mutable struct Engine
     tick::Int
     draft::Union{Nothing, Drafting}
     defaults::Dict{String, Any}
+    context_shift::Bool # discard old tokens when generation fills the context
+    keep::Int # the default `n_keep`: tokens a context shift keeps from the start
 end
 
 function Engine(
@@ -111,14 +149,20 @@ function Engine(
         draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2, draft_vocab::Union{Nothing, AbstractString} = nothing,
         defaults::AbstractDict = Dict{String, Any}(),
         fit_ctx = nothing, cache_k::AnviLLM.KVFormat = AnviLLM.F16Format(),
-        cache_v::AnviLLM.KVFormat = AnviLLM.F16Format(),
+        cache_v::AnviLLM.KVFormat = AnviLLM.F16Format(), context_shift::Bool = false, keep::Integer = 0,
     )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
     draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))
     check_cache_format(cache_k)
     check_cache_format(cache_v)
+    keep >= -1 || throw(ArgumentError(lazy"keep = $keep must be at least -1 (-1 keeps the whole prompt)"))
     f = read_gguf(path)
     md = f.metadata
+    if context_shift
+        isnothing(draft) || throw(ArgumentError("context shift cannot be used with a draft head"))
+        reason = shift_unsupported(md, isnothing(fit_ctx) ? ctx : nothing, chunk)
+        isnothing(reason) || throw(ArgumentError(reason))
+    end
     haskey(md, "tokenizer.chat_template") || throw(ArgumentError("$path has no tokenizer.chat_template"))
     tokens = md["tokenizer.ggml.tokens"]
     token_text(key) = haskey(md, key) ? String(tokens[Int(md[key]) + 1]) : ""
@@ -139,9 +183,13 @@ function Engine(
             check_state_fits(layout, ctx, device_free(); margin = MARGIN)
         else
             ctx = Int(fit_ctx())
+            reason = context_shift ? shift_unsupported(md, ctx, chunk) : nothing
+            isnothing(reason) || throw(ArgumentError(reason))
         end
         state = ModelState(model, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
         progress!(false)
+        reason = context_shift ? AnviLLM.shift_refusal(state, model) : nothing
+        isnothing(reason) || throw(ArgumentError("context shift is not supported: " * reason))
         drafting = nothing
         if !isnothing(head)
             ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
@@ -151,7 +199,7 @@ function Engine(
             model, state, GGUFTokenizer(f), ChatTemplate(template_source), reply_format(template_source), ctx,
             something(alias, first(splitext(basename(path)))), String(path), (cache_name(cache_k), cache_name(cache_v)),
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
-            Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, merge(gguf_sampling(md), defaults),
+            Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, merge(gguf_sampling(md), defaults), context_shift, Int(keep),
         )
     catch
         # Freed now: the next model loaded does not fit beside them.
@@ -262,7 +310,13 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
     e.tokenizer.add_bos && !isempty(e.bos) && startswith(prompt, e.bos) && (prompt = slice(prompt, ncodeunits(e.bos) + 1, ncodeunits(prompt)))
     tokens = AnviLLM.tokenize(e.tokenizer, prompt; parse_special = true)
     n = length(tokens)
-    n < e.nctx || throw(ApiError(400, "invalid_request_error", "the prompt has $n tokens, the context holds $(e.nctx)"))
+    # A prompt that fills the context is refused whether or not the context shifts, as in llama.cpp.
+    n < e.nctx || throw(
+        ApiError(
+            400, "exceed_context_size_error", "request ($n tokens) exceeds the available context size ($(e.nctx) tokens), try increasing it",
+            Pair{String, Any}["n_prompt_tokens" => n, "n_ctx" => e.nctx],
+        )
+    )
     return lock(e.lock) do
         on_start(n)
         st, m = e.state, e.model
@@ -294,7 +348,8 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                     finish = :stop
                     return true
                 end
-                return generated == spec.max_tokens || n + generated - 1 >= e.nctx
+                # Without a context shift the reply ends when the state holds `nctx - 1` tokens, as in llama.cpp.
+                return generated == spec.max_tokens || !e.context_shift && n + generated >= e.nctx
             end
             if isnothing(e.draft)
                 sampler = Sampler(spec.sampling, st.logits; seed = spec.seed)
@@ -306,6 +361,10 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                     token = only(Array(st.row))
                     consume(token) && break
                     push!(history, token)
+                    if e.context_shift && length(e.held) + 1 >= e.nctx
+                        shift!(e, n, something(spec.n_keep, e.keep), spec.n_discard)
+                        pos = length(e.held)
+                    end
                     forward!(st, m, pos)
                     push!(e.held, token)
                     pos += 1
@@ -382,6 +441,27 @@ function keep!(e::Engine, pos::Integer)
         i = lastindex(e.saved)
     end
     e.saved[i].stamp = (e.tick += 1)
+    return nothing
+end
+
+# Discards tokens from the state when it holds `nctx - 1` of them, as llama.cpp does: the
+# `n_discard` tokens after the first `n_keep` of `e.held` (`n_keep` counts the tokens of the
+# prompt of `n` tokens when it is negative, and the BOS token the tokenizer adds; `n_discard`
+# is half of the tokens after those when it is 0), then the tokens after them move down. The
+# snapshots of longer prefixes describe tokens that are gone.
+function shift!(e::Engine, n::Integer, n_keep::Integer, n_discard::Integer)
+    len = length(e.held)
+    keep = n_keep < 0 ? n : n_keep
+    e.tokenizer.add_bos && (keep += 1)
+    keep = min(e.nctx - 4, keep)
+    left = len - keep
+    discard = clamp(iszero(n_discard) ? left ÷ 2 : n_discard, 0, max(0, left - 1))
+    log_request("context shift: keeping ", keep, " tokens, discarding ", discard, " of the ", left, " after them")
+    AnviLLM.shift_context!(e.state, e.model, keep, discard, len)
+    deleteat!(e.held, (keep + 1):(keep + discard))
+    filter!(e.saved) do s
+        s.pos <= keep || (push!(e.spare, s.snap); false)
+    end
     return nothing
 end
 

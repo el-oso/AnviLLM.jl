@@ -106,7 +106,7 @@ end
 
 "The model facts `/props` and `/v1/models` report, read from the engine."
 model_info(e::Engine) = (;
-    alias = e.alias, path = e.path, nctx = e.nctx, template = e.template.source, bos = e.bos, eos = e.eos, cache_types = e.cache_types,
+    keep = e.keep, alias = e.alias, path = e.path, nctx = e.nctx, template = e.template.source, bos = e.bos, eos = e.eos, cache_types = e.cache_types,
     speculative = !isnothing(e.draft), sampling = sampling_params(e.defaults),
 )
 
@@ -131,7 +131,7 @@ function props_json(info, ui::Bool)
         "presence_penalty" => d.presence_penalty, "repeat_last_n" => d.penalty_last_n,
         "dynatemp_range" => 0.0, "dynatemp_exponent" => 1.0, "xtc_probability" => 0.0, "xtc_threshold" => 0.1,
         "typ_p" => 1.0, "dry_multiplier" => 0.0, "dry_base" => 1.75, "dry_allowed_length" => 2,
-        "dry_penalty_last_n" => 64,
+        "dry_penalty_last_n" => 64, "n_keep" => info.keep, "n_discard" => 0,
     )
     return obj(
         "default_generation_settings" => obj("params" => params, "n_ctx" => info.nctx, "speculative" => info.speculative),
@@ -338,7 +338,7 @@ Base.wait(s::ModelServer) = wait(s.http)
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
           ssl_key = nothing, draft = nothing, draft_max = 2, ui = nothing, watchdog = WATCHDOG,
-          cache_type_k = "f16", cache_type_v = "f16") -> ModelServer
+          cache_type_k = "f16", cache_type_v = "f16", context_shift = false, keep = 0) -> ModelServer
 
 Load the GGUF model at `model_path` and serve it on `host:port`: `GET /health`,
 `GET /v1/models`, `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic),
@@ -354,18 +354,22 @@ decoded speculatively with up to `draft_max` proposals per step (see [`Engine`](
 With `ui`, the path of a llama.cpp web UI build (its `dist` directory), the UI is served at `/`
 without an API key and the endpoints it reads at startup (`GET /props`) are answered.
 `cache_type_k` and `cache_type_v` name the key and value cache types ([`cache_format`](@ref)).
+With `context_shift`, a reply that fills the context discards old tokens and continues instead of
+ending with `length`; `keep` is the number of tokens it keeps from the start of the prompt
+(`-1`: all of it) unless a request sets `n_keep` (see [`Engine`](@ref)).
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
         chunk::Integer = 512, alias = nothing, api_key = nothing, api_key_file = nothing,
         ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2, ui = nothing, watchdog::Real = WATCHDOG,
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16",
+        context_shift::Bool = false, keep::Integer = 0,
     )
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
-    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v)
+    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v, context_shift, keep)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -426,7 +430,7 @@ model under DIR, one at a time: a request loads the model its "model" field name
 
 options:
   --models-dir DIR serve the models under DIR (not with MODEL.gguf, --ctx, --alias, --draft,
-                   --draft-max; NAME.anvillm.toml beside NAME.gguf sets those per model)
+                   --draft-max, --context-shift, --keep; NAME.anvillm.toml beside NAME.gguf sets those per model)
   --host HOST      address to listen on (default 127.0.0.1)
   --port PORT      port to listen on (default 8080)
   --ctx N          context length in tokens (default 32768)
@@ -442,6 +446,12 @@ options:
                    (default f16; with --models-dir, for every model whose .anvillm.toml does
                    not set cache_type_k)
   --cache-type-v T value cache type, as --cache-type-k; it may differ from the key cache's
+  --context-shift  when a reply fills the context, discard old tokens and go on instead of stopping
+                   (default off; refused for models whose caches cannot shift: qwen35, qwen35moe,
+                   and gemma4 and muse-glimmer unless the context fits their sliding window)
+  --no-context-shift  stop with finish_reason length when the context is full (the default)
+  --keep N         tokens kept from the start of the prompt by a context shift (default 0, -1: all of
+                   it, the BOS token not counted; a request's n_keep and n_discard override)
   --ui DIR         serve the llama.cpp web UI build in DIR (its dist directory) at /, without an API key
   --watchdog S     exit with status 1 when a request makes no progress for S seconds (default $WATCHDOG)
   --help           show this text
@@ -459,7 +469,7 @@ with `--api-key-file`, only one of `--ssl-cert` and `--ssl-key`, a model file wi
 function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--keep" => :keep)
     numeric = (:port, :ctx, :chunk, :draft_max, :watchdog)
     i = firstindex(args)
     while i <= lastindex(args)
@@ -467,6 +477,12 @@ function parse_serve_args(args)
         if startswith(arg, "--")
             parts = split(arg, '='; limit = 2)
             name = parts[1]
+            if name in ("--context-shift", "--no-context-shift")
+                length(parts) == 1 || throw(ArgumentError("$name takes no value"))
+                options[:context_shift] = name == "--context-shift"
+                i += 1
+                continue
+            end
             haskey(flags, name) || throw(ArgumentError("unknown option $name"))
             if length(parts) == 2
                 value = parts[2]
@@ -476,7 +492,11 @@ function parse_serve_args(args)
                 value = args[i]
             end
             key = flags[name]
-            if key in numeric
+            if key === :keep
+                n = tryparse(Int, value)
+                (isnothing(n) || n < -1) && throw(ArgumentError("$name needs an integer of at least -1, got \"$value\""))
+                options[key] = n
+            elseif key in numeric
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 1) && throw(ArgumentError("$name needs a positive integer, got \"$value\""))
                 options[key] = n
@@ -495,7 +515,7 @@ function parse_serve_args(args)
     end
     if haskey(options, :models_dir)
         isnothing(path) || throw(ArgumentError("give a model file or --models-dir, not both"))
-        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"))
+        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:context_shift, "--context-shift"), (:keep, "--keep"))
             haskey(options, key) && throw(ArgumentError("$flag applies to one model; with --models-dir, set it in the model's .anvillm.toml file"))
         end
     else

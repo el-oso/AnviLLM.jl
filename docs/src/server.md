@@ -19,12 +19,49 @@ model name in the API, by default the file name without `.gguf`), `--api-key` (t
 required as a bearer token or `x-api-key` header) or `--api-key-file` (the key read from a
 file, without its trailing newline; not together with `--api-key`), and `--ssl-cert` and
 `--ssl-key` (PEM certificate chain and private key; give both or neither) to serve HTTPS,
-`--watchdog` (see [below](#requests-clients-that-leave-and-the-watchdog)), and `--cache-type-k`
+`--watchdog` (see [below](#requests-clients-that-leave-and-the-watchdog)), `--cache-type-k`
 and `--cache-type-v` (the key and value cache types, by llama.cpp's names; `f16`, the default,
-or `f32`, the same for both).
+or `f32`, the same for both), and `--context-shift` and `--keep` (see [Context shift](#context-shift)).
 `~/.julia/bin` must be on `PATH`. A `--ctx` whose states, with the margin of the
 [router's contexts](#router-mode), do not fit in the device memory left after the weights
 stops the load with an error.
+
+## Context shift
+
+When a reply fills the context, the server ends it with `finish_reason` `length` and, with
+`--context-shift`, discards old tokens and continues. Both follow llama.cpp v1.0.0's server
+(`tools/server/server-context.cpp`). A prompt of `ctx` tokens or more is refused with HTTP 400,
+`exceed_context_size_error`, `n_prompt_tokens` and `n_ctx`, with or without the shift:
+llama.cpp truncates no prompt.
+
+Without the shift a reply ends after `ctx - n` tokens for an `n`-token prompt: the state then
+holds `ctx - 1` tokens, as llama.cpp's does. With it, at that point the server keeps the first
+`n_keep` tokens, discards the `n_discard` tokens after them and moves the rest down. `n_keep` is
+`--keep` (default 0) or the request's `n_keep` field in `/v1/chat/completions` and
+`/v1/messages`; `-1` keeps the whole prompt, and the BOS token the tokenizer adds is kept in
+addition. `n_discard` is the request's field, or half of the tokens after the kept ones when it is
+absent or 0; it never discards the last of them. `n_keep` is capped at `ctx - 4`. A reply can
+shift again and again. `n_keep` and `n_discard` do nothing without `--context-shift`, as in
+llama.cpp. The tokens the state holds afterwards are the shifted sequence, so the next request
+reuses a prefix of it, as in llama.cpp.
+
+A shift moves the cached values and rotates each moved key back by the number of discarded
+positions. The moved tokens' keys and values were computed with the discarded ones in context,
+so the reply continues from the shifted state, not from a fresh run over the shortened
+conversation; the two are equal only for a one-layer model (up to rounding: 1e-6 relative in
+logits with an `f32` cache, `AnviLLM.shift_context!`). A key in a quantized cache is dequantized,
+rotated and quantized again, as ggml does.
+
+llama.cpp turns the shift off, with a warning, for a model whose cache cannot shift. This server
+refuses `--context-shift` for it, with an error at startup:
+
+- `qwen35` and `qwen35moe`: multi-section RoPE and recurrent layers.
+- `gemma4` and `muse-glimmer` unless every sliding-window layer keeps all positions of the
+  context, which is the case only for a `--ctx` of at most the window plus `--chunk` minus one
+  (llama.cpp's condition is that its window cache is as large as the full one).
+- a draft head (`--draft`), which exists only for the models above.
+
+The saved snapshots of prefixes longer than the kept tokens are dropped at a shift.
 
 ## Requests, clients that leave, and the watchdog
 
@@ -112,7 +149,7 @@ one model on the GPU at a time. `/v1/models` lists them all; a request loads the
 `model` field names, after the running request has finished and the loaded model has been
 freed (its state, draft head, weights and tokenizer). Requests run one at a time, as with
 one model. The log reports each load and unload with its time, context and the free device
-memory. `--ctx`, `--alias`, `--draft` and `--draft-max` apply to one model and are
+memory. `--ctx`, `--alias`, `--draft`, `--draft-max`, `--context-shift` and `--keep` apply to one model and are
 rejected with `--models-dir`; the other options are the same, and `--cache-type-k` and
 `--cache-type-v` apply to every model whose override file does not set its own.
 
@@ -176,7 +213,8 @@ first request is compilation for a model kind the process had not run yet. Unloa
 file, relative to the override file, or `false` for no drafting), `draft_max`, `draft_vocab`
 (a file of 0-based token ids, one per line, relative to the override file: the draft head then
 scores and proposes only those tokens; see [Speculative decoding](speculative.md)),
-`cache_type_k` and `cache_type_v` (as `--cache-type-k` and `--cache-type-v`), and a
+`cache_type_k` and `cache_type_v` (as `--cache-type-k` and `--cache-type-v`), `context_shift` and `keep`
+(as `--context-shift` and `--keep`), and a
 `[sampling]` table of request defaults (`temperature`, `top_k`, `top_p`, `min_p`,
 `repeat_penalty`, `frequency_penalty`, `presence_penalty`) that apply when a request leaves
 them out. For example, `Qwen3.8-27B-pi-Q4_K_M.anvillm.toml` holding `alias = "qwenpi-27b"`
