@@ -127,19 +127,33 @@ end
 
 tensor_bytes(f) = sum(t -> length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos; init = 0)
 
+# The bytes of the expert tensors of the model's own layers (not those of a next-token-prediction block),
+# which `load_model` keeps in host memory when given an `expert_cache_mib`.
+function expert_bytes(f)
+    md = f.metadata
+    nmain = Int(arch_key(md, "block_count", typemax(Int32))) - Int(arch_key(md, "nextn_predict_layers"))
+    return sum(f.tensor_infos; init = 0) do t
+        m = match(r"^blk\.(\d+)\..*_exps\.weight$", t.name)
+        !isnothing(m) && parse(Int, m[1]) < nmain ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0
+    end
+end
+
 """
     memory_layout(f; chunk = 512, snapshots = 4, draft = nothing, draft_max = 0,
-                  cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format()) -> MemoryLayout
+                  cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(), expert_cache_mib = nothing) -> MemoryLayout
 
 What serving the model in GGUF file `f` takes, with prompt chunks of `chunk` positions, the
 engine's `snapshots` and key and value caches stored in formats `cache_k` and `cache_v`.
 With `draft_max > 0`, decoding is speculative with the draft head of `draft` (a GGUF file,
 or `nothing` for `f`'s own): its weights (if a separate file), its one attention layer's
 cache and its chunk buffers, and a trail of `draft_max + 1` copies of the recurrent states.
+With `expert_cache_mib`, the experts of the model's own layers stay in host memory: the weights count
+the cache's `expert_cache_mib` MiB of device slots in place of them.
 """
 function memory_layout(
         f; chunk::Integer = 512, snapshots::Integer = 4, draft = nothing, draft_max::Integer = 0,
         cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(),
+        expert_cache_mib::Union{Nothing, Integer} = nothing,
     )
     md = f.metadata
     attention, recurrent = layer_shapes(md)
@@ -147,6 +161,7 @@ function memory_layout(
     per_position, fixed = state_layout(attention, recurrent, chunk, 1 + snapshots + (drafting ? draft_max + 1 : 0); cache_k, cache_v)
     fixed += scratch_bytes(md, chunk, drafting ? draft_max : 0)
     weights = tensor_bytes(f)
+    isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f))
     if drafting
         # The head is one full-attention layer of the target's shape (qwen35's nextn block).
         hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v)
@@ -229,7 +244,7 @@ A model the router serves: its `id` in the API, other `aliases` that select it, 
 largest that fits), its trained context, the [`MemoryLayout`](@ref), the sampling defaults
 of its override file, `error`, a problem with its override file reported when the model
 is requested, the key and value cache formats, `draft_vocab`, the token id list the draft
-head is limited to (`nothing`: the whole vocabulary), and the `context_shift` and `keep` settings
+head is limited to (`nothing`: the whole vocabulary), the `context_shift`, `keep` and `expert_cache_mib` settings
 of [`Engine`](@ref).
 """
 struct ModelEntry
@@ -249,6 +264,7 @@ struct ModelEntry
     draft_vocab::Union{Nothing, String}
     context_shift::Bool
     keep::Int
+    expert_cache_mib::Union{Nothing, Int}
 end
 
 # Proposals per step without an override, by architecture: the fastest measured
@@ -322,7 +338,7 @@ function sidecar_draft(main, drafts)
     return length(matches) == 1 ? only(matches) : nothing
 end
 
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep")
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib")
 const SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty", "frequency_penalty", "presence_penalty")
 
 """
@@ -334,7 +350,8 @@ relative to the override file's directory, or `false` for no drafting), `draft_m
 `draft_vocab` (a token id list file for `AnviLLM.read_draft_vocab`, relative to the same
 directory), a `sampling` table of request defaults, `cache_type_k`/`cache_type_v` (names as
 [`cache_format`](@ref) takes them), and `context_shift` (a boolean) and `keep` (an integer of at
-least -1) as [`Engine`](@ref) takes them. Throws `ArgumentError` for other keys, values of the
+least -1) as [`Engine`](@ref) takes them, and `expert_cache_mib` (a positive integer: the MiB of device slots for experts kept in
+host memory, as `--expert-cache-mib`). Throws `ArgumentError` for other keys, values of the
 wrong type, unknown cache types, and a `draft` or `draft_vocab` file that does not exist.
 """
 function read_override(path::AbstractString)
@@ -349,7 +366,7 @@ function read_override(path::AbstractString)
         k in OVERRIDE_KEYS || bad("unknown key $k (known: $(join(OVERRIDE_KEYS, ", ")))")
     end
     haskey(t, "alias") && !(t["alias"] isa String && !isempty(t["alias"])) && bad("alias must be a non-empty string")
-    for k in ("ctx", "draft_max")
+    for k in ("ctx", "draft_max", "expert_cache_mib")
         haskey(t, k) && !(t[k] isa Integer && t[k] >= 1) && bad("$k must be a positive integer")
     end
     if haskey(t, "draft")
@@ -398,10 +415,22 @@ architectures without a draft recipe, or without a default, decode without one. 
 `error`. Skipped files and the choices made are written to `log`.
 Throws `ArgumentError` when two models would answer to the same name.
 """
-function discover_models(
-        dir::AbstractString; chunk::Integer = 512, snapshots::Integer = 4,
+function discover_models(dir::AbstractString; kw...)
+    files = GGUFForge.GGUFFile[]
+    try
+        return discover_models!(files, dir; kw...)
+    finally
+        # The files were read for their metadata and sizes only; their mappings go now, not when the garbage
+        # collector gets to them.
+        foreach(unmap!, files)
+    end
+end
+
+function discover_models!(
+        files, dir::AbstractString; chunk::Integer = 512, snapshots::Integer = 4,
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16", log::IO = devnull,
     )
+    read_mapped(p) = (f = read_gguf(p); push!(files, f); f)
     isdir(dir) || throw(ArgumentError("no such directory: $dir"))
     cache_format(cache_type_k), cache_format(cache_type_v) # fail before reading the models
     paths = String[]
@@ -412,7 +441,7 @@ function discover_models(
     mains, drafts = Pair{String, Any}[], Pair{String, Any}[]
     for p in paths
         f = try
-            read_gguf(p)
+            read_mapped(p)
         catch e
             println(log, "skipping $p: ", sprint(showerror, e))
             continue
@@ -444,8 +473,12 @@ function discover_models(
         iszero(draft_max) && (draft = nothing)
         cache_k = cache_format(get(o, "cache_type_k", cache_type_k))
         cache_v = cache_format(get(o, "cache_type_v", cache_type_v))
+        expert_cache_mib = get(o, "expert_cache_mib", nothing)
+        if !isnothing(expert_cache_mib) && isnothing(err) && iszero(expert_bytes(f))
+            err = "expert_cache_mib needs a model with expert tensors; $p has none"
+        end
         layout = try
-            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_gguf(draft), draft_max, cache_k, cache_v)
+            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_mapped(draft), draft_max, cache_k, cache_v, expert_cache_mib)
         catch e
             e isa ArgumentError || rethrow()
             println(log, "skipping $p: ", e.msg)
@@ -463,7 +496,7 @@ function discover_models(
             entries, ModelEntry(
                 alias, alias == id ? String[] : [id], p, arch, draft, draft_max, get(o, "ctx", nothing),
                 Int(arch_key(md, "context_length", 4096)), layout, Dict{String, Any}(get(o, "sampling", Dict())), err,
-                cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)),
+                cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib,
             )
         )
         println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
@@ -647,6 +680,7 @@ function router_models_json(r::Router)
             args = Any[]
             isnothing(ctx) || append!(args, ["--ctx", string(ctx)])
             isnothing(e.draft) || append!(args, ["--draft", e.draft, "--draft-max", string(e.draft_max)])
+            isnothing(e.expert_cache_mib) || append!(args, ["--expert-cache-mib", string(e.expert_cache_mib)])
             status = obj("value" => value, "args" => args)
             if haskey(r.failed, e.id)
                 status["failed"] = true
@@ -708,7 +742,7 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
     end
     return Engine(
         e.path; ctx, chunk, alias = e.id, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
-        e.cache_k, e.cache_v, e.context_shift, e.keep,
+        e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib,
     )
 end
 

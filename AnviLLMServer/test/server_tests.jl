@@ -741,6 +741,10 @@ end
         @test_throws "unknown cache_type_k \"q3\"" S.read_override(bad)
         write_toml(bad, Dict("cache_type_v" => 8))
         @test_throws "cache_type_v must be a string" S.read_override(bad)
+        write_toml(bad, Dict("expert_cache_mib" => 0))
+        @test_throws "expert_cache_mib must be a positive integer" S.read_override(bad)
+        write_toml(bad, Dict("expert_cache_mib" => 2048))
+        @test S.read_override(bad) == Dict("expert_cache_mib" => 2048)
         write(bad, "ctx = ")
         @test_throws ArgumentError S.read_override(bad)
 
@@ -850,7 +854,7 @@ end
     S.messages(e::FakeEngine, r, body) = S.send_json!(r, 200, Dict("type" => "message", "model" => e.id))
 
     entry(id; aliases = String[], error = nothing, ctx = nothing) =
-        S.ModelEntry(id, aliases, "/m/$id.gguf", "qwen35", nothing, 0, ctx, 65536, S.MemoryLayout(2^30, 1024, 2^20), Dict{String, Any}(), error, S.AnviLLM.F16Format(), S.AnviLLM.F16Format(), nothing, false, 0)
+        S.ModelEntry(id, aliases, "/m/$id.gguf", "qwen35", nothing, 0, ctx, 65536, S.MemoryLayout(2^30, 1024, 2^20), Dict{String, Any}(), error, S.AnviLLM.F16Format(), S.AnviLLM.F16Format(), nothing, false, 0, nothing)
 
     function free_port()
         l = Sockets.listen(IPv4("127.0.0.1"), 0)
@@ -1009,4 +1013,23 @@ end
         close(server)
         close(worker.jobs)
     end
+end
+
+@testitem "command line: --expert-cache-mib" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+
+    path, o = S.parse_serve_args(["m.gguf", "--expert-cache-mib", "6000"])
+    @test path == "m.gguf" && o[:expert_cache_mib] == 6000
+    _, o = S.parse_serve_args(["--expert-cache-mib=512", "m.gguf"])
+    @test o[:expert_cache_mib] == 512
+    @test_throws "--expert-cache-mib needs a positive integer" S.parse_serve_args(["m.gguf", "--expert-cache-mib", "0"])
+    @test_throws "--expert-cache-mib needs a positive integer" S.parse_serve_args(["m.gguf", "--expert-cache-mib", "auto"])
+    @test_throws "--expert-cache-mib applies to one model" S.parse_serve_args(["--models-dir", "/models", "--expert-cache-mib", "6000"])
+    # llama.cpp's flags count layers, which the device cache does not.
+    for flag in ("-ncmoe", "--n-cpu-moe", "-cmoe", "--cpu-moe")
+        @test_throws "use --expert-cache-mib N" S.parse_serve_args(["m.gguf", flag, "8"])
+    end
+    @test_throws "use --expert-cache-mib N" S.parse_serve_args(["m.gguf", "--n-cpu-moe=8"])
+    @test occursin("--expert-cache-mib N", S.USAGE)
 end

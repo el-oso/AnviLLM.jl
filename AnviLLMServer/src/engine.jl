@@ -78,7 +78,7 @@ end
 """
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2,
            draft_vocab = nothing, defaults = Dict(), constraint = nothing, fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
-           context_shift = false, keep = 0)
+           context_shift = false, keep = 0, expert_cache_mib = nothing)
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
@@ -100,6 +100,13 @@ memory before the states are allocated ([`check_state_fits`](@ref)), so a contex
 not fit throws instead of over-subscribing the device. A load that fails frees what it had
 allocated. The model's and the draft head's caches hold keys in format `cache_k` and values
 in `cache_v` ([`check_cache_format`](@ref) says which are supported; others throw before loading).
+
+With `expert_cache_mib`, a mixture-of-experts model's experts stay in host memory (the mapped
+file) and the device holds that many MiB of expert slots (`AnviLLM.load_model`; Julia needs at
+least 2 threads); replies are the same as with every expert on the device. The file's mapping is
+unmapped when the engine is closed or its load fails: a second mapping of a file cannot be
+registered for device copies while an earlier one exists, and the garbage collector unmaps a
+dropped one only when it happens to run.
 
 With `context_shift`, a reply that fills the context does not end: when the state holds `ctx - 1`
 tokens, the engine discards half of those after the first `keep` (`-1`: the whole prompt; a
@@ -151,7 +158,16 @@ mutable struct Engine
     keep::Int # the default `n_keep`: tokens a context shift keeps from the start
     constraint::Union{Nothing, Constraint} # applies to requests that name none
     constrained::ConstraintRuntime
+    # Files mapped for offloaded experts, unmapped by `close`.
+    offloaded::Vector{GGUFForge.GGUFFile}
 end
+
+# The memory object whose finalizer unmaps the file `f` was read from (`Mmap.mmap` attaches it
+# to the array's memory, not to the array).
+mapping(f::GGUFForge.GGUFFile) = parent(f.data).ref.mem
+
+# Unmaps the file of `f` now. Nothing may read `f`'s tensors afterwards.
+unmap!(f::GGUFForge.GGUFFile) = finalize(mapping(f))
 
 function Engine(
         path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4,
@@ -159,6 +175,7 @@ function Engine(
         defaults::AbstractDict = Dict{String, Any}(), constraint::Union{Nothing, Constraint} = nothing,
         fit_ctx = nothing, cache_k::AnviLLM.KVFormat = AnviLLM.F16Format(),
         cache_v::AnviLLM.KVFormat = AnviLLM.F16Format(), context_shift::Bool = false, keep::Integer = 0,
+        expert_cache_mib::Union{Nothing, Integer} = nothing,
     )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
     draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))
@@ -176,7 +193,13 @@ function Engine(
     tokens = md["tokenizer.ggml.tokens"]
     token_text(key) = haskey(md, key) ? String(tokens[Int(md[key]) + 1]) : ""
     template_source = String(md["tokenizer.chat_template"])
-    model = load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v)
+    offloaded = isnothing(expert_cache_mib) ? GGUFForge.GGUFFile[] : [f]
+    model = try
+        load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib)
+    catch
+        foreach(unmap!, offloaded)
+        rethrow()
+    end
     progress!(false)
     head = state = ds = nothing
     # A file that holds its own block shares its embedding and output with the model.
@@ -209,12 +232,13 @@ function Engine(
             something(alias, first(splitext(basename(path)))), String(path), (cache_name(cache_k), cache_name(cache_v)),
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
             Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, merge(gguf_sampling(md), defaults), context_shift, Int(keep),
-            constraint, ConstraintRuntime(),
+            constraint, ConstraintRuntime(), offloaded,
         )
     catch
         # Freed now: the next model loaded does not fit beside them.
         foreach(x -> isnothing(x) || release!(x), (ds, state, head))
         release!(model)
+        foreach(unmap!, offloaded)
         rethrow()
     end
 end
@@ -262,6 +286,9 @@ function Base.close(e::Engine)
         # memory corrupts HIP's runtime heap on ROCm 7.1 (ROCr warns "Can't find memory
         # handle", the process aborts at exit) unless HIP's memory-pool VM heap is off.
         release!(e.model)
+        # After the weights: releasing the model unregisters the mapped ranges.
+        foreach(unmap!, e.offloaded)
+        empty!(e.offloaded)
     end
     return nothing
 end

@@ -349,7 +349,7 @@ Base.wait(s::ModelServer) = wait(s.http)
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
           ssl_key = nothing, draft = nothing, draft_max = 2, ui = nothing, watchdog = WATCHDOG,
-          cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0) -> ModelServer
+          cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0, expert_cache_mib = nothing) -> ModelServer
 
 Load the GGUF model at `model_path` and serve it on `host:port`: `GET /health`,
 `GET /v1/models`, `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic),
@@ -370,6 +370,8 @@ ending with `length`; `keep` is the number of tokens it keeps from the start of 
 (`-1`: all of it) unless a request sets `n_keep` (see [`Engine`](@ref)).
 With `constraint`, a [`Constraint`](@ref), replies to requests that give no `grammar`, `json_schema` or
 `response_format` are constrained by it.
+With `expert_cache_mib`, a mixture-of-experts model's experts stay in host memory and the device holds
+that many MiB of expert slots (see [`Engine`](@ref)).
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
@@ -377,13 +379,14 @@ function serve(
         ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2, ui = nothing, watchdog::Real = WATCHDOG,
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16",
         context_shift::Bool = false, keep::Integer = 0,
+        expert_cache_mib::Union{Nothing, Integer} = nothing,
         constraint::Union{Nothing, Constraint} = nothing,
     )
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
-    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v, constraint, context_shift, keep)
+    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -444,7 +447,7 @@ model under DIR, one at a time: a request loads the model its "model" field name
 
 options:
   --models-dir DIR serve the models under DIR (not with MODEL.gguf, --ctx, --alias, --draft,
-                   --draft-max, --context-shift, --keep; NAME.anvillm.toml beside NAME.gguf sets those per model)
+                   --draft-max, --context-shift, --keep, --expert-cache-mib; NAME.anvillm.toml beside NAME.gguf sets those per model)
   --host HOST      address to listen on (default 127.0.0.1)
   --port PORT      port to listen on (default 8080)
   --ctx N          context length in tokens (default 32768)
@@ -464,6 +467,11 @@ options:
                    (default off; refused for models whose caches cannot shift: qwen35, qwen35moe,
                    and gemma4 and muse-glimmer unless the context fits their sliding window)
   --no-context-shift  stop with finish_reason length when the context is full (the default)
+  --expert-cache-mib N   keep a mixture-of-experts model's experts in host memory and give them N MiB of
+                   device slots, filled as tokens choose experts (default: all experts on the device).
+                   Replies are unchanged; needs Julia with 2 or more threads (JULIA_NUM_THREADS=2). Not
+                   llama.cpp's --n-cpu-moe, which counts layers; with --models-dir, set
+                   expert_cache_mib in the model's .anvillm.toml file
   --keep N         tokens kept from the start of the prompt by a context shift (default 0, -1: all of
                    it, the BOS token not counted; a request's n_keep and n_discard override)
   --grammar G      GBNF grammar that constrains replies to requests that give no grammar, json_schema or
@@ -516,11 +524,13 @@ with `--api-key-file`, only one of `--ssl-cert` and `--ssl-key`, a model file wi
 function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep)
-    numeric = (:port, :ctx, :chunk, :draft_max, :watchdog)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib)
+    numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib)
     i = firstindex(args)
     while i <= lastindex(args)
         arg = args[i]
+        first(split(arg, '=')) in ("-cmoe", "-ncmoe", "--cpu-moe", "--n-cpu-moe") &&
+            throw(ArgumentError("$arg is not supported: it places whole layers' experts on the CPU, while the server offloads every layer's experts behind a device cache of a given size; use --expert-cache-mib N"))
         if startswith(arg, "--") || arg == "-j" || arg == "-jf" || startswith(arg, "-j=") || startswith(arg, "-jf=")
             parts = split(arg, '='; limit = 2)
             name = parts[1]
@@ -566,7 +576,7 @@ function parse_serve_args(args)
         isnothing(path) || throw(ArgumentError("give a model file or --models-dir, not both"))
         # The default, as llama.cpp accepts it for any server.
         get(options, :context_shift, true) || delete!(options, :context_shift)
-        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:context_shift, "--context-shift"), (:keep, "--keep"))
+        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"))
             haskey(options, key) && throw(ArgumentError("$flag applies to one model; with --models-dir, set it in the model's .anvillm.toml file"))
         end
     else

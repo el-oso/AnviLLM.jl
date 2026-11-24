@@ -22,7 +22,8 @@ file, without its trailing newline; not together with `--api-key`), and `--ssl-c
 `--watchdog` (see [below](#requests-clients-that-leave-and-the-watchdog)), `--grammar`, `--grammar-file`,
 `-j`/`--json-schema` and `-jf`/`--json-schema-file` (see [Constrained output](#constrained-output)), and `--cache-type-k`
 and `--cache-type-v` (the key and value cache types, by llama.cpp's names; `f16`, the default,
-or `f32`, the same for both), and `--context-shift` and `--keep` (see [Context shift](#context-shift)).
+or `f32`, the same for both), and `--context-shift` and `--keep` (see [Context shift](#context-shift)), and `--expert-cache-mib` (see
+[Expert offload](#expert-offload)).
 `~/.julia/bin` must be on `PATH`. A `--ctx` whose states, with the margin of the
 [router's contexts](#router-mode), do not fit in the device memory left after the weights
 stops the load with an error.
@@ -66,6 +67,35 @@ refuses `--context-shift` for it, with an error at startup:
 - a draft head (`--draft`), which exists only for the models above.
 
 The saved snapshots of prefixes longer than the kept tokens are dropped at a shift.
+
+## Expert offload
+
+With `--expert-cache-mib N`, the experts of a mixture-of-experts model (architectures `qwen35moe` and `gemma4`: Ornith-1.5-35B-A3B,
+gemma-4-26B-A4B) stay in host memory, in the mapped model file, and the device holds `N` MiB of expert slots that fill as
+tokens choose experts (`AnviLLM.load_model`'s `expert_cache_mib`). The weights that are not experts, the states and
+the context stay on the device, and replies are those of the same model with every expert on the device. Julia needs at
+least 2 threads (`JULIA_NUM_THREADS=2`): the experts upload on a second one. Without the option all experts are on the device.
+
+```sh
+JULIA_NUM_THREADS=2 anvillm serve Ornith-1.5-35B-Q4_K_M.gguf --expert-cache-mib 6000
+```
+
+`N` has no automatic value: the cache trades device memory against context and speed, and the server does not
+know which the caller wants. The cache is shared among the layers in proportion to their number, per group of layers whose experts have the same size, and each
+group needs at least `E + 8` slots (`E` the number of experts); a smaller cache stops the load with an error that names the sizes. The weights then count
+`N` MiB instead of the experts' bytes, in the load check and in the [router's contexts](#router-mode); a `--ctx` that does
+not fit beside the cache stops the load as without it. A draft head's own experts stay on the device.
+
+The expert tensors are read into memory when the model loads and registered with the driver for device copies, so they take
+host memory for as long as the model is loaded (18.2 GiB for Ornith-1.5-35B-A3B), and a load from a cold file takes as long as reading it from disk.
+
+llama.cpp's `--cpu-moe` and `--n-cpu-moe N` keep the experts of all or of the first `N` layers on the CPU and run them
+there; this server runs every expert on the device, so it does not accept those flags (it stops with an error that
+names `--expert-cache-mib`). llama.cpp has no option for a cache of experts on the device.
+
+A model that was loaded with offload is unmapped when it is closed (a router switching models, or the server
+stopping): the file's mapping is registered for device copies, and a second mapping of the same file cannot be
+registered while an earlier one exists.
 
 ## Constrained output
 
@@ -207,7 +237,7 @@ one model on the GPU at a time. `/v1/models` lists them all; a request loads the
 `model` field names, after the running request has finished and the loaded model has been
 freed (its state, draft head, weights and tokenizer). Requests run one at a time, as with
 one model. The log reports each load and unload with its time, context and the free device
-memory. `--ctx`, `--alias`, `--draft`, `--draft-max`, `--context-shift` and `--keep` apply to one model and are
+memory. `--ctx`, `--alias`, `--draft`, `--draft-max`, `--context-shift`, `--keep` and `--expert-cache-mib` apply to one model and are
 rejected with `--models-dir`; the other options are the same, and `--cache-type-k` and
 `--cache-type-v` apply to every model whose override file does not set its own.
 
@@ -272,7 +302,7 @@ file, relative to the override file, or `false` for no drafting), `draft_max`, `
 (a file of 0-based token ids, one per line, relative to the override file: the draft head then
 scores and proposes only those tokens; see [Speculative decoding](speculative.md)),
 `cache_type_k` and `cache_type_v` (as `--cache-type-k` and `--cache-type-v`), `context_shift` and `keep`
-(as `--context-shift` and `--keep`), and a
+(as `--context-shift` and `--keep`), `expert_cache_mib` (a positive integer, as `--expert-cache-mib`), and a
 `[sampling]` table of request defaults (`temperature`, `top_k`, `top_p`, `min_p`,
 `repeat_penalty`, `frequency_penalty`, `presence_penalty`) that apply when a request leaves
 them out. For example, `Qwen3.8-27B-pi-Q4_K_M.anvillm.toml` holding `alias = "qwenpi-27b"`

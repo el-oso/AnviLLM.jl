@@ -53,7 +53,7 @@
         end
     end
 
-    entry(id) = S.ModelEntry(id, String[], "/m/$id.gguf", "qwen35", nothing, 0, nothing, 65536, S.MemoryLayout(2^30, 1024, 2^20), Dict{String, Any}(), nothing, S.AnviLLM.F16Format(), S.AnviLLM.F16Format(), nothing, false, 0)
+    entry(id) = S.ModelEntry(id, String[], "/m/$id.gguf", "qwen35", nothing, 0, nothing, 65536, S.MemoryLayout(2^30, 1024, 2^20), Dict{String, Any}(), nothing, S.AnviLLM.F16Format(), S.AnviLLM.F16Format(), nothing, false, 0, nothing)
 
     function free_port()
         l = Sockets.listen(IPv4("127.0.0.1"), 0)

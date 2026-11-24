@@ -619,7 +619,7 @@ end
                 return OffloadEngine(load_model(f, S.DEVICE[]; nctx = 256, cache_k, expert_cache_mib = 6000), 256)
             end
             es = [entry("a"), entry("b")]
-            es = [S.ModelEntry(e.id, e.aliases, e.id == "a" ? path : link, e.arch, e.draft, e.draft_max, e.ctx, e.trained, e.layout, e.sampling, e.error, e.cache_k, e.cache_v, e.draft_vocab, e.context_shift, e.keep) for e in es]
+            es = [S.ModelEntry(e.id, e.aliases, e.id == "a" ? path : link, e.arch, e.draft, e.draft_max, e.ctx, e.trained, e.layout, e.sampling, e.error, e.cache_k, e.cache_v, e.draft_vocab, e.context_shift, e.keep, e.expert_cache_mib) for e in es]
             r = S.Router(es, load; free = S.device_free, log = devnull)
 
             # One decoded token proves the offloaded experts are readable.
@@ -644,6 +644,134 @@ end
             @test isempty(AnviLLM.REGISTERED)
             @test abs(S.device_free() - free0) <= 2^30
             @test loads == ["a", "a", "b", "a", "b", "b"]
+        end
+    end
+end
+
+@testmodule OffloadServing begin
+    using AnviLLMServer, JSON, Sockets
+    const S = AnviLLMServer
+
+    const M = "/home/el_oso/Documents/claude/ornith15/models"
+    const ORNITH = "$M/Ornith-1.5-35B-Q4_K_M.gguf"
+    const GEMMA = "$M/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf"
+    const CACHE_MIB = 6000
+
+    free_port() = (l = Sockets.listen(IPv4("127.0.0.1"), 0); p = Int(getsockname(l)[2]); close(l); p)
+
+    body(model) = JSON.json(
+        Dict(
+            "model" => model, "messages" => [Dict("role" => "user", "content" => "Name three colors.")], "max_tokens" => 24,
+            "temperature" => 0, "chat_template_kwargs" => Dict("enable_thinking" => false)
+        )
+    )
+
+    # The text of the greedy reply with every expert on the device, by file.
+    const REFERENCE = Dict{String, String}()
+    function reference(path)
+        return get!(REFERENCE, path) do
+            e = S.Engine(path; ctx = 4096, alias = "ref")
+            try
+                S.complete(e, JSON.parse(body("ref")), S.gen_spec(JSON.parse(body("ref")))).reply.content
+            finally
+                close(e)
+            end
+        end
+    end
+    # The number of mappings of the file at `path` in this process (lines of /proc/self/maps; a mapping
+    # that was unmapped and made again counts once, which an address range would not show).
+    function mappings(path)
+        file = realpath(path)
+        return count(line -> (f = split(line); length(f) >= 6 && f[6] == file), eachline("/proc/self/maps"))
+    end
+
+    # The mappings of `path` that remain once the garbage collector has run: the reference run's.
+    function baseline(path)
+        GC.gc(true)
+        return mappings(path)
+    end
+end
+
+@testitem "server: offloaded experts give the device's reply and are unmapped on close (real GGUF)" setup = [OffloadServing] skip = Threads.nthreads() < 2 begin
+    using AnviLLMServer, AnviLLM, HTTP, JSON
+    const S = AnviLLMServer
+    using .OffloadServing: ORNITH, GEMMA, CACHE_MIB, free_port, body, reference, mappings, baseline
+
+    for path in (ORNITH, GEMMA)
+        if !isfile(path)
+            @info "skipping the offload server test: $path not found"
+            continue
+        end
+        expected = reference(path)
+        @test !isempty(expected)
+        before = baseline(path)
+        port = free_port()
+        server = S.serve(path; port, ctx = 4096, alias = "off", expert_cache_mib = CACHE_MIB)
+        engine = server.engine
+        during = 0
+        try
+            during = mappings(path)
+            @test !isempty(AnviLLM.REGISTERED) && length(engine.offloaded) == 1
+            r = HTTP.post("http://127.0.0.1:$port/v1/chat/completions", ["Content-Type" => "application/json"], body("off"); retry = false)
+            @test JSON.parse(String(r.body))["choices"][1]["message"]["content"] == expected
+        finally
+            close(server)
+        end
+        # The engine's mapping is gone without a collection, and nothing is registered for device copies.
+        after = mappings(path)
+        @test during > after
+        @test after <= before
+        @test isempty(engine.offloaded)
+        @test isempty(AnviLLM.REGISTERED)
+    end
+end
+
+@testitem "router: one offloaded file under two names, A to B to A, a failed load and a reload (real GGUF)" setup = [OffloadServing] skip = Threads.nthreads() < 2 begin
+    using AnviLLMServer, AnviLLM, HTTP, JSON, TOML
+    const S = AnviLLMServer
+    using .OffloadServing: ORNITH, CACHE_MIB, free_port, body, reference, mappings, baseline
+
+    if !isfile(ORNITH)
+        @info "skipping the offload router test: $ORNITH not found"
+    else
+        expected = reference(ORNITH)
+        mktempdir() do dir
+            # One file under three names; `small` has a cache too small for a prompt chunk, so its load fails.
+            for (name, mib) in (("a", CACHE_MIB), ("b", CACHE_MIB), ("small", 1))
+                symlink(ORNITH, joinpath(dir, "$name.gguf"))
+                open(io -> TOML.print(io, Dict("ctx" => 4096, "draft" => false, "expert_cache_mib" => mib)), joinpath(dir, "$name.anvillm.toml"), "w")
+            end
+            before = baseline(ORNITH)
+            port = free_port()
+            url = "http://127.0.0.1:$port"
+            server = S.serve_models(dir; port)
+            router = server.engine
+            # Discovery leaves no mapping behind.
+            @test mappings(ORNITH) <= before
+            chat(model) = HTTP.post(url * "/v1/chat/completions", ["Content-Type" => "application/json"], body(model); retry = false, status_exception = false)
+            reply(model) = (r = chat(model); r.status == 200 ? JSON.parse(String(r.body))["choices"][1]["message"]["content"] : nothing)
+            try
+                models = JSON.parse(String(HTTP.get(url * "/v1/models").body))["data"]
+                @test ["--expert-cache-mib", string(CACHE_MIB)] ⊆ only(m for m in models if m["id"] == "a")["status"]["args"]
+                @test reply("a") == expected
+                one = mappings(ORNITH)
+                @test one > before
+                # The same file under another name, and back: each switch unmaps the old engine's file before
+                # the new one is mapped and registered, so a mapping is never left over.
+                @test reply("b") == expected
+                @test mappings(ORNITH) <= one
+                @test reply("a") == expected
+                @test mappings(ORNITH) <= one
+                # A failed load leaves nothing mapped or registered, and the file can be loaded again.
+                @test isnothing(reply("small"))
+                @test isnothing(router.current) && isempty(AnviLLM.REGISTERED)
+                @test mappings(ORNITH) <= before
+                @test reply("b") == expected
+            finally
+                close(server)
+            end
+            @test isempty(AnviLLM.REGISTERED)
+            @test mappings(ORNITH) <= before
         end
     end
 end
