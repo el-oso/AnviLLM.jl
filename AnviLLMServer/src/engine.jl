@@ -77,7 +77,7 @@ end
 
 """
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2,
-           draft_vocab = nothing, defaults = Dict(), fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
+           draft_vocab = nothing, defaults = Dict(), constraint = nothing, fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
            context_shift = false, keep = 0)
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
@@ -117,6 +117,12 @@ the engine keeps at most `snapshots` copies of them (`AnviLLM.Snapshot`), taken 
 before the end of each prompt and at the end of each answer. They take `snapshots` times the
 device memory of one copy (150 MiB for Qwen3.8-27B, 300 MiB for gemma-4-26B-A4B, 1.2 GiB
 for gemma-4-31B). When all are in use the least recently used is overwritten.
+
+A request can constrain its reply with a `grammar`, a `json_schema` or a `response_format` (see
+[`request_constraint`](@ref)); `constraint`, a [`Constraint`](@ref), constrains the replies to
+requests that name none. With a draft head, the reply of a constrained request is decoded without it,
+and the engine forgets the tokens its state holds afterwards. Compiled grammars, the vocabulary
+trie and the masks stay with the engine between requests.
 """
 mutable struct Engine
     model::Model
@@ -143,12 +149,14 @@ mutable struct Engine
     defaults::Dict{String, Any}
     context_shift::Bool # discard old tokens when generation fills the context
     keep::Int # the default `n_keep`: tokens a context shift keeps from the start
+    constraint::Union{Nothing, Constraint} # applies to requests that name none
+    constrained::ConstraintRuntime
 end
 
 function Engine(
         path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4,
         draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2, draft_vocab::Union{Nothing, AbstractString} = nothing,
-        defaults::AbstractDict = Dict{String, Any}(),
+        defaults::AbstractDict = Dict{String, Any}(), constraint::Union{Nothing, Constraint} = nothing,
         fit_ctx = nothing, cache_k::AnviLLM.KVFormat = AnviLLM.F16Format(),
         cache_v::AnviLLM.KVFormat = AnviLLM.F16Format(), context_shift::Bool = false, keep::Integer = 0,
     )
@@ -201,6 +209,7 @@ function Engine(
             something(alias, first(splitext(basename(path)))), String(path), (cache_name(cache_k), cache_name(cache_v)),
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
             Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, merge(gguf_sampling(md), defaults), context_shift, Int(keep),
+            constraint, ConstraintRuntime(),
         )
     catch
         # Freed now: the next model loaded does not fit beside them.
@@ -243,6 +252,10 @@ function Base.close(e::Engine)
             release!(e.draft.speculator.head)
         end
         release!(e.state)
+        e.constrained.pool = nothing
+        e.constrained.trie = nothing
+        empty!(e.constrained.grammars)
+        empty!(e.constrained.order)
         release!(e.tokenizer)
         # Freed now rather than by the garbage collector: another model loaded meanwhile
         # does not fit beside these weights, and a pool allocation that fails for lack of
@@ -335,8 +348,10 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
         )
     )
     return lock(e.lock) do
-        on_start(n)
         st, m = e.state, e.model
+        # Before the reply starts, so that a grammar that does not parse is an error response.
+        active = begin_constraint(e, spec, genprompt)
+        on_start(n)
         t0 = time()
         start = resume!(e, tokens)
         log_request("request: ", n, " prompt tokens, ", start, " of them already in the state")
@@ -359,7 +374,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                 released = feed!(stopper, decode!(decoder, bytes))
                 if !isempty(released)
                     text *= released
-                    on_reply(parse_reply(e.format, genprompt, text, spec.tools, true))
+                    on_reply(constrained_reply(spec, parse_reply(e.format, genprompt, text, spec.tools, true), true))
                 end
                 if !isnothing(stopper.hit)
                     finish = :stop
@@ -368,7 +383,9 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                 # Without a context shift the reply ends when the state holds `nctx - 1` tokens, as in llama.cpp.
                 return generated == spec.max_tokens || !e.context_shift && n + generated >= e.nctx
             end
-            if isnothing(e.draft)
+            # A constrained reply is decoded without the draft head, which would have to follow
+            # the grammar too; the state then holds tokens the head has not seen.
+            if isnothing(e.draft) || !isnothing(active)
                 sampler = Sampler(spec.sampling, st.logits; seed = spec.seed)
                 window = spec.sampling.penalty_last_n
                 history = collect(Int32, tokens)
@@ -376,6 +393,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                 while true
                     sample!(st, sampler, view(history, max(firstindex(history), lastindex(history) - window + 1):lastindex(history)))
                     token = only(Array(st.row))
+                    isnothing(active) || (token = constrain!(active, st, sampler, token))
                     consume(token) && break
                     push!(history, token)
                     if e.context_shift && length(e.held) + 1 >= e.nctx
@@ -389,11 +407,23 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
             else
                 speculate!(e, consume, tokens, spec)
             end
-            keep!(e, length(e.held))
+            if isnothing(e.draft) || isnothing(active)
+                keep!(e, length(e.held))
+            else
+                invalidate!(e)
+            end
+            if !isnothing(active)
+                s = finish_constraint!(active)
+                log_request(
+                    "constraint: ", s.rejected, " of ", s.tokens, " tokens redrawn, ", s.masks_built, " masks built, ", s.uploads,
+                    " uploaded; check ", round(s.check_ns / 1.0e6; digits = 2), " ms, masks ", round(s.mask_ns / 1.0e6; digits = 2),
+                    " ms, redraws ", round(s.redraw_ns / 1.0e6; digits = 2), " ms",
+                )
+            end
             log_request("reply: ", generated, " tokens in ", seconds(time() - t1), " s, ", finish)
             text *= feed!(stopper, flush!(decoder))
             isnothing(stopper.hit) && (text *= finish!(stopper))
-            Completion(parse_reply(e.format, genprompt, text, spec.tools, false), finish, stopper.hit, n, generated, n - start)
+            Completion(constrained_reply(spec, parse_reply(e.format, genprompt, text, spec.tools, false), false), finish, stopper.hit, n, generated, n - start)
         catch err
             log_request("request ended after ", seconds(time() - t0), " s: ", sprint(showerror, err))
             # `Cancelled` comes between steps; any other error may leave the snapshots unknown.

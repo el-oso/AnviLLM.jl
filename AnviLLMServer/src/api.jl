@@ -26,8 +26,8 @@ obj(pairs...) = JSON.Object{String, Any}(pairs...)
 
 What a request asks of the generation loop: sampling settings, seed, `max_tokens` (negative:
 until the end token or a stop string, or the context is full when there is no context shift), stop
-strings, the tools whose calls are parsed (name to parameter schema), the streaming options and the
-context shift's `n_keep` and `n_discard`.
+strings, the tools whose calls are parsed (name to parameter schema), the streaming options, the
+context shift's `n_keep` and `n_discard`, and the `constraint` on the reply text, if any.
 """
 struct GenSpec
     sampling::SamplingParams
@@ -39,6 +39,7 @@ struct GenSpec
     include_usage::Bool
     n_keep::Union{Nothing, Int} # tokens a context shift keeps (`nothing`: the server's default; -1: the whole prompt)
     n_discard::Int # tokens a context shift discards after those (0: half of the rest)
+    constraint::Union{Nothing, Constraint}
 end
 
 # An integer-valued request field of at least `lo`.
@@ -77,13 +78,16 @@ function sampling_params(body::AbstractDict)
 end
 
 """
-    gen_spec(body) -> GenSpec
+    gen_spec(body; default_constraint = nothing) -> GenSpec
 
 Read the generation settings of an OpenAI chat-completions request body. Absent sampling
 settings take llama-server's built-in defaults ([`sampling_params`](@ref)); a request
-without `seed` gets a random one.
+without `seed` gets a random one. The `grammar`, `json_schema` and `response_format` fields
+constrain the reply ([`request_constraint`](@ref)), or `default_constraint` does when they are
+absent (and no tool can be called); a request with tools and a `grammar` is an error, as in
+llama.cpp. A reply constrained by a schema is parsed without tools, as llama.cpp parses it.
 """
-function gen_spec(body::AbstractDict)
+function gen_spec(body::AbstractDict; default_constraint = nothing)
     sampling = sampling_params(body)
     seed = number_field(body, "seed", -1)
     seed = seed < 0 ? rand(UInt64) : UInt64(seed)
@@ -103,7 +107,11 @@ function gen_spec(body::AbstractDict)
     include_usage = options isa AbstractDict && get(options, "include_usage", false) === true
     n_keep = int_field(body, "n_keep", nothing, -1)
     n_discard = int_field(body, "n_discard", 0, 0)
-    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage, n_keep, n_discard)
+    tools_active = !isempty(tools)
+    tools_active && haskey(body, "grammar") && throw(bad_request("Cannot use custom grammar constraints with tools."))
+    constraint = request_constraint(body, tools_active ? nothing : default_constraint)
+    isnothing(constraint) || constraint.kind !== :json_schema || empty!(tools)
+    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage, n_keep, n_discard, constraint)
 end
 
 const BILLING_HEADER = "x-anthropic-billing-header:"

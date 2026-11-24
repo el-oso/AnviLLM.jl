@@ -19,7 +19,8 @@ model name in the API, by default the file name without `.gguf`), `--api-key` (t
 required as a bearer token or `x-api-key` header) or `--api-key-file` (the key read from a
 file, without its trailing newline; not together with `--api-key`), and `--ssl-cert` and
 `--ssl-key` (PEM certificate chain and private key; give both or neither) to serve HTTPS,
-`--watchdog` (see [below](#requests-clients-that-leave-and-the-watchdog)), `--cache-type-k`
+`--watchdog` (see [below](#requests-clients-that-leave-and-the-watchdog)), `--grammar`, `--grammar-file`,
+`-j`/`--json-schema` and `-jf`/`--json-schema-file` (see [Constrained output](#constrained-output)), and `--cache-type-k`
 and `--cache-type-v` (the key and value cache types, by llama.cpp's names; `f16`, the default,
 or `f32`, the same for both), and `--context-shift` and `--keep` (see [Context shift](#context-shift)).
 `~/.julia/bin` must be on `PATH`. A `--ctx` whose states, with the margin of the
@@ -65,6 +66,60 @@ refuses `--context-shift` for it, with an error at startup:
 - a draft head (`--draft`), which exists only for the models above.
 
 The saved snapshots of prefixes longer than the kept tokens are dropped at a shift.
+
+## Constrained output
+
+A request can constrain its reply to a grammar, as in llama-server's chat endpoint:
+
+- `grammar`: a GBNF grammar (llama.cpp's `grammars/` directory has examples), applied from
+  the first generated token;
+- `json_schema`: a JSON schema, converted to GBNF as llama.cpp converts it (the same keywords
+  and rule names; keywords it ignores are ignored, a schema it rejects is a 400);
+- `response_format`: `{"type": "json_object"}` (any JSON object, or `schema` when it carries
+  one), `{"type": "json_schema", "json_schema": {"schema": ...}}` and `{"type": "json_schema",
+  "schema": ...}`; `{"type": "text"}` constrains nothing.
+
+`grammar` with `json_schema` or `response_format` is a 400, as is `grammar` with `tools`
+(unless `tool_choice` is `none`). A reply constrained by a schema is not parsed for tool
+calls. For a model that reasons, a schema's grammar lets the reply start with the reasoning
+(free text up to the closing tag, or the rest of the reasoning the template opened), then the
+JSON, optionally in a `` ```json `` fence, so that the reasoning stays in `reasoning_content`
+and the JSON is the `content`. A `grammar` is applied as written, from the first token after
+the template's generation prompt: with thinking on, that is inside the reasoning, so a model
+that reasons needs `chat_template_kwargs: {"enable_thinking": false}` or a grammar that writes
+the closing tag. A grammar that does not parse, a schema that cannot be converted and an
+unsupported `response_format` give a 400 with the reason, before any token is generated.
+
+`--grammar G`, `--grammar-file F`, `-j`/`--json-schema S` and `-jf`/`--json-schema-file F` set
+the constraint of requests that name none (the last of them wins). Requests with tools do
+not get it.
+
+A grammar allows a token when the token's text, as the model's tokenizer writes it, continues
+some derivation, including a token that ends inside a UTF-8 character that could still be
+completed to one the grammar accepts. The end-of-generation tokens are allowed exactly when
+the grammar has accepted the text so far. The grammar syntax, the token syntax (`<[id]>`,
+`<text>`, `!<[id]>`) and the limits (repetition counts, nesting, left recursion) are
+llama.cpp's.
+
+The device sampler is untouched for a request without a constraint. With one, a token is
+drawn on the device as usual and its id read back; the host checks it against the grammar
+(a few byte transitions of a lazily built automaton), and only when the grammar rejects it
+are the tokens the grammar allows in that state looked up (computed once per state, cached by
+state and by content), uploaded to the device as a bitset, and the token drawn again from
+the logits without the others. This is llama.cpp's rejection sampling, so the draws have its
+distribution. Decoding with a draft head is not combined with a grammar: the reply is decoded
+without the head, and the engine forgets the state it held.
+
+Measured on Ornith-1.5-9B (Q4_K_M, 97 tokens/s without a constraint): a request without a
+constraint decodes as fast as before (97.30 against 97.36 tokens/s, medians of interleaved runs).
+With one, checking a token costs 0.2 to 0.4 µs; a rejected token costs about 90 µs once its
+mask is cached (one upload of 30 KiB, a masking kernel, a second draw and its read-back), 0.9%
+of a decode step, and a mask of the grammar's states takes 3 µs (a few allowed tokens) to 8 ms
+(245,000 allowed tokens, as inside a JSON string) the first time the state is seen; the
+vocabulary trie of the 248,320-token vocabulary takes 0.5 s the first time a constraint is used.
+Decoding 160 tokens of JSON under the JSON grammar took 10.26 ms per token against 10.27 ms
+without it; the schema-constrained requests, which the model had to be steered into, took 10.5
+ms per token over 40 tokens, of which up to a quarter were redrawn.
 
 ## Requests, clients that leave, and the watchdog
 

@@ -33,10 +33,14 @@ end
 # The request body with the engine's defaults for the fields it leaves out.
 with_defaults(e, body) = isempty(e.defaults) ? body : merge(e.defaults, body)
 
+# The constraint that applies to requests that name none: the server's `--grammar` or `--json-schema`.
+default_constraint(e::Engine) = e.constraint
+default_constraint(e) = nothing
+
 # `e` is an `Engine`, or anything with its `alias` and `defaults` and a `complete` method;
 # `r` is the request's `Responder`, or the `Relay` of the worker job that answers it.
 function chat_completions(e, r, body)
-    spec = gen_spec(with_defaults(e, body))
+    spec = gen_spec(with_defaults(e, body); default_constraint = default_constraint(e))
     id = random_id("chatcmpl-")
     differ = ReplyDiffer()
     if !spec.stream
@@ -58,7 +62,7 @@ end
 
 function messages(e, r, anthropic_body)
     body = anthropic_to_openai(anthropic_body)
-    spec = gen_spec(with_defaults(e, body))
+    spec = gen_spec(with_defaults(e, body); default_constraint = default_constraint(e))
     id = random_id("msg_")
     differ = ReplyDiffer()
     stop_reason(c) = isnothing(c.stop_string) ? anthropic_stop_reason(c.finish, c.reply) : "stop_sequence"
@@ -345,7 +349,7 @@ Base.wait(s::ModelServer) = wait(s.http)
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
           ssl_key = nothing, draft = nothing, draft_max = 2, ui = nothing, watchdog = WATCHDOG,
-          cache_type_k = "f16", cache_type_v = "f16", context_shift = false, keep = 0) -> ModelServer
+          cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0) -> ModelServer
 
 Load the GGUF model at `model_path` and serve it on `host:port`: `GET /health`,
 `GET /v1/models`, `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic),
@@ -364,6 +368,8 @@ without an API key and the endpoints it reads at startup (`GET /props`) are answ
 With `context_shift`, a reply that fills the context discards old tokens and continues instead of
 ending with `length`; `keep` is the number of tokens it keeps from the start of the prompt
 (`-1`: all of it) unless a request sets `n_keep` (see [`Engine`](@ref)).
+With `constraint`, a [`Constraint`](@ref), replies to requests that give no `grammar`, `json_schema` or
+`response_format` are constrained by it.
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
@@ -371,12 +377,13 @@ function serve(
         ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2, ui = nothing, watchdog::Real = WATCHDOG,
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16",
         context_shift::Bool = false, keep::Integer = 0,
+        constraint::Union{Nothing, Constraint} = nothing,
     )
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
-    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v, context_shift, keep)
+    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v, constraint, context_shift, keep)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -459,10 +466,43 @@ options:
   --no-context-shift  stop with finish_reason length when the context is full (the default)
   --keep N         tokens kept from the start of the prompt by a context shift (default 0, -1: all of
                    it, the BOS token not counted; a request's n_keep and n_discard override)
+  --grammar G      GBNF grammar that constrains replies to requests that give no grammar, json_schema or
+                   response_format (llama.cpp's grammars/ directory has examples)
+  --grammar-file F read the grammar from file F
+  -j, --json-schema S   JSON schema that constrains replies in the same way
+  -jf, --json-schema-file F   read the JSON schema from file F
+                   (the last of --grammar, --grammar-file, -j and -jf wins)
   --ui DIR         serve the llama.cpp web UI build in DIR (its dist directory) at /, without an API key
   --watchdog S     exit with status 1 when a request makes no progress for S seconds (default $WATCHDOG)
   --help           show this text
 """
+
+# The constraint of a `--grammar`, `--grammar-file`, `--json-schema` or `--json-schema-file`
+# option with `value`, checked now so that a bad one stops the command before the model loads.
+# A grammar that names tokens by text (`<token>`) is checked for its syntax only, since the
+# vocabulary is not loaded yet.
+function cli_constraint(key::Symbol, value::AbstractString)
+    if key in (:grammar_file, :json_schema_file)
+        isfile(value) || throw(ArgumentError("no such file: $value"))
+        value = read(value, String)
+    end
+    try
+        if key in (:grammar, :grammar_file)
+            parse_gbnf(value; token_id = _ -> 0)
+            return Constraint(value)
+        end
+        schema = try
+            JSON.parse(value)
+        catch err
+            throw(GrammarError("the JSON schema is not valid JSON: $(sprint(showerror, err))"))
+        end
+        json_schema_to_gbnf(schema)
+        return Constraint(Val(:json_schema), schema)
+    catch err
+        err isa GrammarError && throw(ArgumentError(err.message))
+        rethrow()
+    end
+end
 
 """
     parse_serve_args(args) -> (path, options)
@@ -476,12 +516,12 @@ with `--api-key-file`, only one of `--ssl-cert` and `--ssl-key`, a model file wi
 function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--keep" => :keep)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep)
     numeric = (:port, :ctx, :chunk, :draft_max, :watchdog)
     i = firstindex(args)
     while i <= lastindex(args)
         arg = args[i]
-        if startswith(arg, "--")
+        if startswith(arg, "--") || arg == "-j" || arg == "-jf"
             parts = split(arg, '='; limit = 2)
             name = parts[1]
             if name in ("--context-shift", "--no-context-shift")
@@ -507,6 +547,8 @@ function parse_serve_args(args)
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 1) && throw(ArgumentError("$name needs a positive integer, got \"$value\""))
                 options[key] = n
+            elseif key in (:grammar, :grammar_file, :json_schema, :json_schema_file)
+                options[:constraint] = cli_constraint(key, value) # the last of them wins, as in llama.cpp
             elseif key in (:cache_type_k, :cache_type_v)
                 cache_format(value)
                 options[key] = String(value)
