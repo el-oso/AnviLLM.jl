@@ -42,6 +42,10 @@ function event_done end
 function event_destroy! end
 # Frees a vector `host_alloc` returned.
 function host_free end
+# Makes `nbytes` bytes of pageable host memory at `ptr` (a mapped file) readable by device copies in
+# place, without a bounce through a staging buffer; `host_unregister!` undoes it.
+function host_register! end
+function host_unregister! end
 # Starts recording the launches the calling task makes into a graph; ends the recording and
 # returns the executable graph (`old` updated in place where the backend can, else a new
 # one); stops a recording without keeping it.
@@ -52,6 +56,28 @@ function capture_abort! end
 offload_backend_error(backend) = throw(ArgumentError(lazy"expert offload needs a backend with pinned host memory and recorded launches (AMDGPU); $backend has none"))
 host_alloc(backend::KernelAbstractions.Backend, ::Type, n, coherent::Bool = false) = offload_backend_error(backend)
 host_free(backend::KernelAbstractions.Backend, v) = offload_backend_error(backend)
+
+# The host ranges registered for device copies, with the number of offloads using each: a range is
+# registered once however many models map the same file, and unregistered when the last releases it.
+const REGISTERED = Dict{Ptr{UInt8}, Int}()
+const REGISTERED_LOCK = ReentrantLock()
+
+function register_range!(backend, ptr::Ptr{UInt8}, nbytes::Integer)
+    lock(REGISTERED_LOCK) do
+        n = get(REGISTERED, ptr, 0)
+        iszero(n) && host_register!(backend, ptr, nbytes)
+        REGISTERED[ptr] = n + 1
+    end
+    return nothing
+end
+
+function unregister_range!(backend, ptr::Ptr{UInt8})
+    lock(REGISTERED_LOCK) do
+        n = REGISTERED[ptr]
+        n == 1 ? (host_unregister!(backend, ptr); delete!(REGISTERED, ptr)) : (REGISTERED[ptr] = n - 1)
+    end
+    return nothing
+end
 
 # --- Slots -------------------------------------------------------------------------------
 
@@ -208,9 +234,12 @@ function finish_slot!(tab::Vector{Int32}, pool::ExpertPool, s::Integer, key::Int
     return nothing
 end
 
-# Number of pinned staging slots, each holding one expert's bytes: the most uploads under way at once.
-# A slot is refilled only after the copies out of it have finished.
-const STAGE_SLOTS = 8
+# The most uploads under way at once: each holds an event until its copies have finished.
+const MAX_INFLIGHT = 8
+
+# The most uploads under way when one fetched ahead is started. A demanded upload goes behind the
+# copies already queued on the stream, so those fetched ahead are kept shallow.
+const AHEAD_INFLIGHT = 2
 
 # Longest the host waits for uploads, in nanoseconds; shorter than the time a device waits for
 # the host's answer (`MAIL_SPINS`), so that a stalled upload is reported by the host first.
@@ -226,7 +255,6 @@ mutable struct Uploader
     queued::Threads.Atomic{Int}
     outstanding::Threads.Atomic{Int}
     task::Task
-    staging::Vector{UInt8}
     tab::Vector{Int32}
 end
 
@@ -235,9 +263,9 @@ take_queued!(u::Uploader, q) = (Threads.atomic_sub!(u.queued, 1); popfirst!(q))
 # Nanoseconds the upload task polls for a request before it sleeps.
 const SPIN_NS = 2_000_000
 
-# The next request, the demanded ones first: `nothing` when none is waiting and `may_block` is false,
-# `:closed` once none is waiting and the uploader is closed.
-function next_request!(u::Uploader, may_block::Bool)
+# The next request, the demanded ones first, those fetched ahead only when `ahead` is true: `nothing` when
+# none is waiting and `may_block` is false, `:closed` once none is waiting and the uploader is closed.
+function next_request!(u::Uploader, may_block::Bool, ahead::Bool)
     if may_block
         t0 = time_ns()
         while iszero(u.queued[]) && !u.closed && time_ns() - t0 < SPIN_NS
@@ -248,7 +276,7 @@ function next_request!(u::Uploader, may_block::Bool)
     return try
         while true
             isempty(u.hi) || return take_queued!(u, u.hi)
-            isempty(u.lo) || return take_queued!(u, u.lo)
+            ahead && !isempty(u.lo) && return take_queued!(u, u.lo)
             may_block || return nothing
             u.closed && return :closed
             wait(u.cond)
@@ -269,7 +297,7 @@ end
 
 # Reports filled the slots of the oldest started uploads whose events have completed.
 function finish_done!(u::Uploader, backend, events, inflight, p::UploadProgress)
-    while p.finished < p.issued && event_done(backend, events[p.finished % STAGE_SLOTS + 1])
+    while p.finished < p.issued && event_done(backend, events[p.finished % MAX_INFLIGHT + 1])
         pool, s, key = popfirst!(inflight)
         finish_slot!(u.tab, pool, s, key)
         Threads.atomic_sub!(u.outstanding, 1)
@@ -283,25 +311,23 @@ end
 check_upload_progress(p::UploadProgress) =
     time_ns() - p.t > WAIT_NS && throw(ErrorException("the upload stream did not finish in $(WAIT_NS ÷ 10^9) s"))
 
-# Copies each request's expert bytes through pinned staging slots to the device on this task's
-# own stream, a piece's copy under way while the next piece is copied to staging, and reports
-# each slot filled as soon as the copies of its expert have finished (an event recorded after
-# them). A staging slot is refilled only after the event recorded after its last copies has completed.
-# The events are destroyed when the task ends having finished every upload; after a failure they are
-# left alone, since copies recorded before them may still be running.
-function upload_loop(u::Uploader, backend, slot_bytes::Int)
-    staging = u.staging
-    events = [event_create(backend) for _ in 1:STAGE_SLOTS]
+# Copies each request's expert bytes from host memory to the device on this task's own stream, and
+# reports each slot filled as soon as the copies of its expert have finished (an event recorded after
+# them). The source ranges are registered with the backend (`host_register!`), so the copies read
+# them in place. The events are destroyed when the task ends having finished every upload; after a
+# failure they are left alone, since copies recorded before them may still be running.
+function upload_loop(u::Uploader, backend)
+    events = [event_create(backend) for _ in 1:MAX_INFLIGHT]
     inflight = Tuple{Any, Int, Int}[]
     p = UploadProgress(0, 0, time_ns())
     while true
         finish_done!(u, backend, events, inflight, p)
-        if p.issued - p.finished >= STAGE_SLOTS
+        if p.issued - p.finished >= MAX_INFLIGHT
             check_upload_progress(p)
             GC.safepoint()
             continue
         end
-        r = next_request!(u, p.issued == p.finished)
+        r = next_request!(u, p.issued == p.finished, p.issued - p.finished < AHEAD_INFLIGHT)
         if isnothing(r)
             check_upload_progress(p)
             GC.safepoint()
@@ -309,20 +335,12 @@ function upload_loop(u::Uploader, backend, slot_bytes::Int)
         end
         r === :closed && break
         pool = r.pool
-        base = pointer(staging) + (p.issued % STAGE_SLOTS) * slot_bytes
         gu0 = (r.slot - 1) * pool.gu_bytes
         down0 = (r.slot - 1) * pool.down_bytes
-        GC.@preserve staging begin
-            unsafe_copyto!(base, r.gate, r.gate_len)
-            copy_to_device_async!(pool.gu, gu0, base, r.gate_len)
-            if r.up_len > 0
-                unsafe_copyto!(base + r.gate_len, r.up, r.up_len)
-                copy_to_device_async!(pool.gu, gu0 + r.gate_len, base + r.gate_len, r.up_len)
-            end
-            unsafe_copyto!(base + r.gate_len + r.up_len, r.src_down, r.down_len)
-            copy_to_device_async!(pool.down, down0, base + r.gate_len + r.up_len, r.down_len)
-        end
-        event_record!(backend, events[p.issued % STAGE_SLOTS + 1])
+        copy_to_device_async!(pool.gu, gu0, r.gate, r.gate_len)
+        r.up_len > 0 && copy_to_device_async!(pool.gu, gu0 + r.gate_len, r.up, r.up_len)
+        copy_to_device_async!(pool.down, down0, r.src_down, r.down_len)
+        event_record!(backend, events[p.issued % MAX_INFLIGHT + 1])
         p.issued == p.finished && (p.t = time_ns())
         p.issued += 1
         push!(inflight, (pool, r.slot, r.key))
@@ -331,13 +349,12 @@ function upload_loop(u::Uploader, backend, slot_bytes::Int)
     return nothing
 end
 
-function Uploader(backend, slot_bytes::Integer, tab::Vector{Int32})
+function Uploader(backend, tab::Vector{Int32})
     Threads.nthreads() >= 2 ||
         throw(ArgumentError("expert offload uploads on a second thread: start Julia with at least 2 threads (-t 2)"))
     lck = ReentrantLock()
-    staging = host_alloc(backend, UInt8, STAGE_SLOTS * slot_bytes)
-    u = Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), staging, tab)
-    u.task = spawn_on_device(() -> upload_loop(u, backend, Int(slot_bytes)), backend)
+    u = Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab)
+    u.task = spawn_on_device(() -> upload_loop(u, backend), backend)
     return u
 end
 
@@ -422,8 +439,8 @@ counts the positions routed to the expert `key` (halved at each prompt chunk), w
 experts a prompt chunk keeps resident (`ExpertPool`). `live` is true while the host serves the breaks of a
 recorded step, `recording` while one is recorded, `recorded_breaks` the number of breaks recorded so far,
 `marked` whether a kernel has read the pools' arrays since a copy last was made into them
-(`prime_pools!`), `wait_base` the device's time in lookups when the statistics were last reset, and `owner` the task that ran
-the last step.
+(`prime_pools!`), `wait_base` the device's time in lookups when the statistics were last reset, `owner` the task that ran
+the last step, and `registered` the host ranges of the experts' tensors registered for device copies (`host_register!`).
 """
 mutable struct ExpertOffload <: OffloadHost
     pools::Vector{ExpertPool}
@@ -459,6 +476,7 @@ mutable struct ExpertOffload <: OffloadHost
     wait_base::Int
     marked::Bool
     owner::Any
+    registered::Vector{Ptr{UInt8}}
 end
 
 # Ends the upload task after its queued uploads and frees what the offload holds on the host and
@@ -475,7 +493,7 @@ function release_offload!(o::ExpertOffload, seen = IdSet{Any}())
             push!(seen, a)
             free_arrays!(a)
         end
-        host_free(o.backend, o.uploader.staging)
+        foreach(p -> unregister_range!(o.backend, p), o.registered)
         foreach(v -> host_free(o.backend, v), (o.hids, o.hpred, o.hsids, o.he2s, o.mail.host, o.mail.tab))
         free_arrays!(o.mail.ctr)
     end
@@ -1351,15 +1369,27 @@ function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; t
             layers[i] = (layers[i]..., pool)
         end
     end
+    registered = Ptr{UInt8}[]
+    try
+        for l in layers, t in l[1:3]
+            register_range!(backend, pointer(t[1]), length(t[1]))
+            push!(registered, pointer(t[1]))
+        end
+    catch err
+        foreach(p -> unregister_range!(backend, p), registered)
+        foreach(p -> (free_arrays!(p.gu); free_arrays!(p.down)), pools)
+        throw(ErrorException(lazy"could not register the expert tensors for device copies ($(sprint(showerror, err))); another mapping of the same file cannot be registered while one is alive, so release the other model and drop its file first"))
+    end
     mail = Mailbox(backend, to_device, length(layers) * E)
     off = try
         ExpertOffload(
-            pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, maximum(l -> sum(t -> length(t[1]) ÷ E, l[1:3]), layers), mail.tab),
+            pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, mail.tab),
             host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, 64), host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, E),
             -1, zeros(Int32, 64), mail, 0, false, OffloadStats(), trace ? Int32[] : nothing, Int(prefetch), Any[],
-            MAIL_SPINS, nothing, Threads.Atomic{Int}(0), false, backend, zeros(Int32, length(layers) * E), zeros(Int32, E), Int32[], false, 0, 0, true, nothing,
+            MAIL_SPINS, nothing, Threads.Atomic{Int}(0), false, backend, zeros(Int32, length(layers) * E), zeros(Int32, E), Int32[], false, 0, 0, true, nothing, registered,
         )
     catch
+        foreach(p -> unregister_range!(backend, p), registered)
         foreach(p -> (free_arrays!(p.gu); free_arrays!(p.down)), pools)
         host_free(backend, mail.host)
         host_free(backend, mail.tab)

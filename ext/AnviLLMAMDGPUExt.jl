@@ -233,6 +233,9 @@ AnviLLM.event_destroy!(::ROCBackend, ev) = (HIP.hipEventDestroy(ev); nothing)
 
 AnviLLM.host_free(::ROCBackend, v::Vector) = (HIP.hipHostFree(pointer(v)); nothing)
 
+AnviLLM.host_register!(::ROCBackend, ptr::Ptr, nbytes::Integer) = (HIP.hipHostRegister(Ptr{Cvoid}(ptr), nbytes, HIP.hipHostRegisterDefault); nothing)
+AnviLLM.host_unregister!(::ROCBackend, ptr::Ptr) = (HIP.hipHostUnregister(Ptr{Cvoid}(ptr)); nothing)
+
 # Launches between `capture_begin!` and `capture_end!` are recorded in relaxed mode, so that
 # copies other threads make meanwhile are allowed. The garbage collector stays off while a
 # recording is open.

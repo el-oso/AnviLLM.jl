@@ -1576,6 +1576,7 @@ end
     @test s.demand_hits > (s.demand_hits + s.demand_misses) ÷ 20
     release!(st)
     release!(m)
+    m = f = nothing
     GC.gc(true)
 end
 
@@ -1631,6 +1632,7 @@ end
     # Only the verify batches of 3 positions predict (a prompt chunk does not): their prefetches are issued and used.
     @test s.prefetch_issued > 0 && s.prefetch_used > 0
     release!(m)
+    m = f = nothing
     GC.gc(true)
 end
 
@@ -1866,7 +1868,7 @@ end
     @test calls_in_order!(Symbol[], def, (:offload_publish!, :overlap, :offload_break!)) == [:offload_publish!, :overlap, :offload_break!]
 end
 
-@testitem "upload task: a slot is reported filled only after its own event completes, and staging is reused only after its copies finish" skip = Threads.nthreads() < 2 begin
+@testitem "upload task: a slot is reported filled only after its own event completes, and no more than MAX_INFLIGHT uploads are under way" skip = Threads.nthreads() < 2 begin
     using AnviLLM
 
     struct FakeBackend end
@@ -1879,8 +1881,6 @@ end
     end
     Base.size(::FakeDevice) = (0,)
     const EVENTS = FakeEvent[]
-    AnviLLM.host_alloc(::FakeBackend, ::Type{T}, n, coherent::Bool = false) where {T} = Vector{T}(undef, n)
-    AnviLLM.host_free(::FakeBackend, v) = nothing
     AnviLLM.spawn_on_device(f, ::FakeBackend) = Threads.@spawn f()
     AnviLLM.event_create(::FakeBackend) = (ev = FakeEvent(false, 0); push!(EVENTS, ev); ev)
     AnviLLM.event_record!(::FakeBackend, ev::FakeEvent) = (ev.records += 1; ev.done = false; nothing)
@@ -1888,11 +1888,11 @@ end
     AnviLLM.event_destroy!(::FakeBackend, ev::FakeEvent) = nothing
     AnviLLM.copy_to_device_async!(d::FakeDevice, offset::Integer, src::Ptr, nbytes::Integer) = (Threads.atomic_add!(d.copies, 1); nothing)
 
-    nreq = AnviLLM.STAGE_SLOTS + 2
+    nreq = AnviLLM.MAX_INFLIGHT + 2
     copies = Threads.Atomic{Int}(0)
     pool = AnviLLM.ExpertPool(FakeDevice(copies), FakeDevice(copies), 32, 16, nreq + 2, 1)
     tab = fill(Int32(-1), nreq)
-    u = AnviLLM.Uploader(FakeBackend(), 48, tab)
+    u = AnviLLM.Uploader(FakeBackend(), tab)
     src = zeros(UInt8, 16)
     function settle(cond)
         t0 = time_ns()
@@ -1901,22 +1901,22 @@ end
         end
         return cond()
     end
-    @test settle(() -> length(EVENTS) == AnviLLM.STAGE_SLOTS)
+    @test settle(() -> length(EVENTS) == AnviLLM.MAX_INFLIGHT)
     for i in 1:nreq
         pool.pending[i] = 1
         AnviLLM.submit!(u, AnviLLM.UploadRequest(pool, i, i - 1, pointer(src), pointer(src), pointer(src), 16, 16, 16, true), true)
     end
-    # Staging holds `STAGE_SLOTS` experts; none is reported filled while its event is pending, and no
-    # further expert is staged.
-    @test settle(() -> copies[] == 3 * AnviLLM.STAGE_SLOTS)
+    # `MAX_INFLIGHT` experts are under way; none is reported filled while its event is pending, and no
+    # further expert is started.
+    @test settle(() -> copies[] == 3 * AnviLLM.MAX_INFLIGHT)
     sleep(0.2)
-    @test copies[] == 3 * AnviLLM.STAGE_SLOTS
+    @test copies[] == 3 * AnviLLM.MAX_INFLIGHT
     @test all(==(-1), tab) && all(==(1), pool.pending[1:nreq])
-    # The first expert's event completes: only that slot is reported, and its staging slot is refilled.
+    # The first expert's event completes: only that slot is reported, and the next expert is started.
     EVENTS[1].done = true
     @test settle(() -> tab[1] == 0)
     @test tab[2] == -1 && pool.pending[2] == 1
-    @test settle(() -> copies[] == 3 * (AnviLLM.STAGE_SLOTS + 1))
+    @test settle(() -> copies[] == 3 * (AnviLLM.MAX_INFLIGHT + 1))
     # An event completing out of order does not report its slot before the earlier ones.
     EVENTS[3].done = true
     sleep(0.2)
@@ -1931,4 +1931,72 @@ end
     @test all(==(0), pool.pending[1:nreq])
     AnviLLM.close_uploader!(u)
     @test istaskdone(u.task) && !istaskfailed(u.task)
+end
+
+@testitem "upload task: uploads fetched ahead stay AHEAD_INFLIGHT deep, and a demanded one is started at once" skip = Threads.nthreads() < 2 begin
+    using AnviLLM
+
+    struct FakeBackend end
+    mutable struct FakeEvent
+        done::Bool
+    end
+    struct FakeDevice <: AbstractVector{UInt8}
+        copies::Threads.Atomic{Int}
+    end
+    Base.size(::FakeDevice) = (0,)
+    const EVENTS = FakeEvent[]
+    AnviLLM.spawn_on_device(f, ::FakeBackend) = Threads.@spawn f()
+    AnviLLM.event_create(::FakeBackend) = (ev = FakeEvent(false); push!(EVENTS, ev); ev)
+    AnviLLM.event_record!(::FakeBackend, ev::FakeEvent) = (ev.done = false; nothing)
+    AnviLLM.event_done(::FakeBackend, ev::FakeEvent) = ev.done
+    AnviLLM.event_destroy!(::FakeBackend, ev) = nothing
+    AnviLLM.copy_to_device_async!(d::FakeDevice, offset::Integer, src::Ptr, nbytes::Integer) = (Threads.atomic_add!(d.copies, 1); nothing)
+
+    copies = Threads.Atomic{Int}(0)
+    pool = AnviLLM.ExpertPool(FakeDevice(copies), FakeDevice(copies), 32, 16, 12, 1)
+    tab = fill(Int32(-1), 12)
+    u = AnviLLM.Uploader(FakeBackend(), tab)
+    src = zeros(UInt8, 16)
+    settle(cond) = (
+        t0 = time_ns(); while !cond() && time_ns() - t0 < 5 * 10^9
+            sleep(0.01)
+        end; cond()
+    )
+    request(i, demand) = AnviLLM.submit!(u, AnviLLM.UploadRequest(pool, i, i - 1, pointer(src), pointer(src), pointer(src), 16, 16, 16, demand), demand)
+    for i in 1:6
+        pool.pending[i] = 1
+        request(i, false)
+    end
+    @test settle(() -> copies[] == 3 * AnviLLM.AHEAD_INFLIGHT)
+    sleep(0.2)
+    @test copies[] == 3 * AnviLLM.AHEAD_INFLIGHT
+    pool.pending[7] = 1
+    request(7, true)
+    @test settle(() -> copies[] == 3 * (AnviLLM.AHEAD_INFLIGHT + 1))
+    t0 = time_ns()
+    while u.outstanding[] > 0 && time_ns() - t0 < 10 * 10^9
+        foreach(ev -> ev.done = true, EVENTS)
+        sleep(0.005)
+    end
+    @test u.outstanding[] == 0
+    AnviLLM.close_uploader!(u)
+end
+
+@testitem "register_range! registers a host range once for all its users and unregisters it after the last" begin
+    using AnviLLM
+
+    struct FakeBackend end
+    const CALLS = Symbol[]
+    AnviLLM.host_register!(::FakeBackend, ptr::Ptr, nbytes::Integer) = (push!(CALLS, :register); nothing)
+    AnviLLM.host_unregister!(::FakeBackend, ptr::Ptr) = (push!(CALLS, :unregister); nothing)
+
+    p = Ptr{UInt8}(UInt(0x1000))
+    AnviLLM.register_range!(FakeBackend(), p, 64)
+    AnviLLM.register_range!(FakeBackend(), p, 64)
+    @test CALLS == [:register]
+    AnviLLM.unregister_range!(FakeBackend(), p)
+    @test CALLS == [:register]
+    AnviLLM.unregister_range!(FakeBackend(), p)
+    @test CALLS == [:register, :unregister]
+    @test !haskey(AnviLLM.REGISTERED, p)
 end
