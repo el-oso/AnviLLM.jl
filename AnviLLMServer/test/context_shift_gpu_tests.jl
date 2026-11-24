@@ -168,3 +168,31 @@ end
         GC.gc(true)
     end
 end
+
+@testitem "context shift: a grammar-constrained reply crosses shifts and still matches (gemma4, real GGUF)" setup = [ShiftModel, ShiftSim] begin
+    using AnviLLMServer, AMDGPU
+    const S = AnviLLMServer
+
+    if !available()
+        @info "skipping the constrained context shift test: model files not found"
+    else
+        nctx = 256
+        engine = Engine(MODEL; ctx = nctx, chunk = 64, alias = "test-model", context_shift = true)
+        try
+            bos = engine.tokenizer.add_bos
+            # The grammar's state is over the reply text, so shifting the cached tokens does not touch it.
+            for (grammar, pattern) in (("root ::= [0-9]{400}", r"^[0-9]{400}$"), ("root ::= [a-z]{900} \" \" [a-z]{900}", r"^[a-z]{900} [a-z]{900}$"))
+                body = chat_body(; max_tokens = 1000, grammar)
+                c = complete(engine, body, S.gen_spec(body))
+                @test c.finish == :stop
+                @test occursin(pattern, c.reply.content)
+                # The reply is longer than the context, so the state shifted at least once.
+                @test c.completion_tokens > nctx - c.prompt_tokens + 1
+                want, shifts = simulate_shifts(c.prompt_tokens, nctx, c.completion_tokens + 1, 0, 0, bos)
+                @test shifts > 0 && length(engine.held) == want
+            end
+        finally
+            close(engine)
+        end
+    end
+end
