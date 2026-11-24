@@ -515,6 +515,8 @@ function parse_serve_args(args)
     end
     if haskey(options, :models_dir)
         isnothing(path) || throw(ArgumentError("give a model file or --models-dir, not both"))
+        # The default, as llama.cpp accepts it for any server.
+        get(options, :context_shift, true) || delete!(options, :context_shift)
         for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:context_shift, "--context-shift"), (:keep, "--keep"))
             haskey(options, key) && throw(ArgumentError("$flag applies to one model; with --models-dir, set it in the model's .anvillm.toml file"))
         end

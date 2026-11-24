@@ -1492,7 +1492,7 @@ function tune_attention!(kcache::KVRows, vcache::KVRows, hd::Integer, nh::Intege
     backend = get_backend(cache_data(kcache))
     id = tuning_identity(backend)
     # Precompilation must not measure or write the tuning file.
-    (isnothing(id) || Base.generating_output()) && return nothing
+    (isnothing(id) || !iszero(ccall(:jl_generating_output, Cint, ()))) && return nothing
     W = default_reduction_width(backend)
     G = nh ÷ nkv
     last = iszero(window) ? min(ns, TUNING_SPAN) - 1 : ns - 1

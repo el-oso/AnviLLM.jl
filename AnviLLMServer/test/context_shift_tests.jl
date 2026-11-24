@@ -53,7 +53,6 @@ end
     @test_throws "--keep needs a value" S.parse_serve_args(["m.gguf", "--keep"])
     @test_throws "--context-shift takes no value" S.parse_serve_args(["m.gguf", "--context-shift=on"])
     @test_throws "--context-shift applies to one model" S.parse_serve_args(["--models-dir", "/models", "--context-shift"])
-    @test_throws "--context-shift applies to one model" S.parse_serve_args(["--models-dir", "/models", "--no-context-shift"])
     @test_throws "--keep applies to one model" S.parse_serve_args(["--models-dir", "/models", "--keep", "4"])
 
     mktempdir() do dir
@@ -93,5 +92,49 @@ end
     # (BOS included), 1500 tokens generated: the slot's `tokens_cached` after each request.
     for (n_keep, n_discard, cached) in ((0, 0, 1018), (10, 0, 1023), (-1, 0, 537), (4, 100, 929))
         @test first(simulate_shifts(30, 1024, 1500, n_keep, n_discard, true)) == cached
+    end
+end
+
+@testitem "context shift: /v1/messages forwards n_keep and n_discard" begin
+    using AnviLLMServer, JSON
+    const S = AnviLLMServer
+
+    body = JSON.parse("""{"max_tokens":10,"n_keep":-1,"n_discard":7,"messages":[{"role":"user","content":"hi"}]}""")
+    spec = S.gen_spec(S.anthropic_to_openai(body))
+    @test spec.n_keep == -1 && spec.n_discard == 7
+    body = JSON.parse("""{"max_tokens":10,"messages":[{"role":"user","content":"hi"}]}""")
+    spec = S.gen_spec(S.anthropic_to_openai(body))
+    @test isnothing(spec.n_keep) && iszero(spec.n_discard)
+    body["n_keep"] = -2
+    @test_throws "'n_keep' must be at least -1" S.gen_spec(S.anthropic_to_openai(body))
+end
+
+@testitem "context shift: --no-context-shift is accepted with --models-dir" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+
+    path, o = S.parse_serve_args(["--models-dir", "/models", "--no-context-shift"])
+    @test !haskey(o, :context_shift)
+    @test_throws "--context-shift applies to one model" S.parse_serve_args(["--models-dir", "/models", "--context-shift"])
+end
+
+@testitem "context shift: router entries need a ctx for a sliding-window model" begin
+    using AnviLLMServer, AnviLLM, GGUFForge, TOML
+    const S = AnviLLMServer
+
+    f = first(AnviLLM.synthetic_ggufs(Val(:gemma4)))
+    mktempdir() do dir
+        kvs = Pair{String, Any}[k => v for (k, v) in f.metadata]
+        push!(kvs, "tokenizer.chat_template" => "{{ messages }}", "tokenizer.ggml.tokens" => ["t$i" for i in 1:8])
+        GGUFForge.write_gguf(joinpath(dir, "g.gguf"), kvs, Pair{String, Any}["blk.0.attn_norm.weight" => ones(Float32, 8)])
+        function entry(settings)
+            open(io -> TOML.print(io, settings), joinpath(dir, "g.anvillm.toml"), "w")
+            return only(S.discover_models(dir; chunk = 16))
+        end
+        @test isnothing(entry(Dict("context_shift" => false)).error)
+        e = entry(Dict("context_shift" => true))
+        @test occursin("context_shift needs a ctx in the override file", e.error)
+        @test isnothing(entry(Dict("context_shift" => true, "ctx" => 32)).error)
+        @test occursin("a context of 100000", entry(Dict("context_shift" => true, "ctx" => 100_000)).error)
     end
 end

@@ -25,8 +25,9 @@ obj(pairs...) = JSON.Object{String, Any}(pairs...)
     GenSpec
 
 What a request asks of the generation loop: sampling settings, seed, `max_tokens` (negative:
-until the context is full), stop strings, the tools whose calls are parsed (name to
-parameter schema), the streaming options and the context shift's `n_keep` and `n_discard`.
+until the end token or a stop string, or the context is full when there is no context shift), stop
+strings, the tools whose calls are parsed (name to parameter schema), the streaming options and the
+context shift's `n_keep` and `n_discard`.
 """
 struct GenSpec
     sampling::SamplingParams
@@ -119,7 +120,7 @@ The OpenAI chat-completions request equivalent to an Anthropic Messages request,
 llama.cpp maps it: `system` becomes a system message; `text` blocks become content;
 `thinking` blocks `reasoning_content`; `tool_use` blocks `tool_calls`; `tool_result` blocks
 `tool` messages after the message that held them; `tools[].input_schema` becomes
-`function.parameters`; `stop_sequences` becomes `stop`.
+`function.parameters`; `stop_sequences` becomes `stop`; `n_keep` and `n_discard` are copied.
 """
 function anthropic_to_openai(body::AbstractDict)
     messages = Any[]
@@ -160,6 +161,9 @@ function anthropic_to_openai(body::AbstractDict)
         append!(messages, results)
     end
     out = obj("messages" => messages, "max_tokens" => get(body, "max_tokens", 4096))
+    for k in ("n_keep", "n_discard")
+        haskey(body, k) && (out[k] = body[k])
+    end
     tools = get(body, "tools", nothing)
     if tools isa AbstractVector
         out["tools"] = Any[

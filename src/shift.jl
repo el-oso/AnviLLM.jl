@@ -136,6 +136,8 @@ function shift_context!(st::ModelState, m::Model, keep::Integer, discard::Intege
             end
         end
     end
+    # The staging buffers are freed large device temporaries; later uploads must not follow them unsettled.
+    settle_frees!(get_backend(st.x))
     return st
 end
 

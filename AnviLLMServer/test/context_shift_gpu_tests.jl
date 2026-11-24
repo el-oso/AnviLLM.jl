@@ -81,6 +81,29 @@ end
             ask(chat_body(; max_tokens = 700, n_keep = 12))
             @test engine.held[1:13] == prompt_head[1:13] # 12 tokens and the BOS
 
+            # n_keep and n_discard do nothing when the context does not shift.
+            engine.context_shift = false
+            c = ask(chat_body(max_tokens = 1000, n_keep = 5, n_discard = 3))
+            @test c.finish == :length && c.completion_tokens == nctx - c.prompt_tokens && length(engine.held) == nctx - 1
+            engine.context_shift = true
+
+            # The server's default `keep` applies when a request has no n_keep.
+            engine.keep = 12
+            c = ask(chat_body(; max_tokens = 700))
+            want, shifts = simulate_shifts(c.prompt_tokens, nctx, c.completion_tokens + (c.finish == :stop), 12, 0, bos)
+            @test shifts > 0 && length(engine.held) == want
+            engine.keep = 0
+
+            # A reply cancelled after a shift leaves the state at a snapshot of a prefix of what it holds,
+            # and the same request then gives the reply an uncancelled one gives.
+            ref = ask(chat_body(; max_tokens = 400))
+            ntext = Ref(0)
+            cancel(reply) = (ntext[] += 1; ntext[] > 330 && throw(S.Cancelled()))
+            @test_throws S.Cancelled complete(engine, chat_body(; max_tokens = 400), S.gen_spec(chat_body(; max_tokens = 400)); on_reply = cancel)
+            @test all(s -> s.pos <= length(engine.held), engine.saved)
+            again = ask(chat_body(; max_tokens = 400))
+            @test again.completion_tokens == ref.completion_tokens && again.reply.content == ref.reply.content
+
             # A prompt of nctx tokens or more is refused whether or not the context shifts, as in llama.cpp.
             long = chat_body(; max_tokens = 5)
             long["messages"][1]["content"] = "word "^400
@@ -114,6 +137,13 @@ end
                 status, j = post("/v1/chat/completions", chat_body(; max_tokens = 600, n_keep = 8, n_discard = 40))
                 @test status == 200 && j["choices"][1]["finish_reason"] in ("length", "stop") && j["usage"]["completion_tokens"] > nctx - j["usage"]["prompt_tokens"]
                 @test j["usage"]["prompt_tokens"] + j["usage"]["completion_tokens"] > nctx
+                # /v1/messages passes n_keep and n_discard on as well.
+                ask(chat_body(max_tokens = 1))
+                prompt_head = copy(engine.held[1:12])
+                text = chat_body(max_tokens = 1)["messages"][1]["content"]
+                status, j = post("/v1/messages", Dict("max_tokens" => 600, "temperature" => 0, "n_keep" => 8, "n_discard" => 40, "messages" => [Dict("role" => "user", "content" => text)]))
+                @test status == 200 && j["usage"]["input_tokens"] + j["usage"]["output_tokens"] > nctx
+                @test engine.held[1:9] == prompt_head[1:9] # 8 tokens and the BOS stay where they were
                 status, j = post("/v1/chat/completions", chat_body(; max_tokens = 5, n_keep = -2))
                 @test status == 400 && occursin("'n_keep' must be at least -1", j["error"]["message"])
                 status, j = post("/v1/chat/completions", chat_body(; max_tokens = 5, n_discard = 1.5))

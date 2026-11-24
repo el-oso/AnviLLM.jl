@@ -55,10 +55,13 @@ rotated and quantized again, as ggml does.
 llama.cpp turns the shift off, with a warning, for a model whose cache cannot shift. This server
 refuses `--context-shift` for it, with an error at startup:
 
-- `qwen35` and `qwen35moe`: multi-section RoPE and recurrent layers.
+- `qwen35` and `qwen35moe`: multi-section RoPE, which is why llama.cpp refuses them; their recurrent
+  layers' state also summarizes the discarded tokens, which no shift can remove.
 - `gemma4` and `muse-glimmer` unless every sliding-window layer keeps all positions of the
   context, which is the case only for a `--ctx` of at most the window plus `--chunk` minus one
-  (llama.cpp's condition is that its window cache is as large as the full one).
+  (llama.cpp requires its window cache to be as large as the full one; it pads both to multiples of
+  256 and sizes the window cache by `n_swa` plus its micro-batch, so it accepts a somewhat larger
+  context than this ring does).
 - a draft head (`--draft`), which exists only for the models above.
 
 The saved snapshots of prefixes longer than the kept tokens are dropped at a shift.

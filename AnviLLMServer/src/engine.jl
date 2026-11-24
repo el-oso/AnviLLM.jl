@@ -54,16 +54,17 @@ cache_name(fmt) = only(k for (k, v) in CACHE_TYPES if v === fmt)
 Why a model with GGUF metadata `md` cannot use context shift, or `nothing` when it can, as
 llama.cpp decides: llama-server turns the shift off for a model whose KV cache cannot shift.
 qwen35 and qwen35moe use multi-section RoPE (several position components per token), which
-llama.cpp's cache cannot shift, and have recurrent layers. A sliding-window layer shifts only
+llama.cpp's cache cannot shift; their recurrent layers' state summarizes the discarded tokens, which
+this server cannot remove either. A sliding-window layer shifts only
 when its cache holds every position of the context, which here is a ring of `window + chunk - 1`
-positions at most; llama.cpp has the same condition (its window cache must be as large as the
-full one). `ctx` is `nothing` when the context is not yet known: only the architecture is
+positions at most; llama.cpp requires its window cache to be as large as the full one, whose sizes
+it pads to multiples of 256 and bounds by `n_swa + n_ubatch`, so it accepts somewhat larger contexts. `ctx` is `nothing` when the context is not yet known: only the architecture is
 checked.
 """
 function shift_unsupported(md, ctx, chunk)
     arch = String(md["general.architecture"])
     arch in ("qwen35", "qwen35moe") &&
-        return "context shift is not supported for $arch: it uses multi-section RoPE, which llama.cpp's KV cache cannot shift (llama-server turns context shift off for it), and has recurrent layers"
+        return "context shift is not supported for $arch: it uses multi-section RoPE, which llama.cpp's KV cache cannot shift (llama-server turns context shift off for it), and its recurrent layers' state summarizes the discarded tokens"
     isnothing(ctx) && return nothing
     attention, recurrent = layer_shapes(md)
     isempty(recurrent) || return "context shift is not supported for $arch: it has recurrent layers"

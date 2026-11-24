@@ -454,6 +454,9 @@ function discover_models(
         context_shift = get(o, "context_shift", false)
         if context_shift && isnothing(err)
             err = isnothing(draft) ? shift_unsupported(md, get(o, "ctx", nothing), chunk) : "context shift cannot be used with a draft head"
+            # Without a `ctx` the context is fitted to the device, far above any sliding window.
+            isnothing(err) && !haskey(o, "ctx") && !isnothing(shift_unsupported(md, typemax(Int), chunk)) &&
+                (err = "context_shift needs a ctx in the override file: $arch's sliding-window layers keep all positions only at a small context")
         end
         alias = get(o, "alias", id)
         push!(

@@ -67,7 +67,7 @@ end
     # position, relative to the row's largest value, and the bound each format is held to.
     bounds = Dict(F32Format() => 5.0e-6, F16Format() => 3.0e-3, Q8_0Format() => 0.02, Q5_1Format() => 0.1, Q4_0Format() => 0.35, F8E4M3Format() => 0.2)
     for fmt in (F32Format(), F16Format(), Q8_0Format(), Q5_1Format(), Q4_0Format(), F8E4M3Format()),
-            (rot, with_factors) in ((hd, false), (48, true)), (keep, discard, stage) in ((7, 31, 7 * hd * nkv), (0, 3, 1), (20, 70, 2^20))
+            (rot, with_factors) in ((hd, false), (48, true), (0, false)), (keep, discard, stage) in ((7, 31, 7 * hd * nkv), (0, 3, 1), (20, 70, 2^20))
         factors = with_factors ? Float32.(1 .+ rand(rng, rot ÷ 2)) : nothing
         unrot = [randn(rng, Float32, hd) for _ in 0:(nctx - 1), _ in 1:nkv] # pre-rotation keys by position, head
         stored(p, h) = Float32.(rotate_row(unrot[p + 1, h], rot, base, factors, p))
