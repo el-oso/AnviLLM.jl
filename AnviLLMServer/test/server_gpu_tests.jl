@@ -581,3 +581,69 @@ end
         end
     end
 end
+
+@testitem "router: a model with offloaded experts loads, unloads and loads again, after a failed load and between models (real GGUF)" setup = [FakeRouter] skip = Threads.nthreads() < 2 begin
+    using AnviLLMServer, AnviLLM, GGUFForge, AMDGPU
+    const S = AnviLLMServer
+    using .FakeRouter: entry
+
+    # What a router that offloads experts would hold: the model, which `close` releases.
+    struct OffloadEngine
+        model::Any
+        nctx::Int
+    end
+    # A cache format with no methods: the load fails once the weights are on the device.
+    struct NoCacheFormat <: AnviLLM.AbstractQuantFormat end
+    Base.close(e::OffloadEngine) = release!(e.model)
+    S.model_info(e::OffloadEngine) = (; nctx = e.nctx)
+
+    path = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-35B-Q4_K_M.gguf"
+    if !isfile(path)
+        @info "skipping the offload router test: $path not found"
+    else
+        mktempdir() do dir
+            # The same file under two names.
+            link = joinpath(dir, "again.gguf")
+            symlink(path, link)
+            # One mapping per file, kept for the whole test: a second mapping of a file cannot be registered while
+            # the first exists, and a released model's mapping is not unmapped until a collection outside the
+            # router's lock.
+            files = Dict{String, Any}()
+            fail_next = Ref(false)
+            loads = String[]
+            function load(e)
+                push!(loads, e.id)
+                f = get!(() -> read_gguf(e.path), files, realpath(e.path))
+                cache_k = fail_next[] ? NoCacheFormat() : AnviLLM.F16Format()
+                fail_next[] = false
+                return OffloadEngine(load_model(f, S.DEVICE[]; nctx = 256, cache_k, expert_cache_mib = 6000), 256)
+            end
+            es = [entry("a"), entry("b")]
+            es = [S.ModelEntry(e.id, e.aliases, e.id == "a" ? path : link, e.arch, e.draft, e.draft_max, e.ctx, e.trained, e.layout, e.sampling, e.error, e.cache_k, e.cache_v, e.draft_vocab, e.context_shift, e.keep) for e in es]
+            r = S.Router(es, load; free = S.device_free, log = devnull)
+
+            # One decoded token proves the offloaded experts are readable.
+            function decode(engine)
+                st = ModelState(engine.model, S.DEVICE[]; nctx = 256)
+                forward!(st, engine.model, Int32(1), 0)
+                greedy!(st)
+                ok = all(isfinite, Array(st.logits))
+                release!(st)
+                return ok
+            end
+            free0 = S.device_free()
+            @test S.with_model(decode, r, "a")
+            S.unload!(r)
+            @test S.with_model(decode, r, "a")          # unload, then the same model again
+            @test S.with_model(decode, r, "b")          # switch to the same file under another name
+            @test S.with_model(decode, r, "a")          # and back
+            fail_next[] = true
+            @test_throws Exception S.with_model(decode, r, "b") # a failed load...
+            @test S.with_model(decode, r, "b")          # ...and its retry
+            close(r)
+            @test isempty(AnviLLM.REGISTERED)
+            @test abs(S.device_free() - free0) <= 2^30
+            @test loads == ["a", "a", "b", "a", "b", "b"]
+        end
+    end
+end
