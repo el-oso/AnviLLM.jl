@@ -676,6 +676,18 @@ end
     return nothing
 end
 
+# FP8 values need no scale, so the threads quantize 4 values each, as the hardware encodes them.
+@inline function cache_head!(
+        cache, fmt::F8E4M3Format, row, src, soff, w, normalize, rotate, factors, pos, base, eps, hv, buf, part, li, vhd::Val{HD}, vrot, vwg::Val{WG}, vw, backend
+    ) where {HD, WG}
+    norm_rope_head!(hv, 0, src, soff, w, normalize, rotate, 1.0f0, factors, pos, base, eps, hv, buf, part, li, vhd, vrot, vwg, vw, backend)
+    @synchronize
+    for i in (li - 1):WG:(HD ÷ 4 - 1)
+        put_bytes!(cache, row * HD + 4i, f8_e4m3_encode4(cache, hv[4i + 1], hv[4i + 2], hv[4i + 3], hv[4i + 4]))
+    end
+    return nothing
+end
+
 # Workgroup `t * (NH + 2NKV) + g + 1` takes token `t` (position `positions[t + 1]`, its q, k
 # and v from `qo`, `ko`, `vo` plus `t * S` in `q`, `k`, `v`) and its query head g (in place),
 # key head g - NH (to `kcache`) or value head g - NH - NKV (to `vcache`), at the position's

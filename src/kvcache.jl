@@ -245,6 +245,10 @@ end
     return Float32(reinterpret(Float16, m << 7 | UInt16(b & 0x80) << 8)) * 256.0f0
 end
 
+# The bytes of `f8_e4m3_encode` of four values as a word, the first in the low byte. `y` is the
+# array they are stored in; a backend with a hardware conversion adds a method for its type.
+@inline f8_e4m3_encode4(y, x1, x2, x3, x4) = UInt32(f8_e4m3_encode(x1)) | UInt32(f8_e4m3_encode(x2)) << 8 | UInt32(f8_e4m3_encode(x3)) << 16 | UInt32(f8_e4m3_encode(x4)) << 24
+
 # The value of byte `b` of an FP8 cache array `y`, and four values from the bytes of the
 # word `w` (the first in the low byte). `y` is the cache array, or the tuple of bytes of a
 # row loaded into registers. A backend with a hardware conversion adds methods for these.
@@ -256,8 +260,8 @@ end
 has_fp8_decode(::KernelAbstractions.Backend) = false
 
 function quantize_kv_block!(y, yo, ::F8E4M3Format, x, xo)
-    for j in 1:32
-        y[yo + j] = f8_e4m3_encode(x[xo + j])
+    for j in 0:4:28
+        put_bytes!(y, yo + j, f8_e4m3_encode4(y, x[xo + j + 1], x[xo + j + 2], x[xo + j + 3], x[xo + j + 4]))
     end
     return y
 end

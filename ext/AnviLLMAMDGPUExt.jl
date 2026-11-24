@@ -165,6 +165,25 @@ function define_fp8_decode!()
         v = Base.llvmcall((ir, "entry"), NTuple{4, VecElement{Float32}}, Tuple{UInt32}, w)
         return map(x -> x.value, v)
     end
+    # `v_cvt_pk_fp8_f32` rounds like `f8_e4m3_encode` for magnitudes up to 464 and gives NaN
+    # beyond, so the values are clamped to ±448 first (ggml saturates there); a NaN is made
+    # 0x7F, as ggml stores it.
+    @eval @inline function AnviLLM.f8_e4m3_encode4(::F8Source, x1::Float32, x2::Float32, x3::Float32, x4::Float32)
+        ir = """
+        declare i32 @llvm.amdgcn.cvt.pk.fp8.f32(float, float, i32, i1 immarg)
+        define i32 @entry(float %a, float %b, float %c, float %d) #0 {
+          %lo = call i32 @llvm.amdgcn.cvt.pk.fp8.f32(float %a, float %b, i32 0, i1 false)
+          %r = call i32 @llvm.amdgcn.cvt.pk.fp8.f32(float %c, float %d, i32 %lo, i1 true)
+          ret i32 %r
+        }
+        attributes #0 = { alwaysinline }
+        """
+        clamped = map(x -> clamp(x, -448.0f0, 448.0f0), (x1, x2, x3, x4))
+        w = Base.llvmcall((ir, "entry"), UInt32, Tuple{Float32, Float32, Float32, Float32}, clamped...)
+        nan = ntuple(k -> (UInt32(isnan((x1, x2, x3, x4)[k])) * 0xff) << (8 * (k - 1)), Val(4))
+        mask = nan[1] | nan[2] | nan[3] | nan[4]
+        return w & ~mask | mask & 0x7f7f7f7f
+    end
     @eval @inline function AnviLLM.f8_e4m3_decode(::F8Source, b::UInt8)
         ir = """
         declare float @llvm.amdgcn.cvt.f32.fp8(i32, i32 immarg)

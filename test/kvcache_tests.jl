@@ -463,3 +463,29 @@ end
         @test reinterpret(UInt32, got[.!isnan.(got)]) == reinterpret(UInt32, want[.!isnan.(want)])
     end
 end
+@testitem "Kernels encode FP8 as ggml does" setup = [Dev] begin
+    using AnviLLM, KernelAbstractions
+    using AnviLLM: f8_e4m3_encode, f8_e4m3_encode4
+
+    @kernel function encode!(out, @Const(x))
+        i = @index(Global, Linear)
+        w = f8_e4m3_encode4(out, x[4i - 3], x[4i - 2], x[4i - 1], x[4i])
+        for k in 1:4
+            out[4i - 4 + k] = (w >> (8 * (k - 1))) % UInt8
+        end
+    end
+    # A sample of every binade, the neighbors of the rounding ties and of the saturation
+    # bound, zeros, infinities and NaNs of both signs.
+    patterns = UInt32.(0:4093:typemax(UInt32))
+    edges = Float32[0, 448, 464, 480, 2.0f0^-6, 2.0f0^-9, 1.5f0 * 2.0f0^-9, 2.0f0^-10, 0.5f0 * 2.0f0^-9, Inf, NaN]
+    for e in edges, d in -2:2
+        u = reinterpret(UInt32, e) + d % UInt32
+        push!(patterns, u, u | 0x80000000)
+    end
+    patterns = vcat(patterns, zeros(UInt32, mod(-length(patterns), 4)))
+    x = reinterpret(Float32, patterns)
+    out = devzeros(UInt8, length(x))
+    encode!(DEV_BACKEND, 64)(out, DevArray(x); ndrange = length(x) ÷ 4)
+    devsync()
+    @test Array(out) == f8_e4m3_encode.(x)
+end
