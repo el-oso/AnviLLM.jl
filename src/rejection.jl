@@ -75,12 +75,17 @@ distribution, or the residual one). `history` holds the ids before the first pro
 the penalties. `out` is a device vector of at least one id, scratch for the draws.
 
 With a `constraint` (see [`constrained_now`](@ref)) the tokens must be ones it allows, by the rule of
-llama.cpp's `common_sampler_sample_and_accept_n_rejection`: the target's distribution `p` is the
-sampler's, over all tokens; where the constraint holds, the probabilities of the tokens it does not allow
-are set to 0 and the rest rescaled, and a proposal is kept with probability `min(1, p(d) / q(d))` of that,
-else the token comes from the residual. A position whose allowed tokens have no probability, and the
-position after the last proposal, draw from `p` and take the constraint's own choice (the grammar
-applied before the sampler) when the draw is not allowed. Every token returned is passed to
+llama.cpp's `common_sampler_sample_and_accept_n_rejection`. At each position where the constraint holds, the
+sampler first draws from its own distribution `p` over all tokens (the filters and temperature included).
+If the draw is allowed, a proposal is checked against `p` with the disallowed tokens removed and the rest
+rescaled; if not, against the distribution of a redraw that applies the constraint before the sampler's
+filters, as the head-off path does with `resample!`. So a token the filters leave out of `p` can still be
+chosen at a position whose draw was not allowed, and the tokens chosen follow the mixture of the two,
+that of decoding without the head. A proposal is kept with probability `min(1, p(d) / q(d))`, never when
+`q(d)` is 0; else the token comes from the residual `max(p - q, 0)`, or is the sampler's draw when the
+residual is empty. The position after the last proposal takes the draw, redrawn when it is not allowed.
+The random stream is used in this order at a position: the draw, the redraw if the draw was not allowed,
+the acceptance number, the number for the residual. Every token returned is passed to
 [`take_token!`](@ref) in order, and the proposals after one that ends generation are not kept.
 """
 function verify!(out, r::Rejection, logits, proposals, history = (); constraint = nothing)
@@ -107,21 +112,28 @@ function verify!(out, r::Rejection, logits, proposals, history = (); constraint 
             return k, token
         end
         d = proposals[j]
-        total_p = 1.0f0
+        # Under a constraint the distribution a proposal is checked against depends on the sampler's own draw first,
+        # as in `common_sampler_sample`: when that draw from `p` is allowed, it is `p` with the disallowed tokens
+        # removed and the rest rescaled; when it is not, it is the distribution of the redraw, which applies the
+        # constraint before the sampler's filters. The draw is the token chosen if the proposal is not kept and the
+        # residual is empty.
+        chosen = -1
         if masked
-            words, offset, _ = token_mask(constraint)
-            mask_probabilities!(pj, words, offset)
-            total_p = sum(pj)
-            total_p > 0 && (pj ./= total_p)
-        end
-        if masked && !(total_p > 0)
-            token = redraw!(out, r, h, constraint)
-            take_token!(constraint, token)
-            return j - 1, token
+            chosen = draw_from_probs!(out, pj, r.scratch, r.target)
+            chosen = Int(Array(view(out, 1:1))[1])
+            if token_allowed(constraint, chosen)
+                words, offset, _ = token_mask(constraint)
+                mask_probabilities!(pj, words, offset)
+                pj ./= sum(pj)
+            else
+                chosen = redraw!(out, r, h, constraint)
+                copyto!(pj, r.redraw)
+            end
         end
         pd = Array(view(pj, (d + 1):(d + 1)))[1]
         qd = Array(view(row(r, r.q, j), (d + 1):(d + 1)))[1]
-        if uniform!(r.target) * qd < pd
+        # A proposal the head could not have drawn (q = 0) is never kept.
+        if qd > 0 && uniform!(r.target) * qd < pd
             ended = isnothing(constraint) ? false : take_token!(constraint, d)
             ended && return j - 1, d
             continue
@@ -130,10 +142,17 @@ function verify!(out, r::Rejection, logits, proposals, history = (); constraint 
         q = Array(row(r, r.q, j))
         residual = max.(Float64.(p) .- Float64.(q), 0.0)
         total = sum(residual)
-        # Equal distributions keep every proposal; a total of zero is rounding.
-        iszero(total) && (residual = Float64.(p); total = sum(residual))
-        target = uniform!(r.target) * total
-        token = something(findfirst(>(target), cumsum(residual)), findlast(>(0), residual)) - 1
+        if total > 0
+            target = uniform!(r.target) * total
+            token = something(findfirst(>(target), cumsum(residual)), findlast(>(0), residual)) - 1
+        elseif masked
+            token = chosen
+        else
+            # Equal distributions keep every proposal; a total of zero is rounding.
+            residual = Float64.(p)
+            target = uniform!(r.target) * sum(residual)
+            token = something(findfirst(>(target), cumsum(residual)), findlast(>(0), residual)) - 1
+        end
         isnothing(constraint) || take_token!(constraint, token)
         return j - 1, token
     end

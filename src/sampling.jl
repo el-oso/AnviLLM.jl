@@ -660,7 +660,7 @@ end
 end
 
 """
-    sample_probs!(probs, logits, s::Sampler, history = ()) -> probs
+    sample_probs!(probs, logits, s::Sampler, history = (); allowed = typemax(Int)) -> probs
 
 The distribution `sample!` draws from, over the vocabulary, into the device vector `probs`
 (the `logit_bias` and the penalties change `logits` in place, as in `sample!`). With a temperature of zero, all

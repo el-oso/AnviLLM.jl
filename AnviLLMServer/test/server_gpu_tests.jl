@@ -1135,9 +1135,185 @@ end
                 c = complete(engine, b, S.gen_spec(b))
                 @test length(c.reply.calls) >= 1 && all(call -> call.name == "get_weather" && haskey(JSON.parse(call.arguments), "city"), c.reply.calls)
             end
+            # The request's statistics count the tokens the reply took, with and without the head.
+            drafting = engine.draft
+            b = DraftServer.body(user("Invent a trip to a city."); max_tokens = 150, json_schema = schema)
+            counted = map((false, true)) do on
+                DraftServer.with_draft(engine, drafting, on) do
+                    c = complete(engine, b, S.gen_spec(b))
+                    st = engine.constrained.stats
+                    (st.tokens, c.completion_tokens + (c.finish === :stop ? 1 : 0), st.check_ns > 0)
+                end
+            end
+            @test counted[1][1] == counted[1][2] && counted[2][1] == counted[2][2] && counted[1][1] == counted[2][1] && counted[2][3]
         finally
             close(engine)
         end
         GC.gc(true)
     end
+end
+
+@testitem "draft head under a constraint: filters, a trigger inside a cycle, an end token among the proposals, q = 0" begin
+    using AnviLLM, AMDGPU
+    const A = AnviLLM
+
+    # Allows the tokens in `allowed` once `on`; takes `trigger` to switch `on`, and `eog` ends generation.
+    mutable struct Gate
+        words::ROCVector{UInt32}
+        allowed::Vector{Int}
+        on::Bool
+        trigger::Int
+        eog::Int
+        taken::Vector{Int}
+    end
+    function Gate(allowed; on = true, trigger = -1, eog = -1)
+        bits = zeros(UInt32, 2)
+        for t in allowed
+            bits[(t >> 5) + 1] |= UInt32(1) << (t & 31)
+        end
+        return Gate(ROCArray(bits), collect(allowed), on, trigger, eog, Int[])
+    end
+    A.constrained_now(c::Gate) = c.on
+    A.token_allowed(c::Gate, token) = token in c.allowed
+    A.token_mask(c::Gate) = (c.words, 0, length(c.allowed))
+    function A.take_token!(c::Gate, token)
+        push!(c.taken, token)
+        token == c.trigger && (c.on = true)
+        return token == c.eog
+    end
+
+    V = 64
+    target = Float32[sin(0.7i) * 2 for i in 1:V]
+    draft = Float32[cos(1.3i) * 2 for i in 1:V]
+    out = ROCArray(zeros(Int32, 1))
+    n = 8000
+    near(counts, p) = all(abs.(counts ./ n .- p) .< 5 .* sqrt.(p .* (1 .- p) ./ n) .+ 1.0e-3)
+
+    # Filters that cut the distribution: top-k 4, top-p 0.9 and min-p 0.02. The allowed set holds tokens inside and
+    # outside the sampler's own top-k.
+    params = A.SamplingParams(temperature = 1.0, top_k = 4, top_p = 0.9, min_p = 0.02)
+    function probs(logits; allowed = typemax(Int))
+        lg = ROCArray(copy(logits))
+        return Array(A.sample_probs!(fill!(similar(lg, Float32), 0), lg, A.Sampler(params, lg; seed = 1), (); allowed))
+    end
+    p_all = Float64.(probs(target))
+    top = findall(>(0), p_all) .- 1
+    @test length(top) <= 4
+    outside = [t for t in 0:(V - 1) if p_all[t + 1] == 0]
+    allowed = vcat(top[1:min(2, end)], outside[1:6]) # two of the sampler's own tokens, and six it never draws
+    gate_bits = Gate(allowed)
+    valid = falses(V)
+    valid[allowed .+ 1] .= true
+    masked = Float32[valid[i] ? target[i] : -Inf32 for i in 1:V]
+    G = Float64.(probs(masked; allowed = length(allowed)))
+    A_mass = sum(p_all[valid])
+    # What llama.cpp's sampler chooses, and so what decoding without the head does: the draw when allowed, else a redraw
+    # with the constraint first. In closed form: p_all on the allowed tokens plus the redrawn mass.
+    mixture = [valid[i] ? p_all[i] : 0.0 for i in 1:V] .+ (1 - A_mass) .* G
+    @test sum(mixture) ≈ 1 && A_mass < 1 && any(G .> 0 .&& p_all .== 0) # allowed tokens outside the top-k have mass
+
+    r = A.Rejection(params, ROCArray(target), 2; seed = 11)
+    function first_tokens(constraint_for, proposals_for)
+        counts = zeros(Int, V)
+        for _ in 1:n
+            c = constraint_for()
+            A.propose!(out, r, 1, ROCArray(copy(draft)), ())
+            d1 = Int(Array(out)[1])
+            A.propose!(out, r, 2, ROCArray(copy(draft)), ())
+            d2 = Int(Array(out)[1])
+            k, token = A.verify!(out, r, ROCArray(vcat(target, target, target)), [d1, d2][1:proposals_for], (); constraint = c)
+            counts[(k >= 1 ? d1 : token) + 1] += 1
+        end
+        return counts
+    end
+    # The head-on distribution of the first token is that mixture, with one and with two proposals.
+    @test near(first_tokens(() -> Gate(allowed), 1), mixture)
+    @test near(first_tokens(() -> Gate(allowed), 2), mixture)
+    # And the head-off path, `sample!` and `resample!`, makes the same one.
+    s = A.Sampler(params, ROCArray(target); seed = 5)
+    counts = zeros(Int, V)
+    for _ in 1:n
+        lg = ROCArray(copy(target))
+        A.sample!(out, lg, s, ())
+        t = Int(Array(out)[1])
+        if !(t in allowed)
+            A.resample!(out, lg, s, gate_bits.words, 0, length(allowed))
+            t = Int(Array(out)[1])
+        end
+        counts[t + 1] += 1
+    end
+    @test near(counts, mixture)
+
+    # A lazy constraint whose trigger is taken inside the cycle: the position after it is constrained, the one before is not.
+    lazy_params = A.SamplingParams(temperature = 1.0, top_k = 0, top_p = 1.0, min_p = 0.0)
+    r1 = A.Rejection(lazy_params, ROCArray(target), 2; seed = 3)
+    row = Float32[i == 12 ? 30.0f0 : 0.0f0 for i in 1:V] # token 11, odd: a constraint of even tokens would refuse it
+    taken_after = Int[]
+    for _ in 1:200
+        c = Gate(0:2:(V - 2); on = false, trigger = 11)
+        A.propose!(out, r1, 1, ROCArray(copy(row)), ())
+        d1 = Int(Array(out)[1])
+        A.propose!(out, r1, 2, ROCArray(copy(row)), ())
+        d2 = Int(Array(out)[1])
+        k, token = A.verify!(out, r1, ROCArray(vcat(row, target, target)), [d1, d2], (); constraint = c)
+        @test d1 == 11 && k >= 1 && c.taken[1] == 11 && c.on
+        k == 1 && push!(taken_after, token)
+        @test all(iseven, c.taken[2:end])
+    end
+    @test !isempty(taken_after) && all(iseven, taken_after)
+
+    # An end token among the proposals is the last token taken: the proposals after it are not kept or passed on.
+    eogs = Float32[i == 61 ? 30.0f0 : 0.0f0 for i in 1:V] # token 60
+    for _ in 1:50
+        c = Gate(0:2:(V - 2); eog = 60)
+        A.propose!(out, r1, 1, ROCArray(copy(eogs)), ())
+        d1 = Int(Array(out)[1])
+        A.propose!(out, r1, 2, ROCArray(copy(eogs)), ())
+        d2 = Int(Array(out)[1])
+        k, token = A.verify!(out, r1, ROCArray(vcat(eogs, eogs, eogs)), [d1, d2], (); constraint = c)
+        @test (k, token) == (0, 60) && c.taken == [60]
+    end
+
+    # A proposal the head could not have drawn (its probability is 0) is never kept.
+    narrow = A.SamplingParams(temperature = 1.0, top_k = 3, top_p = 1.0, min_p = 0.0)
+    r2 = A.Rejection(narrow, ROCArray(target), 1; seed = 9)
+    A.propose!(out, r2, 1, ROCArray(copy(draft)), ())
+    impossible = argmin(draft) - 1 # not among the head's three most likely tokens
+    kept = 0
+    for _ in 1:300
+        k, _ = A.verify!(out, r2, ROCArray(vcat(target, target)), [impossible], ())
+        kept += k
+    end
+    @test iszero(kept)
+end
+
+@testitem "constraint statistics under the head, and a grammar error that is a 400" begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+
+    WORDS = ["ab"]
+    piece(id) = id < 256 ? UInt8[id] : collect(codeunits(WORDS[id - 255]))
+    nvocab = 256 + length(WORDS)
+    trie = S.TokenTrie(piece, falses(nvocab), nvocab + 3)
+    g = S.Grammar(S.parse_gbnf("root ::= [a-c]+\n"; token_id = _ -> nothing))
+    pool = S.MaskPool(zeros(UInt32, 1), S.nwords(nvocab + 3))
+    c = S.ActiveConstraint(g, trie, pool, S.ConstraintStats(), g.initial)
+    @test AnviLLM.token_allowed(c, Int('a')) && c.stats.rejected == 0
+    @test !AnviLLM.token_allowed(c, Int('z')) && c.stats.rejected == 1
+    @test c.stats.check_ns > 0
+    words, offset, allowed = AnviLLM.token_mask(c)
+    @test allowed == 4 && c.stats.mask_ns > 0 # a, b, c and "ab"
+    @test !AnviLLM.take_token!(c, Int('a')) && c.stats.tokens == 0 # tokens are counted by the engine
+
+    # An automaton past its state limit is the request's error.
+    for _ in 1:(8 * S.MAX_STATES)
+        push!(g.state_stacks, Int32[])
+    end
+    err = try
+        AnviLLM.token_allowed(c, Int('b'))
+        nothing
+    catch e
+        e
+    end
+    @test err isa S.ApiError && err.status == 400 && occursin("too many states", err.message)
 end

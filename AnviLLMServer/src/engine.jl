@@ -498,7 +498,9 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                 return on_token(entry)
             end
             # Takes the next token of the reply, with its probabilities if asked for; true when the reply ends with it.
+            taken = 0
             function consume(token, probs = nothing)
+                taken += 1
                 progress!()
                 if is_eog(e.tokenizer, token)
                     finish = :stop
@@ -548,6 +550,8 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
             end
             if heads
                 speculate!(e, consume, tokens, spec; constraint = active)
+                # The tokens the constraint was passed beyond those the reply took (a stop inside a cycle) do not count.
+                isnothing(active) || (constraint_stats(active).tokens = taken)
                 keep!(e, length(e.held))
             else
                 decode_plain!(collect(Int32, tokens), n)
@@ -558,7 +562,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                 log_request(
                     "constraint: ", s.rejected, " of ", s.tokens, " tokens redrawn, ", s.masks_built, " masks built, ", s.uploads,
                     " uploaded; check ", round(s.check_ns / 1.0e6; digits = 2), " ms, masks ", round(s.mask_ns / 1.0e6; digits = 2),
-                    " ms, redraws ", round(s.redraw_ns / 1.0e6; digits = 2), " ms",
+                    heads ? " ms (redraws are part of the head's cycles)" : " ms, redraws " * string(round(s.redraw_ns / 1.0e6; digits = 2)) * " ms",
                 )
             end
             log_request("reply: ", generated, " tokens in ", seconds(time() - t1), " s, ", finish)

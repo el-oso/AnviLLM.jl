@@ -167,8 +167,9 @@ the logits without the others. This is llama.cpp's rejection sampling, so the dr
 distribution. With a draft head, the head proposes freely and the target takes the tokens the grammar allows, as in
 llama.cpp (`common_sampler_sample_and_accept_n` and its rejection variant, `common/sampling.cpp`): greedy
 requests take the target's argmax when the grammar allows it and the argmax of the allowed tokens otherwise,
-sampled ones keep a proposal with probability `min(1, p/q)` where `p` is the sampler's distribution with the
-disallowed tokens zeroed and the rest rescaled. The state kept afterwards is the whole reply's, as without a grammar.
+sampled ones draw from the sampler first, as it does without the head, and keep a proposal with probability `min(1, p/q)`
+where `p` is the sampler's distribution with the disallowed tokens zeroed and the rest rescaled when that draw is allowed,
+and the distribution of the redraw (grammar applied first) when it is not: the tokens follow the same mixture as without the head. The state kept afterwards is the whole reply's, as without a grammar.
 
 Measured on Ornith-1.5-9B (Q4_K_M, 97 tokens/s without a constraint): a request without a
 constraint decodes as fast as before (97.30 against 97.36 tokens/s, medians of interleaved runs).

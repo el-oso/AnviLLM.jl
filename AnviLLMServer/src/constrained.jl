@@ -393,6 +393,7 @@ function constrain!(c::ToolConstraint, st, sampler, token)
         return token
     end
     closing = isnothing(gate) ? nothing : gate_accept!(gate, token)
+    c.inner.stats.tokens += 1
     if applies
         watch!(c, token)
     elseif !isnothing(closing)
@@ -478,18 +479,33 @@ end
 # --- the constraint as the draft head's decoder takes it (`AnviLLM.constrained_now` and the functions after it) ---
 
 AnviLLM.constrained_now(::ActiveConstraint) = true
-AnviLLM.token_allowed(c::ActiveConstraint, token) = !iszero(accept_token(c.grammar, c.trie, c.state, token))
+# Whether the grammar allows `token` now; a refusal is a redrawn token in the request's statistics.
+function AnviLLM.token_allowed(c::ActiveConstraint, token)
+    t0 = time_ns()
+    next = try
+        accept_token(c.grammar, c.trie, c.state, token)
+    catch err
+        err isa GrammarError && throw(bad_request(err.message))
+        rethrow()
+    end
+    c.stats.check_ns += time_ns() - t0
+    iszero(next) && (c.stats.rejected += 1)
+    return !iszero(next)
+end
 AnviLLM.constrained_now(c::ToolConstraint) = !c.awaiting && (isnothing(c.gate) || watching(c.gate))
 AnviLLM.token_allowed(c::ToolConstraint, token) = AnviLLM.token_allowed(c.inner, token)
 
 function AnviLLM.token_mask(c::ActiveConstraint)
+    t0 = time_ns()
     entry = try
         mask_for!(c.grammar, c.trie, c.state)
     catch err
         err isa GrammarError && throw(bad_request(err.message))
         rethrow()
     end
-    return c.pool.words, slot_for!(c.pool, entry), entry.allowed
+    offset = slot_for!(c.pool, entry)
+    c.stats.mask_ns += time_ns() - t0
+    return c.pool.words, offset, entry.allowed
 end
 AnviLLM.token_mask(c::ToolConstraint) = AnviLLM.token_mask(c.inner)
 
@@ -502,7 +518,6 @@ function AnviLLM.take_token!(c::ActiveConstraint, token)
         rethrow()
     end
     iszero(next) && error("the token ", token, " was not accepted by the grammar that chose it")
-    c.stats.tokens += 1
     c.state = next
     return insorted(Int32(token), c.trie.eog_ids)
 end
@@ -523,3 +538,7 @@ function AnviLLM.take_token!(c::ToolConstraint, token)
     end
     return insorted(Int32(token), c.inner.trie.eog_ids)
 end
+
+# The statistics of a constraint's request.
+constraint_stats(c::ActiveConstraint) = c.stats
+constraint_stats(c::ToolConstraint) = c.inner.stats
