@@ -416,13 +416,14 @@ end
 end
 
 """
-    Sampler(params::SamplingParams, logits; seed)
+    Sampler(params::SamplingParams, logits; seed, probs = false)
 
 The device scratch and random stream of [`sample!`](@ref) for logits like `logits` (a
 device vector, used only for its backend and length). Each `sample!` call advances the
 stream by one step, so a sequence of draws is reproducible from `seed`. A configuration
 the device does not run ([`needs_chain`](@ref)) gets a [`SamplerChain`](@ref) that draws on the
-host. Throws `ArgumentError` for a `logit_bias` token outside the vocabulary.
+host, and so does any with `probs`, whose draws then leave their candidates in `chain_candidates(s.host)`.
+Throws `ArgumentError` for a `logit_bias` token outside the vocabulary.
 """
 mutable struct Sampler{V, I, U, W, H}
     params::SamplingParams
@@ -451,7 +452,7 @@ mutable struct Sampler{V, I, U, W, H}
     fallback::Base.RefValue{Union{Nothing, SamplerChain}} # draws a cut among too many equal keys
 end
 
-function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer)
+function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer, probs::Bool = false)
     f(T, n) = similar(logits, T, n)
     nd = SAMPLE_DIGITS * GREEDY_GROUPS
     # The distinct tokens of the penalty window are at most the window and the vocabulary.
@@ -459,7 +460,7 @@ function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer)
     ids, vals = merged_bias(params.logit_bias, length(logits))
     bias_ids, bias_vals = f(Int32, max(length(ids), 1)), f(Float32, max(length(ids), 1))
     isempty(ids) || (copyto!(bias_ids, ids); copyto!(bias_vals, vals))
-    host = needs_chain(params) ? SamplerChain(params, length(logits); seed) : nothing
+    host = probs || needs_chain(params) ? SamplerChain(params, length(logits); seed, probs) : nothing
     hostbuf = isnothing(host) ? Float32[] : Vector{Float32}(undef, length(logits))
     return Sampler(
         params, UInt64(seed), UInt64(0), f(Int32, 1), f(Float32, GREEDY_GROUPS), f(Int32, GREEDY_GROUPS),

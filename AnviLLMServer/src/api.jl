@@ -40,6 +40,8 @@ struct GenSpec
     n_keep::Union{Nothing, Int} # tokens a context shift keeps (`nothing`: the server's default; -1: the whole prompt)
     n_discard::Int # tokens a context shift discards after those (0: half of the rest)
     constraint::Union{Nothing, Constraint}
+    n_probs::Int # candidate tokens reported per generated token (0: none), see `probs_fields`
+    post_sampling_probs::Bool # report the probabilities after the sampler chain, not the model's
 end
 
 # An integer-valued request field of at least `lo`.
@@ -294,7 +296,8 @@ function gen_spec(body::AbstractDict; default_constraint = nothing, tokenizer = 
     tools_active && haskey(body, "grammar") && throw(bad_request("Cannot use custom grammar constraints with tools."))
     constraint = request_constraint(body, tools_active ? nothing : default_constraint)
     isnothing(constraint) || constraint.kind !== :json_schema || empty!(tools)
-    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage, n_keep, n_discard, constraint)
+    n_probs, post_sampling_probs = probs_fields(body)
+    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage, n_keep, n_discard, constraint, n_probs, post_sampling_probs)
 end
 
 const BILLING_HEADER = "x-anthropic-billing-header:"
@@ -476,27 +479,29 @@ openai_finish(finish, reply) = finish === :length ? "length" : isempty(reply.cal
 usage_json(prompt, completion) = obj("prompt_tokens" => prompt, "completion_tokens" => completion, "total_tokens" => prompt + completion)
 
 """
-    chat_response(id, model, reply, ids, finish, usage) -> JSON.Object
+    chat_response(id, model, reply, ids, finish, usage; logprobs = nothing) -> JSON.Object
 
-An OpenAI `chat.completion` object.
+An OpenAI `chat.completion` object; `logprobs` ([`probs_json`](@ref)) is the choice's `logprobs`.
 """
-function chat_response(id, model, reply::ParsedReply, ids, finish, prompt_tokens, completion_tokens)
+function chat_response(id, model, reply::ParsedReply, ids, finish, prompt_tokens, completion_tokens; logprobs = nothing)
     message = obj("role" => "assistant", "content" => reply.content)
     isempty(reply.reasoning) || (message["reasoning_content"] = reply.reasoning)
     isempty(reply.calls) || (message["tool_calls"] = Any[tool_call_json(ids[k], c) for (k, c) in pairs(reply.calls)])
+    choice = obj("index" => 0, "message" => message, "finish_reason" => openai_finish(finish, reply))
+    isnothing(logprobs) || (choice["logprobs"] = logprobs)
     return obj(
         "id" => id, "object" => "chat.completion", "created" => round(Int, time()), "model" => model,
-        "choices" => Any[obj("index" => 0, "message" => message, "finish_reason" => openai_finish(finish, reply))],
-        "usage" => usage_json(prompt_tokens, completion_tokens),
+        "choices" => Any[choice], "usage" => usage_json(prompt_tokens, completion_tokens),
     )
 end
 
 """
-    chunk_json(id, model, delta, finish = nothing) -> JSON.Object
+    chunk_json(id, model, delta, finish = nothing; logprobs = nothing) -> JSON.Object
 
-An OpenAI `chat.completion.chunk` object; `delta` is a [`ReplyDelta`](@ref) or an object.
+An OpenAI `chat.completion.chunk` object; `delta` is a [`ReplyDelta`](@ref) or an object, and
+`logprobs` ([`probs_json`](@ref)) is the choice's `logprobs`.
 """
-function chunk_json(id, model, delta::ReplyDelta, finish = nothing)
+function chunk_json(id, model, delta::ReplyDelta, finish = nothing; logprobs = nothing)
     d = obj()
     isempty(delta.reasoning) || (d["reasoning_content"] = delta.reasoning)
     isempty(delta.content) || (d["content"] = delta.content)
@@ -511,13 +516,14 @@ function chunk_json(id, model, delta::ReplyDelta, finish = nothing)
             entry
         end
     end
-    return chunk_json(id, model, d, finish)
+    return chunk_json(id, model, d, finish; logprobs)
 end
 
-chunk_json(id, model, delta::JSON.Object, finish = nothing) = obj(
-    "id" => id, "object" => "chat.completion.chunk", "created" => round(Int, time()), "model" => model,
-    "choices" => Any[obj("index" => 0, "delta" => delta, "finish_reason" => finish)],
-)
+function chunk_json(id, model, delta::JSON.Object, finish = nothing; logprobs = nothing)
+    choice = obj("index" => 0, "delta" => delta, "finish_reason" => finish)
+    isnothing(logprobs) || (choice["logprobs"] = logprobs)
+    return obj("id" => id, "object" => "chat.completion.chunk", "created" => round(Int, time()), "model" => model, "choices" => Any[choice])
+end
 
 usage_chunk_json(id, model, prompt, completion) = obj(
     "id" => id, "object" => "chat.completion.chunk", "created" => round(Int, time()), "model" => model,

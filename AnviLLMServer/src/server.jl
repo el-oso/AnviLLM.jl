@@ -48,17 +48,30 @@ function chat_completions(e, r, body)
     spec = gen_spec(with_defaults(e, body); default_constraint = default_constraint(e), vocabulary(e)...)
     id = random_id("chatcmpl-")
     differ = ReplyDiffer()
+    post = spec.post_sampling_probs
     if !spec.stream
         c = complete(e, body, spec)
         advance!(differ, c.reply)
-        return send_json!(r, 200, chat_response(id, e.alias, c.reply, differ.ids, c.finish, c.prompt_tokens, c.completion_tokens))
+        logprobs = isempty(c.probs) ? nothing : probs_json(c.probs, post)
+        return send_json!(r, 200, chat_response(id, e.alias, c.reply, differ.ids, c.finish, c.prompt_tokens, c.completion_tokens; logprobs))
     end
-    emit(reply) = (d = advance!(differ, reply); isempty(d) || sse!(r, sse(chunk_json(id, e.alias, d))))
+    # The latest token's probabilities go out with the next chunk that has a delta, as llama-server sends them.
+    latest = Ref{Union{Nothing, TokenProbs}}(nothing)
+    function emit(reply)
+        d = advance!(differ, reply)
+        isempty(d) && return nothing
+        logprobs = isnothing(latest[]) ? nothing : probs_json((latest[],), post)
+        latest[] = nothing
+        return sse!(r, sse(chunk_json(id, e.alias, d; logprobs)))
+    end
     function begin_stream(_)
         start_sse!(r)
         return sse!(r, sse(chunk_json(id, e.alias, obj("role" => "assistant", "content" => nothing))))
     end
-    c = complete(e, body, spec; on_start = begin_stream, on_reply = emit)
+    options = spec.n_probs > 0 ? (; on_token = t -> (latest[] = t)) : (;)
+    c = complete(e, body, spec; on_start = begin_stream, on_reply = emit, options...)
+    # Text held back until the end belongs to the last token, whose entry carries it.
+    isnothing(latest[]) || (latest[] = last(c.probs))
     emit(c.reply)
     sse!(r, sse(chunk_json(id, e.alias, obj(), openai_finish(c.finish, c.reply))))
     spec.include_usage && sse!(r, sse(usage_chunk_json(id, e.alias, c.prompt_tokens, c.completion_tokens)))

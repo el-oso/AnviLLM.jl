@@ -389,7 +389,8 @@ end
 The result of [`complete`](@ref): the parsed `reply`, `finish` (`:stop` for an end-of-generation
 token or a stop string, `:length` for the token limit or a full context), the `stop_string`
 that ended it if any, and the token counts, with `prefilled_tokens` the prompt tokens that were
-run (the others were already in the state).
+run (the others were already in the state). `probs` holds the [`TokenProbs`](@ref) of the reply's
+tokens when the request asked for probabilities.
 """
 struct Completion
     reply::ParsedReply
@@ -398,7 +399,10 @@ struct Completion
     prompt_tokens::Int
     completion_tokens::Int
     prefilled_tokens::Int
+    probs::Vector{TokenProbs}
 end
+Completion(reply, finish, stop_string, prompt_tokens, completion_tokens, prefilled_tokens) =
+    Completion(reply, finish, stop_string, prompt_tokens, completion_tokens, prefilled_tokens, TokenProbs[])
 
 # A request's steps go to stderr, the service's log; a request that stops showing them
 # while its job runs is stuck inside a step.
@@ -409,15 +413,18 @@ seconds(t) = round(t; digits = 1)
 const PROMPT_LOG_INTERVAL = 30
 
 """
-    complete(engine, body, spec; on_start, on_reply) -> Completion
+    complete(engine, body, spec; on_start, on_reply, on_token) -> Completion
 
 Generate the reply to the OpenAI-style request `body` with the settings in `spec`. Waits
 for earlier requests. `on_start(prompt_tokens)` is called once the prompt is ready, and
-`on_reply(reply)` with the partly parsed reply whenever its text has grown. In a
+`on_reply(reply)` with the partly parsed reply whenever its text has grown. When `spec` asks for
+token probabilities (`spec.n_probs`), `on_token(probs)` is called with each token's
+[`TokenProbs`](@ref) before the `on_reply` its text causes (a token that ends inside a character has
+none), and the request is decoded without a draft head, which does not compute them. In a
 [`Worker`](@ref)'s job, it calls [`progress!`](@ref) after each prompt chunk and for each
 token, and so ends with [`Cancelled`](@ref) once the job is cancelled.
 """
-function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = identity, on_reply = identity)
+function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = identity, on_reply = identity, on_token = identity)
     tokens, genprompt = prompt_ids(e, body)
     n = length(tokens)
     # A prompt that fills the context is refused whether or not the context shifts, as in llama.cpp.
@@ -432,7 +439,8 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
         # Before the reply starts, so that a grammar that does not parse is an error response.
         active = begin_constraint(e, spec, genprompt)
         # The draft head decodes only requests whose sampling the rejection rule reproduces.
-        heads = !isnothing(e.draft) && isnothing(active) && AnviLLM.draft_compatible(spec.sampling)
+        wants_probs = spec.n_probs > 0
+        heads = !isnothing(e.draft) && isnothing(active) && !wants_probs && AnviLLM.draft_compatible(spec.sampling)
         on_start(n)
         t0 = time()
         start = resume!(e, tokens)
@@ -443,17 +451,30 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
             log_request("prompt: ", n - start, " tokens in ", seconds(t1 - t0), " s")
             decoder, stopper, bytes = TextDecoder(), StopFilter(spec.stops), UInt8[]
             text, generated, finish = "", 0, :length
-            # Takes the next token of the reply; true when the reply ends with it.
-            function consume(token)
+            entries = TokenProbs[]
+            # A token's text with the control tokens left out, as llama-server names the candidates.
+            piece(id) = String(detokenize!(UInt8[], e.tokenizer, (id,); special = false))
+            # Keeps the probabilities `probs = (prob, top)` of `token`, which added `sent` to the reply.
+            function record!(token, probs, sent)
+                isnothing(probs) && return nothing
+                entry = TokenProbs(token, sent, probs...)
+                push!(entries, entry)
+                return on_token(entry)
+            end
+            # Takes the next token of the reply, with its probabilities if asked for; true when the reply ends with it.
+            function consume(token, probs = nothing)
                 progress!()
                 if is_eog(e.tokenizer, token)
                     finish = :stop
+                    record!(token, probs, piece(token))
                     return true
                 end
                 generated += 1
                 empty!(bytes)
                 detokenize!(bytes, e.tokenizer, (token,); special = true)
                 released = feed!(stopper, decode!(decoder, bytes))
+                # A token that ends inside a character has no entry, as in llama-server; the token that completes it carries the text.
+                isempty(decoder.pending) && record!(token, probs, released)
                 if !isempty(released)
                     text *= released
                     on_reply(constrained_reply(spec, parse_reply(e.format, genprompt, text, spec.tools, true), true))
@@ -468,15 +489,25 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
             # A constrained reply is decoded without the draft head, which would have to follow
             # the grammar too; the state then holds tokens the head has not seen.
             if !heads
-                sampler = Sampler(spec.sampling, st.logits; seed = spec.seed)
+                post = wants_probs && spec.post_sampling_probs
+                sampler = Sampler(spec.sampling, st.logits; seed = spec.seed, probs = post)
                 window = AnviLLM.history_window(spec.sampling)
                 history = collect(Int32, tokens)
                 pos = n
                 while true
+                    # The model's own distribution: the sampler changes the logits in place.
+                    raw = wants_probs && !post ? Array(st.logits) : nothing
                     sample!(st, sampler, view(history, max(firstindex(history), lastindex(history) - window + 1):lastindex(history)))
                     token = only(Array(st.row))
                     isnothing(active) || (token = constrain!(active, st, sampler, token))
-                    consume(token) && break
+                    probs = if !wants_probs
+                        nothing
+                    elseif post
+                        post_sampling_probs(sampler.host, token, spec.n_probs, piece)
+                    else
+                        pre_sampling_probs(view(raw, 1:min(length(raw), e.tokenizer.nvocab)), token, spec.n_probs, piece)
+                    end
+                    consume(token, probs) && break
                     push!(history, token)
                     if e.context_shift && length(e.held) + 1 >= e.nctx
                         shift!(e, n, something(spec.n_keep, e.keep), spec.n_discard)
@@ -504,8 +535,20 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
             end
             log_request("reply: ", generated, " tokens in ", seconds(time() - t1), " s, ", finish)
             text *= feed!(stopper, flush!(decoder))
-            isnothing(stopper.hit) && (text *= finish!(stopper))
-            Completion(constrained_reply(spec, parse_reply(e.format, genprompt, text, spec.tools, false), false), finish, stopper.hit, n, generated, n - start)
+            if isnothing(stopper.hit)
+                held = finish!(stopper)
+                text *= held
+                # The held text is sent with the last token, as llama-server sends it.
+                if !isempty(held) && !isempty(entries)
+                    final = pop!(entries)
+                    push!(entries, TokenProbs(final.id, final.text * held, final.prob, final.top))
+                end
+            elseif !spec.stream && !isempty(entries)
+                # A reply that ends at a stop string reports without as many tokens as the string has, as llama-server does.
+                stop_tokens = AnviLLM.tokenize(e.tokenizer, stopper.hit; parse_special = false, add_special = false)
+                resize!(entries, length(entries) - min(length(stop_tokens), length(entries)))
+            end
+            Completion(constrained_reply(spec, parse_reply(e.format, genprompt, text, spec.tools, false), false), finish, stopper.hit, n, generated, n - start, entries)
         catch err
             log_request("request ended after ", seconds(time() - t0), " s: ", sprint(showerror, err))
             # `Cancelled` comes between steps; any other error may leave the snapshots unknown.

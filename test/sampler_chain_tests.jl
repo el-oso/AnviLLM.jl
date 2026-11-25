@@ -333,3 +333,30 @@ end
     ch = AL.SamplerChain(SamplingParams(temperature = 0), 4; seed = 1)
     @test AL.chain_sample!(ch, logits, Int32[]) == 1 && ch.rng_dist.index == 625
 end
+
+@testitem "a chain asked for probabilities ends in dist and leaves its candidates ordered by probability" begin
+    using AnviLLM
+    const AL = AnviLLM
+    stages(; kw...) = AL.chain_stages(SamplingParams(; kw...); probs = true)
+    @test stages(temperature = 0)[end] === :dist
+    @test stages(samplers = [:temperature, :top_k], top_k = 1)[end] === :dist
+    @test stages(temperature = 0, mirostat = 2) == [:temp, :mirostat_v2]
+
+    # Temperature 0: the largest candidate (the first among equals) has probability 1, the others 0.
+    logits = Float32[1, 5, 5, 2, -3, 0]
+    ch = AL.SamplerChain(SamplingParams(temperature = 0), 6; seed = 1, probs = true)
+    @test AL.chain_sample!(ch, logits, Int32[]) == 1
+    c = AL.chain_candidates(ch)
+    @test c[1].id == 1 && c[1].p == 1 && all(x -> x.p == 0, c[2:end])
+
+    # After top-k 3, the survivors' probabilities sum to one, in descending order (the sort is stable).
+    ch = AL.SamplerChain(SamplingParams(temperature = 1, top_k = 3, top_p = 1, min_p = 0), 6; seed = 1, probs = true)
+    token = AL.chain_sample!(ch, logits, Int32[])
+    c = AL.chain_candidates(ch)
+    z = 2 + exp(-3)
+    @test [x.id for x in c] == [1, 2, 3] && [x.p for x in c] ≈ [1 / z, 1 / z, exp(-3) / z]
+    @test token in (1, 2, 3)
+
+    # The candidates are those of the latest draw; a chain that has not drawn has none.
+    @test isempty(AL.chain_candidates(AL.SamplerChain(SamplingParams(), 6; seed = 1, probs = true)))
+end

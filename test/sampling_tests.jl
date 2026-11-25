@@ -371,6 +371,8 @@ end
         @test !AnviLLM.needs_chain(p)
     end
     @test isnothing(Sampler(SamplingParams(), xd; seed = 1).host)
+    # A sampler asked for probabilities draws through the chain, whatever the configuration.
+    @test Sampler(SamplingParams(), xd; seed = 1, probs = true).host isa AnviLLM.SamplerChain
 
     # The host draw is a function of the seed and the logits, and leaves the device logits alone.
     p = SamplingParams(typical_p = 0.8, top_k = 100, temperature = 0.9)

@@ -453,11 +453,13 @@ end
 # --- the chain ----------------------------------------------------------------------------------
 
 """
-    SamplerChain(params::SamplingParams, nvocab; seed)
+    SamplerChain(params::SamplingParams, nvocab; seed, probs = false)
 
 The chain llama.cpp builds for `params` (`common_sampler_init`), with its state: the random
 streams (seeded with the low 32 bits of `seed`, each stream with the same seed, as llama.cpp
-seeds them) and Mirostat's `mu`. [`chain_sample!`](@ref) draws one token.
+seeds them) and Mirostat's `mu`. [`chain_sample!`](@ref) draws one token. With `probs`, the chain
+ends in the `dist` sampler also where it would be greedy, as llama.cpp's does when probabilities
+are requested, so that [`chain_candidates`](@ref) holds the probabilities of the draw.
 """
 mutable struct SamplerChain
     params::SamplingParams
@@ -472,14 +474,15 @@ mutable struct SamplerChain
     mu::Float32
     buffer::Vector{Candidate}
     history::Vector{Int32} # the history of the latest `chain_sample!`
+    last::Candidates # the candidates the latest `chain_sample!` ended with
 end
 
 # The stages of the chain `common_sampler_init` builds: the samplers in order and the draw (the
 # largest candidate when the order ends with a temperature of 0 or with a top-k of 1), or the
 # temperature and Mirostat.
-function chain_stages(p::SamplingParams)
+function chain_stages(p::SamplingParams; probs::Bool = false)
     if iszero(p.mirostat)
-        greedy = !isempty(p.samplers) &&
+        greedy = !probs && !isempty(p.samplers) &&
             ((last(p.samplers) === :temperature && iszero(p.temperature) && iszero(p.dynatemp_range)) || (last(p.samplers) === :top_k && p.top_k == 1))
         return [p.samplers; greedy ? :greedy : :dist]
     end
@@ -488,7 +491,7 @@ function chain_stages(p::SamplingParams)
     throw(ArgumentError(lazy"unknown mirostat version $(p.mirostat)"))
 end
 
-function SamplerChain(params::SamplingParams, nvocab::Integer; seed::Integer)
+function SamplerChain(params::SamplingParams, nvocab::Integer; seed::Integer, probs::Bool = false)
     for t in params.samplers
         t in (:infill, :adaptive_p) && throw(ArgumentError(lazy"the $t sampler is not supported"))
     end
@@ -499,8 +502,8 @@ function SamplerChain(params::SamplingParams, nvocab::Integer; seed::Integer)
     end
     s = UInt32(seed % UInt64(2)^32)
     return SamplerChain(
-        params, chain_stages(params), Int(nvocab), ids, vals, breakers, MT19937(s), MT19937(s), MT19937(s),
-        2.0f0 * params.mirostat_tau, Candidate[], Int32[],
+        params, chain_stages(params; probs), Int(nvocab), ids, vals, breakers, MT19937(s), MT19937(s), MT19937(s),
+        2.0f0 * params.mirostat_tau, Candidate[], Int32[], Candidates(Candidate[], false, false, 0),
     )
 end
 
@@ -717,5 +720,19 @@ function chain_sample!(ch::SamplerChain, logits::AbstractVector{Float32}, histor
         end
     end
     iszero(c.selected) && throw(ErrorException("no candidate was selected: check the sampler configuration"))
+    ch.last = c
     return c.data[c.selected].id
+end
+
+"""
+    chain_candidates(ch::SamplerChain) -> Vector{Candidate}
+
+The candidates the latest [`chain_sample!`](@ref) ended with, in descending probability as
+`common_sampler_get_candidates(smpl, true)` orders them (candidates the chain left in descending
+logit order keep that order; others are sorted by probability, equal ones in chain order). Valid until the next
+`chain_sample!`, which reuses the memory.
+"""
+function chain_candidates(ch::SamplerChain)
+    c = ch.last
+    return c.sorted ? c.data : sort(c.data; by = x -> x.p, rev = true, alg = MergeSort)
 end
