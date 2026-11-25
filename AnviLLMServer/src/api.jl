@@ -59,39 +59,139 @@ function number_field(body, key, default)
     return v
 end
 
-"""
-    sampling_params(body) -> SamplingParams
+# An integer-valued request field in `lo:typemax(Int32)`, truncated toward zero as
+# llama-server reads a JSON number into an `int`; an out-of-range value is an error.
+function count_field(body, key, default, lo)
+    v = number_field(body, key, default)
+    isnothing(v) && return v
+    t = isfinite(v) ? trunc(Int, v) : throw(bad_request("'$key' must be a finite number"))
+    lo <= t <= typemax(Int32) || throw(bad_request("'$key' must be between $lo and $(typemax(Int32)), but got $t"))
+    return t
+end
 
-The sampling settings of a request body; absent ones take llama-server's built-in defaults.
-"""
-function sampling_params(body::AbstractDict)
-    d = SamplingParams()
-    return SamplingParams(;
-        temperature = number_field(body, "temperature", d.temperature),
-        top_k = round(Int, number_field(body, "top_k", d.top_k)),
-        top_p = number_field(body, "top_p", d.top_p),
-        min_p = number_field(body, "min_p", d.min_p),
-        repeat_penalty = number_field(body, "repeat_penalty", d.repeat_penalty),
-        frequency_penalty = number_field(body, "frequency_penalty", d.frequency_penalty),
-        presence_penalty = number_field(body, "presence_penalty", d.presence_penalty),
-    )
+# A number request field clamped to `lo:hi`, as llama-server limits it.
+clamped_field(body, key, default, lo, hi) = (v = number_field(body, key, default); isnothing(v) ? v : clamp(v, lo, hi))
+
+# An integer request field truncated toward zero and clamped to `lo:hi`.
+clamped_count(body, key, default, lo, hi) = (v = number_field(body, key, default); isnothing(v) ? v : trunc(Int, clamp(v, lo, hi)))
+
+# `strtol(s, &end, 10)` as llama-server reads a `logit_bias` key: the number, or `nothing`
+# when the key does not end where the number does (then the key is token text). An empty key
+# is the number 0. The value wraps to 32 bits like the assignment to a `llama_token`.
+function key_token(key::AbstractString)
+    m = match(r"^[ \t\n\x0b\f\r]*([+-]?[0-9]+)\z", key)
+    isnothing(m) && return isempty(key) ? Int32(0) : nothing
+    v = parse(BigInt, m.captures[1])
+    v = clamp(v, typemin(Int64), typemax(Int64))
+    return (v % Int32)
+end
+
+# The bias of a `logit_bias` entry: a number, or `false` for `-Inf`; `nothing` for any other value.
+function bias_value(v)
+    v isa Bool && return v ? nothing : -Inf32
+    v isa Real && return Float32(v)
+    return nothing
 end
 
 """
-    gen_spec(body; default_constraint = nothing) -> GenSpec
+    logit_bias_entries(value, tokenizer) -> Vector{Pair{Int32, Float32}}
+
+The `token id => bias` pairs of a request's `logit_bias`, read as llama-server reads it:
+an array of `[token, bias]` pairs or an object of `token => bias` (a key that is a whole
+integer is a token id, any other is text whose tokens all get the bias), where a token is a
+0-based id below the vocabulary's size or text, and a bias is a number or `false` (`-Inf`).
+Entries of any other form are skipped, as are ids outside the vocabulary.
+"""
+function logit_bias_entries(value, tokenizer)
+    entries = Pair{Int32, Float32}[]
+    V = tokenizer.nvocab
+    text_tokens(s) = AnviLLM.tokenize(tokenizer, String(s); parse_special = false, add_special = false)
+    if value isa AbstractVector
+        for el in value
+            el isa AbstractVector && length(el) == 2 || continue
+            b = bias_value(el[2])
+            isnothing(b) && continue
+            t = el[1]
+            if t isa Integer && !(t isa Bool)
+                0 <= t < V && push!(entries, Int32(t) => b)
+            elseif t isa AbstractString
+                for id in text_tokens(t)
+                    push!(entries, id => b)
+                end
+            end
+        end
+    elseif value isa AbstractDict
+        for (k, v) in value
+            b = bias_value(v)
+            isnothing(b) && continue
+            t = key_token(k)
+            if isnothing(t)
+                for id in text_tokens(k)
+                    push!(entries, id => b)
+                end
+            else
+                0 <= t < V && push!(entries, t => b)
+            end
+        end
+    end
+    return entries
+end
+
+"""
+    sampling_params(body; tokenizer = nothing, suppress = ()) -> SamplingParams
+
+The sampling settings of a request body; absent ones take llama-server's built-in defaults.
+Numbers that llama-server clamps are clamped, and `repeat_last_n` outside `0:typemax(Int32)`
+is an error. `logit_bias` ([`logit_bias_entries`](@ref)) and `ignore_eos` (the end-of-generation
+tokens get `-Inf`) need the model's `tokenizer`; `suppress` are the model's own tokens to
+remove, which always get `-Inf`.
+"""
+function sampling_params(body::AbstractDict; tokenizer = nothing, suppress = ())
+    d = SamplingParams()
+    bias = Pair{Int32, Float32}[]
+    raw = get(body, "logit_bias", nothing)
+    ignore = get(body, "ignore_eos", nothing)
+    isnothing(ignore) || ignore isa Bool || throw(bad_request("'ignore_eos' must be a boolean"))
+    if !isnothing(raw) || ignore === true
+        isnothing(tokenizer) && throw(bad_request("'logit_bias' and 'ignore_eos' need the model's vocabulary"))
+        isnothing(raw) || append!(bias, logit_bias_entries(raw, tokenizer))
+        ignore === true && append!(bias, (Int32(t) => -Inf32 for t in tokenizer.eog))
+    end
+    append!(bias, (Int32(t) => -Inf32 for t in suppress))
+    return SamplingParams(;
+        temperature = clamped_field(body, "temperature", d.temperature, 0, Inf),
+        top_k = clamped_count(body, "top_k", d.top_k, 0, typemax(Int32)),
+        top_p = clamped_field(body, "top_p", d.top_p, 0, 1),
+        min_p = clamped_field(body, "min_p", d.min_p, 0, 1),
+        repeat_penalty = number_field(body, "repeat_penalty", d.repeat_penalty),
+        frequency_penalty = number_field(body, "frequency_penalty", d.frequency_penalty),
+        presence_penalty = number_field(body, "presence_penalty", d.presence_penalty),
+        penalty_last_n = count_field(body, "repeat_last_n", d.penalty_last_n, 0),
+        logit_bias = bias,
+    )
+end
+
+# The fields that limit the reply's tokens, in the order llama-server looks for them.
+const TOKEN_LIMIT_KEYS = ("n_predict", "max_completion_tokens", "max_tokens")
+
+"""
+    gen_spec(body; default_constraint = nothing, tokenizer = nothing, suppress = ()) -> GenSpec
 
 Read the generation settings of an OpenAI chat-completions request body. Absent sampling
-settings take llama-server's built-in defaults ([`sampling_params`](@ref)); a request
-without `seed` gets a random one. The `grammar`, `json_schema` and `response_format` fields
+settings take llama-server's built-in defaults ([`sampling_params`](@ref), which `tokenizer`
+and `suppress` are passed to); a request without `seed` gets a random one. The reply's token
+limit is the first present of `n_predict`, `max_completion_tokens` and `max_tokens` (an
+integer from -1, which means no limit), as llama-server reads them. The `grammar`, `json_schema` and `response_format` fields
 constrain the reply ([`request_constraint`](@ref)), or `default_constraint` does when they are
 absent (and no tool can be called); a request with tools and a `grammar` is an error, as in
 llama.cpp. A reply constrained by a schema is parsed without tools, as llama.cpp parses it.
 """
-function gen_spec(body::AbstractDict; default_constraint = nothing)
-    sampling = sampling_params(body)
+function gen_spec(body::AbstractDict; default_constraint = nothing, tokenizer = nothing, suppress = ())
+    sampling = sampling_params(body; tokenizer, suppress)
     seed = number_field(body, "seed", -1)
     seed = seed < 0 ? rand(UInt64) : UInt64(seed)
-    max_tokens = round(Int, number_field(body, "max_completion_tokens", number_field(body, "max_tokens", -1)))
+    limit = findfirst(k -> !isnothing(get(body, k, nothing)), TOKEN_LIMIT_KEYS)
+    max_tokens = isnothing(limit) ? -1 : count_field(body, TOKEN_LIMIT_KEYS[limit], nothing, -1)
     stop = get(body, "stop", nothing)
     stops = stop isa AbstractString ? [String(stop)] : stop isa AbstractVector && all(x -> x isa AbstractString, stop) ? String.(stop) :
         isnothing(stop) ? String[] : throw(bad_request("'stop' must be a string or an array of strings"))

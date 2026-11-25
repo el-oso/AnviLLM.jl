@@ -339,7 +339,7 @@ function sidecar_draft(main, drafts)
 end
 
 const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib")
-const SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty", "frequency_penalty", "presence_penalty")
+const SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty", "frequency_penalty", "presence_penalty", "repeat_last_n")
 
 """
     read_override(path) -> Dict{String, Any}
@@ -395,6 +395,7 @@ function read_override(path::AbstractString)
     for (k, v) in s
         k in SAMPLING_KEYS || bad("unknown sampling key $k (known: $(join(SAMPLING_KEYS, ", ")))")
         v isa Real && !(v isa Bool) || bad("sampling.$k must be a number")
+        k == "repeat_last_n" && !(v isa Integer && 0 <= v <= typemax(Int32)) && bad("sampling.repeat_last_n must be an integer from 0 (disabled) to $(typemax(Int32))")
     end
     return t
 end

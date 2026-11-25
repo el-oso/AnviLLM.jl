@@ -23,7 +23,7 @@ end
 const GGUF_SAMPLING = (
     "general.sampling.temp" => "temperature", "general.sampling.top_k" => "top_k",
     "general.sampling.top_p" => "top_p", "general.sampling.min_p" => "min_p",
-    "general.sampling.penalty_repeat" => "repeat_penalty",
+    "general.sampling.penalty_repeat" => "repeat_penalty", "general.sampling.penalty_last_n" => "repeat_last_n",
 )
 
 """
@@ -31,10 +31,26 @@ const GGUF_SAMPLING = (
 
 The sampling settings a GGUF file's `metadata` recommends (its `general.sampling.*` keys),
 as request fields. llama.cpp uses them in place of its built-in defaults. Of the keys llama.cpp
-reads, those without a request field here (`penalty_last_n`) or a sampler (XTC, mirostat,
-the sampler sequence) are left out.
+reads, those without a request field here or a sampler (XTC, mirostat, the sampler sequence)
+are left out. A negative `penalty_last_n` is `0`, as llama.cpp's penalty sampler takes it.
 """
-gguf_sampling(md) = Dict{String, Any}(field => md[key] for (key, field) in GGUF_SAMPLING if haskey(md, key))
+function gguf_sampling(md)
+    s = Dict{String, Any}(field => md[key] for (key, field) in GGUF_SAMPLING if haskey(md, key))
+    haskey(s, "repeat_last_n") && (s["repeat_last_n"] = max(s["repeat_last_n"], 0))
+    return s
+end
+
+"""
+    gguf_suppress_tokens(metadata) -> Vector{Int32}
+
+The token ids in the `tokenizer.ggml.suppress_tokens` array of `metadata`, which are never
+sampled; ids outside the vocabulary are dropped, as llama.cpp drops them.
+"""
+function gguf_suppress_tokens(md)
+    haskey(md, "tokenizer.ggml.suppress_tokens") || return Int32[]
+    V = length(md["tokenizer.ggml.tokens"])
+    return Int32[t for t in md["tokenizer.ggml.suppress_tokens"] if 0 <= t < V]
+end
 
 """
     check_cache_format(fmt) -> fmt
@@ -160,6 +176,7 @@ mutable struct Engine
     constrained::ConstraintRuntime
     # Files mapped for offloaded experts, unmapped by `close`.
     offloaded::Vector{GGUFForge.GGUFFile}
+    suppress::Vector{Int32} # tokens the model never samples (`tokenizer.ggml.suppress_tokens`)
 end
 
 # The memory object whose finalizer unmaps the file `f` was read from (`Mmap.mmap` attaches it
@@ -232,7 +249,7 @@ function Engine(
             something(alias, first(splitext(basename(path)))), String(path), (cache_name(cache_k), cache_name(cache_v)),
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
             Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, merge(gguf_sampling(md), defaults), context_shift, Int(keep),
-            constraint, ConstraintRuntime(), offloaded,
+            constraint, ConstraintRuntime(), offloaded, gguf_suppress_tokens(md),
         )
     catch
         # Freed now: the next model loaded does not fit beside them.
@@ -381,6 +398,8 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
         st, m = e.state, e.model
         # Before the reply starts, so that a grammar that does not parse is an error response.
         active = begin_constraint(e, spec, genprompt)
+        # The draft head decodes only requests whose sampling the rejection rule reproduces.
+        heads = !isnothing(e.draft) && isnothing(active) && AnviLLM.draft_compatible(spec.sampling)
         on_start(n)
         t0 = time()
         start = resume!(e, tokens)
@@ -411,11 +430,11 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                     return true
                 end
                 # Without a context shift the reply ends when the state holds `nctx - 1` tokens, as in llama.cpp.
-                return generated == spec.max_tokens || !e.context_shift && n + generated >= e.nctx
+                return spec.max_tokens >= 0 && generated >= max(spec.max_tokens, 1) || !e.context_shift && n + generated >= e.nctx
             end
             # A constrained reply is decoded without the draft head, which would have to follow
             # the grammar too; the state then holds tokens the head has not seen.
-            if isnothing(e.draft) || !isnothing(active)
+            if !heads
                 sampler = Sampler(spec.sampling, st.logits; seed = spec.seed)
                 window = spec.sampling.penalty_last_n
                 history = collect(Int32, tokens)
@@ -437,7 +456,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
             else
                 speculate!(e, consume, tokens, spec)
             end
-            if isnothing(e.draft) || isnothing(active)
+            if isnothing(e.draft) || heads
                 keep!(e, length(e.held))
             else
                 fall_back!(e)

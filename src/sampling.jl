@@ -23,7 +23,7 @@
 """
     SamplingParams(; temperature = 0.8, top_k = 40, top_p = 0.95, min_p = 0.05,
                    repeat_penalty = 1, frequency_penalty = 0, presence_penalty = 0,
-                   penalty_last_n = 64)
+                   penalty_last_n = 64, logit_bias = [])
 
 Settings of [`sample!`](@ref), with llama.cpp's meanings and defaults:
 
@@ -35,7 +35,9 @@ Settings of [`sample!`](@ref), with llama.cpp's meanings and defaults:
 - `repeat_penalty`, `frequency_penalty`, `presence_penalty`, `penalty_last_n`: each token
   among the last `penalty_last_n` of the history has its logit divided by
   `repeat_penalty` (multiplied, when negative), then lowered by `frequency_penalty` times
-  its count there plus `presence_penalty`.
+  its count there plus `presence_penalty`. A negative `penalty_last_n` disables them, as `0` does.
+- `logit_bias`: `token id (0-based) => bias` pairs added to the logits, in order, before the
+  penalties (a token listed twice gets both); `-Inf` removes a token.
 """
 Base.@kwdef struct SamplingParams
     temperature::Float32 = 0.8f0
@@ -46,10 +48,25 @@ Base.@kwdef struct SamplingParams
     frequency_penalty::Float32 = 0.0f0
     presence_penalty::Float32 = 0.0f0
     penalty_last_n::Int = 64
+    logit_bias::Vector{Pair{Int32, Float32}} = Pair{Int32, Float32}[]
 end
 
 has_penalties(p::SamplingParams) = p.penalty_last_n > 0 &&
     (p.repeat_penalty != 1 || !iszero(p.frequency_penalty) || !iszero(p.presence_penalty))
+
+# `==` and `hash` compare the logit bias by value.
+sampling_fields(p::SamplingParams) = ntuple(i -> getfield(p, i), Val(fieldcount(SamplingParams)))
+Base.:(==)(a::SamplingParams, b::SamplingParams) = sampling_fields(a) == sampling_fields(b)
+Base.hash(p::SamplingParams, h::UInt) = hash(sampling_fields(p), h)
+
+"""
+    draft_compatible(p::SamplingParams) -> Bool
+
+Whether a draft head can decode with `p`: greedy decoding is the largest raw logit, which
+differs from `sample!`'s when penalties or a logit bias apply, and a sampled draw follows
+`sample_probs!`.
+"""
+draft_compatible(p::SamplingParams) = !(p.temperature <= 0 && (has_penalties(p) || !isempty(p.logit_bias)))
 
 # Keys are `m - l` in units of 2^-26, so distances below 64 have keys below 2^32; farther
 # logits (probabilities below 1e-27 of the largest's) and NaN get `typemax(UInt32)`.
@@ -452,7 +469,8 @@ end
 The device scratch and random stream of [`sample!`](@ref) for logits like `logits` (a
 device vector, used only for its backend and length). Each `sample!` call advances the
 stream by one step, so a sequence of draws is reproducible from `seed`. Throws
-`ArgumentError` for `top_k` above $SAMPLE_CAP.
+`ArgumentError` for `top_k` above $SAMPLE_CAP and for a `logit_bias` token outside the
+vocabulary.
 """
 mutable struct Sampler{V, I, U, W}
     params::SamplingParams
@@ -473,48 +491,57 @@ mutable struct Sampler{V, I, U, W}
     pids::I
     pcounts::I
     zpart::V
+    bias_ids::I
+    bias_vals::V
+    nbias::Int
 end
 
 function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer)
     params.top_k > SAMPLE_CAP && throw(ArgumentError(lazy"top_k = $(params.top_k) exceeds $SAMPLE_CAP"))
     f(T, n) = similar(logits, T, n)
     nd = SAMPLE_DIGITS * GREEDY_GROUPS
-    np = max(params.penalty_last_n, 1)
+    # The distinct tokens of the penalty window are at most the window and the vocabulary.
+    np = clamp(params.penalty_last_n, 1, length(logits))
+    ids, vals = merged_bias(params.logit_bias, length(logits))
+    bias_ids, bias_vals = f(Int32, max(length(ids), 1)), f(Float32, max(length(ids), 1))
+    isempty(ids) || (copyto!(bias_ids, ids); copyto!(bias_vals, vals))
     return Sampler(
         params, UInt64(seed), UInt64(0), f(Int32, 1), f(Float32, GREEDY_GROUPS), f(Int32, GREEDY_GROUPS),
         f(UInt32, nd), f(UInt64, nd), f(Int32, 3), f(UInt32, 1), f(UInt64, 3),
         f(Float32, SAMPLE_CAP), f(Int32, SAMPLE_CAP), f(Float32, 1), f(Int32, 1), f(Int32, np), f(Int32, np), f(Float32, GREEDY_GROUPS),
+        bias_ids, bias_vals, length(ids),
     )
 end
 
-"""
-    sample!(out, logits, s::Sampler, history = ()) -> out
-    sample!(st::ModelState, s::Sampler, history = ()) -> st.row
-
-Draws the next token from `logits` with `s.params` and writes its 0-based id to `out[1]`,
-on the device. `history` holds the 0-based ids of the tokens so far (prompt included), for
-the penalties, which change `logits` in place. With top-k or top-p, it waits for the device
-and throws `ErrorException` when the cut falls among more than $SAMPLE_CAP logits with
-equal keys (distances from the largest logit equal to within 2^-26).
-"""
-function sample!(out::DenseVector{<:Integer}, logits::DenseVector{Float32}, s::Sampler, history = ())
-    isempty(logits) && throw(ArgumentError("no logits"))
-    step = s.step
-    s.step += 1
-    s.params.temperature <= 0 && return greedy!(out, logits, s.bestv, s.besti)
-    use_cut, minp_log = sample_filter!(s, logits, history)
-    return draw!(out, logits, s, use_cut, minp_log, step)
+# The distinct tokens of `bias` (0-based ids below `V`) and the sum of each one's entries,
+# added in order as `logit_bias` adds them one by one.
+function merged_bias(bias::AbstractVector{<:Pair}, V::Integer)
+    sums = Dict{Int32, Float32}()
+    order = Int32[]
+    for (t, b) in bias
+        0 <= t < V || throw(ArgumentError(lazy"logit_bias token $t outside the vocabulary 0:$(V - 1)"))
+        haskey(sums, t) || push!(order, t)
+        sums[t] = get(sums, t, 0.0f0) + b
+    end
+    return order, Float32[sums[t] for t in order]
 end
 
-sample!(st::ModelState, s::Sampler, history = ()) = sample!(st.row, st.logits, s, history)
+@kernel function bias_kernel!(logits, ids, vals, n)
+    j = @index(Global, Linear)
+    if j <= n
+        logits[ids[j] + 1] += vals[j]
+    end
+end
 
-# The penalties, then the search for the cut of top-k and top-p, for a temperature above
-# zero: returns whether a cut applies and min-p's threshold (a logit difference). The
-# largest logit's index is left in `s.maxi`.
-function sample_filter!(s::Sampler, logits::DenseVector{Float32}, history; top_k = s.params.top_k)
+# Adds the `logit_bias` to `logits`, then applies the penalties for `history`: the logits
+# change in place, as llama.cpp's chain changes its candidates.
+function adjust_logits!(s::Sampler, logits::DenseVector{Float32}, history)
     p = s.params
     backend = get_backend(logits)
     V = length(logits)
+    if !iszero(s.nbias)
+        bias_kernel!(backend, 64)(logits, s.bias_ids, s.bias_vals, s.nbias; ndrange = s.nbias)
+    end
     if has_penalties(p) && !isempty(history)
         counts = Dict{Int32, Int32}()
         for t in Iterators.drop(history, max(length(history) - p.penalty_last_n, 0))
@@ -526,6 +553,39 @@ function sample_filter!(s::Sampler, logits::DenseVector{Float32}, history; top_k
         copyto!(s.pcounts, 1, collect(values(counts)), 1, n)
         penalty_kernel!(backend, 64)(logits, s.pids, s.pcounts, n, p.repeat_penalty, p.frequency_penalty, p.presence_penalty; ndrange = n)
     end
+    return logits
+end
+
+"""
+    sample!(out, logits, s::Sampler, history = ()) -> out
+    sample!(st::ModelState, s::Sampler, history = ()) -> st.row
+
+Draws the next token from `logits` with `s.params` and writes its 0-based id to `out[1]`,
+on the device. `history` holds the 0-based ids of the tokens so far (prompt included), for
+the penalties. The `logit_bias` and the penalties change `logits` in place; they apply with
+a temperature of zero too, which then picks the largest adjusted logit. With top-k or top-p,
+it waits for the device and throws `ErrorException` when the cut falls among more than
+$SAMPLE_CAP logits with equal keys (distances from the largest logit equal to within 2^-26).
+"""
+function sample!(out::DenseVector{<:Integer}, logits::DenseVector{Float32}, s::Sampler, history = ())
+    isempty(logits) && throw(ArgumentError("no logits"))
+    step = s.step
+    s.step += 1
+    adjust_logits!(s, logits, history)
+    s.params.temperature <= 0 && return greedy!(out, logits, s.bestv, s.besti)
+    use_cut, minp_log = sample_filter!(s, logits)
+    return draw!(out, logits, s, use_cut, minp_log, step)
+end
+
+sample!(st::ModelState, s::Sampler, history = ()) = sample!(st.row, st.logits, s, history)
+
+# The search for the cut of top-k and top-p, for a temperature above zero: returns whether
+# a cut applies and min-p's threshold (a logit difference). The largest logit's index is
+# left in `s.maxi`.
+function sample_filter!(s::Sampler, logits::DenseVector{Float32}; top_k = s.params.top_k)
+    p = s.params
+    backend = get_backend(logits)
+    V = length(logits)
     k = top_k > 0 ? min(top_k, V) : V
     topk = k < V
     use_cut = topk || p.top_p < 1
@@ -612,7 +672,7 @@ end
     sample_probs!(probs, logits, s::Sampler, history = ()) -> probs
 
 The distribution `sample!` draws from, over the vocabulary, into the device vector `probs`
-(the penalties change `logits` in place, as in `sample!`). With a temperature of zero, all
+(the `logit_bias` and the penalties change `logits` in place, as in `sample!`). With a temperature of zero, all
 the probability is on the largest logit (the first among equals). Does not advance the
 sampler's random stream.
 """
@@ -620,13 +680,14 @@ function sample_probs!(probs::DenseVector{Float32}, logits::DenseVector{Float32}
     isempty(logits) && throw(ArgumentError("no logits"))
     length(probs) == length(logits) || throw(DimensionMismatch(lazy"probs has $(length(probs)) values, logits $(length(logits))"))
     backend = get_backend(logits)
+    adjust_logits!(s, logits, history)
     if s.params.temperature <= 0
         greedy!(s.maxi, logits, s.bestv, s.besti)
         fill!(probs, 0.0f0)
         onehot_kernel!(backend, 1)(probs, s.maxi; ndrange = 1)
         return probs
     end
-    use_cut, minp_log = sample_filter!(s, logits, history)
+    use_cut, minp_log = sample_filter!(s, logits)
     use_cut || !isinf(minp_log) || greedy!(s.maxi, logits, s.bestv, s.besti)
     wg = 256
     W = default_reduction_width(backend)
@@ -683,6 +744,6 @@ function resample!(
     s.params.temperature <= 0 && return greedy!(out, logits, s.bestv, s.besti)
     # Top-k keeps every allowed token when there are no more than k of them; the search for its cut
     # would otherwise end among the many logits that the mask set to -Inf.
-    use_cut, minp_log = sample_filter!(s, logits, (); top_k = allowed <= s.params.top_k ? 0 : s.params.top_k)
+    use_cut, minp_log = sample_filter!(s, logits; top_k = allowed <= s.params.top_k ? 0 : s.params.top_k)
     return draw!(out, logits, s, use_cut, minp_log, s.step - 1)
 end

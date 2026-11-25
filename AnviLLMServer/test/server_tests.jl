@@ -267,14 +267,15 @@ end
         "general.architecture" => "qwen35",
     )
     g = S.gguf_sampling(md)
-    @test g == Dict("temperature" => 1.0f0, "top_k" => 20, "top_p" => 0.95f0)
+    @test g == Dict("temperature" => 1.0f0, "top_k" => 20, "top_p" => 0.95f0, "repeat_last_n" => 128)
+    @test S.gguf_sampling(Dict{String, Any}("general.sampling.penalty_last_n" => Int32(-1)))["repeat_last_n"] == 0
     @test isempty(S.gguf_sampling(Dict{String, Any}("general.architecture" => "qwen35")))
 
     # The request wins over an override file's setting, which wins over the file's.
     defaults = merge(g, Dict{String, Any}("top_k" => 30))
-    @test S.sampling_params(defaults) == S.SamplingParams(temperature = 1.0, top_k = 30, top_p = 0.95)
+    @test S.sampling_params(defaults) == S.SamplingParams(temperature = 1.0, top_k = 30, top_p = 0.95, penalty_last_n = 128)
     spec = S.gen_spec(merge(defaults, JSON.parse("""{"temperature":0.6}""")))
-    @test spec.sampling == S.SamplingParams(temperature = 0.6, top_k = 30, top_p = 0.95)
+    @test spec.sampling == S.SamplingParams(temperature = 0.6, top_k = 30, top_p = 0.95, penalty_last_n = 128)
 
     # /props reports the model's defaults.
     info = (; keep = 0, alias = "m", path = "/m.gguf", nctx = 4096, template = "", bos = "", eos = "", cache_types = ("f16", "f16"), speculative = false, sampling = S.sampling_params(defaults))
@@ -733,6 +734,12 @@ end
         @test_throws "unknown sampling key temp" S.read_override(bad)
         write_toml(bad, Dict("sampling" => Dict("top_p" => "high")))
         @test_throws "sampling.top_p must be a number" S.read_override(bad)
+        for v in (-1, 1.5, 2^31)
+            write_toml(bad, Dict("sampling" => Dict("repeat_last_n" => v)))
+            @test_throws "sampling.repeat_last_n must be an integer from 0" S.read_override(bad)
+        end
+        write_toml(bad, Dict("sampling" => Dict("repeat_last_n" => 0)))
+        @test S.read_override(bad)["sampling"]["repeat_last_n"] == 0
         write_toml(bad, Dict("draft" => 3))
         @test_throws "draft must be a file name or false" S.read_override(bad)
         write_toml(bad, Dict("draft_vocab" => "none.txt"))
@@ -1032,4 +1039,74 @@ end
     end
     @test_throws "use --expert-cache-mib N" S.parse_serve_args(["m.gguf", "--n-cpu-moe=8"])
     @test occursin("--expert-cache-mib N", S.USAGE)
+end
+
+@testitem "requests: logit_bias, ignore_eos, token limits and the penalty window (real vocabulary)" begin
+    using AnviLLMServer, AnviLLM, GGUFForge, JSON
+    const S = AnviLLMServer
+
+    path = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-9B-Q4_K_M.gguf"
+    if !isfile(path)
+        @info "skipping the request field tests: $path not found"
+    else
+        tok = AnviLLM.GGUFTokenizer(read_gguf(path).metadata)
+        parse(s) = JSON.parse(s)
+        bias(s; kw...) = S.sampling_params(parse(s); tokenizer = tok, kw...).logit_bias
+        text(t) = AnviLLM.tokenize(tok, t; parse_special = false, add_special = false)
+        hello = text("hello")
+        @test !isempty(hello)
+
+        # The object form: a key that is a whole integer is a token id, any other key is text.
+        b = bias("""{"logit_bias":{"15":5,"16":false,"hello":-2.5,"x":"no","99999999":1,"-3":2,"17":true," 18":1}}""")
+        @test Set(b) == Set([Int32(15) => 5.0f0, Int32(16) => -Inf32, Int32(18) => 1.0f0, (Int32(t) => -2.5f0 for t in hello)...])
+        # An empty key reads as the number 0, as `strtol` does.
+        @test bias("""{"logit_bias":{"":4}}""") == [Int32(0) => 4.0f0]
+        # The array form: [token, bias] pairs, token an integer or text, `false` for -Inf; other entries are skipped.
+        b = bias("""{"logit_bias":[[15,5],["hello",-2.5],[16,false],[99999999,1],[15],"junk",[15,true],[1.5,1],[20,"x"],[-1,1]]}""")
+        @test b == [Int32(15) => 5.0f0, (Int32(t) => -2.5f0 for t in hello)..., Int32(16) => -Inf32]
+        # A bias of a non-container is ignored.
+        @test isempty(bias("""{"logit_bias":3}"""))
+        @test isempty(bias("""{"logit_bias":null}"""))
+        # The vocabulary is needed to read one.
+        @test_throws "need the model's vocabulary" S.sampling_params(parse("""{"logit_bias":{"1":1}}"""))
+
+        # ignore_eos removes every end-of-generation token; the model's suppressed tokens always go.
+        eog = [Int32(t) => -Inf32 for t in tok.eog]
+        @test !isempty(eog) && bias("""{"ignore_eos":true}""") == eog
+        @test isempty(bias("""{"ignore_eos":false}"""))
+        @test bias("""{"logit_bias":{"15":1},"ignore_eos":true}""") == [Int32(15) => 1.0f0; eog]
+        @test bias("""{}"""; suppress = Int32[3, 4]) == [Int32(3) => -Inf32, Int32(4) => -Inf32]
+        @test_throws "'ignore_eos' must be a boolean" S.sampling_params(parse("""{"ignore_eos":"yes"}"""); tokenizer = tok)
+        @test S.gen_spec(parse("""{"ignore_eos":true}"""); tokenizer = tok).sampling.logit_bias == eog
+        @test isempty(S.gen_spec(parse("""{"temperature":0.5}""")).sampling.logit_bias)
+
+        # The token limit is the first present of n_predict, max_completion_tokens and max_tokens.
+        limit(s) = S.gen_spec(parse(s)).max_tokens
+        @test limit("{}") == -1
+        @test limit("""{"n_predict":5,"max_completion_tokens":7,"max_tokens":9}""") == 5
+        @test limit("""{"max_completion_tokens":7,"max_tokens":9}""") == 7
+        @test limit("""{"max_tokens":9}""") == 9
+        @test limit("""{"n_predict":null,"max_tokens":9}""") == 9
+        @test limit("""{"max_tokens":0}""") == 0
+        @test limit("""{"max_tokens":-1}""") == -1
+        @test limit("""{"max_tokens":5.9}""") == 5
+        @test_throws "'max_tokens' must be between -1" S.gen_spec(parse("""{"max_tokens":-2}"""))
+        @test_throws "'n_predict' must be between -1" S.gen_spec(parse("""{"n_predict":4294967296}"""))
+        @test_throws "'n_predict' must be a number" S.gen_spec(parse("""{"n_predict":"ten"}"""))
+
+        # The penalty window: 0 disables the penalties; a negative one is an error.
+        window(s) = S.gen_spec(parse(s)).sampling.penalty_last_n
+        @test window("{}") == 64 && window("""{"repeat_last_n":0}""") == 0 && window("""{"repeat_last_n":512.7}""") == 512
+        @test_throws "'repeat_last_n' must be between 0" S.gen_spec(parse("""{"repeat_last_n":-1}"""))
+
+        # Values llama-server clamps.
+        p = S.sampling_params(parse("""{"top_k":-5,"top_p":3,"min_p":-1,"temperature":-2}"""))
+        @test p.top_k == 0 && p.top_p == 1 && p.min_p == 0 && p.temperature == 0
+        @test S.sampling_params(parse("""{"top_k":1e300}""")).top_k == typemax(Int32)
+
+        # The model's suppressed tokens, from the GGUF array.
+        md = Dict{String, Any}("tokenizer.ggml.tokens" => ["a", "b", "c"], "tokenizer.ggml.suppress_tokens" => Int32[0, 2, 5, -1])
+        @test S.gguf_suppress_tokens(md) == Int32[0, 2]
+        @test isempty(S.gguf_suppress_tokens(Dict{String, Any}("tokenizer.ggml.tokens" => ["a"])))
+    end
 end

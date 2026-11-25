@@ -257,3 +257,88 @@ end
     # The penalties changed the logits once, in sample!; resample! only masked them.
     @test all(a[3][id + 1] == a[2][id + 1] for id in allowed)
 end
+
+@testitem "logit_bias is added before the penalties, and applies with a temperature of zero" setup = [Dev] begin
+    using AnviLLM, Random
+
+    V = 4000
+    x = fill(-5.0f0, V)
+    x[1], x[2] = 3.0f0, 2.0f0
+    function pick(logits, p; history = Int[])
+        xd, out = DevArray(logits), devzeros(Int32, 1)
+        s = Sampler(p, xd; seed = 1)
+        sample!(out, xd, s, history)
+        return Int(Array(out)[1]), Array(xd)
+    end
+    greedy(; kw...) = SamplingParams(; temperature = 0, kw...)
+
+    @test first(pick(x, greedy())) == 0
+    # -Inf removes a token; the bias is added to the logits, which change in place.
+    id, l = pick(x, greedy(logit_bias = [Int32(0) => -Inf32]))
+    @test id == 1 && l[1] == -Inf32 && l[2] == 2.0f0
+    # A token listed twice gets both entries.
+    @test first(pick(x, greedy(logit_bias = [Int32(1) => 0.6f0, Int32(1) => 0.6f0]))) == 1
+    @test first(pick(x, greedy(logit_bias = [Int32(1) => 2.0f0, Int32(1) => -1.5f0]))) == 0
+    # The bias comes before the penalties: token 1 has 5 / 2 = 2.5 < 3; penalties first would give 2 / 2 + 3 = 4.
+    p = greedy(logit_bias = [Int32(1) => 3.0f0], repeat_penalty = 2.0f0)
+    id, l = pick(x, p; history = [1])
+    @test id == 0 && l[2] == 2.5f0
+    # Penalties decide a draw at temperature zero too: the penalized token 0 gives way to token 1.
+    @test first(pick(x, greedy(repeat_penalty = 2.0f0); history = [0])) == 1
+    @test first(pick(x, greedy(presence_penalty = 1.5f0); history = [0, 5])) == 1
+    # A negative window, like zero, disables the penalties.
+    @test first(pick(x, greedy(repeat_penalty = 2.0f0, penalty_last_n = -1); history = [0])) == 0
+    @test first(pick(x, greedy(repeat_penalty = 2.0f0, penalty_last_n = 0); history = [0])) == 0
+
+    @test_throws "logit_bias token 4000 outside the vocabulary" Sampler(SamplingParams(logit_bias = [Int32(V) => 1.0f0]), DevArray(x); seed = 1)
+    @test_throws "logit_bias token -1 outside" Sampler(SamplingParams(logit_bias = [Int32(-1) => 1.0f0]), DevArray(x); seed = 1)
+    # A window larger than the vocabulary allocates no more than the vocabulary's worth of scratch.
+    @test length(Sampler(SamplingParams(penalty_last_n = typemax(Int32)), DevArray(x); seed = 1).pids) == V
+
+    @test SamplingParams(logit_bias = [Int32(1) => 2.0f0]) == SamplingParams(logit_bias = [Int32(1) => 2.0f0])
+    @test SamplingParams(logit_bias = [Int32(1) => 2.0f0]) != SamplingParams()
+    @test !AnviLLM.draft_compatible(greedy(logit_bias = [Int32(1) => 2.0f0]))
+    @test !AnviLLM.draft_compatible(greedy(repeat_penalty = 1.1f0))
+    @test AnviLLM.draft_compatible(greedy()) && AnviLLM.draft_compatible(SamplingParams(logit_bias = [Int32(1) => 2.0f0]))
+end
+
+@testitem "sample! draws from the distribution of the biased logits" setup = [Dev] begin
+    using AnviLLM, Random
+
+    rng = MersenneTwister(11)
+    V = 20_000
+    x = randn(rng, Float32, V) .* 2.0f0
+    bias = [Int32(7) => 3.0f0, Int32(8) => -Inf32, Int32(9) => -1.0f0, Int32(7) => 0.5f0, Int32(100) => 2.5f0]
+    biased = copy(x)
+    for (t, b) in bias
+        biased[t + 1] += b
+    end
+    # llama.cpp's chain after the bias: top-k, top-p and min-p over the biased logits, then the temperature.
+    p = SamplingParams(temperature = 0.9, top_k = 50, top_p = 0.9, min_p = 0.02, logit_bias = bias)
+    order = sort(collect(1:V); by = i -> (-biased[i], i))
+    keep = order[1:50]
+    c = cumsum(exp.(Float64.(biased[keep]) .- biased[keep[1]]))
+    keep = keep[1:findfirst(>=(0.9 * c[end]), c)]
+    keep = filter(i -> biased[i] >= biased[order[1]] + log(0.02f0), keep)
+    w = exp.((Float64.(biased[keep]) .- biased[keep[1]]) ./ 0.9)
+    pr = zeros(V)
+    pr[keep] = w ./ sum(w)
+    @test pr[9] == 0 && sum(pr) ≈ 1
+
+    xd, out = DevArray(x), devzeros(Int32, 1)
+    s = Sampler(p, xd; seed = 3)
+    n = 20_000
+    counts = zeros(Int, V)
+    for _ in 1:n
+        copyto!(xd, x)
+        counts[Array(sample!(out, xd, s))[1] + 1] += 1
+    end
+    @test iszero(sum(counts[iszero.(pr)]))
+    # Pearson's statistic over the kept tokens, which stay below five standard deviations above its mean.
+    used = findall(>(0), pr)
+    e = pr[used] .* n
+    big = e .>= 5
+    stat = sum((counts[used][big] .- e[big]) .^ 2 ./ e[big])
+    df = count(big) - 1
+    @test stat < df + 5 * sqrt(2df)
+end

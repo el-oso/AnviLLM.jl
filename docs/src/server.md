@@ -196,7 +196,13 @@ timing statistics.
 
 The prompt comes from the file's chat template. Sampling settings default to
 llama-server's and can be set per request (`temperature`, `top_k`, `top_p`, `min_p`,
-`seed`, the penalties, `stop`, `max_tokens`). Requests run one at a time. Reasoning is
+`seed`, the penalties and their window `repeat_last_n`, `logit_bias`, `ignore_eos`, `stop`,
+`n_predict`, `max_completion_tokens`, `max_tokens`). `logit_bias` takes an object of
+`token: bias` or an array of `[token, bias]` pairs, as llama-server does: a token is an id or
+text, and a bias of `false` removes the token. `ignore_eos` removes every end-of-generation
+token, and the model's `tokenizer.ggml.suppress_tokens` are never sampled. The token limit is the first present of
+`n_predict`, `max_completion_tokens` and `max_tokens`; 0 generates one token, as in
+llama-server. Requests run one at a time. Reasoning is
 returned as `reasoning_content` (OpenAI) or `thinking` blocks (Anthropic), and tool calls
 in the Qwen 3.5, Gemma 4 and Muse Glimmer formats as structured calls, streamed as they are
 generated.
@@ -304,7 +310,7 @@ scores and proposes only those tokens; see [Speculative decoding](speculative.md
 `cache_type_k` and `cache_type_v` (as `--cache-type-k` and `--cache-type-v`), `context_shift` and `keep`
 (as `--context-shift` and `--keep`), `expert_cache_mib` (a positive integer, as `--expert-cache-mib`), and a
 `[sampling]` table of request defaults (`temperature`, `top_k`, `top_p`, `min_p`,
-`repeat_penalty`, `frequency_penalty`, `presence_penalty`) that apply when a request leaves
+`repeat_penalty`, `frequency_penalty`, `presence_penalty`, `repeat_last_n`) that apply when a request leaves
 them out. For example, `Qwen3.8-27B-pi-Q4_K_M.anvillm.toml` holding `alias = "qwenpi-27b"`
 serves that model as `qwenpi-27b`. The file is read with Julia's TOML standard library. Unknown keys, values of the wrong type, and a `draft` or `draft_vocab` file that does not exist make the model
 fail to load with that message. A `ctx` that does not fit is refused when the model loads.

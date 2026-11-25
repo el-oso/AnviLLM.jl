@@ -775,3 +775,51 @@ end
         end
     end
 end
+
+@testitem "request fields: logit_bias, ignore_eos, max_tokens = 0 and repeat_last_n change the reply (real GGUF)" begin
+    using AnviLLMServer, AnviLLM, JSON
+
+    path = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-9B-Q4_K_M.gguf"
+    if !isfile(path)
+        @info "skipping the request field test: $path not found"
+    else
+        const S = AnviLLMServer
+        engine = Engine(path; ctx = 2048, chunk = 512, alias = "test-model")
+        try
+            tok = engine.tokenizer
+            function ask(; prompt = "Say OK and nothing else.", kw...)
+                b = JSON.parse(JSON.json(Dict("messages" => [Dict("role" => "user", "content" => prompt)], "temperature" => 0, "chat_template_kwargs" => Dict("enable_thinking" => false), kw...)))
+                return complete(engine, b, S.gen_spec(b; tokenizer = tok, suppress = engine.suppress))
+            end
+            plain = ask(max_tokens = 40)
+            @test plain.finish === :stop && 0 < plain.completion_tokens < 40
+            first_token = AnviLLM.tokenize(tok, plain.reply.content; parse_special = false, add_special = false)[1]
+
+            # A banned token is not sampled: the reply no longer starts with it.
+            banned = ask(max_tokens = 40, logit_bias = [Any[Int(first_token), false]])
+            @test AnviLLM.tokenize(tok, banned.reply.content; parse_special = false, add_special = false)[1] != first_token
+            # The object form with a string key does the same.
+            same = ask(max_tokens = 40, logit_bias = Dict(string(first_token) => false))
+            @test same.reply.content == banned.reply.content
+            # A bias of zero changes nothing.
+            @test ask(max_tokens = 40, logit_bias = Dict(string(first_token) => 0)).reply.content == plain.reply.content
+
+            # Without the end-of-generation tokens the reply runs to the limit.
+            ignoring = ask(max_tokens = 40, ignore_eos = true)
+            @test ignoring.finish === :length && ignoring.completion_tokens == 40
+
+            # llama-server generates one token for a limit of 0.
+            one = ask(max_tokens = 0)
+            @test one.completion_tokens == 1 && one.finish === :length
+            @test ask(prompt = "Count from one to ten in words.", n_predict = 3, max_tokens = 40).completion_tokens == 3
+
+            # Penalties apply to a greedy reply: a harsh repetition penalty over the whole prompt changes it.
+            penalized = ask(max_tokens = 40, repeat_penalty = 100, repeat_last_n = 4096)
+            @test penalized.reply.content != plain.reply.content
+            @test ask(max_tokens = 40, repeat_penalty = 100, repeat_last_n = 0).reply.content == plain.reply.content
+        finally
+            close(engine)
+        end
+        GC.gc(true)
+    end
+end

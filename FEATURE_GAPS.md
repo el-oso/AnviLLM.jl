@@ -5,9 +5,9 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 ## What AnviLLM accepts
 
 - Command line (`AnviLLMServer/src/server.jl:449`): `--host --port --ctx --chunk --alias --api-key --api-key-file --ssl-cert --ssl-key --draft --draft-max --ui --models-dir --watchdog --cache-type-k --cache-type-v --context-shift --no-context-shift --keep --grammar --grammar-file -j/--json-schema -jf/--json-schema-file`.
-- Override file `NAME.anvillm.toml` (`AnviLLMServer/src/router.jl:291`): `alias`, `ctx`, `draft`, `draft_max`, `context_shift`, `keep`, `sampling` (`temperature top_k top_p min_p repeat_penalty frequency_penalty presence_penalty`).
+- Override file `NAME.anvillm.toml` (`AnviLLMServer/src/router.jl:342`): `alias`, `ctx`, `draft`, `draft_max`, `context_shift`, `keep`, `sampling` (`temperature top_k top_p min_p repeat_penalty frequency_penalty presence_penalty repeat_last_n`).
 - Routes (`AnviLLMServer/src/server.jl:249-282`, `router.jl:721-740`): `GET /health`, `GET /v1/models`, `GET /models`, `GET /props`, `POST /v1/chat/completions`, `POST /v1/messages`, `POST /v1/streams/lookup` (always empty), `POST /models/load`, `POST /models/unload`, `GET /models/sse`, static web UI with `--ui`. `/tools` and `/cors-proxy` answer 403.
-- Request fields read (`AnviLLMServer/src/api.jl:53-88`): `temperature top_k top_p min_p repeat_penalty frequency_penalty presence_penalty seed max_tokens max_completion_tokens stop stream stream_options.include_usage tools tool_choice(none only) model grammar json_schema response_format n_keep n_discard`; the chat template also reads `messages`, `chat_template_kwargs`, `reasoning_effort` (`chat_template.jl:1885-1913`).
+- Request fields read (`AnviLLMServer/src/api.jl:64-250`): `temperature top_k top_p min_p repeat_penalty frequency_penalty presence_penalty repeat_last_n logit_bias ignore_eos seed n_predict max_tokens max_completion_tokens stop stream stream_options.include_usage tools tool_choice(none only) model grammar json_schema response_format n_keep n_discard`; the chat template also reads `messages`, `chat_template_kwargs`, `reasoning_effort` (`chat_template.jl:1885-1913`).
 
 ## Context and KV cache
 
@@ -44,7 +44,7 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | Slot save, restore, erase | `--slot-save-path`, `/slots/{id}?action=` | Missing | `server.jl:249-282` | No route. |
 | Idle slot caching | `--cache-idle-slots` | Missing | n/a | Single slot. |
 | Prompt cache file | `--prompt-cache` | Missing | n/a | CLI-tool feature; no persistence across restarts. |
-| Cache-only prefill | `n_predict: 0` | Missing | `INFERENCE_PLAN.md:196` | Listed as unsupported web UI control. |
+| Cache-only prefill | `n_predict: 0` | Missing | `INFERENCE_PLAN.md:196`, `engine.jl:430` | Listed as unsupported web UI control. A limit of 0 generates one token, as llama-server's code does (`server-context.cpp:1796` checks the budget only after the first token, despite the field's description). |
 | Sleep on idle | `--sleep-idle-seconds` | Partial | `docs/src/server.md:112`, `router.jl:729` | `POST /models/unload` frees a model on request; no idle timer. |
 
 ## Sampling
@@ -64,16 +64,16 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | Adaptive-p | `--adaptive-target/-decay` | Missing | n/a | |
 | repeat_penalty | `--repeat-penalty` | Has | `api.jl:58`, `src/sampling.jl:45` | |
 | presence and frequency penalties | `--presence-penalty`, `--frequency-penalty` | Has | `api.jl:59-60`, `src/sampling.jl:46-47` | |
-| repeat window | `--repeat-last-n`, `repeat_last_n` | Partial | `src/sampling.jl:48`, `api.jl:53-63` | `penalty_last_n` exists (64) but no request field or override key reads it. |
-| logit_bias | `-l`, `logit_bias` | Missing | `api.jl:53-88` | Not read; silently ignored. |
-| ignore_eos | `--ignore-eos`, `ignore_eos` | Missing | `engine.jl:238` | End-of-generation tokens always stop. |
+| repeat window | `--repeat-last-n`, `repeat_last_n` | Has | `api.jl:149`, `src/sampling.jl:538`, `router.jl:398`, `engine.jl:23` | Request field and `sampling` override key, an integer from 0 (disabled) to 2^31-1; a negative value is an error, as in llama.cpp (`server-schema.cpp` hard limits, `--repeat-last-n` rejects it), and a negative GGUF `penalty_last_n` is 0 (llama.cpp's penalty sampler clamps it). There is no `-1` = context size. |
+| logit_bias | `-l`, `logit_bias` | Has | `api.jl:64-148`, `src/sampling.jl:518-538` | Array and object forms as `server-schema.cpp` reads them: integer tokens, string tokens (text, all its tokens get the bias; an object key that parses as a whole integer is an id, an empty key is 0), `false` is `-Inf`, other entries and ids outside the vocabulary are skipped. Added on the device before the penalties; the model's `tokenizer.ggml.suppress_tokens` get `-Inf` (`engine.jl:49`). Applies at temperature 0 too. |
+| ignore_eos | `--ignore-eos`, `ignore_eos` | Has | `api.jl:149`, `engine.jl:430` | Every end-of-generation token gets `-Inf`; a non-boolean value is a 400. |
 | seed | `-s`, `seed` | Has | `api.jl:73-74` | Absent or negative gives a random seed. Gumbel-max draw reproducible per seed (`src/sampling.jl:22`). |
 | Sampler order / selection | `--samplers`, `--sampler-seq`, `samplers` | Missing | `src/sampling.jl:1` | Fixed order: penalties, top-k, top-p, min-p, temperature. |
-| Sampling defaults from GGUF | `general.sampling.*` | Partial | `engine.jl:28-36` | Reads temp, top_k, top_p, min_p, penalty_repeat; skips `penalty_last_n`, XTC, mirostat and sampler sequence. |
+| Sampling defaults from GGUF | `general.sampling.*` | Partial | `engine.jl:23-52` | Reads temp, top_k, top_p, min_p, penalty_repeat and penalty_last_n (a negative one is 0), and `tokenizer.ggml.suppress_tokens`; skips XTC, mirostat and the sampler sequence. |
 | Per-model sampling defaults | `--temp` etc. at server start | Has | `router.jl:292`, `router.jl:327` | `sampling` table in the override file; no command-line equivalent (`--temp`, `--top-k`, ... are unknown options). |
 | n (multiple choices) | `n` | Missing | `api.jl:88` | Not read; one choice returned. |
 | Stop strings | `stop` | Has | `api.jl:75-77`, `text.jl:97` | Streaming-safe filter. |
-| max tokens | `-n`, `max_tokens`, `n_predict` | Partial | `api.jl:74` | `max_tokens`/`max_completion_tokens` read; `n_predict` is not. Default is until the context is full. |
+| max tokens | `-n`, `max_tokens`, `n_predict` | Has | `api.jl:175-189` | The first present of `n_predict`, `max_completion_tokens`, `max_tokens` (llama-server's alias order), an integer from -1 (no limit, until the context is full); other values are a 400. Default is until the context is full. |
 | Token-level logprobs | `logprobs`, `top_logprobs`, `n_probs` | Missing | `api.jl:53-88`, `api.jl:243-250` | Not read; no `logprobs` object in responses. Sampling runs on the device and only the chosen token id is read back (`engine.jl:235`). |
 | Post-sampling probabilities | `post_sampling_probs` | Missing | n/a | |
 | Backend sampling | `-bs` | Has (always) | `src/sampling.jl:1-30` | Sampling is on the device. |

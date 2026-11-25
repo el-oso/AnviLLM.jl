@@ -37,10 +37,15 @@ with_defaults(e, body) = isempty(e.defaults) ? body : merge(e.defaults, body)
 default_constraint(e::Engine) = e.constraint
 default_constraint(e) = nothing
 
+# The model's tokenizer and suppressed tokens, which `gen_spec` reads `logit_bias` and
+# `ignore_eos` with; an engine without them has no vocabulary to bias.
+vocabulary(e::Engine) = (; tokenizer = e.tokenizer, suppress = e.suppress)
+vocabulary(e) = (;)
+
 # `e` is an `Engine`, or anything with its `alias` and `defaults` and a `complete` method;
 # `r` is the request's `Responder`, or the `Relay` of the worker job that answers it.
 function chat_completions(e, r, body)
-    spec = gen_spec(with_defaults(e, body); default_constraint = default_constraint(e))
+    spec = gen_spec(with_defaults(e, body); default_constraint = default_constraint(e), vocabulary(e)...)
     id = random_id("chatcmpl-")
     differ = ReplyDiffer()
     if !spec.stream
@@ -62,7 +67,7 @@ end
 
 function messages(e, r, anthropic_body)
     body = anthropic_to_openai(anthropic_body)
-    spec = gen_spec(with_defaults(e, body); default_constraint = default_constraint(e))
+    spec = gen_spec(with_defaults(e, body); default_constraint = default_constraint(e), vocabulary(e)...)
     id = random_id("msg_")
     differ = ReplyDiffer()
     stop_reason(c) = isnothing(c.stop_string) ? anthropic_stop_reason(c.finish, c.reply) : "stop_sequence"
