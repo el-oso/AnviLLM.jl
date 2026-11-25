@@ -265,7 +265,9 @@ struct ModelEntry
     context_shift::Bool
     keep::Int
     expert_cache_mib::Union{Nothing, Int}
+    rope::AnviLLM.RopeScaling
 end
+ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING)
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
@@ -338,7 +340,21 @@ function sidecar_draft(main, drafts)
     return length(matches) == 1 ? only(matches) : nothing
 end
 
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib")
+# An override file's RoPE keys: the command-line options' names with `_` for `-`, without the dashes.
+const ROPE_OVERRIDE_KEYS = (
+    "rope_scaling", "rope_scale", "rope_freq_base", "rope_freq_scale", "yarn_orig_ctx", "yarn_ext_factor", "yarn_attn_factor",
+    "yarn_beta_slow", "yarn_beta_fast",
+)
+
+# The RoPE settings of a model: `base` (the command line's) with the override file's `o` set over them.
+function entry_rope(o, base::AnviLLM.RopeScaling)
+    args = Dict{Symbol, Any}(f => getfield(base, f) for f in fieldnames(AnviLLM.RopeScaling))
+    for k in ROPE_OVERRIDE_KEYS
+        haskey(o, k) && rope_option!(args, "--" * replace(k, "_" => "-"), string(o[k]))
+    end
+    return AnviLLM.RopeScaling(; args...)
+end
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", ROPE_OVERRIDE_KEYS...)
 # The request fields an override file's `sampling` table sets, and those of them that are counts.
 const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty_last_n", "min_keep")
 const SAMPLING_KEYS = (
@@ -389,6 +405,16 @@ function read_override(path::AbstractString)
         t["draft_vocab"] = d = abspath(dirname(path), t["draft_vocab"])
         isfile(d) || bad("the draft vocabulary file $d does not exist")
     end
+    for k in ROPE_OVERRIDE_KEYS
+        haskey(t, k) || continue
+        try
+            rope_option!(Dict{Symbol, Any}(), "--" * replace(k, "_" => "-"), string(t[k]))
+        catch e
+            e isa ArgumentError || rethrow()
+            bad("$k: " * e.msg)
+        end
+    end
+    haskey(t, "rope_scale") && haskey(t, "rope_freq_scale") && bad("rope_scale and rope_freq_scale set the same value; give one")
     haskey(t, "context_shift") && !(t["context_shift"] isa Bool) && bad("context_shift must be true or false")
     haskey(t, "keep") && !(t["keep"] isa Integer && t["keep"] >= -1) && bad("keep must be an integer of at least -1")
     for k in ("cache_type_k", "cache_type_v")
@@ -445,6 +471,7 @@ end
 function discover_models!(
         files, dir::AbstractString; chunk::Integer = 512, snapshots::Integer = 4,
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16", log::IO = devnull,
+        rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
     )
     read_mapped(p) = (f = read_gguf(p); push!(files, f); f)
     isdir(dir) || throw(ArgumentError("no such directory: $dir"))
@@ -482,6 +509,14 @@ function discover_models!(
                 err = e.msg
             end
         end
+        entry_rp = entry_rope(o, rope)
+        trained = try
+            something(AnviLLM.rope_trained_ctx(md, entry_rp), 4096)
+        catch e
+            e isa ArgumentError || rethrow()
+            err = something(err, e.msg)
+            4096
+        end
         own = Symbol(arch) in draftable && has_draft_block(f)
         draft = get(o, "draft", own ? p : Symbol(arch) in draftable ? sidecar_draft(p => f, drafts) : nothing)
         draft === false && (draft = nothing)
@@ -511,8 +546,8 @@ function discover_models!(
         push!(
             entries, ModelEntry(
                 alias, alias == id ? String[] : [id], p, arch, draft, draft_max, get(o, "ctx", nothing),
-                Int(arch_key(md, "context_length", 4096)), layout, Dict{String, Any}(get(o, "sampling", Dict())), err,
-                cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib,
+                trained, layout, Dict{String, Any}(get(o, "sampling", Dict())), err,
+                cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib, entry_rp,
             )
         )
         println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
@@ -758,27 +793,28 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
     end
     return Engine(
         e.path; ctx, chunk, alias = e.id, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
-        e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib,
+        e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.rope,
     )
 end
 
 """
-    serve_models(dir; chunk = 512, cache_type_k = "f16", cache_type_v = "f16", host, port, api_key,
+    serve_models(dir; chunk = 512, cache_type_k = "f16", cache_type_v = "f16", rope = RopeScaling(), host, port, api_key,
                  api_key_file, ssl_cert, ssl_key, ui) -> ModelServer
 
 Serve the models under `dir` ([`discover_models`](@ref)) through a [`Router`](@ref), each
 loaded with [`load_engine`](@ref) when a request names it. The cache types apply to every
-model whose override file does not set its own. With `constraint`, every model's replies to requests
+model whose override file does not set its own. `rope` (an `AnviLLM.RopeScaling`) applies likewise, option by option. With `constraint`, every model's replies to requests
 that name no constraint are constrained by it, and with `chat_template_kwargs`, every model's chat template gets those variables, and without `prefill_assistant`, no model continues a trailing assistant message. The other options are [`serve`](@ref)'s.
 """
 function serve_models(
         dir::AbstractString; chunk::Integer = 512, cache_type_k = "f16", cache_type_v = "f16",
         api_key = nothing, api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing,
-        constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing, prefill_assistant::Bool = true, kw...,
+        constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing, prefill_assistant::Bool = true,
+        rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING, kw...,
     )
     serve_credentials(api_key, api_key_file, ssl_cert, ssl_key) # fail before reading the models
     ui_root(ui)
-    entries = discover_models(dir; chunk, cache_type_k, cache_type_v, log = stderr)
+    entries = discover_models(dir; chunk, cache_type_k, cache_type_v, rope, log = stderr)
     isempty(entries) && throw(ArgumentError("no models to serve in $dir"))
     function load(e)
         engine = load_engine(e; chunk)

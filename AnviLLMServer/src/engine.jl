@@ -123,7 +123,7 @@ end
 """
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2,
            draft_vocab = nothing, defaults = Dict(), constraint = nothing, fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
-           context_shift = false, keep = 0, expert_cache_mib = nothing)
+           context_shift = false, keep = 0, expert_cache_mib = nothing, rope = RopeScaling())
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
@@ -161,6 +161,10 @@ reply after a shift is not the reply to the shortened conversation (the shift is
 one-layer models; `AnviLLM.shift_context!`). Models whose caches cannot shift, which llama.cpp
 also refuses (`shift_unsupported`), throw `ArgumentError` at construction; so does a draft head.
 Without `context_shift` a reply ends with `finish_reason` `length` when the state holds `ctx - 1` tokens.
+
+With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.cpp's `--rope-scaling` and `--yarn-*`
+options scale it (the model and its draft head). As in llama-server, a `ctx` above the training context
+(`AnviLLM.rope_trained_ctx`, which YaRN with a custom scale raises) is capped to it, with a warning.
 
 The engine remembers the tokens its state holds, and a request whose tokens start with
 some of them continues from there instead of running them again. The caches that hold every
@@ -222,7 +226,7 @@ function Engine(
         defaults::AbstractDict = Dict{String, Any}(), constraint::Union{Nothing, Constraint} = nothing,
         fit_ctx = nothing, cache_k::AnviLLM.KVFormat = AnviLLM.F16Format(),
         cache_v::AnviLLM.KVFormat = AnviLLM.F16Format(), context_shift::Bool = false, keep::Integer = 0,
-        expert_cache_mib::Union{Nothing, Integer} = nothing,
+        expert_cache_mib::Union{Nothing, Integer} = nothing, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
     )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
     draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))
@@ -231,6 +235,7 @@ function Engine(
     keep >= -1 || throw(ArgumentError(lazy"keep = $keep must be at least -1 (-1 keeps the whole prompt)"))
     f = read_gguf(path)
     md = f.metadata
+    ctx = slot_ctx(md, ctx, rope)
     sampling_defaults = merge(gguf_sampling(md), defaults)
     msg = penalty_error(get(sampling_defaults, "repeat_penalty", 1), get(sampling_defaults, "frequency_penalty", 0), get(sampling_defaults, "presence_penalty", 0))
     isnothing(msg) || throw(ArgumentError("the sampling defaults are invalid: $msg"))
@@ -245,7 +250,7 @@ function Engine(
     template_source = String(md["tokenizer.chat_template"])
     offloaded = isnothing(expert_cache_mib) ? GGUFForge.GGUFFile[] : [f]
     model = try
-        load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib)
+        load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib, rope)
     catch
         foreach(unmap!, offloaded)
         rethrow()
@@ -257,7 +262,7 @@ function Engine(
     try
         if !isnothing(draft)
             vocab = isnothing(draft_vocab) ? nothing : AnviLLM.read_draft_vocab(draft_vocab)
-            head = AnviLLM.load_draft_head(own ? f : read_gguf(draft), DEVICE[], model; shared = own, vocab)
+            head = AnviLLM.load_draft_head(own ? f : read_gguf(draft), DEVICE[], model; shared = own, vocab, rope)
             progress!(false)
         end
         if isnothing(fit_ctx)
@@ -738,4 +743,15 @@ function speculate!(e::Engine, consume, tokens, spec::GenSpec)
     AnviLLM.settle!(sp, len)
     append!(e.held, view(sp.history, (length(e.held) + 1):len))
     return nothing
+end
+
+# llama-server's slot context: `ctx` capped at the training context (`n_ctx_slot` in
+# tools/server/server-context.cpp), with a warning; `ctx` when the file has no context length.
+function slot_ctx(md, ctx::Integer, rope::AnviLLM.RopeScaling)
+    trained = AnviLLM.rope_trained_ctx(md, rope)
+    if !isnothing(trained) && ctx > trained
+        @warn "the slot context ($ctx) exceeds the training context of the model ($trained) - capping"
+        return trained
+    end
+    return ctx
 end

@@ -23,7 +23,7 @@ file, without its trailing newline; not together with `--api-key`), and `--ssl-c
 `-j`/`--json-schema` and `-jf`/`--json-schema-file` (see [Constrained output](#constrained-output)), and `--cache-type-k`
 and `--cache-type-v` (the key and value cache types, by llama.cpp's names; `f16`, the default,
 or `f32`, the same for both), and `--context-shift` and `--keep` (see [Context shift](#context-shift)), and `--expert-cache-mib` (see
-[Expert offload](#expert-offload)).
+[Expert offload](#expert-offload)), and the RoPE options (see [RoPE scaling](#rope-scaling)).
 `~/.julia/bin` must be on `PATH`. A `--ctx` whose states, with the margin of the
 [router's contexts](#router-mode), do not fit in the device memory left after the weights
 stops the load with an error.
@@ -67,6 +67,31 @@ refuses `--context-shift` for it, with an error at startup:
 - a draft head (`--draft`), which exists only for the models above.
 
 The saved snapshots of prefixes longer than the kept tokens are dropped at a shift.
+
+## RoPE scaling
+
+`--rope-scaling {none,linear,yarn}`, `--rope-scale N` (frequency scale `1/N`), `--rope-freq-base`,
+`--rope-freq-scale`, `--yarn-orig-ctx`, `--yarn-ext-factor`, `--yarn-attn-factor`, `--yarn-beta-slow` and
+`--yarn-beta-fast` scale the rotary embedding as llama.cpp's options of the same names do, over the file's own
+`{arch}.rope.scaling.type`, `.factor` (or `rope.scale_linear`), `.original_context_length` and `.attn_factor`
+keys; an option replaces the file's value, the last of `--rope-scale` and `--rope-freq-scale` wins, and
+llama.cpp's "unset" values (0 for the frequency base, scale and original context, a negative number for the
+others) leave the file's value. A number must be the whole text and finite (llama.cpp reads the front of the text and accepts infinities).
+With `--models-dir` the options apply to every model; an override file's `rope_scaling`, `rope_scale`,
+`rope_freq_base`, `rope_freq_scale`, `yarn_orig_ctx`, `yarn_ext_factor`, `yarn_attn_factor`, `yarn_beta_slow` and
+`yarn_beta_fast` replace them for one model.
+
+Each layer's frequencies are divided by the scale (`linear`), or, with `yarn`, mixed between the scaled and the
+unscaled ones by llama.cpp's ramp over the correction dimensions set by `--yarn-orig-ctx` and the two betas, and
+the rotated values of the queries and keys are multiplied by `1 + 0.1 ln N` (ggml's attention factor, which
+llama.cpp lets the YaRN scale set: `--yarn-attn-factor` has no effect then, as there). Sliding-window
+layers (gemma-4, muse-glimmer) keep their own base and are not scaled, as in llama.cpp; its `--rope-freq-base`
+changes only the others. Multi-section RoPE (qwen35) takes the same scaling. A context shift rotates keys with
+the scaled frequencies and multiplies them by the attention factor again, as ggml's K-shift does.
+
+A `--ctx` above the model's training context is capped to it with a warning, as llama-server caps its slots;
+with YaRN and a scale other than the file's the training context is `--yarn-orig-ctx` divided by the scale, so
+`--rope-scaling yarn --rope-scale 4 --yarn-orig-ctx 262144` allows 1048576 positions.
 
 ## Expert offload
 
@@ -365,7 +390,7 @@ file, relative to the override file, or `false` for no drafting), `draft_max`, `
 (a file of 0-based token ids, one per line, relative to the override file: the draft head then
 scores and proposes only those tokens; see [Speculative decoding](speculative.md)),
 `cache_type_k` and `cache_type_v` (as `--cache-type-k` and `--cache-type-v`), `context_shift` and `keep`
-(as `--context-shift` and `--keep`), `expert_cache_mib` (a positive integer, as `--expert-cache-mib`), and a
+(as `--context-shift` and `--keep`), `expert_cache_mib` (a positive integer, as `--expert-cache-mib`), the RoPE keys (see [RoPE scaling](#rope-scaling)), and a
 `[sampling]` table of request defaults (`temperature`, `top_k`, `top_p`, `min_p`,
 `repeat_penalty`, `frequency_penalty`, `presence_penalty`, `repeat_last_n`, and the sampler fields above) that apply when a request leaves
 them out. For example, `Qwen3.8-27B-pi-Q4_K_M.anvillm.toml` holding `alias = "qwenpi-27b"`

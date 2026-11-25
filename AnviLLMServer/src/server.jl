@@ -389,7 +389,8 @@ Base.wait(s::ModelServer) = wait(s.http)
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
           ssl_key = nothing, draft = nothing, draft_max = 2, ui = nothing, watchdog = WATCHDOG,
-          cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0, expert_cache_mib = nothing) -> ModelServer
+          cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0, expert_cache_mib = nothing,
+          rope = RopeScaling()) -> ModelServer
 
 Load the GGUF model at `model_path` and serve it on `host:port`: `GET /health`,
 `GET /v1/models`, `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic),
@@ -414,6 +415,7 @@ With `expert_cache_mib`, a mixture-of-experts model's experts stay in host memor
 that many MiB of expert slots (see [`Engine`](@ref)).
 With `chat_template_kwargs`, an object, its entries are the chat template's variables for every request, under the entries of the request's own `chat_template_kwargs`.
 Without `prefill_assistant`, a request whose last message is the assistant's keeps it as a whole message instead of continuing it.
+With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.cpp's `--rope-scaling` and `--yarn-*` options do (see [`Engine`](@ref)).
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
@@ -423,7 +425,7 @@ function serve(
         context_shift::Bool = false, keep::Integer = 0,
         expert_cache_mib::Union{Nothing, Integer} = nothing,
         constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing,
-        prefill_assistant::Bool = true,
+        prefill_assistant::Bool = true, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
     )
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
@@ -431,7 +433,7 @@ function serve(
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
     defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
     prefill_assistant || (defaults["prefill_assistant"] = false)
-    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, defaults)
+    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, defaults, rope)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -520,6 +522,15 @@ options:
                    Replies are unchanged; needs Julia with 2 or more threads (JULIA_NUM_THREADS=2). Not
                    llama.cpp's --n-cpu-moe, which counts layers; with --models-dir, set
                    expert_cache_mib in the model's .anvillm.toml file
+  --rope-scaling T  RoPE frequency scaling method: none, linear or yarn (default: the model's, linear when it gives none)
+  --rope-scale N   RoPE context scaling factor: frequencies are divided by N (--rope-freq-scale 1/N)
+  --rope-freq-base N   RoPE base frequency (default: the model's); not for sliding-window layers
+  --rope-freq-scale N  RoPE frequency scaling factor (default: the model's; 0: the model's)
+  --yarn-orig-ctx N    YaRN: the model's original context length (default: its `rope.scaling.original_context_length`, else its context length)
+  --yarn-ext-factor N  YaRN: extrapolation mix factor (default 1 with --rope-scaling yarn, else 0; negative: the default)
+  --yarn-attn-factor N YaRN: attention magnitude factor (the default 1 applies; with a nonzero extrapolation mix the scale sets it, as in llama.cpp)
+  --yarn-beta-slow N   YaRN: high correction dimension (default 1)
+  --yarn-beta-fast N   YaRN: low correction dimension (default 32)
   --keep N         tokens kept from the start of the prompt by a context shift (default 0, -1: all of
                    it, the BOS token not counted; a request's n_keep and n_discard override)
   --chat-template-kwargs J  JSON object whose entries are variables of the chat template for every request
@@ -546,6 +557,40 @@ function cli_template_kwargs(value::AbstractString)
     parsed isa AbstractDict && return JSON.Object{String, Any}(String(k) => v for (k, v) in parsed)
     parsed isa AbstractVector && return JSON.Object{String, Any}(string(i - 1) => v for (i, v) in enumerate(parsed))
     return JSON.Object{String, Any}("" => parsed)
+end
+
+# llama.cpp's RoPE scaling options and the `RopeScaling` field each sets (`--rope-scale N` sets the
+# frequency scale to 1/N, as `--rope-freq-scale` does, so the last of them wins).
+const ROPE_FLAGS = Dict(
+    "--rope-scaling" => :rope_scaling, "--rope-scale" => :rope_scale, "--rope-freq-base" => :rope_freq_base,
+    "--rope-freq-scale" => :rope_freq_scale, "--yarn-orig-ctx" => :yarn_orig_ctx, "--yarn-ext-factor" => :yarn_ext_factor,
+    "--yarn-attn-factor" => :yarn_attn_factor, "--yarn-beta-slow" => :yarn_beta_slow, "--yarn-beta-fast" => :yarn_beta_fast,
+)
+
+# Sets the `RopeScaling` field of the option `name` in `args` to `value`, or throws `ArgumentError`. Unlike
+# llama.cpp's `std::stof`, a number must be all of the text and finite.
+function rope_option!(args::Dict{Symbol, Any}, name::AbstractString, value::AbstractString)
+    if name == "--rope-scaling"
+        value in ("none", "linear", "yarn") || throw(ArgumentError("$name needs none, linear or yarn, got \"$value\""))
+        args[:type] = Symbol(value)
+    elseif name == "--yarn-orig-ctx"
+        n = tryparse(Int, value)
+        (isnothing(n) || n < 0) && throw(ArgumentError("$name needs a non-negative integer, got \"$value\""))
+        args[:orig_ctx] = n
+    else
+        x = tryparse(Float32, value)
+        (isnothing(x) || !isfinite(x)) && throw(ArgumentError("$name needs a number, got \"$value\""))
+        if name == "--rope-scale"
+            x > 0 || throw(ArgumentError("$name needs a positive number, got \"$value\""))
+            args[:freq_scale] = 1.0f0 / x
+        elseif name in ("--rope-freq-base", "--rope-freq-scale")
+            x >= 0 || throw(ArgumentError("$name needs a non-negative number, got \"$value\""))
+            args[name == "--rope-freq-base" ? :freq_base : :freq_scale] = x
+        else
+            args[Symbol(replace(name, "--yarn-" => "", "-" => "_"))] = x
+        end
+    end
+    return args
 end
 
 # The constraint of a `--grammar`, `--grammar-file`, `--json-schema` or `--json-schema-file`
@@ -587,7 +632,8 @@ with `--api-key-file`, only one of `--ssl-cert` and `--ssl-key`, a model file wi
 function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--chat-template-kwargs" => :chat_template_kwargs)
+    rope_args = Dict{Symbol, Any}()
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--chat-template-kwargs" => :chat_template_kwargs, ROPE_FLAGS...)
     numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib)
     i = firstindex(args)
     while i <= lastindex(args)
@@ -618,7 +664,9 @@ function parse_serve_args(args)
                 value = args[i]
             end
             key = flags[name]
-            if key === :keep
+            if name in keys(ROPE_FLAGS)
+                rope_option!(rope_args, name, value)
+            elseif key === :keep
                 n = tryparse(Int, value)
                 (isnothing(n) || n < -1) && throw(ArgumentError("$name needs an integer of at least -1, got \"$value\""))
                 options[key] = n
@@ -653,6 +701,7 @@ function parse_serve_args(args)
     else
         isnothing(path) && throw(ArgumentError("serve needs a model file or --models-dir"))
     end
+    isempty(rope_args) || (options[:rope] = AnviLLM.RopeScaling(; rope_args...))
     haskey(options, :api_key) && haskey(options, :api_key_file) && throw(ArgumentError("--api-key and --api-key-file exclude each other"))
     haskey(options, :ssl_cert) == haskey(options, :ssl_key) || throw(ArgumentError("--ssl-cert and --ssl-key go together"))
     return path, options
