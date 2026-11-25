@@ -344,7 +344,7 @@ const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty
 const SAMPLING_KEYS = (
     "temperature", "top_k", "top_p", "min_p", "repeat_penalty", "frequency_penalty", "presence_penalty", "typical_p", "top_n_sigma",
     "xtc_probability", "xtc_threshold", "dynatemp_range", "dynatemp_exponent", "dry_multiplier", "dry_base", "mirostat", "mirostat_tau",
-    "mirostat_eta", "dry_sequence_breakers", SAMPLING_COUNT_KEYS...,
+    "mirostat_eta", "samplers", "dry_sequence_breakers", SAMPLING_COUNT_KEYS...,
 )
 
 """
@@ -400,7 +400,9 @@ function read_override(path::AbstractString)
     s isa AbstractDict || bad("sampling must be a table")
     for (k, v) in s
         k in SAMPLING_KEYS || bad("unknown sampling key $k (known: $(join(SAMPLING_KEYS, ", ")))")
-        if k == "dry_sequence_breakers"
+        if k == "samplers"
+            v isa AbstractString || v isa AbstractVector && all(x -> x isa AbstractString, v) || bad("sampling.samplers must be a string or an array of strings")
+        elseif k == "dry_sequence_breakers"
             v isa AbstractVector && !isempty(v) && all(x -> x isa AbstractString, v) || bad("sampling.dry_sequence_breakers must be a non-empty array of strings")
         else
             v isa Real && !(v isa Bool) || bad("sampling.$k must be a number")

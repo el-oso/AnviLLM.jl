@@ -215,6 +215,14 @@ order runs on the device; a request that uses any of these (or a `top_k` above 2
 sampler chain on the host, which costs a few percent of decode speed, and is decoded without a
 draft head. `GET /props` reports the model's defaults.
 
+`samplers` sets the order the samplers run in, an array of names (`top_k`, `top-p`, `temp`,
+`typ_p`, `xtc`, ... as `llama-server` reads them) or a string of one-letter names (`k` top-k,
+`y` typical, `p` top-p, `s` top-n-sigma, `m` min-p, `x` XTC, `t` temperature, `d` DRY, `e`
+penalties); samplers left out do not run, and a different order runs on the host. The default
+is llama.cpp's: penalties, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, temperature. The
+GGUF's `general.sampling.sequence` and an override file's `sampling.samplers` set a model's
+default. `infill` and `adaptive_p` are refused.
+
 The reply format is chosen from the chat template, and each follows `llama-server`'s parser
 for the same template:
 

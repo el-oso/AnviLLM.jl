@@ -34,11 +34,13 @@ const GGUF_SAMPLING = (
 
 The sampling settings a GGUF file's `metadata` recommends (its `general.sampling.*` keys),
 as request fields. llama.cpp uses them in place of its built-in defaults. A negative
-`penalty_last_n` is `0`, as llama.cpp's penalty sampler takes it.
+`penalty_last_n` is `0`, as llama.cpp's penalty sampler takes it, and `sequence`, the
+sampler names separated by `;`, is the `samplers` field.
 """
 function gguf_sampling(md)
     s = Dict{String, Any}(field => md[key] for (key, field) in GGUF_SAMPLING if haskey(md, key))
     haskey(s, "repeat_last_n") && (s["repeat_last_n"] = max(s["repeat_last_n"], 0))
+    haskey(md, "general.sampling.sequence") && (s["samplers"] = String.(split(String(md["general.sampling.sequence"]), ';')))
     return s
 end
 

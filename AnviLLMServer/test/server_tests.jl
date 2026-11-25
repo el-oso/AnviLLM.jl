@@ -268,7 +268,8 @@ end
     )
     g = S.gguf_sampling(md)
     @test g == Dict("temperature" => 1.0f0, "top_k" => 20, "top_p" => 0.95f0, "repeat_last_n" => 128, "xtc_probability" => 0.5f0)
-    @test S.gguf_sampling(Dict{String, Any}("general.sampling.mirostat" => Int32(2), "general.sampling.mirostat_tau" => 4.0f0)) == Dict("mirostat" => 2, "mirostat_tau" => 4.0f0)
+    @test S.gguf_sampling(Dict{String, Any}("general.sampling.sequence" => "top_k;temperature", "general.sampling.mirostat" => Int32(2), "general.sampling.mirostat_tau" => 4.0f0)) ==
+        Dict("samplers" => ["top_k", "temperature"], "mirostat" => 2, "mirostat_tau" => 4.0f0)
     @test S.gguf_sampling(Dict{String, Any}("general.sampling.penalty_last_n" => Int32(-1)))["repeat_last_n"] == 0
     @test isempty(S.gguf_sampling(Dict{String, Any}("general.architecture" => "qwen35")))
 
@@ -1143,6 +1144,15 @@ end
     @test_throws "'dry_sequence_breakers' must be a non-empty array of strings" params("""{"dry_sequence_breakers":"\\n"}""")
     @test params("""{"dry_sequence_breakers":["a","bc"]}""").dry_sequence_breakers == ["a", "bc"]
 
+    # The sampler order: an array of names (with llama.cpp's aliases), or a string of letters.
+    @test params("""{"samplers":["top_k","top-p","temp","nucleus"]}""").samplers == [:top_k, :top_p, :temperature, :top_p]
+    @test params("""{"samplers":"kfmt"}""").samplers == [:top_k, :min_p, :temperature]
+    @test params("""{"samplers":[]}""").samplers == Symbol[]
+    @test params("""{"samplers":3}""").samplers == d.samplers
+    @test_throws "'samplers' must be an array of strings or a string" params("""{"samplers":[1,2]}""")
+    @test_throws "the adaptive_p sampler is not supported" params("""{"samplers":["adaptive_p"]}""")
+    @test_throws "the infill sampler is not supported" params("""{"samplers":"i"}""")
+
     path = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-9B-Q4_K_M.gguf"
     if !isfile(path)
         @info "skipping the DRY breaker tests: $path not found"
@@ -1182,13 +1192,15 @@ end
     end
 
     # /props reports the model's sampling defaults under llama-server's names.
-    defaults = merge(S.gguf_sampling(Dict{String, Any}("general.sampling.xtc_probability" => 0.25f0)), Dict{String, Any}("typical_p" => 0.9, "dry_multiplier" => 0.5))
+    defaults = merge(S.gguf_sampling(Dict{String, Any}("general.sampling.sequence" => "top_k;temperature", "general.sampling.xtc_probability" => 0.25f0)), Dict{String, Any}("typical_p" => 0.9, "dry_multiplier" => 0.5))
     info = (; keep = 0, alias = "m", path = "/m.gguf", nctx = 4096, template = "", bos = "", eos = "", cache_types = ("f16", "f16"), speculative = false, sampling = S.sampling_params(defaults))
     pp = JSON.parse(JSON.json(S.props_json(info, false)))["default_generation_settings"]["params"]
     @test pp["typical_p"] ≈ 0.9 && !haskey(pp, "typ_p") && pp["xtc_probability"] ≈ 0.25 && pp["xtc_threshold"] ≈ 0.1 && pp["dry_multiplier"] ≈ 0.5
     @test pp["dry_base"] == 1.75 && pp["dry_allowed_length"] == 2 && pp["dry_penalty_last_n"] == 64 && pp["dry_sequence_breakers"] == ["\n", ":", "\"", "*"]
-    @test pp["top_n_sigma"] == -1 && pp["mirostat"] == 0 && pp["mirostat_tau"] == 5 && pp["min_keep"] == 0
+    @test pp["samplers"] == ["top_k", "temperature"] && pp["top_n_sigma"] == -1 && pp["mirostat"] == 0 && pp["mirostat_tau"] == 5 && pp["min_keep"] == 0
     @test pp["dynatemp_range"] == 0 && pp["dynatemp_exponent"] == 1 && pp["ignore_eos"] === false && pp["repeat_last_n"] == 64
+    @test JSON.parse(JSON.json(S.props_json((; info..., sampling = S.SamplingParams()), false)))["default_generation_settings"]["params"]["samplers"] ==
+        ["penalties", "dry", "top_n_sigma", "top_k", "typ_p", "top_p", "min_p", "xtc", "temperature"]
 end
 
 @testitem "requests: DRY breakers are deduplicated and limited as llama-server does" begin

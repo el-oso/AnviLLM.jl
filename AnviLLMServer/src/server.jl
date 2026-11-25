@@ -127,7 +127,7 @@ build_info() = "anvillm " * string(pkgversion(@__MODULE__))
 The body of `GET /props` as llama-server sends it in single-model mode, which the llama.cpp web
 UI reads at startup. `info` is [`model_info`](@ref); `ui` says whether the UI is served.
 The generation settings are the model's sampling defaults (`info.sampling`), under the names
-of llama-server's `task_params::to_json` (`typical_p`, `repeat_last_n`, ...); the
+of llama-server's `task_params::to_json` (`typical_p`, `repeat_last_n`, `samplers`, ...); the
 adaptive-p sampler, which this server does not have, is reported at its disabled values.
 `dry_sequence_breakers`, `cache_type_k` and `cache_type_v` are not in llama-server's
 `/props`: they name the DRY breakers' texts and the cache types.
@@ -146,7 +146,7 @@ function props_json(info, ui::Bool)
         "mirostat" => d.mirostat, "mirostat_tau" => d.mirostat_tau, "mirostat_eta" => d.mirostat_eta,
         "adaptive_target" => -1.0, "adaptive_decay" => 0.9,
         "n_keep" => info.keep, "n_discard" => 0, "ignore_eos" => false, "stream" => false, "n_probs" => 0,
-        "min_keep" => d.min_keep,
+        "min_keep" => d.min_keep, "samplers" => String.(d.samplers),
     )
     return obj(
         "default_generation_settings" => obj("params" => params, "n_ctx" => info.nctx, "speculative" => info.speculative),

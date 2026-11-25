@@ -841,8 +841,8 @@ end
             # Each configuration draws on the host, reproducibly from the seed.
             configs = [
                 (typical_p = 0.6,), (top_n_sigma = 1.0,), (xtc_probability = 0.8, xtc_threshold = 0.1), (dynatemp_range = 0.5,),
-                (dry_multiplier = 0.8,), (mirostat = 1,), (mirostat = 2,), (top_k = 3000,),
-                (min_keep = 2,),
+                (dry_multiplier = 0.8,), (mirostat = 1,), (mirostat = 2,), (samplers = ["top_k", "temperature"],), (top_k = 3000,),
+                (min_keep = 2,), (samplers = "tkp",),
             ]
             for c in configs
                 a = ask(; seed = 11, temperature = 0.9, c...)
@@ -855,7 +855,7 @@ end
             # Greedy: the other samplers do not change the largest token, the order and DRY can.
             greedy(; kw...) = ask(; temperature = 0, kw...).reply.content
             plain = greedy()
-            @test greedy(top_n_sigma = 1.0) == plain && greedy(top_k = 5000) == plain
+            @test greedy(top_n_sigma = 1.0) == plain && greedy(samplers = ["temperature"]) == plain && greedy(top_k = 5000) == plain
             repeating = "Repeat the words 'red blue' as many times as you can."
             base = greedy(; prompt = repeating)
             @test greedy(; prompt = repeating, dry_multiplier = 50, dry_allowed_length = 1, dry_penalty_last_n = 512) != base
@@ -887,7 +887,7 @@ end
             @test first_cycles > 0
             for extra in (
                     (; repeat_penalty = 1.3), (; logit_bias = Dict("1000" => -5)), (; typical_p = 0.7, temperature = 0.8, seed = 3),
-                    (; dry_multiplier = 0.8, temperature = 0.8, seed = 3), (; mirostat = 2, temperature = 0.8, seed = 3),
+                    (; dry_multiplier = 0.8, temperature = 0.8, seed = 3), (; mirostat = 2, temperature = 0.8, seed = 3), (; samplers = ["top_k", "temperature"], temperature = 0.8, seed = 3),
                 )
                 b = DraftServer.body(fib; max_tokens = 40, extra...)
                 got = run(b, true)

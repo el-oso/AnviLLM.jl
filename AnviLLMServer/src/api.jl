@@ -153,13 +153,32 @@ function breaker_texts(body, default)
     return texts
 end
 
+# `samplers`: an array of sampler names or a string of their one-letter names; any other value is
+# ignored, as llama-server ignores it. Names that match no sampler are left out, as there.
+function samplers_field(body, default)
+    raw = get(body, "samplers", nothing)
+    if raw isa AbstractVector
+        all(x -> x isa AbstractString, raw) || throw(bad_request("'samplers' must be an array of strings or a string"))
+        types, unknown = AnviLLM.sampler_types(raw)
+    elseif raw isa AbstractString
+        types, unknown = AnviLLM.sampler_types_from_chars(raw)
+    else
+        return default
+    end
+    isempty(unknown) || @warn "samplers: unable to match $(join(repr.(unknown), ", "))" maxlog = 1
+    for t in types
+        t in (:infill, :adaptive_p) && throw(bad_request("the $t sampler is not supported"))
+    end
+    return types
+end
+
 """
     sampling_params(body; tokenizer = nothing, suppress = (), breakers = nothing) -> SamplingParams
 
 The sampling settings of a request body, read as llama-server reads them (`server-schema.cpp`);
 absent ones take llama-server's built-in defaults. Numbers that llama-server clamps are clamped,
 `repeat_last_n`, `dry_allowed_length`, `dry_penalty_last_n` and `min_keep` outside `0:typemax(Int32)`
-are errors. `logit_bias` ([`logit_bias_entries`](@ref))
+are errors, and `samplers` names the samplers in order. `logit_bias` ([`logit_bias_entries`](@ref))
 and `ignore_eos` (the end-of-generation tokens get `-Inf`) need the model's `tokenizer`; `suppress`
 are the model's own tokens to remove, which always get `-Inf`. With DRY on and a `tokenizer`,
 `breakers(tokenizer, texts)` (`AnviLLM.dry_breakers` by default) turns the sequence breakers into tokens.
@@ -210,6 +229,7 @@ function sampling_params(body::AbstractDict; tokenizer = nothing, suppress = (),
         mirostat = clamped_count(body, "mirostat", d.mirostat, 0, 2),
         mirostat_tau = number_field(body, "mirostat_tau", d.mirostat_tau),
         mirostat_eta = number_field(body, "mirostat_eta", d.mirostat_eta),
+        samplers = samplers_field(body, d.samplers),
     )
 end
 
