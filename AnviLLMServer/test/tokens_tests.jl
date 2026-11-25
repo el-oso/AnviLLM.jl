@@ -343,3 +343,38 @@ end
         @test S.with_template_kwargs((; defaults = Dict{String, Any}()), obj("chat_template_kwargs" => 3))["chat_template_kwargs"] == 3
     end
 end
+
+@testitem "a continued assistant message makes the prompt llama.cpp makes (real GGUF)" setup = [TokenServer] begin
+    using JSON
+    using .TokenServer: MODELS, tokenizer_engine, with_server
+
+    gguf = "Ornith-1.5-9B-Q4_K_M.gguf"
+    if !isfile(joinpath(MODELS, gguf))
+        @info "skipping the continuation test: $gguf not found"
+    else
+        obj(pairs...) = JSON.Object{String, Any}(pairs...)
+        m(role, content; kw...) = merge(obj("role" => role, "content" => content), obj((string(k) => v for (k, v) in kw)...))
+        ask(post, messages; extra...) = post("/apply-template", merge(obj("messages" => messages), obj((string(k) => v for (k, v) in extra)...)))
+        user_turn = "<|im_start|>user\nName a capital.<|im_end|>\n<|im_start|>assistant\n"
+        # llama-server b1b770d's /apply-template answers
+        with_server(tokenizer_engine(gguf)) do post
+            status, j = ask(post, Any[m("user", "Name a capital."), m("assistant", "The capital of France is")])
+            @test status == 200 && j["prompt"] == user_turn * "<think>\n\n</think>\n\nThe capital of France is"
+            status, j = ask(post, Any[m("user", "Name a capital."), m("assistant", ""; reasoning_content = "Easy")])
+            @test j["prompt"] == user_turn * "<think>\nEasy"
+            status, j = ask(post, Any[m("user", "Name a capital."), m("assistant", "Paris."; reasoning_content = "Easy.")]; chat_template_kwargs = obj("enable_thinking" => false))
+            @test j["prompt"] == user_turn * "<think>\nEasy.\n</think>\n\nParis."
+            status, j = ask(post, Any[m("user", "a"), m("assistant", "b"), m("assistant", "c")])
+            @test status == 400 && j["error"]["message"] == "Cannot have 2 or more assistant messages at the end of the list."
+            status, j = ask(post, Any[m("user", "a"), m("assistant", "b")]; continue_final_message = true)
+            @test status == 400 && j["error"]["message"] == "Cannot set both add_generation_prompt and continue_final_message to true."
+            status, j = ask(post, Any[m("user", "a"), m("assistant", "b")]; add_generation_prompt = false, continue_final_message = "reasoning_content")
+            @test j["prompt"] == "<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        end
+        # Without the prefill option the last message is a whole one.
+        with_server(tokenizer_engine(gguf; defaults = Dict{String, Any}("prefill_assistant" => false))) do post
+            status, j = ask(post, Any[m("user", "Name a capital."), m("assistant", "Paris.")])
+            @test status == 200 && endswith(j["prompt"], "Paris.<|im_end|>\n<|im_start|>assistant\n<think>\n")
+        end
+    end
+end

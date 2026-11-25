@@ -80,7 +80,7 @@ function chat_completions(e, r, body)
     begin_stream(_) = (start_sse!(r); wants ? nothing : send_role(nothing))
     on_token(t) = (settle(); ntokens += 1; latest[] = t)
     options = wants ? (; on_token) : (;)
-    c = complete(e, body, spec; on_start = begin_stream, on_reply = emit, options...)
+    c = complete(e, body, spec; on_start = begin_stream, on_prefill = reply -> advance!(differ, reply), on_reply = emit, options...)
     # Text the stop filter held back is sent with the end-of-generation token and with no other.
     ended_by_eog_token = c.finish === :stop && isnothing(c.stop_string)
     last_token = latest[]
@@ -111,7 +111,7 @@ function messages(e, r, anthropic_body)
         start_sse!(r)
         return sse!(r, message_start(stream, prompt_tokens))
     end
-    c = complete(e, body, spec; on_start = begin_stream, on_reply = emit)
+    c = complete(e, body, spec; on_start = begin_stream, on_prefill = reply -> advance!(differ, reply), on_reply = emit)
     emit(c.reply)
     return sse!(r, message_stop(stream, stop_reason(c), c.stop_string, c.completion_tokens))
 end
@@ -413,6 +413,7 @@ With `constraint`, a [`Constraint`](@ref), replies to requests that give no `gra
 With `expert_cache_mib`, a mixture-of-experts model's experts stay in host memory and the device holds
 that many MiB of expert slots (see [`Engine`](@ref)).
 With `chat_template_kwargs`, an object, its entries are the chat template's variables for every request, under the entries of the request's own `chat_template_kwargs`.
+Without `prefill_assistant`, a request whose last message is the assistant's keeps it as a whole message instead of continuing it.
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
@@ -422,12 +423,14 @@ function serve(
         context_shift::Bool = false, keep::Integer = 0,
         expert_cache_mib::Union{Nothing, Integer} = nothing,
         constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing,
+        prefill_assistant::Bool = true,
     )
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
     defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
+    prefill_assistant || (defaults["prefill_assistant"] = false)
     engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, defaults)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
@@ -509,6 +512,9 @@ options:
                    (default off; refused for models whose caches cannot shift: qwen35, qwen35moe,
                    and gemma4 and muse-glimmer unless the context fits their sliding window)
   --no-context-shift  stop with finish_reason length when the context is full (the default)
+  --prefill-assistant, --no-prefill-assistant
+                   whether a request whose last message is the assistant's continues that message (the default;
+                   Qwen, Gemma 4 and Muse Glimmer chat templates) or keeps it as a whole message
   --expert-cache-mib N   keep a mixture-of-experts model's experts in host memory and give them N MiB of
                    device slots, filled as tokens choose experts (default: all experts on the device).
                    Replies are unchanged; needs Julia with 2 or more threads (JULIA_NUM_THREADS=2). Not
@@ -591,6 +597,12 @@ function parse_serve_args(args)
         if startswith(arg, "--") || arg == "-j" || arg == "-jf" || startswith(arg, "-j=") || startswith(arg, "-jf=")
             parts = split(arg, '='; limit = 2)
             name = parts[1]
+            if name in ("--prefill-assistant", "--no-prefill-assistant")
+                length(parts) == 1 || throw(ArgumentError("$name takes no value"))
+                options[:prefill_assistant] = name == "--prefill-assistant"
+                i += 1
+                continue
+            end
             if name in ("--context-shift", "--no-context-shift")
                 length(parts) == 1 || throw(ArgumentError("$name takes no value"))
                 options[:context_shift] = name == "--context-shift"

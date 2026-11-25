@@ -357,9 +357,22 @@ end
 # The variables the engine's chat template renders `body` with.
 prompt_context(e, body::AbstractDict) = template_context(with_template_kwargs(e, body); bos_token = e.bos, eos_token = e.eos, content_format = content_format(e.template))
 
+# The prompt of a request that continues its last message and the turn it ends with, which the reply parser
+# needs to see; `nothing` when the request continues no message, or the reply format has no turn to continue.
+function continued_prompt(e, body::AbstractDict)
+    c = request_continuation(body, get(e.defaults, "prefill_assistant", true))
+    isnothing(c) && return nothing
+    before = merge(body, obj("messages" => body["messages"][1:(end - 1)], "add_generation_prompt" => false))
+    rendered = render(e.template, prompt_context(e, before))
+    turn = continuation_prompt(e.format, rendered, c)
+    return isnothing(turn) ? nothing : (rendered * turn, turn)
+end
+
 # The prompt text for a request, and the part of it the template appends to open the reply
 # (`<think>\n`, for instance), which the reply parser needs to see.
 function render_prompt(e, body::AbstractDict)
+    continued = continued_prompt(e, body)
+    isnothing(continued) || return continued
     now = time() # one instant for both renderings, so that they differ only in the generation prompt
     prompt = render(e.template, prompt_context(e, body); now)
     e.format isa PlainReply && return prompt, ""
@@ -385,7 +398,10 @@ function strip_specials(e, prompt)
 end
 
 # The chat template's rendering of a request, as `/apply-template` answers it.
-chat_prompt(e, body::AbstractDict) = strip_specials(e, render(e.template, prompt_context(e, body)))
+function chat_prompt(e, body::AbstractDict)
+    continued = continued_prompt(e, body)
+    return strip_specials(e, isnothing(continued) ? render(e.template, prompt_context(e, body)) : first(continued))
+end
 
 # The token ids a request's prompt runs as, and the part of its text the template appends to
 # open the reply (see `render_prompt`).
@@ -428,6 +444,7 @@ const PROMPT_LOG_INTERVAL = 30
 
 Generate the reply to the OpenAI-style request `body` with the settings in `spec`. Waits
 for earlier requests. `on_start(prompt_tokens)` is called once the prompt is ready, and
+`on_prefill(reply)` with the reply the prompt already holds (what a continued message wrote, nothing for other requests), and
 `on_reply(reply)` with the partly parsed reply whenever its text has grown. When `spec` asks for
 token probabilities (`spec.n_probs`), `on_token(probs)` is called with each token's
 [`TokenProbs`](@ref) before the `on_reply` its text causes (a token that ends inside a character has
@@ -435,7 +452,7 @@ none), and the request is decoded without a draft head, which does not compute t
 [`Worker`](@ref)'s job, it calls [`progress!`](@ref) after each prompt chunk and for each
 token, and so ends with [`Cancelled`](@ref) once the job is cancelled.
 """
-function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = identity, on_reply = identity, on_token = identity)
+function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = identity, on_prefill = identity, on_reply = identity, on_token = identity)
     tokens, genprompt = prompt_ids(e, body)
     n = length(tokens)
     # A prompt that fills the context is refused whether or not the context shifts, as in llama.cpp.
@@ -453,6 +470,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
         wants_probs = spec.n_probs > 0
         heads = !isnothing(e.draft) && isnothing(active) && !wants_probs && AnviLLM.draft_compatible(spec.sampling)
         on_start(n)
+        on_prefill(constrained_reply(spec, parse_reply(e.format, genprompt, "", spec.tools, true), true))
         t0 = time()
         start = resume!(e, tokens)
         log_request("request: ", n, " prompt tokens, ", start, " of them already in the state")

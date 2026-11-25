@@ -185,6 +185,8 @@ a grammar afterwards; a request with tools is decoded without the draft head.
 Templates of other families have no grammar: their tool calls are not parsed either, and
 `tool_choice: "required"` does not force one.
 
+A request whose last message is the assistant's is continued, as in llama-server (`--no-prefill-assistant` turns that off): the model's turn starts with that message's reasoning and content, so the reply holds them and a stream sends only what follows. This is built for the Qwen, Gemma 4 and Muse Glimmer formats; `continue_final_message` (`true`, `"content"`, `"reasoning_content"`) names what is continued and needs `add_generation_prompt: false`.
+
 ## Requests, clients that leave, and the watchdog
 
 One task, the worker, runs every request that uses the model or the device, one at a time

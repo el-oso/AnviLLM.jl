@@ -1024,6 +1024,13 @@ end
             @test status == 500 && j["error"]["message"] == "JSON schema error at #: unrecognized type nope"
             status, j = post("/v1/chat/completions", ask("hi"; tool_choice = "required", grammar = "root ::= \"a\""))
             @test status == 400 && j["error"]["message"] == "Cannot use custom grammar constraints with tools."
+            # A trailing assistant message is continued: the reply holds it, the stream only what follows.
+            cont(; extra...) = merge(obj("messages" => [obj("role" => "user", "content" => "Name a capital."), obj("role" => "assistant", "content" => "The capital of France is")], "temperature" => 0, "max_tokens" => 30, "chat_template_kwargs" => obj("enable_thinking" => false)), obj((string(k) => v for (k, v) in extra)...))
+            status, j = post("/v1/chat/completions", cont())
+            @test status == 200 && startswith(message(j)["content"], "The capital of France is")
+            r = HTTP.post(url * "/v1/chat/completions", headers, JSON.json(cont(; stream = true)))
+            streamed = join(something(get(JSON.parse(mm[1])["choices"][1]["delta"], "content", nothing), "") for mm in eachmatch(r"data: (\{.*\})\n\n", String(r.body)))
+            @test "The capital of France is" * streamed == message(j)["content"]
             @test post("/v1/chat/completions", ask("hi"))[1] == 200 # still serving
         finally
             close(server)

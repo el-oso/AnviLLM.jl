@@ -23,7 +23,7 @@
     S.model_info(e::SlowEngine) = (; keep = 0, alias = e.alias, path = "/m/$(e.alias).gguf", nctx = 4096, template = "", bos = "", eos = "", cache_types = ("f16", "f16"), speculative = false, sampling = S.SamplingParams())
     Base.close(e::SlowEngine) = (@atomic e.closed = true; nothing)
 
-    function S.complete(e::SlowEngine, body, spec; on_start = identity, on_reply = identity)
+    function S.complete(e::SlowEngine, body, spec; on_start = identity, on_prefill = identity, on_reply = identity)
         return lock(e.lock) do
             phase = :prompt
             try

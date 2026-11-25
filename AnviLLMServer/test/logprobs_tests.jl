@@ -174,7 +174,7 @@ end
 
     entry(i, text) = S.TokenProbs(100 + i, text, 0.5f0, [S.TokenProb(100 + i, text, 0.5f0), S.TokenProb(200 + i, "x", 0.25f0)])
 
-    function S.complete(e::Scripted, body, spec; on_start = identity, on_reply = identity, on_token = identity)
+    function S.complete(e::Scripted, body, spec; on_start = identity, on_prefill = identity, on_reply = identity, on_token = identity)
         on_start(3)
         tt = S.TokenText(spec.stops)
         text, entries = "", S.TokenProbs[]
