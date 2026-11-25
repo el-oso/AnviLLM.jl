@@ -83,6 +83,7 @@ end
 
     models = ("/home/el_oso/Documents/claude/ornith15/models", "/home/el_oso/Documents/claude/models")
     cases = JSON.parsefile(joinpath(@__DIR__, "data", "rope_llamacpp.json"))
+    logprobs(logits) = logits .- (maximum(logits) + log(sum(exp.(logits .- maximum(logits)))))
     for model in unique(c["model"] for c in cases)
         dir = findfirst(d -> isfile(joinpath(d, model)), models)
         if isnothing(dir)
@@ -93,18 +94,50 @@ end
             r = c["rope"]
             rope = r["type"] == "none" ? RopeScaling() : RopeScaling(; type = Symbol(r["type"]), freq_scale = r["freq_scale"], orig_ctx = r["orig_ctx"])
             m = load_model(GGUFForge.read_gguf(joinpath(models[dir], model)), ROCArray; nctx = 256, rope)
+            prompt = Int32.(c["prompt"])
+            # One token at a time, and in chunks of 8 positions (`prefill!`'s kernels, several chunks).
             st = ModelState(m, ROCArray; nctx = 256)
             logits = nothing
-            for (t, id) in enumerate(c["prompt"])
-                logits = Float64.(Array(forward!(st, m, Int32(id), t - 1)))
+            for (t, id) in enumerate(prompt)
+                logits = Float64.(Array(forward!(st, m, id, t - 1)))
             end
+            pst = ModelState(m, ROCArray; nctx = 256, chunk = 8)
+            plogits = Float64.(Array(prefill!(pst, m, prompt)))
             release!(m)
-            lp = logits .- (maximum(logits) + log(sum(exp.(logits .- maximum(logits)))))
-            d = [abs(lp[Int(e["id"]) + 1] - e["logprob"]) for e in c["top"]]
-            @info "RoPE scaling against llama-server" model name = c["name"] mean = sum(d) / length(d) max = maximum(d)
-            @test argmax(lp) - 1 == c["top"][1]["id"]
-            @test sum(d) / length(d) < 0.3
-            @test maximum(d) < 1.0
+            for (how, lp) in (("forward!", logprobs(logits)), ("prefill!", logprobs(plogits)))
+                d = [abs(lp[Int(e["id"]) + 1] - e["logprob"]) for e in c["top"]]
+                @info "RoPE scaling against llama-server" model name = c["name"] how mean = sum(d) / length(d) max = maximum(d)
+                @test argmax(lp) - 1 == c["top"][1]["id"]
+                @test sum(d) / length(d) < 0.3
+                @test maximum(d) < 1.0
+            end
+        end
+    end
+end
+
+@testitem "router: an override ctx above the training context is capped (real GGUF)" begin
+    using AnviLLMServer, AnviLLM, AMDGPU, TOML
+    const S = AnviLLMServer
+
+    path = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-9B-Q4_K_M.gguf"
+    if !isfile(path)
+        @info "skipping the router context cap test: $path not found"
+    else
+        mktempdir() do dir
+            symlink(path, joinpath(dir, "m.gguf"))
+            # YaRN with scale 4 over an original context of 2048 makes the training context 8192.
+            override = Dict("ctx" => 16384, "draft" => false, "rope_scaling" => "yarn", "rope_scale" => 4, "yarn_orig_ctx" => 2048)
+            open(io -> TOML.print(io, override), joinpath(dir, "m.anvillm.toml"), "w")
+            entry = only(S.discover_models(dir))
+            @test entry.trained == 8192
+            @test entry.ctx == 16384
+            engine = S.load_engine(entry)
+            try
+                @test engine.nctx == 8192
+                @test engine.state.nctx == 8192
+            finally
+                close(engine)
+            end
         end
     end
 end

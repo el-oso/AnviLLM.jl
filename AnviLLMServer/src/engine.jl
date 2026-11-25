@@ -262,14 +262,14 @@ function Engine(
     try
         if !isnothing(draft)
             vocab = isnothing(draft_vocab) ? nothing : AnviLLM.read_draft_vocab(draft_vocab)
-            head = AnviLLM.load_draft_head(own ? f : read_gguf(draft), DEVICE[], model; shared = own, vocab, rope)
+            head = AnviLLM.load_draft_head(own ? f : read_gguf(draft), DEVICE[], model; shared = own, vocab, rope, rope_md = md)
             progress!(false)
         end
         if isnothing(fit_ctx)
             layout = memory_layout(f; chunk, snapshots, draft = own || isnothing(draft) ? nothing : read_gguf(draft), draft_max = isnothing(draft) ? 0 : draft_max, cache_k, cache_v)
             check_state_fits(layout, ctx, device_free(); margin = MARGIN)
         else
-            ctx = Int(fit_ctx())
+            ctx = slot_ctx(md, Int(fit_ctx()), rope)
             reason = context_shift ? shift_unsupported(md, ctx, chunk) : nothing
             isnothing(reason) || throw(ArgumentError(reason))
         end
