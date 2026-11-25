@@ -343,8 +343,19 @@ function Base.close(e::Engine)
     return nothing
 end
 
+# `body` with the server's default `chat_template_kwargs` under the request's own, as llama-server merges
+# them: a request's kwargs replace the default of the same name, and a request field of another type
+# than an object is ignored.
+function with_template_kwargs(e, body::AbstractDict)
+    defaults = get(e.defaults, "chat_template_kwargs", nothing)
+    isnothing(defaults) && return body
+    request = get(body, "chat_template_kwargs", nothing)
+    merged = request isa AbstractDict ? merge(defaults, request) : defaults
+    return merge(body, obj("chat_template_kwargs" => merged))
+end
+
 # The variables the engine's chat template renders `body` with.
-prompt_context(e, body::AbstractDict) = template_context(body; bos_token = e.bos, eos_token = e.eos, content_format = content_format(e.template))
+prompt_context(e, body::AbstractDict) = template_context(with_template_kwargs(e, body); bos_token = e.bos, eos_token = e.eos, content_format = content_format(e.template))
 
 # The prompt text for a request, and the part of it the template appends to open the reply
 # (`<think>\n`, for instance), which the reply parser needs to see.

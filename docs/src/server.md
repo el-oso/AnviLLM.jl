@@ -120,6 +120,8 @@ that reasons needs `chat_template_kwargs: {"enable_thinking": false}` or a gramm
 the closing tag. A grammar that does not parse, a schema that cannot be converted and an
 unsupported `response_format` give a 400 with the reason, before any token is generated.
 
+`--chat-template-kwargs '{"enable_thinking":false}'` sets variables of the chat template for every request (also in router mode); a request's own `chat_template_kwargs` replace those of the same name.
+
 `--grammar G`, `--grammar-file F`, `-j`/`--json-schema S` and `-jf`/`--json-schema-file F` set
 the constraint of requests that name none (the last of them wins). Requests with tools do
 not get it.

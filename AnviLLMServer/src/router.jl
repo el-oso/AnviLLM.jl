@@ -769,18 +769,23 @@ end
 Serve the models under `dir` ([`discover_models`](@ref)) through a [`Router`](@ref), each
 loaded with [`load_engine`](@ref) when a request names it. The cache types apply to every
 model whose override file does not set its own. With `constraint`, every model's replies to requests
-that name no constraint are constrained by it. The other options are [`serve`](@ref)'s.
+that name no constraint are constrained by it, and with `chat_template_kwargs`, every model's chat template gets those variables. The other options are [`serve`](@ref)'s.
 """
 function serve_models(
         dir::AbstractString; chunk::Integer = 512, cache_type_k = "f16", cache_type_v = "f16",
         api_key = nothing, api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing,
-        constraint::Union{Nothing, Constraint} = nothing, kw...,
+        constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing, kw...,
     )
     serve_credentials(api_key, api_key_file, ssl_cert, ssl_key) # fail before reading the models
     ui_root(ui)
     entries = discover_models(dir; chunk, cache_type_k, cache_type_v, log = stderr)
     isempty(entries) && throw(ArgumentError("no models to serve in $dir"))
-    load(e) = (engine = load_engine(e; chunk); engine.constraint = constraint; engine)
+    function load(e)
+        engine = load_engine(e; chunk)
+        engine.constraint = constraint
+        isnothing(chat_template_kwargs) || (engine.defaults["chat_template_kwargs"] = chat_template_kwargs)
+        return engine
+    end
     r = Router(entries, load; free = device_free)
     return serve(r; api_key, api_key_file, ssl_cert, ssl_key, ui, kw...)
 end

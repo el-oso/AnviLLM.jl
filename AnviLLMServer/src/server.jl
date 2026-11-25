@@ -412,6 +412,7 @@ With `constraint`, a [`Constraint`](@ref), replies to requests that give no `gra
 `response_format` are constrained by it.
 With `expert_cache_mib`, a mixture-of-experts model's experts stay in host memory and the device holds
 that many MiB of expert slots (see [`Engine`](@ref)).
+With `chat_template_kwargs`, an object, its entries are the chat template's variables for every request, under the entries of the request's own `chat_template_kwargs`.
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
@@ -420,13 +421,14 @@ function serve(
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16",
         context_shift::Bool = false, keep::Integer = 0,
         expert_cache_mib::Union{Nothing, Integer} = nothing,
-        constraint::Union{Nothing, Constraint} = nothing,
+        constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing,
     )
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
-    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib)
+    defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
+    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, defaults)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -514,6 +516,8 @@ options:
                    expert_cache_mib in the model's .anvillm.toml file
   --keep N         tokens kept from the start of the prompt by a context shift (default 0, -1: all of
                    it, the BOS token not counted; a request's n_keep and n_discard override)
+  --chat-template-kwargs J  JSON object whose entries are variables of the chat template for every request
+                   (a request's own chat_template_kwargs override them); e.g. '{"enable_thinking":false}'
   --grammar G      GBNF grammar that constrains replies to requests that give no grammar, json_schema or
                    response_format (llama.cpp's grammars/ directory has examples)
   --grammar-file F read the grammar from file F
@@ -524,6 +528,19 @@ options:
   --watchdog S     exit with status 1 when a request makes no progress for S seconds (default $WATCHDOG)
   --help           show this text
 """
+
+# The entries of a `--chat-template-kwargs` option: the members of a JSON object, as llama.cpp reads
+# the value (a JSON array gives its elements under their indices, any other value itself under "").
+function cli_template_kwargs(value::AbstractString)
+    parsed = try
+        JSON.parse(value)
+    catch err
+        throw(ArgumentError("error while handling argument \"--chat-template-kwargs\": the value is not valid JSON: " * sprint(showerror, err)))
+    end
+    parsed isa AbstractDict && return JSON.Object{String, Any}(String(k) => v for (k, v) in parsed)
+    parsed isa AbstractVector && return JSON.Object{String, Any}(string(i - 1) => v for (i, v) in enumerate(parsed))
+    return JSON.Object{String, Any}("" => parsed)
+end
 
 # The constraint of a `--grammar`, `--grammar-file`, `--json-schema` or `--json-schema-file`
 # option with `value`, checked now so that a bad one stops the command before the model loads.
@@ -564,7 +581,7 @@ with `--api-key-file`, only one of `--ssl-cert` and `--ssl-key`, a model file wi
 function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--chat-template-kwargs" => :chat_template_kwargs)
     numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib)
     i = firstindex(args)
     while i <= lastindex(args)
@@ -599,6 +616,8 @@ function parse_serve_args(args)
                 options[key] = n
             elseif key in (:grammar, :grammar_file, :json_schema, :json_schema_file)
                 options[:constraint] = cli_constraint(key, value) # the last of them wins, as in llama.cpp
+            elseif key === :chat_template_kwargs
+                options[key] = cli_template_kwargs(value)
             elseif key in (:cache_type_k, :cache_type_v)
                 cache_format(value)
                 options[key] = String(value)

@@ -431,7 +431,7 @@ end
 end
 
 @testitem "command line arguments" begin
-    using AnviLLMServer
+    using AnviLLMServer, JSON
     const S = AnviLLMServer
 
     path, o = S.parse_serve_args(["m.gguf"])
@@ -443,6 +443,15 @@ end
     path, o = S.parse_serve_args(["m.gguf", "--ui", "/ui/dist"])
     @test path == "m.gguf" && o == Dict(:ui => "/ui/dist")
     @test_throws "--ui needs a value" S.parse_serve_args(["m.gguf", "--ui"])
+    path, o = S.parse_serve_args(["m.gguf", "--chat-template-kwargs", "{\"enable_thinking\":false,\"n\":[1,2]}"])
+    @test o[:chat_template_kwargs] == JSON.Object("enable_thinking" => false, "n" => [1, 2])
+    path, o = S.parse_serve_args(["--models-dir", "d", "--chat-template-kwargs={\"a\":\"b\"}"])
+    @test path === nothing && o[:chat_template_kwargs] == JSON.Object("a" => "b")
+    # llama.cpp reads other JSON through its items: an array under its indices, a scalar under ""
+    @test S.parse_serve_args(["m.gguf", "--chat-template-kwargs", "[7,8]"])[2][:chat_template_kwargs] == JSON.Object("0" => 7, "1" => 8)
+    @test S.parse_serve_args(["m.gguf", "--chat-template-kwargs", "5"])[2][:chat_template_kwargs] == JSON.Object("" => 5)
+    @test_throws "error while handling argument \"--chat-template-kwargs\"" S.parse_serve_args(["m.gguf", "--chat-template-kwargs", "notjson"])
+    @test_throws "--chat-template-kwargs needs a value" S.parse_serve_args(["m.gguf", "--chat-template-kwargs"])
     @test_throws "--draft-max needs a positive integer" S.parse_serve_args(["m.gguf", "--draft-max", "0"])
     @test_throws "unknown option --bogus" S.parse_serve_args(["m.gguf", "--bogus", "1"])
     @test_throws "--port needs a positive integer" S.parse_serve_args(["m.gguf", "--port", "abc"])

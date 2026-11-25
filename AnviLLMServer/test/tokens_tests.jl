@@ -14,11 +14,12 @@
         bos::String
         eos::String
         alias::String
+        defaults::Dict{String, Any}
     end
     Base.close(::TokenizerEngine) = nothing
     S.model_info(e::TokenizerEngine) = (; alias = e.alias, path = "/m/$(e.alias).gguf", nctx = 4096, template = e.template.source, bos = e.bos, eos = e.eos, cache_types = ("f16", "f16"), speculative = false, sampling = S.SamplingParams())
 
-    function tokenizer_engine(gguf; add_eos = false, template = nothing)
+    function tokenizer_engine(gguf; add_eos = false, template = nothing, defaults = Dict{String, Any}())
         md = read_gguf(joinpath(MODELS, gguf)).metadata
         add_eos && (md["tokenizer.ggml.add_eos_token"] = true)
         tokens = md["tokenizer.ggml.tokens"]
@@ -26,7 +27,7 @@
         source = something(template, String(md["tokenizer.chat_template"]))
         return TokenizerEngine(
             AnviLLM.GGUFTokenizer(md), S.ChatTemplate(source), S.reply_format(source),
-            text("tokenizer.ggml.bos_token_id"), text("tokenizer.ggml.eos_token_id"), first(splitext(gguf)),
+            text("tokenizer.ggml.bos_token_id"), text("tokenizer.ggml.eos_token_id"), first(splitext(gguf)), defaults,
         )
     end
 
@@ -304,5 +305,41 @@ end
             @test ids[end] == engine.tokenizer.eos && ids[end - 1] != engine.tokenizer.eos
             @test post("/v1/chat/completions/input_tokens", body)[2]["input_tokens"] == length(ids)
         end
+    end
+end
+
+@testitem "the server's chat_template_kwargs sit under the request's own (real GGUF)" setup = [TokenServer] begin
+    using JSON
+    using .TokenServer: MODELS, tokenizer_engine, with_server
+    const S = AnviLLMServer
+
+    gguf = "Ornith-1.5-9B-Q4_K_M.gguf"
+    if !isfile(joinpath(MODELS, gguf))
+        @info "skipping the template kwargs test: $gguf not found"
+    else
+        obj(pairs...) = JSON.Object{String, Any}(pairs...)
+        function prompt(engine, extra)
+            body = obj("messages" => Any[obj("role" => "user", "content" => "hi")])
+            merge!(body, extra)
+            return with_server(engine) do post
+                status, j = post("/apply-template", body)
+                @test status == 200
+                j["prompt"]
+            end
+        end
+        thinking_off = Dict{String, Any}("chat_template_kwargs" => obj("enable_thinking" => false))
+        plain = prompt(tokenizer_engine(gguf), obj())
+        off = prompt(tokenizer_engine(gguf), obj("chat_template_kwargs" => obj("enable_thinking" => false)))
+        @test plain != off
+        # the server's default applies to a request that sets none
+        @test prompt(tokenizer_engine(gguf; defaults = thinking_off), obj()) == off
+        # the request's entry replaces the default of the same name
+        @test prompt(tokenizer_engine(gguf; defaults = thinking_off), obj("chat_template_kwargs" => obj("enable_thinking" => true))) == plain
+        # the entries of both are kept
+        @test prompt(tokenizer_engine(gguf; defaults = thinking_off), obj("chat_template_kwargs" => obj("other" => 1))) == off
+        @test S.with_template_kwargs((; defaults = thinking_off), obj("chat_template_kwargs" => obj("other" => 1)))["chat_template_kwargs"] == obj("enable_thinking" => false, "other" => 1)
+        # a request field that is not an object is ignored, as in llama-server
+        @test S.with_template_kwargs((; defaults = thinking_off), obj("chat_template_kwargs" => 3))["chat_template_kwargs"] == obj("enable_thinking" => false)
+        @test S.with_template_kwargs((; defaults = Dict{String, Any}()), obj("chat_template_kwargs" => 3))["chat_template_kwargs"] == 3
     end
 end
