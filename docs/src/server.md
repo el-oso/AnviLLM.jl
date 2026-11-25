@@ -207,6 +207,11 @@ returned as `reasoning_content` (OpenAI) or `thinking` blocks (Anthropic), and t
 in the Qwen 3.5, Gemma 4 and Muse Glimmer formats as structured calls, streamed as they are
 generated.
 
+A temperature of 0 takes the largest logit after the penalties and the logit bias, as llama.cpp's
+chain does, so a greedy reply with `repeat_penalty` other than 1 differs from one without. A
+repeat penalty that is not finite or not above 0, and non-finite frequency or presence penalties,
+are a 400 (or refuse to load a model whose defaults set them).
+
 The samplers of llama-server's chain are read per request: `typical_p`, `top_n_sigma`,
 `xtc_probability`, `xtc_threshold`, `dynatemp_range`, `dynatemp_exponent`, `dry_multiplier`,
 `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers`, `mirostat`,

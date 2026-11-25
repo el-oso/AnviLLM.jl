@@ -1185,7 +1185,9 @@ end
         spec = S.gen_spec(parse("""{"dry_multiplier":0.8,"dry_sequence_breakers":["\\n\\n"]}"""); tokenizer = tok, breakers = cache)
         @test spec.sampling.dry_multiplier ≈ 0.8 && Set(spec.sampling.dry_breakers) == Set(b)
         again = S.gen_spec(parse("""{"dry_multiplier":0.8,"dry_sequence_breakers":["\\n\\n"]}"""); tokenizer = tok, breakers = cache)
-        @test again.sampling.dry_breakers === first(values(cache.found))
+        @test again.sampling.dry_breakers === cache.found
+        other = S.gen_spec(parse("""{"dry_multiplier":0.8,"dry_sequence_breakers":["ab"]}"""); tokenizer = tok, breakers = cache)
+        @test other.sampling.dry_breakers == AnviLLM.dry_breakers(tok, ["ab"]) && cache.texts == ["ab"]
         # DRY off finds none; DRY on without a vocabulary is an error.
         @test isempty(S.gen_spec(parse("{}"); tokenizer = tok, breakers = cache).sampling.dry_breakers)
         @test_throws "DRY needs the model's vocabulary" S.gen_spec(parse("""{"dry_multiplier":0.8}"""))
@@ -1211,4 +1213,42 @@ end
     many = join((string("\"x", i, "\"") for i in 1:64), ",")
     @test length(S.sampling_params(JSON.parse("""{"dry_sequence_breakers":[$many,"x1"]}""")).dry_sequence_breakers) == 64
     @test_throws "at most 64 distinct entries" S.sampling_params(JSON.parse("""{"dry_sequence_breakers":[$many,"y"]}"""))
+end
+
+@testitem "requests: penalties llama.cpp refuses, and numbers no integer holds" begin
+    using AnviLLMServer, JSON, TOML
+    const S = AnviLLMServer
+    parse(s) = JSON.parse(s)
+    for bad in ("0", "-1", "-0.5", "1e300", "1e-300")
+        @test_throws "Failed to initialize samplers: penalty_repeat must be finite and greater than 0" S.gen_spec(parse("""{"repeat_penalty":$bad}"""))
+    end
+    for field in ("frequency_penalty", "presence_penalty")
+        name = field == "frequency_penalty" ? "penalty_freq" : "penalty_present"
+        @test_throws "Failed to initialize samplers: $name must be finite" S.gen_spec(parse("""{"$field":1e300}"""))
+        @test_throws "$name must be finite" S.gen_spec(parse("""{"$field":-1e300}"""))
+    end
+    @test S.gen_spec(parse("""{"repeat_penalty":1.5,"frequency_penalty":-2,"presence_penalty":3}""")).sampling.repeat_penalty == 1.5
+    # The same refusal for an override file's defaults.
+    mktempdir() do dir
+        file = joinpath(dir, "m.anvillm.toml")
+        for (k, v) in ("repeat_penalty" => 0.0, "frequency_penalty" => 1.0e300, "presence_penalty" => -1.0e300)
+            open(io -> TOML.print(io, Dict("sampling" => Dict(k => v))), file, "w")
+            @test_throws "sampling: penalty_" S.read_override(file)
+        end
+    end
+
+    # Counts no Int holds are the 400 llama-server gives, not an InexactError.
+    for key in ("max_tokens", "n_predict", "max_completion_tokens", "n_keep", "n_discard", "repeat_last_n", "min_keep", "dry_allowed_length", "dry_penalty_last_n")
+        for v in ("1e300", "-1e300", "1e19", "-1e19")
+            err = try
+                S.gen_spec(parse("""{"$key":$v}"""))
+                nothing
+            catch e
+                e
+            end
+            @test err isa S.ApiError && err.status == 400
+        end
+    end
+    # Clamped fields take them too.
+    @test S.sampling_params(parse("""{"top_k":1e300,"mirostat":1e300,"temperature":1e300}""")).top_k == typemax(Int32)
 end

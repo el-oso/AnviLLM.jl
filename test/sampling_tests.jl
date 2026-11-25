@@ -298,7 +298,7 @@ end
 
     @test SamplingParams(logit_bias = [Int32(1) => 2.0f0]) == SamplingParams(logit_bias = [Int32(1) => 2.0f0])
     @test SamplingParams(logit_bias = [Int32(1) => 2.0f0]) != SamplingParams()
-    @test !AnviLLM.draft_compatible(greedy(logit_bias = [Int32(1) => 2.0f0]))
+    @test AnviLLM.draft_compatible(greedy(logit_bias = [Int32(1) => 2.0f0]))
     @test !AnviLLM.draft_compatible(greedy(repeat_penalty = 1.1f0))
     @test AnviLLM.draft_compatible(greedy()) && AnviLLM.draft_compatible(SamplingParams(logit_bias = [Int32(1) => 2.0f0]))
 end

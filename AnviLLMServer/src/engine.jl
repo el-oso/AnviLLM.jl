@@ -59,16 +59,27 @@ end
 """
     BreakerCache()
 
-DRY's sequence breakers as token sequences (`AnviLLM.dry_breakers`), by the breaker texts: finding them
-scans the whole vocabulary, so an engine keeps those it has found.
+DRY's sequence breakers as token sequences (`AnviLLM.dry_breakers`) for the latest breaker texts asked for.
+Finding them scans the whole vocabulary, so the engine keeps the latest set, which is the model's default
+when requests do not name breakers; a different set is found per request, outside the lock, as llama.cpp does.
 """
-struct BreakerCache
+mutable struct BreakerCache
     lock::ReentrantLock
-    found::Dict{Vector{String}, Vector{Pair{Int32, Vector{Int32}}}}
+    texts::Vector{String}
+    found::Vector{Pair{Int32, Vector{Int32}}}
 end
-BreakerCache() = BreakerCache(ReentrantLock(), Dict{Vector{String}, Vector{Pair{Int32, Vector{Int32}}}}())
+BreakerCache() = BreakerCache(ReentrantLock(), String[], Pair{Int32, Vector{Int32}}[])
 
-(c::BreakerCache)(tokenizer, texts) = lock(() -> get!(() -> AnviLLM.dry_breakers(tokenizer, texts), c.found, texts), c.lock)
+function (c::BreakerCache)(tokenizer, texts)
+    hit = lock(() -> c.texts == texts ? c.found : nothing, c.lock)
+    isnothing(hit) || return hit
+    found = AnviLLM.dry_breakers(tokenizer, texts)
+    lock(c.lock) do
+        c.texts = copy(texts)
+        c.found = found
+    end
+    return found
+end
 
 """
     check_cache_format(fmt) -> fmt
@@ -220,6 +231,9 @@ function Engine(
     keep >= -1 || throw(ArgumentError(lazy"keep = $keep must be at least -1 (-1 keeps the whole prompt)"))
     f = read_gguf(path)
     md = f.metadata
+    sampling_defaults = merge(gguf_sampling(md), defaults)
+    msg = penalty_error(get(sampling_defaults, "repeat_penalty", 1), get(sampling_defaults, "frequency_penalty", 0), get(sampling_defaults, "presence_penalty", 0))
+    isnothing(msg) || throw(ArgumentError("the sampling defaults are invalid: $msg"))
     if context_shift
         isnothing(draft) || throw(ArgumentError("context shift cannot be used with a draft head"))
         reason = shift_unsupported(md, isnothing(fit_ctx) ? ctx : nothing, chunk)
@@ -267,7 +281,7 @@ function Engine(
             model, state, GGUFTokenizer(f), ChatTemplate(template_source), reply_format(template_source), ctx,
             something(alias, first(splitext(basename(path)))), String(path), (cache_name(cache_k), cache_name(cache_v)),
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
-            Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, merge(gguf_sampling(md), defaults), context_shift, Int(keep),
+            Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, sampling_defaults, context_shift, Int(keep),
             constraint, ConstraintRuntime(), offloaded, gguf_suppress_tokens(md), BreakerCache(),
         )
     catch

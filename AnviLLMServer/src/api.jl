@@ -64,9 +64,26 @@ end
 function count_field(body, key, default, lo)
     v = number_field(body, key, default)
     isnothing(v) && return v
-    t = isfinite(v) ? trunc(Int, v) : throw(bad_request("'$key' must be a finite number"))
+    isfinite(v) || throw(bad_request("'$key' must be a finite number"))
+    # A value no `Int` holds is out of range whatever the range.
+    abs(v) < 2.0^62 || throw(bad_request("'$key' must be between $lo and $(typemax(Int32)), but got $(v)"))
+    t = trunc(Int, v)
     lo <= t <= typemax(Int32) || throw(bad_request("'$key' must be between $lo and $(typemax(Int32)), but got $t"))
     return t
+end
+
+"""
+    penalty_error(repeat, frequency, presence) -> Union{Nothing, String}
+
+Why `common_sampler_init` refuses these penalties, or `nothing`: the repeat penalty must be finite and
+positive with a finite inverse, the frequency and presence penalties finite (as `Float32`, which llama.cpp uses).
+"""
+function penalty_error(repeat, frequency, presence)
+    r, f, p = Float32(repeat), Float32(frequency), Float32(presence)
+    isfinite(r) && r > 0 && isfinite(1 / r) || return "penalty_repeat must be finite and greater than 0"
+    isfinite(f) || return "penalty_freq must be finite"
+    isfinite(p) || return "penalty_present must be finite"
+    return nothing
 end
 
 # A number request field clamped to `lo:hi`, as llama-server limits it.
@@ -204,14 +221,17 @@ function sampling_params(body::AbstractDict; tokenizer = nothing, suppress = (),
     if dry_on && !isnothing(tokenizer)
         tokens = isnothing(breakers) ? AnviLLM.dry_breakers(tokenizer, texts) : breakers(tokenizer, texts)
     end
+    repeat_penalty = number_field(body, "repeat_penalty", d.repeat_penalty)
+    frequency_penalty = number_field(body, "frequency_penalty", d.frequency_penalty)
+    presence_penalty = number_field(body, "presence_penalty", d.presence_penalty)
+    msg = penalty_error(repeat_penalty, frequency_penalty, presence_penalty)
+    isnothing(msg) || throw(bad_request("Failed to initialize samplers: $msg"))
     return SamplingParams(;
         temperature = clamped_field(body, "temperature", d.temperature, 0, Inf),
         top_k = clamped_count(body, "top_k", d.top_k, 0, typemax(Int32)),
         top_p = clamped_field(body, "top_p", d.top_p, 0, 1),
         min_p = clamped_field(body, "min_p", d.min_p, 0, 1),
-        repeat_penalty = number_field(body, "repeat_penalty", d.repeat_penalty),
-        frequency_penalty = number_field(body, "frequency_penalty", d.frequency_penalty),
-        presence_penalty = number_field(body, "presence_penalty", d.presence_penalty),
+        repeat_penalty, frequency_penalty, presence_penalty,
         penalty_last_n = count_field(body, "repeat_last_n", d.penalty_last_n, 0),
         logit_bias = bias,
         min_keep = count_field(body, "min_keep", d.min_keep, 0),

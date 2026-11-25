@@ -410,6 +410,8 @@ function read_override(path::AbstractString)
             k == "mirostat" && !(v isa Integer && 0 <= v <= 2) && bad("sampling.mirostat must be 0, 1 or 2")
         end
     end
+    msg = penalty_error(get(s, "repeat_penalty", 1), get(s, "frequency_penalty", 0), get(s, "presence_penalty", 0))
+    isnothing(msg) || bad("sampling: $msg")
     return t
 end
 

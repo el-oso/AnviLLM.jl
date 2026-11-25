@@ -111,7 +111,7 @@ history_window(p::SamplingParams) = max(p.penalty_last_n, dry_enabled(p) ? p.dry
     draft_compatible(p::SamplingParams) -> Bool
 
 Whether a draft head can decode with `p`: a sampled draw follows `sample_probs!`, which the device
-path defines, and greedy decoding is the largest raw logit, which differs from `sample!`'s when
-penalties or a logit bias apply.
+path defines, and greedy decoding is the largest logit after the logit bias, which the head adds,
+but not after penalties, which `sample!` applies.
 """
-draft_compatible(p::SamplingParams) = !needs_chain(p) && !(p.temperature <= 0 && (has_penalties(p) || !isempty(p.logit_bias)))
+draft_compatible(p::SamplingParams) = !needs_chain(p) && !(p.temperature <= 0 && has_penalties(p))

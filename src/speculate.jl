@@ -40,6 +40,7 @@ mutable struct Speculator{M <: Model, H <: DraftHead, S <: ModelState, D <: Draf
     accepted::Int
     rejection::Union{Nothing, Rejection}   # `nothing` for greedy decoding
     history::Vector{Int}   # the prompt and the tokens chosen so far, for the penalties
+    bias::Union{Nothing, Sampler}   # adds the logit bias to the logits greedy decoding takes the largest of
 end
 
 function Speculator(m::Model, head::DraftHead, st::ModelState, ds::DraftState; nmax::Integer = 2, sampling::Union{Nothing, SamplingParams} = nothing, seed::Integer = 0)
@@ -53,7 +54,7 @@ function Speculator(m::Model, head::DraftHead, st::ModelState, ds::DraftState; n
     n = m.nembd
     sp = Speculator(
         m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, n * (nmax + 1)), z(Float32, n),
-        z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[],
+        z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[], nothing,
     )
     return configure!(warm_chunks!(sp), sampling, seed)
 end
@@ -84,6 +85,7 @@ of zero, else by the rejection rule for `sampling`, reproducible from `seed`.
 """
 function configure!(sp::Speculator, sampling::Union{Nothing, SamplingParams}, seed::Integer = 0)
     sp.rejection = isnothing(sampling) || sampling.temperature <= 0 ? nothing : Rejection(sampling, sp.st.logits, sp.nmax; seed)
+    sp.bias = !isnothing(sampling) && sampling.temperature <= 0 && !isempty(sampling.logit_bias) ? Sampler(sampling, sp.st.logits; seed) : nothing
     return sp
 end
 
@@ -130,7 +132,7 @@ position); returns the first token the target chooses. `cycle!` continues.
 """
 function first_token!(sp::Speculator, prompt::AbstractVector{<:Integer})
     (; m, st, ds) = sp
-    isnothing(sp.rejection) ? greedy!(st) : sample!(st.row, st.logits, sp.rejection.target, prompt)
+    isnothing(sp.rejection) ? (add_bias!(sp, st.logits); greedy!(st)) : sample!(st.row, st.logits, sp.rejection.target, prompt)
     first_token = Int(only(Array(st.row)))
     sp.history = [Int.(prompt); first_token]
     sp.n = length(prompt)
@@ -183,6 +185,7 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax)
         for i in 1:nmax
             i > 1 && draft_step!(ds, head, h, sp.n + i - 1)
             if isnothing(sp.rejection)
+                add_bias!(sp, ds.logits)
                 greedy!(ds.st.row, ds.logits, ds.st.bestv, ds.st.besti)
             else
                 propose!(ds.st.row, sp.rejection, i, ds.logits, penalty_history(sp, proposed))
@@ -200,7 +203,9 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax)
     copyto!(sp.hidden, 1, st.pre.h, 1, n * (k + 1))
     if isnothing(sp.rejection)
         for j in 1:(k + 1)
-            greedy!(view(sp.next, j:j), view(sp.logits, ((j - 1) * V + 1):(j * V)), st.bestv, st.besti)
+            row = view(sp.logits, ((j - 1) * V + 1):(j * V))
+            add_bias!(sp, row)
+            greedy!(view(sp.next, j:j), row, st.bestv, st.besti)
         end
         chosen = Int.(Array(sp.next))
         a = 0
@@ -248,3 +253,6 @@ function generate!(sp::Speculator, prompt::AbstractVector{<:Integer}, ntokens::I
     resize!(out, min(length(out), ntokens))
     return out
 end
+
+# Adds the logit bias, if greedy decoding has one, to `logits` in place.
+add_bias!(sp::Speculator, logits) = (isnothing(sp.bias) || adjust_logits!(sp.bias, logits, ()); nothing)

@@ -245,7 +245,7 @@ end
 end
 
 @testitem "draft head: greedy replies, limits and stop strings equal decoding without it (real GGUF)" setup = [DraftServer] begin
-    using AnviLLMServer, AMDGPU
+    using AnviLLMServer, AnviLLM, AMDGPU
     const S = AnviLLMServer
 
     if !DraftServer.available()
@@ -328,7 +328,7 @@ end
 end
 
 @testitem "draft head: a request that extends an earlier one continues from the saved state (real GGUF)" setup = [DraftServer] begin
-    using AnviLLMServer, AMDGPU
+    using AnviLLMServer, AnviLLM, AMDGPU
     const S = AnviLLMServer
 
     if !DraftServer.available()
@@ -385,7 +385,7 @@ end
 end
 
 @testitem "draft head: a cancelled request leaves the state at its latest snapshot (real GGUF)" setup = [DraftServer] begin
-    using AnviLLMServer, AMDGPU
+    using AnviLLMServer, AnviLLM, AMDGPU
     const S = AnviLLMServer
     # What `progress!` needs of a worker.
     mutable struct Running
@@ -870,7 +870,7 @@ end
 end
 
 @testitem "draft head: requests the rejection rule cannot reproduce are decoded without it (real GGUF)" setup = [DraftServer] begin
-    using AnviLLMServer, AMDGPU
+    using AnviLLMServer, AnviLLM, AMDGPU
     const S = AnviLLMServer
 
     if !DraftServer.available()
@@ -886,7 +886,7 @@ end
             first_cycles = (run(DraftServer.body(fib; max_tokens = 40), true); sp.cycles)
             @test first_cycles > 0
             for extra in (
-                    (; repeat_penalty = 1.3), (; logit_bias = Dict("1000" => -5)), (; typical_p = 0.7, temperature = 0.8, seed = 3),
+                    (; repeat_penalty = 1.3), (; typical_p = 0.7, temperature = 0.8, seed = 3),
                     (; dry_multiplier = 0.8, temperature = 0.8, seed = 3), (; mirostat = 2, temperature = 0.8, seed = 3), (; samplers = ["top_k", "temperature"], temperature = 0.8, seed = 3),
                 )
                 b = DraftServer.body(fib; max_tokens = 40, extra...)
@@ -895,6 +895,15 @@ end
                 @test sp.cycles == first_cycles
                 @test DraftServer.key(got) == DraftServer.key(run(b, false))
             end
+            # A greedy request with a logit bias still drafts: the head adds the bias, and the reply is the one without the head.
+            plain = run(DraftServer.body(fib; max_tokens = 40), false)
+            first_token = AnviLLM.tokenize(engine.tokenizer, plain.reply.content; parse_special = false, add_special = false)[1]
+            biased = DraftServer.body(fib; max_tokens = 40, logit_bias = Dict(string(first_token) => false))
+            sp.cycles = -1
+            got = run(biased, true)
+            @test sp.cycles > 0
+            @test DraftServer.key(got) == DraftServer.key(run(biased, false))
+            @test DraftServer.key(got) != DraftServer.key(plain)
             # A request it can reproduce drafts again, from a state the host-decoded requests left usable.
             sp.cycles = 0
             run(DraftServer.body(fib; max_tokens = 40), true)

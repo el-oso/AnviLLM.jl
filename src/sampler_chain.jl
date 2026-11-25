@@ -655,8 +655,7 @@ function mirostat_v2!(c::Candidates, ch::SamplerChain)
     p = ch.params
     softmax!(c, true)
     cut = findfirst(x -> -log2(x.p) > ch.mu, c.data)
-    isnothing(cut) || resize!(c.data, cut - 1)
-    isempty(c.data) && resize!(c.data, 1)
+    isnothing(cut) || resize!(c.data, max(cut - 1, 1))
     softmax!(c, true)
     idx = sample_dist(c, ch.rng_mirostat)
     c.selected = idx
