@@ -24,7 +24,7 @@ end
 DraftHead(model, enorm, hnorm, eh) = DraftHead(model, enorm, hnorm, eh, nothing)
 
 """
-    load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; shared = false, vocab = nothing, rope = RopeScaling()) -> DraftHead
+    load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; shared = false, vocab = nothing, rope = RopeScaling(), rope_md = nothing) -> DraftHead
 
 The next-token-prediction block in `f` (for qwen35, a separate file holding block
 `block_count - 1`), its weights on the device. The embedding and output weights come from `f`
@@ -39,7 +39,7 @@ without a `draft_recipe`, a file without such a block, the file without the weig
 should supply when none is given, and a `vocab` that is empty, repeats an id or holds one
 outside the vocabulary.
 """
-function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; shared::Bool = false, vocab = nothing, rope::RopeScaling = NO_ROPE_SCALING)
+function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; shared::Bool = false, vocab = nothing, rope::RopeScaling = NO_ROPE_SCALING, rope_md = nothing)
     shared && isnothing(target) && throw(ArgumentError("shared = true needs the target model"))
     arch = get(f.metadata, "general.architecture", nothing)
     arch isa AbstractString || throw(ArgumentError(lazy"the GGUF has no general.architecture: $(repr(arch))"))
@@ -49,7 +49,7 @@ function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; sha
         allunique(ids) || throw(ArgumentError("the draft vocabulary repeats a token id"))
     end
     settle_frees!(get_backend(to_device(UInt8[])))
-    loader = WeightLoader(to_device; rope)
+    loader = WeightLoader(to_device; rope, rope_md)
     try
         return draft_recipe(Val(Symbol(arch)), f, loader, target, shared, ids)
     catch

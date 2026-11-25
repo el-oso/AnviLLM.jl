@@ -32,6 +32,7 @@ function RopeScaling(;
         ext_factor = nothing, attn_factor = nothing, beta_fast = nothing, beta_slow = nothing,
     )
     isnothing(type) || type in (:none, :linear, :yarn) || throw(ArgumentError(lazy"RoPE scaling type $(repr(type)) is not :none, :linear or :yarn"))
+    isnothing(orig_ctx) || isinteger(orig_ctx) || throw(ArgumentError(lazy"RoPE original context $orig_ctx is not a whole number"))
     unset0(T, x) = isnothing(x) || iszero(x) ? nothing : T(x)
     unset_neg(x) = isnothing(x) || x < 0 ? nothing : Float32(x)
     return RopeScaling(
@@ -57,6 +58,7 @@ function rope_settings(md, o::RopeScaling)
         throw(ArgumentError(lazy"$arch.rope.scaling.type is \"$trained_type\", not none, linear, yarn or longrope"))
     type = something(o.type, Symbol(trained_type))
     ropescale = Float32(key("rope.scaling.factor", key("rope.scale_linear", 0.0f0)))
+    file_orig = Int(key("rope.scaling.original_context_length", 0))
     freq_scale_train = iszero(ropescale) ? 1.0f0 : 1.0f0 / ropescale
     n_ctx_train = Int(key("context_length", 0))
     freq_scale = type === :none ? 1.0f0 : something(o.freq_scale, freq_scale_train)
@@ -71,7 +73,7 @@ function rope_settings(md, o::RopeScaling)
     attn_factor *= Float32(key("rope.scaling.attn_factor", 1.0f0))
     return (;
         type, base = something(o.freq_base, Float32(key("rope.freq_base", 10000.0f0))), freq_scale, ext_factor, attn_factor,
-        n_ctx_orig = something(o.orig_ctx, Int(key("rope.scaling.original_context_length", n_ctx_train))),
+        n_ctx_orig = something(o.orig_ctx, iszero(file_orig) ? n_ctx_train : file_orig), # 0 means the training context, as in llama.cpp
         beta_fast = something(o.beta_fast, 32.0f0), beta_slow = something(o.beta_slow, 1.0f0),
         freq_scale_train, n_ctx_train,
     )

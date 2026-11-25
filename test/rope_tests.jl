@@ -218,7 +218,8 @@ end
     # `--rope-freq-base` replaces the global layers' base only.
     f = first(AnviLLM.synthetic_ggufs(Val(:gemma4)))
     m0 = load_model(f, DevArray; warm = false)
-    m1 = load_model(f, DevArray; warm = false, rope = RopeScaling(; type = :yarn, freq_scale = 0.25, orig_ctx = 4096, freq_base = 2.0f6))
+    o2 = RopeScaling(; type = :yarn, freq_scale = 0.25, orig_ctx = 4096, freq_base = 2.0f6)
+    m1 = load_model(f, DevArray; warm = false, rope = o2)
     for (a0, a1) in zip(attention_blocks(m0), attention_blocks(m1))
         if isnothing(a0.factors)
             @test isnothing(a1.factors) && spec(a1).rope_base == spec(a0).rope_base && spec(a1).rope_mscale ≈ 1
@@ -226,7 +227,9 @@ end
             @test spec(a1).rope_base == 2.0f6
             @test spec(a1).rope_mscale ≈ ms
             @test length(a1.factors) == length(a0.factors)
-            @test Array(a1.factors) != Array(a0.factors)
+            folded = rope_layer(f.metadata, o2, spec(a0).rope_base, spec(a0).rot, nothing)[2]
+            @test Array(a1.factors) ≈ Array(a0.factors) .* folded
+            @test folded != fill(1.0f0, length(folded))
         end
     end
     release!(m0)
@@ -236,7 +239,37 @@ end
     f = first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer"))))
     m1 = load_model(f, DevArray; warm = false, rope = o)
     for a in attention_blocks(m1)
-        @test isnothing(a.factors) && spec(a).rope_base == 5.0f5 && spec(a).rope_mscale == 1
+        @test isnothing(a.factors) && spec(a).rope_base == 5.0f5 && spec(a).rope_mscale ≈ 1
     end
     release!(m1)
+end
+
+@testitem "RoPE settings: a zero original context is the training context; a fractional one is refused" setup = [RopeRef] begin
+    using AnviLLM
+    ctx = 8192
+    zero = md_for("qwen35"; context_length = UInt32(ctx), var"rope.scaling.original_context_length" = UInt32(0))
+    plain = md_for("qwen35"; context_length = UInt32(ctx))
+    o = RopeScaling(; type = :yarn, freq_scale = 0.25)
+    @test rope_layer(zero, o, 1.0f7, 64, nothing) == rope_layer(plain, o, 1.0f7, 64, nothing)
+    @test rope_trained_ctx(zero, o) == rope_trained_ctx(plain, o) == 32768
+    @test_throws "RoPE original context 1.5 is not a whole number" RopeScaling(; orig_ctx = 1.5)
+    @test RopeScaling(; orig_ctx = 4096.0).orig_ctx == 4096
+end
+
+@testitem "a draft head takes its RoPE settings from the main model's metadata" setup = [Dev, RopeRef] begin
+    using AnviLLM
+    using AnviLLM: spec, WeightLoader
+    f = first(AnviLLM.synthetic_ggufs(Val(:qwen35)))
+    main = copy(f.metadata)
+    main["qwen35.context_length"] = UInt32(8192)
+    o = RopeScaling(; type = :yarn, freq_scale = 0.25)
+    attention(loader) = begin
+        parts = AnviLLM.qwen35_parts(f, loader)
+        return first(s.block for s in parts.layer(3) if s.block isa Attention)
+    end
+    # The head's own file has no context length to scale from.
+    @test_throws "needs the original context length" attention(WeightLoader(DevArray; rope = o))
+    a = attention(WeightLoader(DevArray; rope = o, rope_md = main))
+    @test spec(a).rope_mscale ≈ 1 + 0.1 * log(4) rtol = 1.0e-6
+    @test Array(a.factors) == rope_layer(main, o, spec(a).rope_base, spec(a).rot, nothing)[2]
 end

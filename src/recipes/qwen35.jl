@@ -46,7 +46,7 @@ function qwen35_parts(f::GGUFForge.GGUFFile, to_device)
     hd = Int(key("attention.key_length"))
     Int(key("attention.value_length")) == hd || throw(ArgumentError("qwen35 with key and value heads of different sizes has no recipe"))
     rot = Int(key("rope.dimension_count"))
-    base, rope_factors, mscale = rope_layer(md, rope_of(to_device), key("rope.freq_base"), rot, nothing)
+    base, rope_factors, mscale = rope_layer(something(rope_md_of(to_device), md), rope_of(to_device), key("rope.freq_base"), rot, nothing)
     A = AttentionSpec(
         hd, nh, nkv, 0, false, base; rot, vnorm = false, scale = 1 / sqrt(Float32(hd)), gated = true, mscale,
     )
