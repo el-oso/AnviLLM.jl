@@ -94,7 +94,7 @@
     @test seq(5) != seq(6)
     s = Sampler(SamplingParams(temperature = 0), xd; seed = 1)
     @test Array(sample!(out, xd, s))[1] == argmax(x) - 1
-    @test_throws "top_k = 3000 exceeds" Sampler(SamplingParams(top_k = 3000), xd; seed = 1)
+    @test Sampler(SamplingParams(top_k = 3000), xd; seed = 1).host isa AnviLLM.SamplerChain
     s = Sampler(SamplingParams(repeat_penalty = 1.1), xd; seed = 1)
     @test_throws "outside the vocabulary" sample!(out, xd, s, [V])
     @test_throws "no logits" sample!(out, devzeros(Float32, 0), s)
@@ -239,7 +239,8 @@ end
     s = Sampler(p, xd; seed = 6)
     copyto!(xd, x)
     sample!(out, xd, s)
-    @test_throws "equal keys" resample!(out, xd, s, mask)
+    resample!(out, xd, s, mask)
+    @test Int(Array(out)[1]) in allowed
 
     # The same seed and step give the same redraw; penalties are not applied twice.
     p = SamplingParams(temperature = 0.8, top_k = 0, top_p = 1, min_p = 0, repeat_penalty = 2, penalty_last_n = 8)
@@ -341,4 +342,111 @@ end
     stat = sum((counts[used][big] .- e[big]) .^ 2 ./ e[big])
     df = count(big) - 1
     @test stat < df + 5 * sqrt(2df)
+end
+
+@testitem "configurations the device does not run are drawn by the host chain" setup = [Dev] begin
+    using AnviLLM, Random
+
+    rng = MersenneTwister(31)
+    V = 5000
+    x = randn(rng, Float32, V) .* 2.5f0
+    xd, out = DevArray(x), devzeros(Int32, 1)
+    draws(p, n; seed = 1, history = Int32[]) = begin
+        s = Sampler(p, xd; seed)
+        [(sample!(out, xd, s, history); Int(Array(out)[1])) for _ in 1:n]
+    end
+
+    @test !AnviLLM.needs_chain(SamplingParams())
+    for p in (
+            SamplingParams(typical_p = 0.9), SamplingParams(top_n_sigma = 2), SamplingParams(xtc_probability = 0.5), SamplingParams(dynatemp_range = 0.5),
+            SamplingParams(dry_multiplier = 0.8), SamplingParams(mirostat = 2), SamplingParams(min_keep = 1), SamplingParams(top_k = 3000),
+            SamplingParams(samplers = [:top_k, :temperature]),
+        )
+        @test AnviLLM.needs_chain(p)
+        @test !AnviLLM.draft_compatible(p)
+        @test Sampler(p, xd; seed = 1).host isa AnviLLM.SamplerChain
+    end
+    # XTC with a threshold above one half, a base below one, and a zero window are off.
+    for p in (SamplingParams(xtc_probability = 0.5, xtc_threshold = 0.6), SamplingParams(dry_multiplier = 0.8, dry_base = 0.9), SamplingParams(dry_multiplier = 0.8, dry_penalty_last_n = 0))
+        @test !AnviLLM.needs_chain(p)
+    end
+    @test isnothing(Sampler(SamplingParams(), xd; seed = 1).host)
+
+    # The host draw is a function of the seed and the logits, and leaves the device logits alone.
+    p = SamplingParams(typical_p = 0.8, top_k = 100, temperature = 0.9)
+    @test draws(p, 40; seed = 5) == draws(p, 40; seed = 5)
+    @test draws(p, 40; seed = 5) != draws(p, 40; seed = 6)
+    @test Array(xd) == x
+    # Greedy through the chain picks the largest logit (the first among equals), also with a bias.
+    @test draws(SamplingParams(temperature = 0, top_n_sigma = 2), 1) == [argmax(x) - 1]
+    biased = SamplingParams(temperature = 0, top_n_sigma = 2, logit_bias = [Int32(argmax(x) - 1) => -Inf32])
+    @test draws(biased, 1) == [sortperm(x; rev = true)[2] - 1]
+    # DRY lowers a token that extends a repetition: history 7 8 9 7 8 would repeat with 9.
+    dry = SamplingParams(temperature = 0, dry_multiplier = 1000, dry_base = 1.5, dry_allowed_length = 2, dry_penalty_last_n = 8, dry_breakers = [Int32(3) => Int32[]])
+    nine = fill(-5.0f0, V)
+    nine[10] = 3.0f0
+    nine[11] = 2.0f0
+    copyto!(xd, nine)
+    @test draws(dry, 1; history = Int32[7, 8, 9, 7, 8]) == [10]
+    @test draws(dry, 1; history = Int32[1, 2, 5, 6, 4]) == [9]
+    copyto!(xd, x)
+
+    # top_k above the device search's limit draws from the same distribution as the device would
+    # for top_k = 0 (every token above the cut), and is not an error.
+    tied = round.(randn(rng, Float32, V) .* 2.0f0; digits = 1)
+    copyto!(xd, tied)
+    s = Sampler(SamplingParams(top_k = 4000, top_p = 1, min_p = 0, temperature = 1), xd; seed = 3)
+    counts = zeros(Int, V)
+    n = 30_000
+    for _ in 1:n
+        sample!(out, xd, s)
+        counts[Array(out)[1] + 1] += 1
+    end
+    order = sort(collect(1:V); by = i -> (-tied[i], i))
+    kept = order[1:4000]
+    w = exp.(Float64.(tied[kept]) .- tied[kept[1]])
+    pr = zeros(V)
+    pr[kept] = w ./ sum(w)
+    @test iszero(sum(counts[iszero.(pr)]))
+    used = findall(>(0), pr)
+    e = pr[used] .* n
+    big = e .>= 5
+    stat = sum((counts[used][big] .- e[big]) .^ 2 ./ e[big])
+    @test stat < count(big) - 1 + 5 * sqrt(2 * (count(big) - 1))
+
+    # The speculative distributions are defined for the device's configurations only.
+    @test_throws "runs on the host" AnviLLM.Rejection(SamplingParams(typical_p = 0.9), xd, 2; seed = 1)
+    @test_throws "runs on the host" AnviLLM.sample_probs!(devzeros(Float32, V), xd, Sampler(SamplingParams(typical_p = 0.9), xd; seed = 1))
+end
+
+@testitem "a cut among more than SAMPLE_CAP equal keys is drawn on the host" setup = [Dev] begin
+    using AnviLLM, Random
+
+    V = 20_000
+    # 3000 tokens share the largest logit, more than a gather holds, so the cut of top-k = 40 falls among them.
+    x = fill(-3.0f0, V)
+    x[1:3000] .= 2.0f0
+    xd, out = DevArray(x), devzeros(Int32, 1)
+    s = Sampler(SamplingParams(temperature = 1, top_k = 40, top_p = 1, min_p = 0), xd; seed = 4)
+    seen = Set{Int}()
+    for _ in 1:400
+        copyto!(xd, x)
+        sample!(out, xd, s)
+        push!(seen, Int(Array(out)[1]))
+    end
+    # Ties break by ascending token id: the 40 kept tokens are 0 to 39, each as likely as any other.
+    @test issubset(seen, Set(0:39)) && length(seen) > 30
+    # The same cut after a mask removes all but a few tokens.
+    mask = devzeros(UInt32, cld(V, 32))
+    allowed = [5, 6, 7, 5000]
+    host = zeros(UInt32, cld(V, 32))
+    for id in allowed
+        host[(id >> 5) + 1] |= UInt32(1) << (id & 31)
+    end
+    copyto!(mask, host)
+    s = Sampler(SamplingParams(temperature = 1, top_k = 40, top_p = 1, min_p = 0), xd; seed = 5)
+    copyto!(xd, x)
+    sample!(out, xd, s)
+    resample!(out, xd, s, mask)
+    @test Int(Array(out)[1]) in allowed
 end

@@ -267,15 +267,16 @@ end
         "general.architecture" => "qwen35",
     )
     g = S.gguf_sampling(md)
-    @test g == Dict("temperature" => 1.0f0, "top_k" => 20, "top_p" => 0.95f0, "repeat_last_n" => 128)
+    @test g == Dict("temperature" => 1.0f0, "top_k" => 20, "top_p" => 0.95f0, "repeat_last_n" => 128, "xtc_probability" => 0.5f0)
+    @test S.gguf_sampling(Dict{String, Any}("general.sampling.mirostat" => Int32(2), "general.sampling.mirostat_tau" => 4.0f0)) == Dict("mirostat" => 2, "mirostat_tau" => 4.0f0)
     @test S.gguf_sampling(Dict{String, Any}("general.sampling.penalty_last_n" => Int32(-1)))["repeat_last_n"] == 0
     @test isempty(S.gguf_sampling(Dict{String, Any}("general.architecture" => "qwen35")))
 
     # The request wins over an override file's setting, which wins over the file's.
     defaults = merge(g, Dict{String, Any}("top_k" => 30))
-    @test S.sampling_params(defaults) == S.SamplingParams(temperature = 1.0, top_k = 30, top_p = 0.95, penalty_last_n = 128)
+    @test S.sampling_params(defaults) == S.SamplingParams(temperature = 1.0, top_k = 30, top_p = 0.95, penalty_last_n = 128, xtc_probability = 0.5)
     spec = S.gen_spec(merge(defaults, JSON.parse("""{"temperature":0.6}""")))
-    @test spec.sampling == S.SamplingParams(temperature = 0.6, top_k = 30, top_p = 0.95, penalty_last_n = 128)
+    @test spec.sampling == S.SamplingParams(temperature = 0.6, top_k = 30, top_p = 0.95, penalty_last_n = 128, xtc_probability = 0.5)
 
     # /props reports the model's defaults.
     info = (; keep = 0, alias = "m", path = "/m.gguf", nctx = 4096, template = "", bos = "", eos = "", cache_types = ("f16", "f16"), speculative = false, sampling = S.sampling_params(defaults))
@@ -1109,4 +1110,93 @@ end
         @test S.gguf_suppress_tokens(md) == Int32[0, 2]
         @test isempty(S.gguf_suppress_tokens(Dict{String, Any}("tokenizer.ggml.tokens" => ["a"])))
     end
+end
+
+@testitem "requests: sampler fields, their order and DRY's breakers (real vocabulary)" begin
+    using AnviLLMServer, AnviLLM, GGUFForge, JSON
+    const S = AnviLLMServer
+
+    parse(s) = JSON.parse(s)
+    params(s; kw...) = S.sampling_params(parse(s); kw...)
+    # The settings llama-server reports when a request names none, and the ones it reads.
+    d = S.SamplingParams()
+    @test d.typical_p == 1 && d.top_n_sigma == -1 && d.xtc_probability == 0 && d.xtc_threshold ≈ 0.1 && d.dynatemp_range == 0 && d.dynatemp_exponent == 1
+    @test d.dry_multiplier == 0 && d.dry_base == 1.75 && d.dry_allowed_length == 2 && d.dry_penalty_last_n == 64
+    @test d.dry_sequence_breakers == ["\n", ":", "\"", "*"] && d.mirostat == 0 && d.mirostat_tau == 5 && d.mirostat_eta ≈ 0.1 && d.min_keep == 0
+    @test d.samplers == [:penalties, :dry, :top_n_sigma, :top_k, :typ_p, :top_p, :min_p, :xtc, :temperature]
+
+    p = params(
+        """{"typical_p":0.7,"top_n_sigma":1.5,"xtc_probability":0.4,"xtc_threshold":0.2,"dynatemp_range":0.3,"dynatemp_exponent":2,
+        "mirostat":2,"mirostat_tau":4,"mirostat_eta":0.2,"min_keep":3,"dry_allowed_length":4,"dry_penalty_last_n":128}"""
+    )
+    @test p.typical_p ≈ 0.7 && p.top_n_sigma ≈ 1.5 && p.xtc_probability ≈ 0.4 && p.xtc_threshold ≈ 0.2 && p.dynatemp_range ≈ 0.3 && p.dynatemp_exponent == 2
+    @test p.mirostat == 2 && p.mirostat_tau == 4 && p.mirostat_eta ≈ 0.2 && p.min_keep == 3 && p.dry_allowed_length == 4 && p.dry_penalty_last_n == 128
+    # Clamped as llama-server clamps them; hard limits are errors.
+    p = params("""{"xtc_probability":3,"xtc_threshold":-1,"mirostat":7,"dry_base":0.5,"typical_p":-2}""")
+    @test p.xtc_probability == 1 && p.xtc_threshold == 0 && p.mirostat == 2 && p.dry_base == 1.75 && p.typical_p == -2
+    @test params("""{"dry_base":2.5}""").dry_base == 2.5
+    @test_throws "'min_keep' must be between 0" params("""{"min_keep":-1}""")
+    @test_throws "'dry_allowed_length' must be between 0" params("""{"dry_allowed_length":-1}""")
+    @test_throws "'dry_penalty_last_n' must be between 0" params("""{"dry_penalty_last_n":-5}""")
+    @test_throws "'typical_p' must be a number" params("""{"typical_p":"high"}""")
+    @test_throws "'dry_sequence_breakers' must be a non-empty array of strings" params("""{"dry_sequence_breakers":[]}""")
+    @test_throws "'dry_sequence_breakers' must be a non-empty array of strings" params("""{"dry_sequence_breakers":"\\n"}""")
+    @test params("""{"dry_sequence_breakers":["a","bc"]}""").dry_sequence_breakers == ["a", "bc"]
+
+    path = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-9B-Q4_K_M.gguf"
+    if !isfile(path)
+        @info "skipping the DRY breaker tests: $path not found"
+    else
+        tok = AnviLLM.GGUFTokenizer(read_gguf(path).metadata)
+        detok(t) = String(AnviLLM.detokenize!(UInt8[], tok, (Int32(t),); special = true))
+        # With DRY on, the breakers become tokens: every token that contains one has no tail, and
+        # every token that ends in the start of one has the tokens of the rest as its tail.
+        b = AnviLLM.dry_breakers(tok, ["\n\n"])
+        whole = Set(t for (t, tail) in b if isempty(tail))
+        @test whole == Set(Int32(t) for t in 0:(tok.nvocab - 1) if occursin("\n\n", detok(t)))
+        @test !isempty(whole)
+        partial = Dict(t => tail for (t, tail) in b if !isempty(tail))
+        @test !isempty(partial)
+        for (t, tail) in partial
+            w = detok(t)
+            @test endswith(w, "\n") && !occursin("\n\n", w)
+            @test tail == AnviLLM.tokenize(tok, "\n"; parse_special = false, add_special = false)
+        end
+        @test Set(keys(partial)) == Set(Int32(t) for t in 0:(tok.nvocab - 1) if endswith(detok(t), "\n") && !occursin("\n\n", detok(t)))
+        # The default breakers' tokens all appear, and an empty or very long breaker is handled.
+        db = AnviLLM.dry_breakers(tok, d.dry_sequence_breakers)
+        @test any(p -> detok(first(p)) == "\n" && isempty(last(p)), db)
+        @test isempty(AnviLLM.dry_breakers(tok, [""]))
+        long = AnviLLM.dry_breakers(tok, ["x"^100])
+        @test all(p -> length(last(p)) <= 20, long)
+
+        # A request with DRY gets its breakers' tokens, through the cache when one is given.
+        cache = S.BreakerCache()
+        spec = S.gen_spec(parse("""{"dry_multiplier":0.8,"dry_sequence_breakers":["\\n\\n"]}"""); tokenizer = tok, breakers = cache)
+        @test spec.sampling.dry_multiplier ≈ 0.8 && Set(spec.sampling.dry_breakers) == Set(b)
+        again = S.gen_spec(parse("""{"dry_multiplier":0.8,"dry_sequence_breakers":["\\n\\n"]}"""); tokenizer = tok, breakers = cache)
+        @test again.sampling.dry_breakers === first(values(cache.found))
+        # DRY off finds none; DRY on without a vocabulary is an error.
+        @test isempty(S.gen_spec(parse("{}"); tokenizer = tok, breakers = cache).sampling.dry_breakers)
+        @test_throws "DRY needs the model's vocabulary" S.gen_spec(parse("""{"dry_multiplier":0.8}"""))
+    end
+
+    # /props reports the model's sampling defaults under llama-server's names.
+    defaults = merge(S.gguf_sampling(Dict{String, Any}("general.sampling.xtc_probability" => 0.25f0)), Dict{String, Any}("typical_p" => 0.9, "dry_multiplier" => 0.5))
+    info = (; keep = 0, alias = "m", path = "/m.gguf", nctx = 4096, template = "", bos = "", eos = "", cache_types = ("f16", "f16"), speculative = false, sampling = S.sampling_params(defaults))
+    pp = JSON.parse(JSON.json(S.props_json(info, false)))["default_generation_settings"]["params"]
+    @test pp["typical_p"] ≈ 0.9 && !haskey(pp, "typ_p") && pp["xtc_probability"] ≈ 0.25 && pp["xtc_threshold"] ≈ 0.1 && pp["dry_multiplier"] ≈ 0.5
+    @test pp["dry_base"] == 1.75 && pp["dry_allowed_length"] == 2 && pp["dry_penalty_last_n"] == 64 && pp["dry_sequence_breakers"] == ["\n", ":", "\"", "*"]
+    @test pp["top_n_sigma"] == -1 && pp["mirostat"] == 0 && pp["mirostat_tau"] == 5 && pp["min_keep"] == 0
+    @test pp["dynatemp_range"] == 0 && pp["dynatemp_exponent"] == 1 && pp["ignore_eos"] === false && pp["repeat_last_n"] == 64
+end
+
+@testitem "requests: DRY breakers are deduplicated and limited as llama-server does" begin
+    using AnviLLMServer, JSON
+    const S = AnviLLMServer
+    p = S.sampling_params(JSON.parse("""{"dry_sequence_breakers":["a","b","a","b","c"]}"""))
+    @test p.dry_sequence_breakers == ["a", "b", "c"]
+    many = join((string("\"x", i, "\"") for i in 1:64), ",")
+    @test length(S.sampling_params(JSON.parse("""{"dry_sequence_breakers":[$many,"x1"]}""")).dry_sequence_breakers) == 64
+    @test_throws "at most 64 distinct entries" S.sampling_params(JSON.parse("""{"dry_sequence_breakers":[$many,"y"]}"""))
 end

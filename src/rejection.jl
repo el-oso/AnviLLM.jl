@@ -24,6 +24,7 @@ end
 
 function Rejection(params::SamplingParams, logits::AbstractVector, nmax::Integer; seed::Integer)
     params.temperature > 0 || throw(ArgumentError("sampling needs a temperature above zero; decode greedily otherwise"))
+    needs_chain(params) && throw(ArgumentError("the sampler runs on the host and has no distribution to reject against"))
     V = length(logits)
     f(n) = fill!(similar(logits, Float32, n), 0.0f0)
     # The draft's stream is another stream of the same seed.

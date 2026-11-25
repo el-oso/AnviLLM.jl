@@ -207,6 +207,14 @@ returned as `reasoning_content` (OpenAI) or `thinking` blocks (Anthropic), and t
 in the Qwen 3.5, Gemma 4 and Muse Glimmer formats as structured calls, streamed as they are
 generated.
 
+The samplers of llama-server's chain are read per request: `typical_p`, `top_n_sigma`,
+`xtc_probability`, `xtc_threshold`, `dynatemp_range`, `dynatemp_exponent`, `dry_multiplier`,
+`dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers`, `mirostat`,
+`mirostat_tau`, `mirostat_eta` and `min_keep`, with llama.cpp's defaults and clamping. The default
+order runs on the device; a request that uses any of these (or a `top_k` above 2048) runs the
+sampler chain on the host, which costs a few percent of decode speed, and is decoded without a
+draft head. `GET /props` reports the model's defaults.
+
 The reply format is chosen from the chat template, and each follows `llama-server`'s parser
 for the same template:
 
@@ -310,7 +318,7 @@ scores and proposes only those tokens; see [Speculative decoding](speculative.md
 `cache_type_k` and `cache_type_v` (as `--cache-type-k` and `--cache-type-v`), `context_shift` and `keep`
 (as `--context-shift` and `--keep`), `expert_cache_mib` (a positive integer, as `--expert-cache-mib`), and a
 `[sampling]` table of request defaults (`temperature`, `top_k`, `top_p`, `min_p`,
-`repeat_penalty`, `frequency_penalty`, `presence_penalty`, `repeat_last_n`) that apply when a request leaves
+`repeat_penalty`, `frequency_penalty`, `presence_penalty`, `repeat_last_n`, and the sampler fields above) that apply when a request leaves
 them out. For example, `Qwen3.8-27B-pi-Q4_K_M.anvillm.toml` holding `alias = "qwenpi-27b"`
 serves that model as `qwenpi-27b`. The file is read with Julia's TOML standard library. Unknown keys, values of the wrong type, and a `draft` or `draft_vocab` file that does not exist make the model
 fail to load with that message. A `ctx` that does not fit is refused when the model loads.

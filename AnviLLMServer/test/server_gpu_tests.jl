@@ -823,3 +823,85 @@ end
         GC.gc(true)
     end
 end
+
+@testitem "request samplers: DRY, typical-p, top-n-sigma, XTC, dynamic temperature, Mirostat and the sampler order (real GGUF)" begin
+    using AnviLLMServer, AnviLLM, JSON
+
+    path = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-9B-Q4_K_M.gguf"
+    if !isfile(path)
+        @info "skipping the request sampler test: $path not found"
+    else
+        const S = AnviLLMServer
+        engine = Engine(path; ctx = 2048, chunk = 512, alias = "test-model")
+        try
+            function ask(; prompt = "Write two sentences about the sea.", kw...)
+                b = JSON.parse(JSON.json(Dict("messages" => [Dict("role" => "user", "content" => prompt)], "max_tokens" => 30, "chat_template_kwargs" => Dict("enable_thinking" => false), kw...)))
+                return complete(engine, b, S.gen_spec(b; tokenizer = engine.tokenizer, suppress = engine.suppress, breakers = engine.breakers))
+            end
+            # Each configuration draws on the host, reproducibly from the seed.
+            configs = [
+                (typical_p = 0.6,), (top_n_sigma = 1.0,), (xtc_probability = 0.8, xtc_threshold = 0.1), (dynatemp_range = 0.5,),
+                (dry_multiplier = 0.8,), (mirostat = 1,), (mirostat = 2,), (top_k = 3000,),
+                (min_keep = 2,),
+            ]
+            for c in configs
+                a = ask(; seed = 11, temperature = 0.9, c...)
+                b = ask(; seed = 11, temperature = 0.9, c...)
+                @test a.completion_tokens > 0 && a.reply.content == b.reply.content
+            end
+            # Another seed draws other text.
+            @test ask(; seed = 11, temperature = 0.9, typical_p = 0.6).reply.content != ask(; seed = 12, temperature = 0.9, typical_p = 0.6).reply.content
+
+            # Greedy: the other samplers do not change the largest token, the order and DRY can.
+            greedy(; kw...) = ask(; temperature = 0, kw...).reply.content
+            plain = greedy()
+            @test greedy(top_n_sigma = 1.0) == plain && greedy(top_k = 5000) == plain
+            repeating = "Repeat the words 'red blue' as many times as you can."
+            base = greedy(; prompt = repeating)
+            @test greedy(; prompt = repeating, dry_multiplier = 50, dry_allowed_length = 1, dry_penalty_last_n = 512) != base
+            # A zero multiplier, a base below one and a zero window leave DRY off.
+            @test greedy(; prompt = repeating, dry_multiplier = 0) == base
+            @test greedy(; prompt = repeating, dry_multiplier = 50, dry_penalty_last_n = 0) == base
+        finally
+            close(engine)
+        end
+        GC.gc(true)
+    end
+end
+
+@testitem "draft head: requests the rejection rule cannot reproduce are decoded without it (real GGUF)" setup = [DraftServer] begin
+    using AnviLLMServer, AMDGPU
+    const S = AnviLLMServer
+
+    if !DraftServer.available()
+        @info "skipping the draft head sampler test: model files not found"
+    else
+        engine = Engine(DraftServer.MODEL; ctx = 4096, chunk = 512, alias = "test-model", draft = DraftServer.DRAFT, draft_max = 2)
+        try
+            drafting = engine.draft
+            sp = drafting.speculator
+            fib = [Dict("role" => "user", "content" => "Write a Julia function that computes the n-th Fibonacci number iteratively.")]
+            spec(b) = S.gen_spec(b; tokenizer = engine.tokenizer, suppress = engine.suppress, breakers = engine.breakers)
+            run(b, on) = DraftServer.with_draft(() -> complete(engine, b, spec(b)), engine, drafting, on)
+            first_cycles = (run(DraftServer.body(fib; max_tokens = 40), true); sp.cycles)
+            @test first_cycles > 0
+            for extra in (
+                    (; repeat_penalty = 1.3), (; logit_bias = Dict("1000" => -5)), (; typical_p = 0.7, temperature = 0.8, seed = 3),
+                    (; dry_multiplier = 0.8, temperature = 0.8, seed = 3), (; mirostat = 2, temperature = 0.8, seed = 3),
+                )
+                b = DraftServer.body(fib; max_tokens = 40, extra...)
+                got = run(b, true)
+                # The head did not run: the speculator's counters are those of the earlier request.
+                @test sp.cycles == first_cycles
+                @test DraftServer.key(got) == DraftServer.key(run(b, false))
+            end
+            # A request it can reproduce drafts again, from a state the host-decoded requests left usable.
+            sp.cycles = 0
+            run(DraftServer.body(fib; max_tokens = 40), true)
+            @test sp.cycles > 0
+        finally
+            close(engine)
+        end
+        GC.gc(true)
+    end
+end

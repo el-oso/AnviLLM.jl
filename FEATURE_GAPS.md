@@ -52,15 +52,15 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | Feature | llama.cpp flag/field | AnviLLM status | Evidence | Notes |
 |:--|:--|:--|:--|:--|
 | temperature | `--temp`, `temperature` | Has | `api.jl:53`, `src/sampling.jl:41` | `<= 0` is greedy. |
-| top_k | `--top-k`, `top_k` | Partial | `src/sampling.jl:61`, `src/sampling.jl:478` | Capped at `SAMPLE_CAP = 2048` (larger throws `ArgumentError`); the cut among more than 2048 tied logits also errors (`sampling.jl:496`). |
+| top_k | `--top-k`, `top_k` | Has | `src/sampling.jl:61`, `src/sampling_params.jl:99`, `src/sampling.jl:494` | Above `SAMPLE_CAP = 2048` the sampler runs on the host (`SamplerChain`), as it does for any configuration the device path does not take. A cut among more than 2048 tied logits on the device is drawn on the host from the logits as they are, ties by ascending token id (llama.cpp's `partial_sort` leaves ties unspecified). |
 | top_p | `--top-p`, `top_p` | Has | `src/sampling.jl:42` | Radix-search cut on the device. |
 | min_p | `--min-p`, `min_p` | Has | `src/sampling.jl:44` | |
-| typical_p | `--typical-p`, `typical_p` | Missing | `server.jl:121-133` | Reported to clients as disabled (`typ_p: 1.0`). |
-| top-n-sigma | `--top-nsigma` | Missing | `src/sampling.jl:40-49` | |
-| XTC | `--xtc-probability/-threshold` | Missing | `server.jl:131`, `engine.jl:34` | Reported as disabled. |
-| DRY | `--dry-*`, `dry_*` | Missing | `server.jl:132` | Reported as disabled. |
-| Mirostat v1/v2 | `--mirostat*` | Missing | `engine.jl:34` | |
-| Dynamic temperature | `--dynatemp-*` | Missing | `server.jl:131` | |
+| typical_p | `--typical-p`, `typical_p` | Has | `src/sampler_chain.jl:typical!`, `api.jl:156` | `llama_sampler_typical` ported (`test-sampling.cpp` vectors); runs on the host, see the note below the table. |
+| top-n-sigma | `--top-nsigma`, `top_n_sigma` | Has | `src/sampler_chain.jl:top_n_sigma!` | As above. |
+| XTC | `--xtc-probability/-threshold`, `xtc_probability`, `xtc_threshold` | Has | `src/sampler_chain.jl:xtc!` | `std::mt19937` stream and float draw as libstdc++ makes them. |
+| DRY | `--dry-*`, `dry_*`, `dry_sequence_breakers` | Has | `src/sampler_chain.jl:apply_chain_dry!`, `src/dry_breakers.jl:19`, `api.jl:147` | Breakers become token sequences as `llama_sampler_init_dry` finds them (cached per engine); repeated breakers are dropped and more than 64 distinct are a 400, as in llama.cpp-v1; `dry_base` below 1 is the default. |
+| Mirostat v1/v2 | `--mirostat*`, `mirostat`, `mirostat_tau`, `mirostat_eta` | Has | `src/sampler_chain.jl:mirostat!` | |
+| Dynamic temperature | `--dynatemp-*`, `dynatemp_range`, `dynatemp_exponent` | Has | `src/sampler_chain.jl:temp_ext!` | |
 | Adaptive-p | `--adaptive-target/-decay` | Missing | n/a | |
 | repeat_penalty | `--repeat-penalty` | Has | `api.jl:58`, `src/sampling.jl:45` | |
 | presence and frequency penalties | `--presence-penalty`, `--frequency-penalty` | Has | `api.jl:59-60`, `src/sampling.jl:46-47` | |
@@ -69,7 +69,7 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | ignore_eos | `--ignore-eos`, `ignore_eos` | Has | `api.jl:149`, `engine.jl:430` | Every end-of-generation token gets `-Inf`; a non-boolean value is a 400. |
 | seed | `-s`, `seed` | Has | `api.jl:73-74` | Absent or negative gives a random seed. Gumbel-max draw reproducible per seed (`src/sampling.jl:22`). |
 | Sampler order / selection | `--samplers`, `--sampler-seq`, `samplers` | Missing | `src/sampling.jl:1` | Fixed order: penalties, top-k, top-p, min-p, temperature. |
-| Sampling defaults from GGUF | `general.sampling.*` | Partial | `engine.jl:23-52` | Reads temp, top_k, top_p, min_p, penalty_repeat and penalty_last_n (a negative one is 0), and `tokenizer.ggml.suppress_tokens`; skips XTC, mirostat and the sampler sequence. |
+| Sampling defaults from GGUF | `general.sampling.*` | Partial | `engine.jl:23-52` | Reads temp, top_k, top_p, min_p, penalty_repeat, penalty_last_n (a negative one is 0), xtc_probability, xtc_threshold, mirostat, mirostat_tau, mirostat_eta and `tokenizer.ggml.suppress_tokens`; skips the sampler sequence. |
 | Per-model sampling defaults | `--temp` etc. at server start | Has | `router.jl:292`, `router.jl:327` | `sampling` table in the override file; no command-line equivalent (`--temp`, `--top-k`, ... are unknown options). |
 | n (multiple choices) | `n` | Missing | `api.jl:88` | Not read; one choice returned. |
 | Stop strings | `stop` | Has | `api.jl:75-77`, `text.jl:97` | Streaming-safe filter. |
@@ -77,6 +77,8 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | Token-level logprobs | `logprobs`, `top_logprobs`, `n_probs` | Missing | `api.jl:53-88`, `api.jl:243-250` | Not read; no `logprobs` object in responses. Sampling runs on the device and only the chosen token id is read back (`engine.jl:235`). |
 | Post-sampling probabilities | `post_sampling_probs` | Missing | n/a | |
 | Backend sampling | `-bs` | Has (always) | `src/sampling.jl:1-30` | Sampling is on the device. |
+
+The default sampler order (penalties, top-k, top-p, min-p, temperature) runs on the device. Typical-p, top-n-sigma, XTC, DRY, Mirostat, dynamic temperature, `min_keep`, another sampler order and a `top_k` above 2048 run through `SamplerChain` (`src/sampler_chain.jl`) on the host: the logits are copied to the host and llama.cpp's chain is run over them, in the same order and arithmetic, with `std::mt19937` streams. That costs 1-3% of decode speed on Qwen3.8-27B (about 31 ms per token). A request that needs it is decoded without a draft head (as constrained requests are), and the host draw is not reproducible against the device draw for the same seed.
 
 ## Constrained output and tool calls
 
@@ -163,7 +165,7 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 |:--|:--|:--|:--|:--|
 | Health | `GET /health` | Has | `server.jl:249` | Returns `{"status":"ok"}` without auth; no loading state (503). |
 | Models list | `GET /v1/models` | Has | `server.jl:262`, `server.jl:156` | |
-| Props | `GET /props` | Partial | `server.jl:120-153` | Read-only; `POST /props` missing; generation settings for disabled samplers are constants. |
+| Props | `GET /props` | Partial | `server.jl:135-160` | Read-only; `POST /props` missing. The generation settings are the model's real sampling defaults under llama.cpp's names (`typical_p`, `repeat_last_n`, `dry_*`, `mirostat*`, `min_keep`, ...); `adaptive_target`/`adaptive_decay` are reported at their disabled values because the sampler is missing, and `dry_sequence_breakers` is an addition. |
 | Chat completions | `POST /v1/chat/completions` | Partial | `server.jl:38`, `api.jl:53-88` | See the sampling and constrained-output tables for unread fields. |
 | Anthropic messages | `POST /v1/messages` | Has | `server.jl:59`, `api.jl:100-170` | |
 | Token counting | `/v1/messages/count_tokens`, `/v1/*/input_tokens` | Has | `tokens.jl`, `server.jl:287`, `engine.jl:225-236` | Counts the tokens `prompt_ids` gives, which generation also uses. Chat, Anthropic and Responses forms; `previous_response_id` and `input_file` are 400. Router mode picks the model by `model` and honors `autoload`. Messages render with the content format the template's probe decides (see the typed message content row). |

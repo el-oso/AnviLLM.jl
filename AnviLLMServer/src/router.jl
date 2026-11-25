@@ -339,7 +339,13 @@ function sidecar_draft(main, drafts)
 end
 
 const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib")
-const SAMPLING_KEYS = ("temperature", "top_k", "top_p", "min_p", "repeat_penalty", "frequency_penalty", "presence_penalty", "repeat_last_n")
+# The request fields an override file's `sampling` table sets, and those of them that are counts.
+const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty_last_n", "min_keep")
+const SAMPLING_KEYS = (
+    "temperature", "top_k", "top_p", "min_p", "repeat_penalty", "frequency_penalty", "presence_penalty", "typical_p", "top_n_sigma",
+    "xtc_probability", "xtc_threshold", "dynatemp_range", "dynatemp_exponent", "dry_multiplier", "dry_base", "mirostat", "mirostat_tau",
+    "mirostat_eta", "dry_sequence_breakers", SAMPLING_COUNT_KEYS...,
+)
 
 """
     read_override(path) -> Dict{String, Any}
@@ -394,8 +400,13 @@ function read_override(path::AbstractString)
     s isa AbstractDict || bad("sampling must be a table")
     for (k, v) in s
         k in SAMPLING_KEYS || bad("unknown sampling key $k (known: $(join(SAMPLING_KEYS, ", ")))")
-        v isa Real && !(v isa Bool) || bad("sampling.$k must be a number")
-        k == "repeat_last_n" && !(v isa Integer && 0 <= v <= typemax(Int32)) && bad("sampling.repeat_last_n must be an integer from 0 (disabled) to $(typemax(Int32))")
+        if k == "dry_sequence_breakers"
+            v isa AbstractVector && !isempty(v) && all(x -> x isa AbstractString, v) || bad("sampling.dry_sequence_breakers must be a non-empty array of strings")
+        else
+            v isa Real && !(v isa Bool) || bad("sampling.$k must be a number")
+            k in SAMPLING_COUNT_KEYS && !(v isa Integer && 0 <= v <= typemax(Int32)) && bad("sampling.$k must be an integer from 0 to $(typemax(Int32))")
+            k == "mirostat" && !(v isa Integer && 0 <= v <= 2) && bad("sampling.mirostat must be 0, 1 or 2")
+        end
     end
     return t
 end

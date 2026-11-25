@@ -137,16 +137,34 @@ function logit_bias_entries(value, tokenizer)
     return entries
 end
 
-"""
-    sampling_params(body; tokenizer = nothing, suppress = ()) -> SamplingParams
+# `dry_base`: a value below 1 is replaced by the default, as llama-server does.
+function dry_base_field(body, default)
+    v = number_field(body, "dry_base", default)
+    return v < 1 ? default : v
+end
 
-The sampling settings of a request body; absent ones take llama-server's built-in defaults.
-Numbers that llama-server clamps are clamped, and `repeat_last_n` outside `0:typemax(Int32)`
-is an error. `logit_bias` ([`logit_bias_entries`](@ref)) and `ignore_eos` (the end-of-generation
-tokens get `-Inf`) need the model's `tokenizer`; `suppress` are the model's own tokens to
-remove, which always get `-Inf`.
+# `dry_sequence_breakers`: a non-empty array of strings, repeated ones dropped, at most `DRY_MAX_BREAKERS` distinct.
+function breaker_texts(body, default)
+    raw = get(body, "dry_sequence_breakers", nothing)
+    isnothing(raw) && return default
+    raw isa AbstractVector && all(x -> x isa AbstractString, raw) && !isempty(raw) || throw(bad_request("'dry_sequence_breakers' must be a non-empty array of strings"))
+    texts = unique(String.(raw))
+    length(texts) <= AnviLLM.DRY_MAX_BREAKERS || throw(bad_request("'dry_sequence_breakers' must contain at most $(AnviLLM.DRY_MAX_BREAKERS) distinct entries"))
+    return texts
+end
+
 """
-function sampling_params(body::AbstractDict; tokenizer = nothing, suppress = ())
+    sampling_params(body; tokenizer = nothing, suppress = (), breakers = nothing) -> SamplingParams
+
+The sampling settings of a request body, read as llama-server reads them (`server-schema.cpp`);
+absent ones take llama-server's built-in defaults. Numbers that llama-server clamps are clamped,
+`repeat_last_n`, `dry_allowed_length`, `dry_penalty_last_n` and `min_keep` outside `0:typemax(Int32)`
+are errors. `logit_bias` ([`logit_bias_entries`](@ref))
+and `ignore_eos` (the end-of-generation tokens get `-Inf`) need the model's `tokenizer`; `suppress`
+are the model's own tokens to remove, which always get `-Inf`. With DRY on and a `tokenizer`,
+`breakers(tokenizer, texts)` (`AnviLLM.dry_breakers` by default) turns the sequence breakers into tokens.
+"""
+function sampling_params(body::AbstractDict; tokenizer = nothing, suppress = (), breakers = nothing)
     d = SamplingParams()
     bias = Pair{Int32, Float32}[]
     raw = get(body, "logit_bias", nothing)
@@ -158,6 +176,15 @@ function sampling_params(body::AbstractDict; tokenizer = nothing, suppress = ())
         ignore === true && append!(bias, (Int32(t) => -Inf32 for t in tokenizer.eog))
     end
     append!(bias, (Int32(t) => -Inf32 for t in suppress))
+    dry_multiplier = number_field(body, "dry_multiplier", d.dry_multiplier)
+    dry_base = dry_base_field(body, d.dry_base)
+    dry_penalty_last_n = count_field(body, "dry_penalty_last_n", d.dry_penalty_last_n, 0)
+    texts = breaker_texts(body, d.dry_sequence_breakers)
+    dry_on = !iszero(dry_multiplier) && dry_base >= 1 && dry_penalty_last_n > 0
+    tokens = Pair{Int32, Vector{Int32}}[]
+    if dry_on && !isnothing(tokenizer)
+        tokens = isnothing(breakers) ? AnviLLM.dry_breakers(tokenizer, texts) : breakers(tokenizer, texts)
+    end
     return SamplingParams(;
         temperature = clamped_field(body, "temperature", d.temperature, 0, Inf),
         top_k = clamped_count(body, "top_k", d.top_k, 0, typemax(Int32)),
@@ -168,6 +195,21 @@ function sampling_params(body::AbstractDict; tokenizer = nothing, suppress = ())
         presence_penalty = number_field(body, "presence_penalty", d.presence_penalty),
         penalty_last_n = count_field(body, "repeat_last_n", d.penalty_last_n, 0),
         logit_bias = bias,
+        min_keep = count_field(body, "min_keep", d.min_keep, 0),
+        typical_p = number_field(body, "typical_p", d.typical_p),
+        top_n_sigma = number_field(body, "top_n_sigma", d.top_n_sigma),
+        xtc_probability = clamped_field(body, "xtc_probability", d.xtc_probability, 0, 1),
+        xtc_threshold = clamped_field(body, "xtc_threshold", d.xtc_threshold, 0, 1),
+        dynatemp_range = number_field(body, "dynatemp_range", d.dynatemp_range),
+        dynatemp_exponent = number_field(body, "dynatemp_exponent", d.dynatemp_exponent),
+        dry_multiplier, dry_base,
+        dry_allowed_length = count_field(body, "dry_allowed_length", d.dry_allowed_length, 0),
+        dry_penalty_last_n,
+        dry_sequence_breakers = texts,
+        dry_breakers = tokens,
+        mirostat = clamped_count(body, "mirostat", d.mirostat, 0, 2),
+        mirostat_tau = number_field(body, "mirostat_tau", d.mirostat_tau),
+        mirostat_eta = number_field(body, "mirostat_eta", d.mirostat_eta),
     )
 end
 
@@ -186,8 +228,9 @@ constrain the reply ([`request_constraint`](@ref)), or `default_constraint` does
 absent (and no tool can be called); a request with tools and a `grammar` is an error, as in
 llama.cpp. A reply constrained by a schema is parsed without tools, as llama.cpp parses it.
 """
-function gen_spec(body::AbstractDict; default_constraint = nothing, tokenizer = nothing, suppress = ())
-    sampling = sampling_params(body; tokenizer, suppress)
+function gen_spec(body::AbstractDict; default_constraint = nothing, tokenizer = nothing, suppress = (), breakers = nothing)
+    sampling = sampling_params(body; tokenizer, suppress, breakers)
+    AnviLLM.dry_enabled(sampling) && isnothing(tokenizer) && throw(bad_request("DRY needs the model's vocabulary"))
     seed = number_field(body, "seed", -1)
     seed = seed < 0 ? rand(UInt64) : UInt64(seed)
     limit = findfirst(k -> !isnothing(get(body, k, nothing)), TOKEN_LIMIT_KEYS)

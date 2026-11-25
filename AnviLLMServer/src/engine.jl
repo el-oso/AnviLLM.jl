@@ -24,15 +24,17 @@ const GGUF_SAMPLING = (
     "general.sampling.temp" => "temperature", "general.sampling.top_k" => "top_k",
     "general.sampling.top_p" => "top_p", "general.sampling.min_p" => "min_p",
     "general.sampling.penalty_repeat" => "repeat_penalty", "general.sampling.penalty_last_n" => "repeat_last_n",
+    "general.sampling.xtc_probability" => "xtc_probability", "general.sampling.xtc_threshold" => "xtc_threshold",
+    "general.sampling.mirostat" => "mirostat", "general.sampling.mirostat_tau" => "mirostat_tau",
+    "general.sampling.mirostat_eta" => "mirostat_eta",
 )
 
 """
     gguf_sampling(metadata) -> Dict{String, Any}
 
 The sampling settings a GGUF file's `metadata` recommends (its `general.sampling.*` keys),
-as request fields. llama.cpp uses them in place of its built-in defaults. Of the keys llama.cpp
-reads, those without a request field here or a sampler (XTC, mirostat, the sampler sequence)
-are left out. A negative `penalty_last_n` is `0`, as llama.cpp's penalty sampler takes it.
+as request fields. llama.cpp uses them in place of its built-in defaults. A negative
+`penalty_last_n` is `0`, as llama.cpp's penalty sampler takes it.
 """
 function gguf_sampling(md)
     s = Dict{String, Any}(field => md[key] for (key, field) in GGUF_SAMPLING if haskey(md, key))
@@ -51,6 +53,20 @@ function gguf_suppress_tokens(md)
     V = length(md["tokenizer.ggml.tokens"])
     return Int32[t for t in md["tokenizer.ggml.suppress_tokens"] if 0 <= t < V]
 end
+
+"""
+    BreakerCache()
+
+DRY's sequence breakers as token sequences (`AnviLLM.dry_breakers`), by the breaker texts: finding them
+scans the whole vocabulary, so an engine keeps those it has found.
+"""
+struct BreakerCache
+    lock::ReentrantLock
+    found::Dict{Vector{String}, Vector{Pair{Int32, Vector{Int32}}}}
+end
+BreakerCache() = BreakerCache(ReentrantLock(), Dict{Vector{String}, Vector{Pair{Int32, Vector{Int32}}}}())
+
+(c::BreakerCache)(tokenizer, texts) = lock(() -> get!(() -> AnviLLM.dry_breakers(tokenizer, texts), c.found, texts), c.lock)
 
 """
     check_cache_format(fmt) -> fmt
@@ -177,6 +193,7 @@ mutable struct Engine
     # Files mapped for offloaded experts, unmapped by `close`.
     offloaded::Vector{GGUFForge.GGUFFile}
     suppress::Vector{Int32} # tokens the model never samples (`tokenizer.ggml.suppress_tokens`)
+    breakers::BreakerCache # DRY's sequence breakers as tokens, by their texts
 end
 
 # The memory object whose finalizer unmaps the file `f` was read from (`Mmap.mmap` attaches it
@@ -249,7 +266,7 @@ function Engine(
             something(alias, first(splitext(basename(path)))), String(path), (cache_name(cache_k), cache_name(cache_v)),
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
             Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, merge(gguf_sampling(md), defaults), context_shift, Int(keep),
-            constraint, ConstraintRuntime(), offloaded, gguf_suppress_tokens(md),
+            constraint, ConstraintRuntime(), offloaded, gguf_suppress_tokens(md), BreakerCache(),
         )
     catch
         # Freed now: the next model loaded does not fit beside them.
@@ -436,7 +453,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
             # the grammar too; the state then holds tokens the head has not seen.
             if !heads
                 sampler = Sampler(spec.sampling, st.logits; seed = spec.seed)
-                window = spec.sampling.penalty_last_n
+                window = AnviLLM.history_window(spec.sampling)
                 history = collect(Int32, tokens)
                 pos = n
                 while true

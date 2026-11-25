@@ -20,54 +20,6 @@
 # `logit / T + g` with `g` Gumbel noise from a hash of (seed, step, token id), which is a
 # draw from the softmax of `logit / T` over that set, reproducible for a given seed.
 
-"""
-    SamplingParams(; temperature = 0.8, top_k = 40, top_p = 0.95, min_p = 0.05,
-                   repeat_penalty = 1, frequency_penalty = 0, presence_penalty = 0,
-                   penalty_last_n = 64, logit_bias = [])
-
-Settings of [`sample!`](@ref), with llama.cpp's meanings and defaults:
-
-- `temperature`: logits are divided by it before the draw; `<= 0` picks the largest logit.
-- `top_k`: keep the `top_k` largest logits; `<= 0` keeps all.
-- `top_p`: keep the fewest largest-probability tokens whose probabilities (at temperature
-  1, over the tokens top-k kept) sum to at least `top_p`; `>= 1` keeps all.
-- `min_p`: keep the tokens whose probability is at least `min_p` times the largest's.
-- `repeat_penalty`, `frequency_penalty`, `presence_penalty`, `penalty_last_n`: each token
-  among the last `penalty_last_n` of the history has its logit divided by
-  `repeat_penalty` (multiplied, when negative), then lowered by `frequency_penalty` times
-  its count there plus `presence_penalty`. A negative `penalty_last_n` disables them, as `0` does.
-- `logit_bias`: `token id (0-based) => bias` pairs added to the logits, in order, before the
-  penalties (a token listed twice gets both); `-Inf` removes a token.
-"""
-Base.@kwdef struct SamplingParams
-    temperature::Float32 = 0.8f0
-    top_k::Int = 40
-    top_p::Float32 = 0.95f0
-    min_p::Float32 = 0.05f0
-    repeat_penalty::Float32 = 1.0f0
-    frequency_penalty::Float32 = 0.0f0
-    presence_penalty::Float32 = 0.0f0
-    penalty_last_n::Int = 64
-    logit_bias::Vector{Pair{Int32, Float32}} = Pair{Int32, Float32}[]
-end
-
-has_penalties(p::SamplingParams) = p.penalty_last_n > 0 &&
-    (p.repeat_penalty != 1 || !iszero(p.frequency_penalty) || !iszero(p.presence_penalty))
-
-# `==` and `hash` compare the logit bias by value.
-sampling_fields(p::SamplingParams) = ntuple(i -> getfield(p, i), Val(fieldcount(SamplingParams)))
-Base.:(==)(a::SamplingParams, b::SamplingParams) = sampling_fields(a) == sampling_fields(b)
-Base.hash(p::SamplingParams, h::UInt) = hash(sampling_fields(p), h)
-
-"""
-    draft_compatible(p::SamplingParams) -> Bool
-
-Whether a draft head can decode with `p`: greedy decoding is the largest raw logit, which
-differs from `sample!`'s when penalties or a logit bias apply, and a sampled draw follows
-`sample_probs!`.
-"""
-draft_compatible(p::SamplingParams) = !(p.temperature <= 0 && (has_penalties(p) || !isempty(p.logit_bias)))
-
 # Keys are `m - l` in units of 2^-26, so distances below 64 have keys below 2^32; farther
 # logits (probabilities below 1e-27 of the largest's) and NaN get `typemax(UInt32)`.
 const SAMPLE_KEY_SCALE = 2.0f0^26
@@ -468,11 +420,11 @@ end
 
 The device scratch and random stream of [`sample!`](@ref) for logits like `logits` (a
 device vector, used only for its backend and length). Each `sample!` call advances the
-stream by one step, so a sequence of draws is reproducible from `seed`. Throws
-`ArgumentError` for `top_k` above $SAMPLE_CAP and for a `logit_bias` token outside the
-vocabulary.
+stream by one step, so a sequence of draws is reproducible from `seed`. A configuration
+the device does not run ([`needs_chain`](@ref)) gets a [`SamplerChain`](@ref) that draws on the
+host. Throws `ArgumentError` for a `logit_bias` token outside the vocabulary.
 """
-mutable struct Sampler{V, I, U, W}
+mutable struct Sampler{V, I, U, W, H}
     params::SamplingParams
     seed::UInt64
     step::UInt64
@@ -494,10 +446,12 @@ mutable struct Sampler{V, I, U, W}
     bias_ids::I
     bias_vals::V
     nbias::Int
+    host::H # the chain a configuration that needs one draws with, else `nothing`
+    hostbuf::Vector{Float32} # the logits on the host, for the chain
+    fallback::Base.RefValue{Union{Nothing, SamplerChain}} # draws a cut among too many equal keys
 end
 
 function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer)
-    params.top_k > SAMPLE_CAP && throw(ArgumentError(lazy"top_k = $(params.top_k) exceeds $SAMPLE_CAP"))
     f(T, n) = similar(logits, T, n)
     nd = SAMPLE_DIGITS * GREEDY_GROUPS
     # The distinct tokens of the penalty window are at most the window and the vocabulary.
@@ -505,12 +459,44 @@ function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer)
     ids, vals = merged_bias(params.logit_bias, length(logits))
     bias_ids, bias_vals = f(Int32, max(length(ids), 1)), f(Float32, max(length(ids), 1))
     isempty(ids) || (copyto!(bias_ids, ids); copyto!(bias_vals, vals))
+    host = needs_chain(params) ? SamplerChain(params, length(logits); seed) : nothing
+    hostbuf = isnothing(host) ? Float32[] : Vector{Float32}(undef, length(logits))
     return Sampler(
         params, UInt64(seed), UInt64(0), f(Int32, 1), f(Float32, GREEDY_GROUPS), f(Int32, GREEDY_GROUPS),
         f(UInt32, nd), f(UInt64, nd), f(Int32, 3), f(UInt32, 1), f(UInt64, 3),
         f(Float32, SAMPLE_CAP), f(Int32, SAMPLE_CAP), f(Float32, 1), f(Int32, 1), f(Int32, np), f(Int32, np), f(Float32, GREEDY_GROUPS),
-        bias_ids, bias_vals, length(ids),
+        bias_ids, bias_vals, length(ids), host, hostbuf, Ref{Union{Nothing, SamplerChain}}(nothing),
     )
+end
+
+# Writes the 0-based token `t` to `out[1]`.
+function store_token!(out::DenseVector{<:Integer}, t::Integer)
+    copyto!(out, 1, eltype(out)[t], 1, 1)
+    return out
+end
+
+# Draws with the host chain over the device logits.
+function host_sample!(out, logits::DenseVector{Float32}, s::Sampler, history)
+    ch = s.host
+    copyto!(s.hostbuf, logits)
+    ch.history = collect(Int32, history)
+    return store_token!(out, chain_sample!(ch, s.hostbuf, ch.history))
+end
+
+# `p` without the logit bias and the penalties, which `sample!` has applied to the logits.
+function without_adjustments(p::SamplingParams)
+    fields = NamedTuple{fieldnames(SamplingParams)}(sampling_fields(p))
+    return SamplingParams(; merge(fields, (; penalty_last_n = 0, logit_bias = Pair{Int32, Float32}[]))...)
+end
+
+# Draws with the host chain when the device search cannot sort the cut (more than `SAMPLE_CAP`
+# logits with equal keys); the logits already hold the bias and the penalties.
+function tie_draw!(out, logits::DenseVector{Float32}, s::Sampler)
+    ch = s.fallback[]
+    if isnothing(ch)
+        ch = s.fallback[] = SamplerChain(without_adjustments(s.params), length(logits); seed = s.seed)
+    end
+    return store_token!(out, chain_sample!(ch, Array(logits), Int32[]))
 end
 
 # The distinct tokens of `bias` (0-based ids below `V`) and the sum of each one's entries,
@@ -560,17 +546,21 @@ end
     sample!(out, logits, s::Sampler, history = ()) -> out
     sample!(st::ModelState, s::Sampler, history = ()) -> st.row
 
-Draws the next token from `logits` with `s.params` and writes its 0-based id to `out[1]`,
-on the device. `history` holds the 0-based ids of the tokens so far (prompt included), for
-the penalties. The `logit_bias` and the penalties change `logits` in place; they apply with
-a temperature of zero too, which then picks the largest adjusted logit. With top-k or top-p,
-it waits for the device and throws `ErrorException` when the cut falls among more than
-$SAMPLE_CAP logits with equal keys (distances from the largest logit equal to within 2^-26).
+Draws the next token from `logits` with `s.params` and writes its 0-based id to `out[1]`.
+`history` holds the 0-based ids of the tokens so far (prompt included), for the penalties
+and DRY ([`history_window`](@ref) of them are read). The default sampler order runs on the
+device: the `logit_bias` and the penalties change `logits` in place, they apply with a
+temperature of zero too (which then picks the largest adjusted logit), and with top-k or
+top-p `sample!` waits for the device, and draws on the host with a [`SamplerChain`](@ref) when the
+cut falls among more than $SAMPLE_CAP logits with equal keys (distances from the largest logit equal
+to within 2^-26). A configuration the device does not run ([`needs_chain`](@ref)) draws on the
+host from a copy of `logits`, which it does not change.
 """
 function sample!(out::DenseVector{<:Integer}, logits::DenseVector{Float32}, s::Sampler, history = ())
     isempty(logits) && throw(ArgumentError("no logits"))
     step = s.step
     s.step += 1
+    isnothing(s.host) || return host_sample!(out, logits, s, history)
     adjust_logits!(s, logits, history)
     s.params.temperature <= 0 && return greedy!(out, logits, s.bestv, s.besti)
     use_cut, minp_log = sample_filter!(s, logits)
@@ -619,7 +609,7 @@ function draw!(out, logits::DenseVector{Float32}, s::Sampler, use_cut, minp_log,
     )
     argmax_final_kernel!(backend, GREEDY_GROUPS)(out, s.bestv, s.besti, Val(GREEDY_GROUPS); ndrange = GREEDY_GROUPS)
     if use_cut && !iszero(Array(view(s.plan, 3:3))[1])
-        error("sample!: the cut of top-k or top-p falls among more than $SAMPLE_CAP logits with equal keys")
+        return tie_draw!(out, logits, s)
     end
     return out
 end
@@ -679,6 +669,7 @@ sampler's random stream.
 function sample_probs!(probs::DenseVector{Float32}, logits::DenseVector{Float32}, s::Sampler, history = ())
     isempty(logits) && throw(ArgumentError("no logits"))
     length(probs) == length(logits) || throw(DimensionMismatch(lazy"probs has $(length(probs)) values, logits $(length(logits))"))
+    isnothing(s.host) || throw(ArgumentError("sample_probs! is not defined for a sampler that runs on the host"))
     backend = get_backend(logits)
     adjust_logits!(s, logits, history)
     if s.params.temperature <= 0
@@ -741,6 +732,7 @@ function resample!(
     )
     s.step > 0 || throw(ArgumentError("resample! needs a sample! before it"))
     apply_token_mask!(logits, mask, offset)
+    isnothing(s.host) || return host_sample!(out, logits, s, s.host.history)
     s.params.temperature <= 0 && return greedy!(out, logits, s.bestv, s.besti)
     # Top-k keeps every allowed token when there are no more than k of them; the search for its cut
     # would otherwise end among the many logits that the mask set to -Inf.

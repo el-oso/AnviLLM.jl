@@ -39,7 +39,7 @@ default_constraint(e) = nothing
 
 # The model's tokenizer and suppressed tokens, which `gen_spec` reads `logit_bias` and
 # `ignore_eos` with; an engine without them has no vocabulary to bias.
-vocabulary(e::Engine) = (; tokenizer = e.tokenizer, suppress = e.suppress)
+vocabulary(e::Engine) = (; tokenizer = e.tokenizer, suppress = e.suppress, breakers = e.breakers)
 vocabulary(e) = (;)
 
 # `e` is an `Engine`, or anything with its `alias` and `defaults` and a `complete` method;
@@ -126,21 +126,27 @@ build_info() = "anvillm " * string(pkgversion(@__MODULE__))
 
 The body of `GET /props` as llama-server sends it in single-model mode, which the llama.cpp web
 UI reads at startup. `info` is [`model_info`](@ref); `ui` says whether the UI is served.
-Sampling settings are the model's defaults (`info.sampling`); those this server has no
-sampler for (dynamic temperature, XTC, typical-p, DRY) are reported at llama-server's
-disabled values. `cache_type_k` and `cache_type_v`, which llama-server does not send, name
-the cache types.
+The generation settings are the model's sampling defaults (`info.sampling`), under the names
+of llama-server's `task_params::to_json` (`typical_p`, `repeat_last_n`, ...); the
+adaptive-p sampler, which this server does not have, is reported at its disabled values.
+`dry_sequence_breakers`, `cache_type_k` and `cache_type_v` are not in llama-server's
+`/props`: they name the DRY breakers' texts and the cache types.
 """
 function props_json(info, ui::Bool)
     d = info.sampling
     params = obj(
         "n_predict" => -1, "max_tokens" => -1, "seed" => -1, "stop" => Any[],
-        "temperature" => d.temperature, "top_k" => d.top_k, "top_p" => d.top_p, "min_p" => d.min_p,
-        "repeat_penalty" => d.repeat_penalty, "frequency_penalty" => d.frequency_penalty,
-        "presence_penalty" => d.presence_penalty, "repeat_last_n" => d.penalty_last_n,
-        "dynatemp_range" => 0.0, "dynatemp_exponent" => 1.0, "xtc_probability" => 0.0, "xtc_threshold" => 0.1,
-        "typ_p" => 1.0, "dry_multiplier" => 0.0, "dry_base" => 1.75, "dry_allowed_length" => 2,
-        "dry_penalty_last_n" => 64, "n_keep" => info.keep, "n_discard" => 0,
+        "temperature" => d.temperature, "dynatemp_range" => d.dynatemp_range, "dynatemp_exponent" => d.dynatemp_exponent,
+        "top_k" => d.top_k, "top_p" => d.top_p, "min_p" => d.min_p, "top_n_sigma" => d.top_n_sigma,
+        "xtc_probability" => d.xtc_probability, "xtc_threshold" => d.xtc_threshold, "typical_p" => d.typical_p,
+        "repeat_last_n" => d.penalty_last_n, "repeat_penalty" => d.repeat_penalty,
+        "presence_penalty" => d.presence_penalty, "frequency_penalty" => d.frequency_penalty,
+        "dry_multiplier" => d.dry_multiplier, "dry_base" => d.dry_base, "dry_allowed_length" => d.dry_allowed_length,
+        "dry_penalty_last_n" => d.dry_penalty_last_n, "dry_sequence_breakers" => d.dry_sequence_breakers,
+        "mirostat" => d.mirostat, "mirostat_tau" => d.mirostat_tau, "mirostat_eta" => d.mirostat_eta,
+        "adaptive_target" => -1.0, "adaptive_decay" => 0.9,
+        "n_keep" => info.keep, "n_discard" => 0, "ignore_eos" => false, "stream" => false, "n_probs" => 0,
+        "min_keep" => d.min_keep,
     )
     return obj(
         "default_generation_settings" => obj("params" => params, "n_ctx" => info.nctx, "speculative" => info.speculative),
