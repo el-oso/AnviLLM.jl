@@ -5,6 +5,10 @@
 # as ggml's K-shift does for quantized caches, so a shifted block key differs from the key
 # `attn_heads!` would store at the new position by the quantization error of one more round.
 #
+# A shifted key is also multiplied by the layer's attention factor (`rope_mscale`) once more: ggml's
+# K-shift is a rope with the layer's `attn_factor`, which scales the cosines and sines, so a key
+# rotated at store time and again at shift time carries the factor twice.
+#
 # A cache that holds every position shifts in place. A sliding-window ring, which no longer
 # holds the positions it overwrote, and a recurrent state, which summarizes the discarded
 # positions, do not: `shift_context!` throws for them.
@@ -16,7 +20,7 @@ const SHIFT_STAGE_ELEMS = 2^22
 # Row `r` (0-based) of `src` (`HD` values), its first `ROT` values rotated by `-delta`
 # positions, to row `drow0 + r` of `dst`.
 @kernel function shift_keys_kernel!(
-        dst, src, dfmt, sfmt, factors, base, delta, drow0, ::Val{HD}, ::Val{ROT}, ::Val{WG}
+        dst, src, dfmt, sfmt, factors, base, mscale, delta, drow0, ::Val{HD}, ::Val{ROT}, ::Val{WG}
     ) where {HD, ROT, WG}
     li = @index(Local, Linear)
     r = @index(Group, Linear) - 1
@@ -31,8 +35,8 @@ const SHIFT_STAGE_ELEMS = 2^22
         sn, c = sincos(θ)
         a = hv[i + 1]
         b = hv[i + half + 1]
-        hv[i + 1] = a * c - b * sn
-        hv[i + half + 1] = a * sn + b * c
+        hv[i + 1] = (a * c - b * sn) * mscale
+        hv[i + half + 1] = (a * sn + b * c) * mscale
     end
     @synchronize
     store_cache_row!(dst, dfmt, drow0 + r, hv, li, Val(HD), Val(WG))
@@ -87,7 +91,7 @@ function shift_cache!(c::KVCache, s::AttentionSpec, factors, keep::Integer, disc
                 copyto!(kdata, (a - discard) * ku + 1, kstage, 1, m * ku)
             else
                 shift_keys_kernel!(backend, wg)(
-                    kdata, kstage, cache_block_format(c.k), cache_block_format(c.k), factors, Float32(s.rope_base), discard,
+                    kdata, kstage, cache_block_format(c.k), cache_block_format(c.k), factors, Float32(s.rope_base), s.rope_mscale, discard,
                     (a - discard) * nkv, Val(hd), Val(s.rot), Val(wg); ndrange = wg * m * nkv,
                 )
             end

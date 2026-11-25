@@ -45,10 +45,12 @@ function qwen35_parts(f::GGUFForge.GGUFFile, to_device)
     nkv = Int(key("attention.head_count_kv"))
     hd = Int(key("attention.key_length"))
     Int(key("attention.value_length")) == hd || throw(ArgumentError("qwen35 with key and value heads of different sizes has no recipe"))
+    rot = Int(key("rope.dimension_count"))
+    base, rope_factors, mscale = rope_layer(md, rope_of(to_device), key("rope.freq_base"), rot, nothing)
     A = AttentionSpec(
-        hd, nh, nkv, 0, false, Float32(key("rope.freq_base"));
-        rot = Int(key("rope.dimension_count")), vnorm = false, scale = 1 / sqrt(Float32(hd)), gated = true,
+        hd, nh, nkv, 0, false, base; rot, vnorm = false, scale = 1 / sqrt(Float32(hd)), gated = true, mscale,
     )
+    factors = isnothing(rope_factors) ? nothing : to_device(rope_factors)
     nv = Int(key("ssm.time_step_rank"))
     D = DeltaNetSpec(Int(key("ssm.group_count")), nv, Int(key("ssm.state_size")), Int(key("ssm.inner_size")) ÷ nv, Int(key("ssm.conv_kernel")))
     # attn_q gives, per head, the queries then the gate; the rows are regrouped so all
@@ -80,7 +82,7 @@ function qwen35_parts(f::GGUFForge.GGUFFile, to_device)
         else
             Attention{A}(
                 projections(f, [p * "attn_q.weight" => qrows, p * "attn_k.weight", p * "attn_v.weight"], to_device),
-                q(p * "attn_output.weight"), v32(p * "attn_q_norm.weight"), v32(p * "attn_k_norm.weight"), nothing,
+                q(p * "attn_output.weight"), v32(p * "attn_q_norm.weight"), v32(p * "attn_k_norm.weight"), factors,
             )
         end
         prenorm = v32(p * "post_attention_norm.weight")

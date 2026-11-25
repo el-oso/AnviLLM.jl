@@ -19,12 +19,13 @@ grid_keys(::Any) = ()
 
 """
     AttentionSpec(hd, nh, nkv, window, values_are_keys, rope_base;
-                  rot = hd, vnorm = true, scale = 1, gated = false)
+                  rot = hd, vnorm = true, scale = 1, gated = false, mscale = 1)
 
 The shape and options of an attention block: `nh` query heads and `nkv` key/value heads
 of `hd` values; `window` positions attended (0: every earlier position); `values_are_keys`
 when the values are the keys before their norm and rotation (no value projection); NEOX
-rotation of each head's first `rot` values with base `rope_base` (none with `rot = 0`); values normalized
+rotation of each head's first `rot` values with base `rope_base` (none with `rot = 0`); the rotated
+values multiplied by `mscale` (RoPE's attention factor); values normalized
 (without a weight) when `vnorm`; scores scaled by `scale`; with `gated`, the output
 multiplied by `sigmoid` of a gate that the projections give after the queries.
 """
@@ -39,9 +40,10 @@ struct AttentionSpec
     vnorm::Bool
     scale::Float32
     gated::Bool
+    rope_mscale::Float32
 end
-AttentionSpec(hd, nh, nkv, window, values_are_keys, rope_base; rot = hd, vnorm = true, scale = 1, gated = false) =
-    AttentionSpec(hd, nh, nkv, window, values_are_keys, rope_base, rot, vnorm, scale, gated)
+AttentionSpec(hd, nh, nkv, window, values_are_keys, rope_base; rot = hd, vnorm = true, scale = 1, gated = false, mscale = 1) =
+    AttentionSpec(hd, nh, nkv, window, values_are_keys, rope_base, rot, vnorm, scale, gated, mscale)
 
 # Rows the projections give: queries, the gate (if any), keys, values (unless they are the keys).
 projection_rows(s::AttentionSpec) = s.hd * (s.nh * (s.gated ? 2 : 1) + s.nkv * (s.values_are_keys ? 1 : 2))
@@ -149,7 +151,7 @@ function middle!(a::Attention, c::KVCache, st, m, pos)
     v = s.values_are_keys ? k : view(buf.y, (ko + nk + 1):(ko + 2nk))
     attn_heads!(
         q, k, v, c.k, c.v, a.q_norm, a.k_norm, a.factors, st.pos, s.rope_base, m.eps, s.hd, s.nh, s.nkv;
-        rot = s.rot, vnorm = s.vnorm, qscale = s.scale,
+        rot = s.rot, vnorm = s.vnorm, qscale = s.scale, mscale = s.rope_mscale,
     )
     att = view(buf.att, 1:nq)
     first = iszero(s.window) ? 0 : max(0, pos - s.window + 1)

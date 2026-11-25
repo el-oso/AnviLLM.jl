@@ -12,6 +12,7 @@ include("contracts.jl")
 include("quant/iq_grids.jl")
 include("quant/generic.jl")
 include("kvcache.jl")
+include("rope.jl")
 include("gguf_bridge.jl")
 include("ops.jl")
 include("quant/matmul.jl")
@@ -39,6 +40,7 @@ include("precompile.jl")
 
 export load_expert_weights, load_fused_weights
 export clear_tuning!
+export RopeScaling, rope_layer, rope_trained_ctx
 export dequant_rows!, rmsnorm!, rope_neox!, attention!, attention_scratch_length, residual_norm!, attn_heads!, greedy!
 export Speculator, generate!, Rejection, propose!, verify!, sample_probs!, DraftHead, DraftState, load_draft_head, read_draft_vocab, draft_rows!, draft_step!
 export QWeight, forward!, prefill!, shift_context!, shift_refusal, reset!, Snapshot, snapshot, snapshot!, restore!, SamplingParams, Sampler, sample!, resample!, apply_token_mask!

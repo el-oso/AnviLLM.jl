@@ -302,7 +302,7 @@ function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
     y = view(pre.y, 1:(R * T))
     attn_heads!(
         y, R, 0, ko, vo, c.k, c.v, a.q_norm, a.k_norm, a.factors, view(pre.pos, 1:T), s.rope_base, m.eps, s.hd, s.nh, s.nkv;
-        rot = s.rot, vnorm = s.vnorm, qscale = s.scale,
+        rot = s.rot, vnorm = s.vnorm, qscale = s.scale, mscale = s.rope_mscale,
     )
     att = view(pre.att, 1:(nq * T))
     if T > COLS_MAX && mma_products(get_backend(att))

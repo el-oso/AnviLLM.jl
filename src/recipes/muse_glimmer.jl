@@ -31,7 +31,8 @@ function recipe(::Val{Symbol("muse-glimmer")}, f::GGUFForge.GGUFFile, to_device)
     swa isa AbstractVector && length(swa) == nl ||
         throw(ArgumentError(lazy"muse-glimmer needs a sliding_window_pattern entry per layer, got $(repr(swa))"))
     rot = Int(get(md, "muse-glimmer.rope.dimension_count", hd))
-    base = Float32(get(md, "muse-glimmer.rope.freq_base_swa", key("rope.freq_base")))
+    # Only sliding-window layers rotate, and llama.cpp scales no sliding-window layer's frequencies.
+    base, _, mscale = rope_layer(md, rope_of(to_device), get(md, "muse-glimmer.rope.freq_base_swa", key("rope.freq_base")), rot, nothing; swa = true)
     window = Int(key("attention.sliding_window"))
     # q and k (and their norms) in the order whose NEOX rotation is the file's NORM rotation;
     # the scores, and so the output, do not depend on the order.
@@ -43,7 +44,7 @@ function recipe(::Val{Symbol("muse-glimmer")}, f::GGUFForge.GGUFFile, to_device)
         sliding = Bool(swa[L + 1])
         S = AttentionSpec(
             hd, nh, nkv, sliding ? window : 0, false, base;
-            rot = sliding ? rot : 0, vnorm = false, scale = 1 / sqrt(Float32(hd)), gated = true,
+            rot = sliding ? rot : 0, vnorm = false, scale = 1 / sqrt(Float32(hd)), gated = true, mscale,
         )
         attn = Attention{S}(
             projections(f, [p * "attn_q.weight" => qrows, p * "attn_gate.weight", p * "attn_k.weight" => krows, p * "attn_v.weight"], to_device),

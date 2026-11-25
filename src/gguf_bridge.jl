@@ -77,7 +77,7 @@ function host_weights(::Type{T}, pieces) where {T}
 end
 
 """
-    WeightLoader(to_device; deferred = false, staging = STAGING_BYTES, offload = nothing)
+    WeightLoader(to_device; deferred = false, staging = STAGING_BYTES, offload = nothing, rope = NO_ROPE_SCALING)
 
 What a recipe moves weights to the device with: called as `to_device` for small arrays,
 and given to `upload` for the weights. `upload` allocates each weight on the device and
@@ -87,6 +87,7 @@ such copies stalled processes that loaded models one after another (DESIGN.md, "
 With `deferred`, it only allocates and records the copy, for `copy_weights!`. It keeps every array it
 allocates (`allocated`), so that a failed load can free them. With `offload` (an
 [`ExpertOffload`](@ref) and its plan), a recipe that supports it keeps the experts in host memory.
+With `rope`, a [`RopeScaling`](@ref), recipes scale the rotary embedding as it says.
 """
 struct WeightLoader{D}
     to_device::D
@@ -95,13 +96,15 @@ struct WeightLoader{D}
     allocated::Vector{Any}
     deferred::Bool
     offload::Any
+    rope::RopeScaling
 end
-WeightLoader(to_device; deferred::Bool = false, staging::Integer = STAGING_BYTES, offload = nothing) =
-    WeightLoader(to_device, (Vector{UInt8}(undef, staging), Vector{UInt8}(undef, staging)), Any[], Any[], deferred, offload)
+WeightLoader(to_device; deferred::Bool = false, staging::Integer = STAGING_BYTES, offload = nothing, rope::RopeScaling = NO_ROPE_SCALING) =
+    WeightLoader(to_device, (Vector{UInt8}(undef, staging), Vector{UInt8}(undef, staging)), Any[], Any[], deferred, offload, rope)
 
 # The offload a loader (or other `to_device`) carries, as `(offload, plan)`, or `nothing`.
 offload_of(l::WeightLoader) = l.offload
 offload_of(::Any) = nothing
+rope_of(l::WeightLoader) = l.rope
 
 function (l::WeightLoader)(x)
     a = l.to_device(x)

@@ -580,7 +580,7 @@ end
 
 # --- Rotary position embedding (NEOX layout) -------------------------------------------
 
-@kernel function rope_neox_kernel!(x, positions, base, factors, ::Val{HD}, ::Val{NH}) where {HD, NH}
+@kernel function rope_neox_kernel!(x, positions, base, mscale, factors, ::Val{HD}, ::Val{NH}) where {HD, NH}
     g = @index(Global, Linear) - 1
     half = HD ÷ 2
     t, r = divrem(g, NH * half)
@@ -591,8 +591,8 @@ end
         o = (t * NH + h) * HD
         a = x[o + i + 1]
         b = x[o + i + half + 1]
-        x[o + i + 1] = a * c - b * s
-        x[o + i + half + 1] = a * s + b * c
+        x[o + i + 1] = (a * c - b * s) * mscale
+        x[o + i + half + 1] = (a * s + b * c) * mscale
     end
 end
 
@@ -600,19 +600,21 @@ end
 @inline factor(f, i) = f[i + 1]
 
 """
-    rope_neox!(x, positions, base, factors, hd, nh) -> x
+    rope_neox!(x, positions, base, factors, hd, nh; mscale = 1) -> x
 
 Rotates, in place, each `hd`-value head of `x` (`nh` heads per position, positions in
 `positions`, 0-based) by NEOX rotary embedding: value `i` pairs with `i + hd/2`, at angle
-`position * base^(-2i/hd) / factors[i + 1]`, or with no factor when `isnothing(factors)`.
+`position * base^(-2i/hd) / factors[i + 1]`, or with no factor when `isnothing(factors)`; the rotated
+values are multiplied by `mscale` (ggml's attention factor). [`rope_layer`](@ref) gives the `factors` and
+`mscale` of linear and YaRN scaling.
 """
-function rope_neox!(x::DenseVector{Float32}, positions::DenseVector{<:Integer}, base::Real, factors, hd::Integer, nh::Integer)
+function rope_neox!(x::DenseVector{Float32}, positions::DenseVector{<:Integer}, base::Real, factors, hd::Integer, nh::Integer; mscale::Real = 1)
     iseven(hd) || throw(ArgumentError(lazy"head size $hd is odd"))
     length(x) == hd * nh * length(positions) ||
         throw(DimensionMismatch(lazy"x has $(length(x)) values, not hd * nh * positions = $(hd * nh * length(positions))"))
     isnothing(factors) || length(factors) == hd ÷ 2 || throw(DimensionMismatch(lazy"factors has $(length(factors)) values, not hd/2 = $(hd ÷ 2)"))
     backend = get_backend(x)
-    rope_neox_kernel!(backend, 256)(x, positions, Float32(base), factors, Val(Int(hd)), Val(Int(nh)); ndrange = length(positions) * nh * (hd ÷ 2))
+    rope_neox_kernel!(backend, 256)(x, positions, Float32(base), Float32(mscale), factors, Val(Int(hd)), Val(Int(nh)); ndrange = length(positions) * nh * (hd ÷ 2))
     return x
 end
 
@@ -621,9 +623,10 @@ end
 # The head `src[soff .+ (1:HD)]`, RMS-normalized (times `w`) when `normalize`, its first
 # `ROT` values rotated when `rotate` (NEOX pairs `i`, `i + ROT/2`, angle
 # `pos * base^(-2i/ROT) / factors[i]`; the rest pass through), times `scale`, written to
-# `dst[doff .+ (1:HD)]`; `dst` may be `src`. `hv` holds the head meanwhile.
+# `dst[doff .+ (1:HD)]`; `dst` may be `src`. The rotated values are also multiplied by `mscale`
+# (ggml's attention factor: it scales the cosines and sines). `hv` holds the head meanwhile.
 @inline function norm_rope_head!(
-        dst, doff, src, soff, w, normalize, rotate, scale, factors, pos, base, eps, hv, buf, part, li, ::Val{HD}, ::Val{ROT}, ::Val{WG}, ::Val{W}, backend
+        dst, doff, src, soff, w, normalize, rotate, scale, mscale, factors, pos, base, eps, hv, buf, part, li, ::Val{HD}, ::Val{ROT}, ::Val{WG}, ::Val{W}, backend
     ) where {HD, ROT, WG, W}
     acc = 0.0f0
     for d in li:WG:HD
@@ -635,13 +638,14 @@ end
     normalize || (s = 1.0f0)
     if rotate
         half = ROT ÷ 2
+        rscale = scale * mscale
         for i in (li - 1):WG:(half - 1)
             θ = Float32(pos) * base^(-2.0f0 * i / ROT) / factor(factors, i)
             sn, c = sincos(θ)
             a = scaled(hv[i + 1] * s, w, i + 1)
             b = scaled(hv[i + half + 1] * s, w, i + half + 1)
-            dst[doff + i + 1] = (a * c - b * sn) * scale
-            dst[doff + i + half + 1] = (a * sn + b * c) * scale
+            dst[doff + i + 1] = (a * c - b * sn) * rscale
+            dst[doff + i + half + 1] = (a * sn + b * c) * rscale
         end
         for d in (ROT + li):WG:HD
             dst[doff + d] = scaled(hv[d] * s, w, d) * scale
@@ -658,16 +662,16 @@ end
 # (`fmt` nothing), or into `hv` and from there, one block per thread, into a cache of `fmt`
 # blocks.
 @inline function cache_head!(
-        cache, ::Nothing, row, src, soff, w, normalize, rotate, factors, pos, base, eps, hv, buf, part, li, vhd::Val{HD}, vrot, vwg, vw, backend
+        cache, ::Nothing, row, src, soff, w, normalize, rotate, mscale, factors, pos, base, eps, hv, buf, part, li, vhd::Val{HD}, vrot, vwg, vw, backend
     ) where {HD}
-    norm_rope_head!(cache, row * HD, src, soff, w, normalize, rotate, 1.0f0, factors, pos, base, eps, hv, buf, part, li, vhd, vrot, vwg, vw, backend)
+    norm_rope_head!(cache, row * HD, src, soff, w, normalize, rotate, 1.0f0, mscale, factors, pos, base, eps, hv, buf, part, li, vhd, vrot, vwg, vw, backend)
     return nothing
 end
 
 @inline function cache_head!(
-        cache, fmt::KVBlockFormat, row, src, soff, w, normalize, rotate, factors, pos, base, eps, hv, buf, part, li, vhd::Val{HD}, vrot, vwg::Val{WG}, vw, backend
+        cache, fmt::KVBlockFormat, row, src, soff, w, normalize, rotate, mscale, factors, pos, base, eps, hv, buf, part, li, vhd::Val{HD}, vrot, vwg::Val{WG}, vw, backend
     ) where {HD, WG}
-    norm_rope_head!(hv, 0, src, soff, w, normalize, rotate, 1.0f0, factors, pos, base, eps, hv, buf, part, li, vhd, vrot, vwg, vw, backend)
+    norm_rope_head!(hv, 0, src, soff, w, normalize, rotate, 1.0f0, mscale, factors, pos, base, eps, hv, buf, part, li, vhd, vrot, vwg, vw, backend)
     @synchronize
     nb = HD ÷ block_elems(fmt)
     for b in (li - 1):WG:(nb - 1)
@@ -678,9 +682,9 @@ end
 
 # FP8 values need no scale, so the threads quantize 4 values each, as the hardware encodes them.
 @inline function cache_head!(
-        cache, fmt::F8E4M3Format, row, src, soff, w, normalize, rotate, factors, pos, base, eps, hv, buf, part, li, vhd::Val{HD}, vrot, vwg::Val{WG}, vw, backend
+        cache, fmt::F8E4M3Format, row, src, soff, w, normalize, rotate, mscale, factors, pos, base, eps, hv, buf, part, li, vhd::Val{HD}, vrot, vwg::Val{WG}, vw, backend
     ) where {HD, WG}
-    norm_rope_head!(hv, 0, src, soff, w, normalize, rotate, 1.0f0, factors, pos, base, eps, hv, buf, part, li, vhd, vrot, vwg, vw, backend)
+    norm_rope_head!(hv, 0, src, soff, w, normalize, rotate, 1.0f0, mscale, factors, pos, base, eps, hv, buf, part, li, vhd, vrot, vwg, vw, backend)
     @synchronize
     for i in (li - 1):WG:(HD ÷ 4 - 1)
         put_bytes!(cache, row * HD + 4i, f8_e4m3_encode4(cache, hv[4i + 1], hv[4i + 2], hv[4i + 3], hv[4i + 4]))
@@ -695,7 +699,7 @@ end
 # plain values). Only the last `NS` positions are written, so that no two of them share a
 # slot.
 @kernel function attn_heads_kernel!(
-        q, k, v, kcache, vcache, kfmt, vfmt, qw, kw, factors, positions, base, eps, qscale, qo, ko, vo, S, ::Val{VNORM},
+        q, k, v, kcache, vcache, kfmt, vfmt, qw, kw, factors, positions, base, mscale, eps, qscale, qo, ko, vo, S, ::Val{VNORM},
         ::Val{HD}, ::Val{ROT}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{WG}, ::Val{W}, backend
     ) where {VNORM, HD, ROT, NH, NKV, NS, WG, W}
     li = @index(Local, Linear)
@@ -706,24 +710,26 @@ end
     pos = Int(positions[t + 1])
     cached = pos + NS > Int(positions[end])
     if g < NH
-        norm_rope_head!(q, qo + t * S + g * HD, q, qo + t * S + g * HD, qw, true, true, qscale, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
+        norm_rope_head!(q, qo + t * S + g * HD, q, qo + t * S + g * HD, qw, true, true, qscale, mscale, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
     elseif g < NH + NKV
         kh = g - NH
-        cached && cache_head!(kcache, kfmt, (pos % NS) * NKV + kh, k, ko + t * S + kh * HD, kw, true, true, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
+        cached && cache_head!(kcache, kfmt, (pos % NS) * NKV + kh, k, ko + t * S + kh * HD, kw, true, true, mscale, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
     else
         vh = g - NH - NKV
-        cached && cache_head!(vcache, vfmt, (pos % NS) * NKV + vh, v, vo + t * S + vh * HD, nothing, VNORM, false, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
+        cached && cache_head!(vcache, vfmt, (pos % NS) * NKV + vh, v, vo + t * S + vh * HD, nothing, VNORM, false, mscale, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
     end
 end
 
 """
     attn_heads!(q, k, v, kcache, vcache, qw, kw, factors, positions, base, eps, hd, nh, nkv;
-                rot = hd, vnorm = true, qscale = 1) -> q
+                rot = hd, vnorm = true, qscale = 1, mscale = 1) -> q
 
 Prepares one position's attention inputs in one launch. Each head of `q` (`nh` of `hd`) is
 RMS-normalized times `qw`, its first `rot` values rotated (NEOX pairs `i`, `i + rot/2`,
 angle `pos * base^(-2i/rot) / factors[i+1]`; the rest pass through, all of them for
-`rot = 0`), and multiplied by `qscale`, in place. Each head of `k` (`nkv`) is normalized times `kw`, rotated, and
+`rot = 0`), and multiplied by `qscale`, in place. The rotated values of q and k are also multiplied by `mscale`
+(ggml's attention factor, which scales the cosines and sines).
+ Each head of `k` (`nkv`) is normalized times `kw`, rotated, and
 written to `kcache` at position `positions[1]`'s slot. Each head of `v` is normalized
 without a weight (unless `vnorm` is false) and written to `vcache`. `v` may be `k`: it is
 read unnormalized. The caches are `hd × nkv × ns`, slot slowest, of any float type (values
@@ -733,7 +739,7 @@ a block holding a non-finite value reads back as NaN); position `p` is in slot `
 function attn_heads!(
         q::DenseVector{Float32}, k::DenseVector{Float32}, v::DenseVector{Float32}, kcache::KVRows, vcache::KVRows,
         qw, kw, factors, positions::DenseVector{<:Integer}, base::Real, eps::Real, hd::Integer, nh::Integer, nkv::Integer;
-        rot::Integer = hd, vnorm::Bool = true, qscale::Real = 1
+        rot::Integer = hd, vnorm::Bool = true, qscale::Real = 1, mscale::Real = 1
     )
     iseven(hd) || throw(ArgumentError(lazy"head size $hd is odd"))
     iseven(rot) && 0 <= rot <= hd || throw(ArgumentError(lazy"rotated size $rot must be even and in 0:$hd"))
@@ -747,13 +753,13 @@ function attn_heads!(
     length(qw) == length(kw) == hd || throw(DimensionMismatch(lazy"q and k norm weights need hd = $hd values"))
     isnothing(factors) || length(factors) == rot ÷ 2 || throw(DimensionMismatch(lazy"factors has $(length(factors)) values, not rot/2 = $(rot ÷ 2)"))
     length(positions) == 1 || throw(DimensionMismatch(lazy"positions must hold one position, got $(length(positions))"))
-    launch_attn_heads!(q, k, v, 0, 0, 0, 0, kcache, vcache, qw, kw, factors, positions, base, eps, hd, nh, nkv, rot, vnorm, qscale)
+    launch_attn_heads!(q, k, v, 0, 0, 0, 0, kcache, vcache, qw, kw, factors, positions, base, mscale, eps, hd, nh, nkv, rot, vnorm, qscale)
     return q
 end
 
 """
     attn_heads!(y, R, qo, ko, vo, kcache, vcache, qw, kw, factors, positions, base, eps, hd, nh, nkv;
-                rot = hd, vnorm = true, qscale = 1) -> y
+                rot = hd, vnorm = true, qscale = 1, mscale = 1) -> y
 
 The same for `T = length(positions)` tokens at once: `y` holds `T` columns of `R` values,
 token `t`'s queries, keys and values starting after `y[t * R + qo]`, `y[t * R + ko]` and
@@ -763,7 +769,7 @@ to the caches, except where a later token of the chunk takes the same slot.
 function attn_heads!(
         y::DenseVector{Float32}, R::Integer, qo::Integer, ko::Integer, vo::Integer, kcache::KVRows, vcache::KVRows,
         qw, kw, factors, positions::DenseVector{<:Integer}, base::Real, eps::Real, hd::Integer, nh::Integer, nkv::Integer;
-        rot::Integer = hd, vnorm::Bool = true, qscale::Real = 1
+        rot::Integer = hd, vnorm::Bool = true, qscale::Real = 1, mscale::Real = 1
     )
     T = length(positions)
     iseven(hd) || throw(ArgumentError(lazy"head size $hd is odd"))
@@ -778,17 +784,17 @@ function attn_heads!(
     length(qw) == length(kw) == hd || throw(DimensionMismatch(lazy"q and k norm weights need hd = $hd values"))
     isnothing(factors) || length(factors) == rot ÷ 2 || throw(DimensionMismatch(lazy"factors has $(length(factors)) values, not rot/2 = $(rot ÷ 2)"))
     iszero(T) && return y
-    launch_attn_heads!(y, y, y, qo, ko, vo, R, kcache, vcache, qw, kw, factors, positions, base, eps, hd, nh, nkv, rot, vnorm, qscale)
+    launch_attn_heads!(y, y, y, qo, ko, vo, R, kcache, vcache, qw, kw, factors, positions, base, mscale, eps, hd, nh, nkv, rot, vnorm, qscale)
     return y
 end
 
-function launch_attn_heads!(q, k, v, qo, ko, vo, S, kcache, vcache, qw, kw, factors, positions, base, eps, hd, nh, nkv, rot, vnorm, qscale)
+function launch_attn_heads!(q, k, v, qo, ko, vo, S, kcache, vcache, qw, kw, factors, positions, base, mscale, eps, hd, nh, nkv, rot, vnorm, qscale)
     backend = get_backend(q)
     W = default_reduction_width(backend)
     wg = 256
     attn_heads_kernel!(backend, wg)(
         q, k, v, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), qw, kw, factors, positions,
-        Float32(base), Float32(eps), Float32(qscale), Int(qo), Int(ko), Int(vo), Int(S), Val(vnorm),
+        Float32(base), Float32(mscale), Float32(eps), Float32(qscale), Int(qo), Int(ko), Int(vo), Int(S), Val(vnorm),
         Val(Int(hd)), Val(Int(rot)), Val(Int(nh)), Val(Int(nkv)), Val(cache_length(kcache) ÷ (Int(hd) * Int(nkv))), Val(wg), Val(W), backend; ndrange = wg * (nh + 2nkv) * length(positions)
     )
     return nothing

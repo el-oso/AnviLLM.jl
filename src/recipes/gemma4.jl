@@ -16,21 +16,23 @@ function recipe(::Val{:gemma4}, f::GGUFForge.GGUFFile, to_device)
     swa = md["gemma4.attention.sliding_window_pattern"]
     nh = Int(md["gemma4.attention.head_count"])
     window = Int(md["gemma4.attention.sliding_window"])
-    rope_freqs = v32("rope_freqs.weight")
+    rope = rope_of(to_device)
+    rope_freqs = Float32.(vec(collect(GGUFForge.tensor_data(f, "rope_freqs.weight"))))
+    shared_freqs = to_device(rope_freqs)
     layers = map(0:(Int(md["gemma4.block_count"]) - 1)) do L
         p = "blk.$L."
         sliding = swa[L + 1]
         hd = Int(sliding ? md["gemma4.attention.key_length_swa"] : md["gemma4.attention.key_length"])
         has_v = haskey(f.index, p * "attn_v.weight")
-        S = AttentionSpec(
-            hd, nh, Int(md["gemma4.attention.head_count_kv"][L + 1]), sliding ? window : 0, !has_v,
-            Float32(sliding ? md["gemma4.rope.freq_base_swa"] : md["gemma4.rope.freq_base"]),
+        base, factors, mscale = rope_layer(
+            md, rope, md[sliding ? "gemma4.rope.freq_base_swa" : "gemma4.rope.freq_base"], hd, sliding ? nothing : rope_freqs; swa = sliding,
         )
+        S = AttentionSpec(hd, nh, Int(md["gemma4.attention.head_count_kv"][L + 1]), sliding ? window : 0, !has_v, base; mscale)
         qkv = [p * "attn_q.weight", p * "attn_k.weight"]
         has_v && push!(qkv, p * "attn_v.weight")
         attn = Attention{S}(
             q(qkv), q(p * "attn_output.weight"), v32(p * "attn_q_norm.weight"), v32(p * "attn_k_norm.weight"),
-            sliding ? nothing : rope_freqs,
+            sliding ? nothing : factors === rope_freqs ? shared_freqs : to_device(factors),
         )
         dense = GLU(q(p * "ffn_gate.weight"), q(p * "ffn_up.weight"), q(p * "ffn_down.weight"), gelu_glu)
         out_scale = Float32(only(collect(GGUFForge.tensor_data(f, p * "layer_output_scale.weight"))))
