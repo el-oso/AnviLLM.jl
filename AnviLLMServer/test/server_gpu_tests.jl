@@ -1187,7 +1187,8 @@ end
     draft = Float32[cos(1.3i) * 2 for i in 1:V]
     out = ROCArray(zeros(Int32, 1))
     n = 8000
-    near(counts, p) = all(abs.(counts ./ n .- p) .< 5 .* sqrt.(p .* (1 .- p) ./ n) .+ 1.0e-3)
+    # The largest deviation of the counts from the probabilities, in standard deviations.
+    deviation(counts, p) = maximum(abs.(counts ./ n .- p) ./ (sqrt.(p .* (1 .- p) ./ n) .+ 1.0e-3))
 
     # Filters that cut the distribution: top-k 4, top-p 0.9 and min-p 0.02. The allowed set holds tokens inside and
     # outside the sampler's own top-k.
@@ -1227,8 +1228,8 @@ end
         return counts
     end
     # The head-on distribution of the first token is that mixture, with one and with two proposals.
-    @test near(first_tokens(() -> Gate(allowed), 1), mixture)
-    @test near(first_tokens(() -> Gate(allowed), 2), mixture)
+    @test deviation(first_tokens(() -> Gate(allowed), 1), mixture) < 5
+    @test deviation(first_tokens(() -> Gate(allowed), 2), mixture) < 5
     # And the head-off path, `sample!` and `resample!`, makes the same one.
     s = A.Sampler(params, ROCArray(target); seed = 5)
     counts = zeros(Int, V)
@@ -1242,7 +1243,7 @@ end
         end
         counts[t + 1] += 1
     end
-    @test near(counts, mixture)
+    @test deviation(counts, mixture) < 5
 
     # A lazy constraint whose trigger is taken inside the cycle: the position after it is constrained, the one before is not.
     lazy_params = A.SamplingParams(temperature = 1.0, top_k = 0, top_p = 1.0, min_p = 0.0)
@@ -1279,12 +1280,8 @@ end
     r2 = A.Rejection(narrow, ROCArray(target), 1; seed = 9)
     A.propose!(out, r2, 1, ROCArray(copy(draft)), ())
     impossible = argmin(draft) - 1 # not among the head's three most likely tokens
-    kept = 0
-    for _ in 1:300
-        k, _ = A.verify!(out, r2, ROCArray(vcat(target, target)), [impossible], ())
-        kept += k
-    end
-    @test iszero(kept)
+    kept(n) = sum(A.verify!(out, r2, ROCArray(vcat(target, target)), [impossible], ())[1] for _ in 1:n)
+    @test iszero(kept(300))
 end
 
 @testitem "constraint statistics under the head, and a grammar error that is a 400" begin
@@ -1306,14 +1303,17 @@ end
     @test !AnviLLM.take_token!(c, Int('a')) && c.stats.tokens == 0 # tokens are counted by the engine
 
     # An automaton past its state limit is the request's error.
+    g = S.Grammar(S.parse_gbnf("root ::= \"abc\"\n"; token_id = _ -> nothing))
+    c = S.ActiveConstraint(g, trie, pool, S.ConstraintStats(), g.initial)
     for _ in 1:(8 * S.MAX_STATES)
         push!(g.state_stacks, Int32[])
     end
     err = try
-        AnviLLM.token_allowed(c, Int('b'))
+        AnviLLM.token_allowed(c, Int('a'))
         nothing
     catch e
         e
     end
-    @test err isa S.ApiError && err.status == 400 && occursin("too many states", err.message)
+    @test err isa S.ApiError
+    @test err.status == 400 && occursin("too many states", err.message)
 end

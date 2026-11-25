@@ -750,7 +750,8 @@ end
 
 Draws again after a [`sample!`](@ref) whose token was not allowed: the tokens that
 the bitset in `mask` at `offset` leaves out ([`apply_token_mask!`](@ref)) are removed from `logits`, and the
-draw uses the filters of `s.params` and the random noise of that `sample!`. The penalties are
+draw uses the filters of `s.params` and noise of its own, as llama.cpp's sampler draws again with the
+constraint applied first (the filters of the first draw are not the ones of this). The penalties are
 not applied again: `sample!` already changed `logits` with them. `allowed`, the number of tokens
 the bitset allows, lets top-k keep them all when there are no more than `top_k`.
 """
@@ -765,5 +766,7 @@ function resample!(
     # Top-k keeps every allowed token when there are no more than k of them; the search for its cut
     # would otherwise end among the many logits that the mask set to -Inf.
     use_cut, minp_log = sample_filter!(s, logits; top_k = allowed <= s.params.top_k ? 0 : s.params.top_k)
-    return draw!(out, logits, s, use_cut, minp_log, s.step - 1)
+    step = s.step
+    s.step += 1
+    return draw!(out, logits, s, use_cut, minp_log, step)
 end

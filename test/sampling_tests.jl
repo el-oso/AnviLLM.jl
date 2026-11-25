@@ -242,6 +242,13 @@ end
     resample!(out, xd, s, mask)
     @test Int(Array(out)[1]) in allowed
 
+    # The redraw has its own random number: the stream moves on by one for each draw.
+    s = Sampler(p, xd; seed = 12)
+    copyto!(xd, x)
+    sample!(out, xd, s)
+    resample!(out, xd, s, mask)
+    @test s.step == 2
+
     # The same seed and step give the same redraw; penalties are not applied twice.
     p = SamplingParams(temperature = 0.8, top_k = 0, top_p = 1, min_p = 0, repeat_penalty = 2, penalty_last_n = 8)
     draw_twice() = begin
