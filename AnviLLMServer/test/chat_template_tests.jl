@@ -24,8 +24,8 @@
         bos = token_text("tokenizer.ggml.bos_token_id")
         eos = token_text("tokenizer.ggml.eos_token_id")
         template = ChatTemplate(meta["tokenizer.chat_template"])
-        # llama.cpp's probe finds these templates take string content only (/props chat_template_caps).
-        @test (template.supports_string_content, template.supports_typed_content) == (true, false)
+        # llama.cpp's probe finds these templates take both string and typed content (/props chat_template_caps).
+        @test (template.supports_string_content, template.supports_typed_content) == (true, true)
         for req in requests
             request = JSON.parsefile(joinpath(dir, "requests", req * ".json"))
             expected = read(joinpath(dir, "expected", name, req * ".txt"), String)
@@ -348,6 +348,7 @@ end
     # Templates in content_templates/ with the answers of llama-server's /props chat_template_caps.
     dir = joinpath(@__DIR__, "content_templates")
     @test probe(read(joinpath(dir, "string_only.jinja"), String)) == (true, false, :joined)
+    @test probe(read(joinpath(dir, "string_or_parts.jinja"), String)) == (true, true, :as_sent)
     @test probe(read(joinpath(dir, "typed_only.jinja"), String)) == (false, true, :typed)
     @test probe(read(joinpath(dir, "string_and_typed.jinja"), String)) == (true, true, :as_sent)
     @test probe(read(joinpath(dir, "selectattr_typed.jinja"), String)) == (false, true, :typed)
@@ -355,7 +356,13 @@ end
     # The rules of common/jinja/caps.cpp on small templates.
     @test probe("{{ messages[0].content }}") == (true, false, :joined)
     @test probe("{{ messages[0].content | length }}{{ messages[0].content | trim }}") == (true, false, :joined)
-    @test probe("{% if messages[0].content is string %}{{ messages[0].content }}{% else %}{% for p in messages[0].content %}{{ p.text }}{% endfor %}{% endif %}") == (true, false, :joined)
+    @test probe("{% if messages[0].content is string %}{{ messages[0].content }}{% else %}{% for p in messages[0].content %}{{ p.text }}{% endfor %}{% endif %}") == (true, true, :as_sent)
+    # A template that tests `is string` is probed again with an array of text parts.
+    @test probe("{% if messages[0].content is string %}{{ messages[0].content }}{% else %}{{ raise_exception('parts') }}{% endif %}") == (true, false, :joined)
+    @test probe("{% if messages[0].content is string %}{{ messages[0].content }}{% else %}{{ messages[0].content | length }}{% endif %}") == (true, false, :joined)
+    @test probe("{% if messages[0].content is not string %}{% for p in messages[0].content %}{{ p.text }}{% endfor %}{% else %}{{ messages[0].content }}{% endif %}") == (true, true, :as_sent)
+    @test probe("{{ messages[0].content[0] }}{% if messages[0].content is string %}x{% endif %}") == (false, true, :typed)
+    @test probe("{% if messages[0].content is defined %}{{ messages[0].content }}{% endif %}") == (true, false, :joined)
     # Subscript, loop and selectattr count as array use, however the content is reached.
     @test probe("{{ messages[0].content[0] }}") == (false, true, :typed)
     @test probe("{% for m in messages %}{% set c = m['content'] %}{{ c[0] }}{% endfor %}") == (false, true, :typed)
@@ -387,7 +394,7 @@ end
     using AnviLLMServer, JSON
     dir = joinpath(@__DIR__, "chat_templates")
     # template => how the probe has the request's content handed over
-    formats = ["typed_only" => :typed, "string_only" => :joined, "string_and_typed" => :as_sent]
+    formats = ["typed_only" => :typed, "string_only" => :joined, "string_or_parts" => :as_sent, "string_and_typed" => :as_sent]
     requests = sort([splitext(f)[1] for f in readdir(joinpath(dir, "requests")) if startswith(f, "content_")])
     @test length(requests) == 3
     for (name, format) in formats
@@ -398,5 +405,43 @@ end
             expected = read(joinpath(dir, "expected", name, req * ".txt"), String)
             @test render(template, template_context(request; content_format = AnviLLMServer.content_format(template))) == expected
         end
+    end
+end
+
+@testitem "content probe matches llama.cpp on its bundled templates" begin
+    using AnviLLMServer
+    # llama-server /props chat_template_caps (string, typed) of llama.cpp b1b770d for each template of its
+    # models/templates directory (content_templates/llama_caps.tsv).
+    dir = "/home/el_oso/Documents/claude/llama.cpp-v1/models/templates"
+    # Templates the Jinja subset cannot complete the probe render for (`selectattr` on arrays, an
+    # integer mapping key, calling an undefined name); the probe finds neither content format.
+    unrunnable = [
+        "ByteDance-Seed-OSS.jinja", "meetkai-functionary-medium-v3.1.jinja", "mistralai-Mistral-Nemo-Instruct-2407.jinja",
+        "Mistral-Small-3.2-24B-Instruct-2506.jinja", "muse-spark.jinja", "tencent-Hy3.jinja", "unsloth-Apriel-1.5.jinja",
+    ]
+    recorded = [split(l, '\t') for l in eachline(joinpath(@__DIR__, "content_templates", "llama_caps.tsv"))]
+    @test length(recorded) > 70
+    n_checked = Ref(0)
+    if !isdir(dir)
+        @info "skipping bundled templates: $dir not found"
+    else
+        for (name, string_content, typed_content) in recorded
+            path = joinpath(dir, name)
+            isfile(path) || continue
+            template = try
+                ChatTemplate(read(path, String))
+            catch e
+                e isa ChatTemplateError || rethrow()
+                continue # a construct the Jinja subset does not parse
+            end
+            got = (template.supports_string_content, template.supports_typed_content)
+            if name in unrunnable
+                @test got == (false, false)
+            else
+                @test (name, got) == (name, (string_content == "true", typed_content == "true"))
+                n_checked[] += 1
+            end
+        end
+        @test n_checked[] > 50
     end
 end

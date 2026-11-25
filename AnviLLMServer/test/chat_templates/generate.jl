@@ -12,7 +12,7 @@
 
 using Downloads, JSON, GGUFForge
 
-const LLAMA_SERVER = get(ENV, "LLAMA_SERVER", "/home/el_oso/Documents/claude/llama.cpp/build/bin/llama-server")
+const LLAMA_SERVER = get(ENV, "LLAMA_SERVER", "/home/el_oso/Documents/claude/llama.cpp-v1/build/bin/llama-server")
 const MODELS = "/home/el_oso/Documents/claude/ornith15/models"
 const PORT = 8099
 const CPUS = get(ENV, "LLAMA_CPUS", "0-9")
@@ -85,7 +85,7 @@ end
 
 # Synthetic templates (content_templates/NAME.jinja) that take message content in each way the
 # probe distinguishes; they render the content_* requests only, hosted on the Ornith model.
-const CONTENT_TEMPLATES = ["typed_only", "string_only", "string_and_typed"]
+const CONTENT_TEMPLATES = ["typed_only", "string_only", "string_or_parts", "string_and_typed"]
 
 function main(args)
     wanted = isempty(args) ? vcat(first.(TEMPLATES), CONTENT_TEMPLATES) : args

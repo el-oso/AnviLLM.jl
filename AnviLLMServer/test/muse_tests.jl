@@ -85,8 +85,8 @@ end
         bos = String(tokens[Int(meta["tokenizer.ggml.bos_token_id"]) + 1])
         eos = String(tokens[Int(meta["tokenizer.ggml.eos_token_id"]) + 1])
         template = ChatTemplate(meta["tokenizer.chat_template"])
-        # llama.cpp's probe finds these templates take string content only (/props chat_template_caps).
-        @test (template.supports_string_content, template.supports_typed_content) == (true, false)
+        # llama.cpp's probe finds these templates take both string and typed content (/props chat_template_caps).
+        @test (template.supports_string_content, template.supports_typed_content) == (true, true)
         # The system block states the date, which the expected texts hold as of when they were generated.
         undated(text) = replace(text, r"Current date: \d{4}-\d\d-\d\d\." => "Current date: DATE.")
         for requests in ("requests", "muse_requests"), file in sort(readdir(joinpath(dir, requests)))

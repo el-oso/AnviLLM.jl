@@ -1,9 +1,7 @@
 <|im_start|>system
-You are terse.
-Answer in one line.<|im_end|>
+You are terse.Answer in one line.<|im_end|>
 <|im_start|>user
-First part.
-Second part.<|im_end|>
+First part.Second part.<|im_end|>
 <|im_start|>assistant
 <think>
 

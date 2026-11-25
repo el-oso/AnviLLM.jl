@@ -3,9 +3,7 @@ Reasoning effort is set to xhigh. Please think carefully through the task, valid
 
 Be brief.<|im_end|>
 <|im_start|>user
-A
-
-B<|im_end|>
+AB<|im_end|>
 <|im_start|>assistant
 <think>
 

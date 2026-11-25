@@ -1,8 +1,7 @@
 <|im_start|>system
 You are terse.<|im_end|>
 <|im_start|>user
-First part.
-Second part.<|im_end|>
+First part.Second part.<|im_end|>
 <|im_start|>assistant
 <think>
 

@@ -62,15 +62,6 @@ end
     # Requests whose bodies llama.cpp accepts although a field has the wrong type or the body
     # is not an object; the server answers them with HTTP 400.
     rejected_here = ["tokenize body array", "tokenize add_special string", "detokenize float"]
-    # Requests whose recorded answers come from a llama.cpp (b1b770d) that probes a template that
-    # tests `is string` a second time with array content, and so passes text parts unjoined to
-    # these models' templates. This server decides as llama.cpp f280b26's single probe does,
-    # which joins the parts with a newline (the merged assistant message of the Responses input
-    # differs the same way, "One.\nTwo." against "One.Two."). They must still answer 200.
-    other_chat_path = [
-        "apply-template content_parts", "chat input_tokens content_parts", "count_tokens system blocks",
-        "responses input_tokens assistant merge",
-    ]
     # Counts on which the Gemma 4 prompt differs from llama.cpp's; they must still answer 200.
     other_chat_path_for = Dict(
         "gemma4" => ["chat input_tokens no_generation_prompt", "responses input_tokens developer"],
@@ -90,7 +81,7 @@ end
                 status, body = post(c["path"], c["request"])
                 if c["name"] in rejected_here
                     @test status == 400
-                elseif c["name"] in other_chat_path || c["name"] in other_chat_path_for[name]
+                elseif c["name"] in other_chat_path_for[name]
                     @test (c["name"], status) == (c["name"], 200)
                 elseif c["status"] == 200
                     @test (c["name"], status) == (c["name"], 200)
@@ -120,7 +111,7 @@ end
     else
         chat = JSON.parsefile(joinpath(@__DIR__, "chat_templates", "requests", "content_parts.json"))
         anthropic = Dict("model" => "x", "max_tokens" => 8, "messages" => chat["messages"][2:end])
-        for name in ("typed_only", "string_only", "string_and_typed")
+        for name in ("typed_only", "string_only", "string_or_parts", "string_and_typed")
             source = read(joinpath(@__DIR__, "content_templates", name * ".jinja"), String)
             with_server(tokenizer_engine(gguf; template = source)) do post
                 count(text) = length(post("/tokenize", Dict("content" => text, "parse_special" => true))[2]["tokens"])

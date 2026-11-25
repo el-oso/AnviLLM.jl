@@ -1,10 +1,8 @@
 <|turn>system
 <|think|>
-Be brief.<turn|>
+ Be brief. <turn|>
 <|turn>user
-A
-
-B<turn|>
+AB<turn|>
 <|turn>model
 <turn|>
 <|turn>user

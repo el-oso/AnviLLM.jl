@@ -1,7 +1,15 @@
-<|system|>Be brief.<|end|>
-<|user|>A
+<|system|>
+Be brief.
+<|end|>
+<|user|>
+A
 
-B<|end|>
-<|assistant|><|end|>
-<|user|><|end|>
+B
+<|end|>
+<|assistant|>
+
+<|end|>
+<|user|>
+
+<|end|>
 <|assistant|>

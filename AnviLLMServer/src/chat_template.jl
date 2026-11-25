@@ -908,15 +908,17 @@ end
 
 const Scope = Dict{String, Any}
 
-# The message content of the capability probe (see `ChatTemplate`). A string with an identity
-# that records whether the template treats it as an array: `|selectattr`, an integer subscript
-# or a `for` loop over it. Every other value ignores `note_array_use!`.
+# The message content of the capability probe (see `ChatTemplate`): a string, or an array of
+# parts, with an identity that records how the template treats it. A template treats a value
+# as an array with `|selectattr`, an integer subscript or a `for` loop over it, and a string
+# with `is string`. Every other value ignores the `note_*` functions.
 mutable struct ProbeString <: AbstractString
     text::String
     used_as_array::Bool
+    tested_string::Bool
 end
 
-ProbeString(text::AbstractString) = ProbeString(String(text), false)
+ProbeString(text::AbstractString) = ProbeString(String(text), false, false)
 
 Base.ncodeunits(s::ProbeString) = ncodeunits(s.text)
 Base.codeunit(::ProbeString) = UInt8
@@ -925,8 +927,20 @@ Base.isvalid(s::ProbeString, i::Integer) = isvalid(s.text, i)
 Base.iterate(s::ProbeString, i::Int = firstindex(s.text)) = iterate(s.text, i)
 Base.String(s::ProbeString) = s.text
 
+mutable struct ProbeArray <: AbstractVector{Any}
+    items::Vector{Any}
+    used_as_array::Bool
+end
+
+ProbeArray(items::AbstractVector) = ProbeArray(Vector{Any}(items), false)
+
+Base.size(a::ProbeArray) = size(a.items)
+Base.getindex(a::ProbeArray, i::Int) = a.items[i]
+
 note_array_use!(v) = nothing
-note_array_use!(v::ProbeString) = (v.used_as_array = true; nothing)
+note_array_use!(v::Union{ProbeString, ProbeArray}) = (v.used_as_array = true; nothing)
+note_string_test!(v) = nothing
+note_string_test!(v::ProbeString) = (v.tested_string = true; nothing)
 # `name` is the built-in a template reaches for on `v`.
 note_builtin_use!(v, name::AbstractString) = name == "selectattr" ? note_array_use!(v) : nothing
 
@@ -1552,6 +1566,7 @@ end
 function evaluate(e::TestExpr, sc::Scope)
     v = evaluate(e.arg, sc)
     isempty(e.args.pos) && isempty(e.args.kw) || tplerror("test '", e.name, "' takes no arguments")
+    e.name == "string" && note_string_test!(v)
     return run_test(e.name, v) != e.negate
 end
 
@@ -1797,9 +1812,24 @@ const CONTENT_PROBE_MARKER = "STRING_MARKER"
 # `caps_get`, first case): render one user message whose content is a marker string and watch
 # what the template does with it. Typed content is supported when the template used the
 # content as an array; string content is not supported when rendering failed or when the
-# template used the content as an array and the marker is missing from the output.
+# template used the content as an array and the marker is missing from the output. A template
+# that tests the content with `is string` is rendered a second time with the content as an
+# array of one text part; typed content is supported too when that render succeeds and uses
+# the content as an array.
 function probe_content_support(body::Vector{Stmt})
     content = ProbeString(CONTENT_PROBE_MARKER)
+    rendered = render_probe(body, content)
+    typed = content.used_as_array
+    string = !isnothing(rendered) && !(typed && !occursin(CONTENT_PROBE_MARKER, rendered))
+    if content.tested_string
+        parts = ProbeArray([JSON.Object{String, Any}("type" => "text", "text" => CONTENT_PROBE_MARKER)])
+        !isnothing(render_probe(body, parts)) && parts.used_as_array && (typed = true)
+    end
+    return string, typed
+end
+
+# The rendering of `body` for one user message with `content`, or `nothing` when the template raises.
+function render_probe(body::Vector{Stmt}, content)
     sc = Scope(
         NOW_KEY => time(),
         "true" => true, "True" => true, "false" => false, "False" => false,
@@ -1810,14 +1840,12 @@ function probe_content_support(body::Vector{Stmt})
         "eos_token" => "",
         "add_generation_prompt" => true,
     )
-    rendered = try
+    return try
         render_block(body, sc)
     catch e
         e isa ChatTemplateError || rethrow()
         nothing
     end
-    isnothing(rendered) && return false, content.used_as_array
-    return !(content.used_as_array && !occursin(CONTENT_PROBE_MARKER, rendered)), content.used_as_array
 end
 
 """

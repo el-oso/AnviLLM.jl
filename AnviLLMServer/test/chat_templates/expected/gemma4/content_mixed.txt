@@ -2,8 +2,7 @@
 <|think|>
 You are terse.<turn|>
 <|turn>user
-First part.
-Second part.<turn|>
+First part.Second part.<turn|>
 <|turn>model
 Noted.<turn|>
 <|turn>user
