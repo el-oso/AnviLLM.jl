@@ -62,10 +62,11 @@ end
     # Requests whose bodies llama.cpp accepts although a field has the wrong type or the body
     # is not an object; the server answers them with HTTP 400.
     rejected_here = ["tokenize body array", "tokenize add_special string", "detokenize float"]
-    # Requests this server answers by its own chat path, which differs from llama.cpp's on every
-    # model: text parts are joined with a newline where llama.cpp passes them to a template that
-    # takes parts as they are (the merged assistant message of the Responses input differs the
-    # same way, "One.\nTwo." against "One.Two."). They must still answer 200.
+    # Requests whose recorded answers come from a llama.cpp (b1b770d) that probes a template that
+    # tests `is string` a second time with array content, and so passes text parts unjoined to
+    # these models' templates. This server decides as llama.cpp f280b26's single probe does,
+    # which joins the parts with a newline (the merged assistant message of the Responses input
+    # differs the same way, "One.\nTwo." against "One.Two."). They must still answer 200.
     other_chat_path = [
         "apply-template content_parts", "chat input_tokens content_parts", "count_tokens system blocks",
         "responses input_tokens assistant merge",
@@ -107,6 +108,31 @@ end
         end
     end
     n_models[] > 0 && @test n_compared[] > 100
+end
+
+@testitem "token routes hand message content to a template as its probe decides (real tokenizer)" setup = [TokenServer] begin
+    using JSON
+    using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
+
+    gguf = last(first(GGUFS))
+    if !isfile(joinpath(MODELS, gguf))
+        @info "skipping content formats in the token routes: $gguf not found"
+    else
+        chat = JSON.parsefile(joinpath(@__DIR__, "chat_templates", "requests", "content_parts.json"))
+        anthropic = Dict("model" => "x", "max_tokens" => 8, "messages" => chat["messages"][2:end])
+        for name in ("typed_only", "string_only", "string_and_typed")
+            source = read(joinpath(@__DIR__, "content_templates", name * ".jinja"), String)
+            with_server(tokenizer_engine(gguf; template = source)) do post
+                count(text) = length(post("/tokenize", Dict("content" => text, "parse_special" => true))[2]["tokens"])
+                status, applied = post("/apply-template", chat)
+                @test status == 200
+                @test applied["prompt"] == read(joinpath(@__DIR__, "chat_templates", "expected", name, "content_parts.txt"), String)
+                @test post("/v1/chat/completions/input_tokens", chat)[2]["input_tokens"] == count(applied["prompt"])
+                _, applied = post("/apply-template", anthropic)
+                @test post("/v1/messages/count_tokens", anthropic)[2]["input_tokens"] == count(applied["prompt"])
+            end
+        end
+    end
 end
 
 @testitem "token routes: invalid UTF-8 pieces are byte arrays, emoji pieces strings (real GGUF)" setup = [TokenServer] begin

@@ -908,6 +908,28 @@ end
 
 const Scope = Dict{String, Any}
 
+# The message content of the capability probe (see `ChatTemplate`). A string with an identity
+# that records whether the template treats it as an array: `|selectattr`, an integer subscript
+# or a `for` loop over it. Every other value ignores `note_array_use!`.
+mutable struct ProbeString <: AbstractString
+    text::String
+    used_as_array::Bool
+end
+
+ProbeString(text::AbstractString) = ProbeString(String(text), false)
+
+Base.ncodeunits(s::ProbeString) = ncodeunits(s.text)
+Base.codeunit(::ProbeString) = UInt8
+Base.codeunit(s::ProbeString, i::Integer) = codeunit(s.text, i)
+Base.isvalid(s::ProbeString, i::Integer) = isvalid(s.text, i)
+Base.iterate(s::ProbeString, i::Int = firstindex(s.text)) = iterate(s.text, i)
+Base.String(s::ProbeString) = s.text
+
+note_array_use!(v) = nothing
+note_array_use!(v::ProbeString) = (v.used_as_array = true; nothing)
+# `name` is the built-in a template reaches for on `v`.
+note_builtin_use!(v, name::AbstractString) = name == "selectattr" ? note_array_use!(v) : nothing
+
 isint(v) = v isa Integer && !(v isa Bool)
 isnum(v) = isint(v) || v isa AbstractFloat
 
@@ -1421,6 +1443,7 @@ const FILTER_ALIASES = Dict("count" => "length", "d" => "default", "trim" => "st
 const STRING_FILTERS = ("lower", "replace", "strip", "upper")
 
 function apply_filter(name::String, input, pos::Vector{Any}, kw::KwArgs)
+    note_builtin_use!(input, name)
     name = get(FILTER_ALIASES, name, name)
     if name in STRING_FILTERS && !(input isa AbstractString) && !(input isa Undefined)
         input = jstring(input)
@@ -1541,6 +1564,7 @@ end
 function evaluate(e::Attr, sc::Scope)
     obj = evaluate(e.obj, sc)
     obj isa LoopInfo && return loop_attribute(obj, e.key)
+    note_builtin_use!(obj, e.key)
     # A built-in method wins over a mapping key of the same name for `obj.name`.
     has_builtin(obj, e.key) && return BoundMethod(obj, e.key)
     obj isa AbstractDict && return get(obj, e.key, UNDEFINED)
@@ -1566,6 +1590,7 @@ function evaluate(e::Index, sc::Scope)
     key isa Undefined && return UNDEFINED
     (key isa AbstractString || isnum(key) || key isa Bool || isnothing(key)) || tplerror("unhashable subscript of type ", kind_of(key))
     obj isa Undefined && return UNDEFINED
+    isint(key) ? note_array_use!(obj) : key isa AbstractString && note_builtin_use!(obj, key)
     if obj isa AbstractDict
         v = lookup(obj, key)
         v isa Undefined && key isa AbstractString && has_builtin(obj, key) && return BoundMethod(obj, String(key))
@@ -1671,6 +1696,7 @@ end
 
 function exec(out::IO, s::ForStmt, sc::Scope)
     iterable = evaluate(s.iter, sc)
+    note_array_use!(iterable)
     items = if iterable isa Undefined
         Any[]
     elseif iterable isa AbstractVector
@@ -1755,9 +1781,58 @@ subscripts, slices and conditional expressions.
 struct ChatTemplate
     source::String
     body::Vector{Stmt}
+    supports_string_content::Bool
+    supports_typed_content::Bool
 end
 
-ChatTemplate(source::AbstractString) = ChatTemplate(String(source), parse_template(String(source)))
+function ChatTemplate(source::AbstractString)
+    body = parse_template(String(source))
+    string_content, typed_content = probe_content_support(body)
+    return ChatTemplate(String(source), body, string_content, typed_content)
+end
+
+const CONTENT_PROBE_MARKER = "STRING_MARKER"
+
+# llama.cpp's probe for how a template takes `message.content` (common/jinja/caps.cpp,
+# `caps_get`, first case): render one user message whose content is a marker string and watch
+# what the template does with it. Typed content is supported when the template used the
+# content as an array; string content is not supported when rendering failed or when the
+# template used the content as an array and the marker is missing from the output.
+function probe_content_support(body::Vector{Stmt})
+    content = ProbeString(CONTENT_PROBE_MARKER)
+    sc = Scope(
+        NOW_KEY => time(),
+        "true" => true, "True" => true, "false" => false, "False" => false,
+        "none" => nothing, "None" => nothing,
+        "messages" => Any[JSON.Object{String, Any}("role" => "user", "content" => content)],
+        "tools" => Any[],
+        "bos_token" => "",
+        "eos_token" => "",
+        "add_generation_prompt" => true,
+    )
+    rendered = try
+        render_block(body, sc)
+    catch e
+        e isa ChatTemplateError || rethrow()
+        nothing
+    end
+    isnothing(rendered) && return false, content.used_as_array
+    return !(content.used_as_array && !occursin(CONTENT_PROBE_MARKER, rendered)), content.used_as_array
+end
+
+"""
+    content_format(template::ChatTemplate)::Symbol
+
+How `template_context` hands message content to `template`, as llama.cpp decides from the
+template's probe: `:joined` (text parts joined into one string) when the template takes
+string content only, `:typed` (every content an array of `{type, text}` parts) when it takes
+typed content only, and `:as_sent` (strings stay strings, part arrays stay part arrays) when
+it takes both or neither.
+"""
+function content_format(t::ChatTemplate)
+    t.supports_string_content == t.supports_typed_content && return :as_sent
+    return t.supports_string_content ? :joined : :typed
+end
 
 """
     render(template::ChatTemplate, context::AbstractDict; now = time())::String
@@ -1797,16 +1872,27 @@ function text_content(content)
     return parts
 end
 
-function message_context(msg, typed_content::Bool, object_arguments::Bool)
+# Text parts joined with a newline, none before the first non-empty text (llama.cpp's
+# `messages_inp_normalizer::concat_content_parts`).
+function concat_text_parts(parts)
+    text = ""
+    for part in parts
+        isempty(text) || (text *= "\n")
+        text *= part["text"]
+    end
+    return text
+end
+
+function message_context(msg, format::Symbol, object_arguments::Bool)
     msg isa AbstractDict || tplerror("each message must be an object")
     haskey(msg, "role") || tplerror("message without a role")
     role = String(msg["role"])
     haskey(msg, "content") || haskey(msg, "tool_calls") || tplerror("a message needs 'content' or 'tool_calls'")
     content = text_content(get(msg, "content", nothing))
-    if !typed_content && content isa AbstractVector
-        # Text parts joined with a newline, as llama.cpp does for templates that take string content.
-        content = join((p["text"] for p in content), "\n")
-    elseif typed_content && content isa AbstractString
+    content isa AbstractVector && isempty(content) && (content = "")
+    if format === :joined && content isa AbstractVector
+        content = concat_text_parts(content)
+    elseif format === :typed && content isa AbstractString
         content = Any[JSON.Object{String, Any}("type" => "text", "text" => content)]
     end
     m = JSON.Object{String, Any}("role" => role == "developer" ? "system" : role, "content" => content)
@@ -1862,7 +1948,7 @@ end
 
 """
     template_context(request::AbstractDict; bos_token = "", eos_token = "",
-                     enable_thinking = true, typed_content = false,
+                     enable_thinking = true, content_format = :joined,
                      object_arguments = true)::JSON.Object{String,Any}
 
 The variables llama.cpp's server hands to a chat template for an OpenAI chat-completions
@@ -1872,9 +1958,11 @@ of `request["chat_template_kwargs"]`. A request's `reasoning_effort` replaces th
 name; a string value is set as both `reasoning_effort` and `reasoning_strength` (unless the
 kwargs set the latter), and `"none"` turns thinking off and leaves both unset.
 
-Messages are normalized: the `developer` role becomes `system`; content is a string, with
-text parts joined by a newline, unless `typed_content` asks for arrays of `{type, text}`
-parts; `reasoning_content`, `name` and `tool_call_id` are kept when non-empty; tool call
+Messages are normalized: the `developer` role becomes `system`; `content_format` (see
+[`content_format`](@ref), which derives it from a template) sets the content: `:joined` makes
+it a string with text parts joined by a newline, `:typed` an array of `{type, text}` parts
+(a string becomes one part), `:as_sent` leaves strings and part arrays as the request has them;
+`reasoning_content`, `name` and `tool_call_id` are kept when non-empty; tool call
 arguments given as a JSON string are parsed into a mapping when `object_arguments` is true
 (templates that iterate over the arguments need that) and printed as a JSON string
 otherwise.
@@ -1884,7 +1972,7 @@ that already begins with it; callers whose tokenizer also adds BOS drop that pre
 """
 function template_context(
         request::AbstractDict; bos_token::AbstractString = "", eos_token::AbstractString = "",
-        enable_thinking::Bool = true, typed_content::Bool = false, object_arguments::Bool = true,
+        enable_thinking::Bool = true, content_format::Symbol = :joined, object_arguments::Bool = true,
     )
     haskey(request, "messages") || tplerror("the request has no 'messages'")
     messages = request["messages"]
@@ -1894,7 +1982,7 @@ function template_context(
     effort = get(request, "reasoning_effort", nothing)
     effort == "none" && (enable_thinking = false)
     ctx = JSON.Object{String, Any}()
-    ctx["messages"] = Any[message_context(m, typed_content, object_arguments) for m in messages]
+    ctx["messages"] = Any[message_context(m, content_format, object_arguments) for m in messages]
     ctx["bos_token"] = String(bos_token)
     ctx["eos_token"] = String(eos_token)
     ctx["enable_thinking"] = enable_thinking

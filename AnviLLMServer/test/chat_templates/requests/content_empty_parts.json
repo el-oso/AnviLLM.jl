@@ -1,0 +1,8 @@
+{
+  "messages": [
+    {"role": "system", "content": [{"type": "text", "text": ""}, {"type": "text", "text": "Be brief."}]},
+    {"role": "user", "content": [{"type": "text", "text": "A"}, {"type": "text", "text": ""}, {"type": "text", "text": "B"}]},
+    {"role": "assistant", "content": []},
+    {"role": "user", "content": ""}
+  ]
+}

@@ -1,0 +1,13 @@
+{%- for message in messages -%}
+<|{{ message.role }}|>
+{%- if message.content is string %}
+{{ message.content }}
+{%- else %}
+{%- for part in message.content %}
+{{ part.text }}.
+{%- endfor %}
+{%- endif %}
+<|end|>
+{% endfor -%}
+{%- if add_generation_prompt %}<|assistant|>
+{% endif -%}

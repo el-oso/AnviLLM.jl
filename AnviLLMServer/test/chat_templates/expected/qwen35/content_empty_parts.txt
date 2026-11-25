@@ -1,0 +1,18 @@
+<|im_start|>system
+Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.
+
+Be brief.<|im_end|>
+<|im_start|>user
+A
+
+B<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+<|im_end|>
+<|im_start|>user
+<|im_end|>
+<|im_start|>assistant
+<think>

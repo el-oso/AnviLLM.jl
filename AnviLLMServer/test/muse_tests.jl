@@ -85,13 +85,15 @@ end
         bos = String(tokens[Int(meta["tokenizer.ggml.bos_token_id"]) + 1])
         eos = String(tokens[Int(meta["tokenizer.ggml.eos_token_id"]) + 1])
         template = ChatTemplate(meta["tokenizer.chat_template"])
+        # llama.cpp's probe finds these templates take string content only (/props chat_template_caps).
+        @test (template.supports_string_content, template.supports_typed_content) == (true, false)
         # The system block states the date, which the expected texts hold as of when they were generated.
         undated(text) = replace(text, r"Current date: \d{4}-\d\d-\d\d\." => "Current date: DATE.")
         for requests in ("requests", "muse_requests"), file in sort(readdir(joinpath(dir, requests)))
             endswith(file, ".json") || continue
             request = JSON.parsefile(joinpath(dir, requests, file))
             expected = read(joinpath(dir, "expected", "muse", replace(file, ".json" => ".txt")), String)
-            prompt = render(template, template_context(request; bos_token = bos, eos_token = eos))
+            prompt = render(template, template_context(request; bos_token = bos, eos_token = eos, content_format = AnviLLMServer.content_format(template)))
             startswith(prompt, bos) && (prompt = prompt[(ncodeunits(bos) + 1):end])
             @test undated(prompt) == undated(expected)
         end

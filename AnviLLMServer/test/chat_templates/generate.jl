@@ -4,7 +4,8 @@
 #
 #   julia --project=AnviLLMServer/test AnviLLMServer/test/chat_templates/generate.jl [template ...]
 #
-# The template text is read from the GGUF file that carries it and handed to llama-server
+# The template text is read from the GGUF file that carries it (or from content_templates/ for
+# the synthetic templates named in CONTENT_TEMPLATES) and handed to llama-server
 # with --chat-template-file, so the model that hosts the server only has to share the
 # template's tokenizer (BOS/EOS tokens). Hosting a template on a smaller model of the same
 # family avoids loading a 15 GB model just to render text. One server runs at a time.
@@ -55,13 +56,13 @@ function apply_template(body::String)
     return JSON.parse(text)["prompt"]::String
 end
 
-function generate(name, template_gguf, host_gguf; work_dir = mktempdir())
-    template = read_gguf(joinpath(MODELS, template_gguf)).metadata["tokenizer.chat_template"]
+function generate(name, template, host_gguf; prefix = "", work_dir = mktempdir())
     template_file = joinpath(work_dir, "$name.jinja")
     write(template_file, template)
     host = joinpath(MODELS, host_gguf)
     log = joinpath(work_dir, "llama-server-$name.log")
-    cmd = `taskset -c $CPUS $LLAMA_SERVER -m $host -ngl $NGL --no-warmup --no-repack -c 4096 --port $PORT --jinja --chat-template-file $template_file`
+    device = NGL == "0" ? `--device none` : ``
+    cmd = `taskset -c $CPUS $LLAMA_SERVER -m $host -ngl $NGL $device --no-warmup --no-repack -c 4096 --port $PORT --jinja --chat-template-file $template_file`
     proc = run(pipeline(cmd; stdout = log, stderr = log); wait = false)
     try
         wait_healthy(proc, log)
@@ -70,7 +71,7 @@ function generate(name, template_gguf, host_gguf; work_dir = mktempdir())
         # muse_requests/ holds requests written for the Muse Glimmer template alone.
         dirs = name == "muse" ? ["requests", "muse_requests"] : ["requests"]
         for dir in dirs, file in sort(readdir(joinpath(HERE, dir)))
-            endswith(file, ".json") || continue
+            endswith(file, ".json") && startswith(file, prefix) || continue
             prompt = apply_template(read(joinpath(HERE, dir, file), String))
             write(joinpath(outdir, replace(file, ".json" => ".txt")), prompt)
             println(name, "/", file, ": ", ncodeunits(prompt), " bytes")
@@ -82,10 +83,20 @@ function generate(name, template_gguf, host_gguf; work_dir = mktempdir())
     return
 end
 
+# Synthetic templates (content_templates/NAME.jinja) that take message content in each way the
+# probe distinguishes; they render the content_* requests only, hosted on the Ornith model.
+const CONTENT_TEMPLATES = ["typed_only", "string_only", "string_and_typed"]
+
 function main(args)
-    wanted = isempty(args) ? first.(TEMPLATES) : args
+    wanted = isempty(args) ? vcat(first.(TEMPLATES), CONTENT_TEMPLATES) : args
     for (name, (template_gguf, host_gguf)) in TEMPLATES
-        name in wanted && generate(name, template_gguf, host_gguf)
+        name in wanted || continue
+        template = read_gguf(joinpath(MODELS, template_gguf)).metadata["tokenizer.chat_template"]
+        generate(name, template, host_gguf)
+    end
+    for name in CONTENT_TEMPLATES
+        name in wanted || continue
+        generate(name, read(joinpath(HERE, "..", "content_templates", name * ".jinja"), String), "Ornith-1.5-9B-Q4_K_M.gguf"; prefix = "content_")
     end
     return
 end

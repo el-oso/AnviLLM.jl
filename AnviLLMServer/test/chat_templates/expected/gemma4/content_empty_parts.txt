@@ -1,0 +1,12 @@
+<|turn>system
+<|think|>
+Be brief.<turn|>
+<|turn>user
+A
+
+B<turn|>
+<|turn>model
+<turn|>
+<|turn>user
+<turn|>
+<|turn>model

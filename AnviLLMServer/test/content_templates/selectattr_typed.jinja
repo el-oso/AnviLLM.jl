@@ -1,0 +1,7 @@
+{%- for message in messages -%}
+<|{{ message.role }}|>
+{{ (message.content | selectattr('type', 'equalto', 'text') | map(attribute='text') | join(' ')) }}
+<|end|>
+{% endfor -%}
+{%- if add_generation_prompt %}<|assistant|>
+{% endif -%}

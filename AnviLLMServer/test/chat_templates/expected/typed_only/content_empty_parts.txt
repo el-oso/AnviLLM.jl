@@ -1,0 +1,5 @@
+<|system|>.Be brief..<|end|>
+<|user|>A..B.<|end|>
+<|assistant|>.<|end|>
+<|user|>.<|end|>
+<|assistant|>

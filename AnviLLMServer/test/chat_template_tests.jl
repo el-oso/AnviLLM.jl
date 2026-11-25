@@ -24,10 +24,12 @@
         bos = token_text("tokenizer.ggml.bos_token_id")
         eos = token_text("tokenizer.ggml.eos_token_id")
         template = ChatTemplate(meta["tokenizer.chat_template"])
+        # llama.cpp's probe finds these templates take string content only (/props chat_template_caps).
+        @test (template.supports_string_content, template.supports_typed_content) == (true, false)
         for req in requests
             request = JSON.parsefile(joinpath(dir, "requests", req * ".json"))
             expected = read(joinpath(dir, "expected", name, req * ".txt"), String)
-            prompt = render(template, template_context(request; bos_token = bos, eos_token = eos))
+            prompt = render(template, template_context(request; bos_token = bos, eos_token = eos, content_format = AnviLLMServer.content_format(template)))
             # The tokenizer adds BOS itself, so llama.cpp's prompt text does not start with it.
             !isempty(bos) && startswith(prompt, bos) && (prompt = prompt[(ncodeunits(bos) + 1):end])
             @test prompt == expected
@@ -306,7 +308,7 @@ end
     @test m[4]["tool_call_id"] == "c1" && m[4]["name"] == "f" && !haskey(m[4], "reasoning_content")
     @test ctx["tools"][1]["function"] == JSON.Object{String, Any}("name" => "f", "description" => "", "parameters" => JSON.Object{String, Any}())
 
-    typed = template_context(request; typed_content = true, object_arguments = false)
+    typed = template_context(request; content_format = :typed, object_arguments = false)
     @test typed["messages"][2]["content"] == [
         JSON.Object{String, Any}("type" => "text", "text" => "a"), JSON.Object{String, Any}("type" => "text", "text" => "b"),
     ]
@@ -337,4 +339,64 @@ end
     )
     out = render(ChatTemplate("{% for m in messages %}{{ m }}{% endfor %}|{{ s.upper() }}|{{ n + 1 }}|{{ f | tojson }}"), ctx)
     @test out == "bc|HELLO|6|0.5"
+end
+
+@testitem "content probe decides as llama.cpp's caps_get" begin
+    using AnviLLMServer
+    probe(src) = (t = ChatTemplate(src); (t.supports_string_content, t.supports_typed_content, AnviLLMServer.content_format(t)))
+
+    # Templates in content_templates/ with the answers of llama-server's /props chat_template_caps.
+    dir = joinpath(@__DIR__, "content_templates")
+    @test probe(read(joinpath(dir, "string_only.jinja"), String)) == (true, false, :joined)
+    @test probe(read(joinpath(dir, "typed_only.jinja"), String)) == (false, true, :typed)
+    @test probe(read(joinpath(dir, "string_and_typed.jinja"), String)) == (true, true, :as_sent)
+    @test probe(read(joinpath(dir, "selectattr_typed.jinja"), String)) == (false, true, :typed)
+
+    # The rules of common/jinja/caps.cpp on small templates.
+    @test probe("{{ messages[0].content }}") == (true, false, :joined)
+    @test probe("{{ messages[0].content | length }}{{ messages[0].content | trim }}") == (true, false, :joined)
+    @test probe("{% if messages[0].content is string %}{{ messages[0].content }}{% else %}{% for p in messages[0].content %}{{ p.text }}{% endfor %}{% endif %}") == (true, false, :joined)
+    # Subscript, loop and selectattr count as array use, however the content is reached.
+    @test probe("{{ messages[0].content[0] }}") == (false, true, :typed)
+    @test probe("{% for m in messages %}{% set c = m['content'] %}{{ c[0] }}{% endfor %}") == (false, true, :typed)
+    @test probe("{{ messages[0].content }}{{ messages[0].content[0] }}") == (true, true, :as_sent)
+    @test probe("{% for p in messages[0].content %}{{ p.text }}{% endfor %}") == (false, true, :typed)
+    @test probe("{{ messages[0].content }}{% for p in messages[0].content %}{% endfor %}") == (false, true, :typed)
+    @test probe("{{ messages[0].content | selectattr('type') }}") == (false, true, :typed)
+    # A slice is no array use; a rendering error leaves string content unsupported.
+    @test probe("{{ messages[0].content[1:] }}") == (true, false, :joined)
+    @test probe("{{ raise_exception('no') }}") == (false, false, :as_sent)
+    @test probe("{{ messages[0].content.nothing.deeper.still }}{{ undefined_name.x.y }}") == (true, false, :joined)
+    # The context is llama.cpp's: no system turn, empty token strings, an empty tools array.
+    @test probe("{% if tools is defined and tools | length == 0 and bos_token == '' and eos_token == '' and add_generation_prompt and messages | length == 1 %}{{ messages[0].content }}{% else %}{{ raise_exception('context') }}{% endif %}") == (true, false, :joined)
+end
+
+@testitem "content format of a request: joined, typed, as sent" begin
+    using AnviLLMServer, JSON
+    request = JSON.parse(read(joinpath(@__DIR__, "chat_templates", "requests", "content_empty_parts.json"), String))
+    contents(format) = [m["content"] for m in template_context(request; content_format = format)["messages"]]
+    part(text) = JSON.Object{String, Any}("type" => "text", "text" => text)
+
+    # No newline before the first non-empty text, one between every other pair of parts.
+    @test contents(:joined) == ["Be brief.", "A\n\nB", "", ""]
+    @test contents(:typed) == [[part(""), part("Be brief.")], [part("A"), part(""), part("B")], [part("")], [part("")]]
+    @test contents(:as_sent) == [[part(""), part("Be brief.")], [part("A"), part(""), part("B")], "", ""]
+end
+
+@testitem "content templates render byte for byte as llama.cpp (synthetic templates)" begin
+    using AnviLLMServer, JSON
+    dir = joinpath(@__DIR__, "chat_templates")
+    # template => how the probe has the request's content handed over
+    formats = ["typed_only" => :typed, "string_only" => :joined, "string_and_typed" => :as_sent]
+    requests = sort([splitext(f)[1] for f in readdir(joinpath(dir, "requests")) if startswith(f, "content_")])
+    @test length(requests) == 3
+    for (name, format) in formats
+        template = ChatTemplate(read(joinpath(@__DIR__, "content_templates", name * ".jinja"), String))
+        @test AnviLLMServer.content_format(template) == format
+        for req in requests
+            request = JSON.parsefile(joinpath(dir, "requests", req * ".json"))
+            expected = read(joinpath(dir, "expected", name, req * ".txt"), String)
+            @test render(template, template_context(request; content_format = AnviLLMServer.content_format(template))) == expected
+        end
+    end
 end

@@ -293,15 +293,18 @@ function Base.close(e::Engine)
     return nothing
 end
 
+# The variables the engine's chat template renders `body` with.
+prompt_context(e, body::AbstractDict) = template_context(body; bos_token = e.bos, eos_token = e.eos, content_format = content_format(e.template))
+
 # The prompt text for a request, and the part of it the template appends to open the reply
 # (`<think>\n`, for instance), which the reply parser needs to see.
 function render_prompt(e, body::AbstractDict)
     now = time() # one instant for both renderings, so that they differ only in the generation prompt
-    prompt = render(e.template, template_context(body; bos_token = e.bos, eos_token = e.eos); now)
+    prompt = render(e.template, prompt_context(e, body); now)
     e.format isa PlainReply && return prompt, ""
     opening = copy(body)
     opening["add_generation_prompt"] = false
-    without = render(e.template, template_context(opening; bos_token = e.bos, eos_token = e.eos); now)
+    without = render(e.template, prompt_context(e, opening); now)
     genprompt = startswith(prompt, without) ? slice(prompt, ncodeunits(without) + 1, ncodeunits(prompt)) : ""
     if e.format isa GemmaReply && endswith(prompt, "<turn|>\n")
         # A template that ends the prompt with a closed turn leaves the model's turn to us.
@@ -321,7 +324,7 @@ function strip_specials(e, prompt)
 end
 
 # The chat template's rendering of a request, as `/apply-template` answers it.
-chat_prompt(e, body::AbstractDict) = strip_specials(e, render(e.template, template_context(body; bos_token = e.bos, eos_token = e.eos)))
+chat_prompt(e, body::AbstractDict) = strip_specials(e, render(e.template, prompt_context(e, body)))
 
 # The token ids a request's prompt runs as, and the part of its text the template appends to
 # open the reply (see `render_prompt`).

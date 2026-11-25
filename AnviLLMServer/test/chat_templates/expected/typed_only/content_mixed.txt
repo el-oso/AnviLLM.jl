@@ -1,0 +1,5 @@
+<|system|>You are terse..<|end|>
+<|user|>First part..Second part..<|end|>
+<|assistant|>Noted..<|end|>
+<|user|>Go on..<|end|>
+<|assistant|>

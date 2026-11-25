@@ -1,0 +1,7 @@
+<|start|>system<|message|>Be brief.
+
+Reasoning strength: high.
+
+# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>A
+
+B<|eot|><|start|>assistant to=user<|message|><|eot|><|start|>user<|message|><|eot|><|start|>assistant

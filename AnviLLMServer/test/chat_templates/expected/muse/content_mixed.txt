@@ -1,0 +1,6 @@
+<|start|>system<|message|>You are terse.
+
+Reasoning strength: high.
+
+# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>First part.
+Second part.<|eot|><|start|>assistant to=user<|message|>Noted.<|eot|><|start|>user<|message|>Go on.<|eot|><|start|>assistant
