@@ -164,8 +164,11 @@ drawn on the device as usual and its id read back; the host checks it against th
 are the tokens the grammar allows in that state looked up (computed once per state, cached by
 state and by content), uploaded to the device as a bitset, and the token drawn again from
 the logits without the others. This is llama.cpp's rejection sampling, so the draws have its
-distribution. Decoding with a draft head is not combined with a grammar: the reply is decoded
-without the head, and the engine forgets the state it held.
+distribution. With a draft head, the head proposes freely and the target takes the tokens the grammar allows, as in
+llama.cpp (`common_sampler_sample_and_accept_n` and its rejection variant, `common/sampling.cpp`): greedy
+requests take the target's argmax when the grammar allows it and the argmax of the allowed tokens otherwise,
+sampled ones keep a proposal with probability `min(1, p/q)` where `p` is the sampler's distribution with the
+disallowed tokens zeroed and the rest rescaled. The state kept afterwards is the whole reply's, as without a grammar.
 
 Measured on Ornith-1.5-9B (Q4_K_M, 97 tokens/s without a constraint): a request without a
 constraint decodes as fast as before (97.30 against 97.36 tokens/s, medians of interleaved runs).
@@ -206,7 +209,7 @@ makes, for tool sets of every schema keyword the format handles.
   that cannot be converted a 500 or 400 with the reason, and `grammar` with tools a 400.
 
 A lazy grammar costs the host a few byte comparisons per token while it waits and the cost of
-a grammar afterwards; a request with tools is decoded without the draft head.
+a grammar afterwards; the free part of a request with tools and the grammar part are both decoded with the draft head.
 Templates of other families have no grammar: their tool calls are not parsed either, and
 `tool_choice: "required"` does not force one.
 
