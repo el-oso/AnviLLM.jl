@@ -466,9 +466,10 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
         st, m = e.state, e.model
         # Before the reply starts, so that a grammar that does not parse is an error response.
         active = begin_constraint(e, spec, genprompt)
-        # The draft head decodes only requests whose sampling the rejection rule reproduces.
+        # The draft head decodes only requests whose sampling the rejection rule reproduces, and a constrained
+        # request only until its lazy grammar starts: until then the reply is free.
         wants_probs = spec.n_probs > 0
-        heads = !isnothing(e.draft) && isnothing(active) && !wants_probs && AnviLLM.draft_compatible(spec.sampling)
+        heads = !isnothing(e.draft) && (isnothing(active) || active isa ToolConstraint && active.awaiting) && !wants_probs && AnviLLM.draft_compatible(spec.sampling)
         on_start(n)
         on_prefill(constrained_reply(spec, parse_reply(e.format, genprompt, "", spec.tools, true), true))
         t0 = time()
@@ -516,14 +517,11 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                 # Without a context shift the reply ends when the state holds `nctx - 1` tokens, as in llama.cpp.
                 return spec.max_tokens >= 0 && generated >= max(spec.max_tokens, 1) || !e.context_shift && n + generated >= e.nctx
             end
-            # A constrained reply is decoded without the draft head, which would have to follow
-            # the grammar too; the state then holds tokens the head has not seen.
-            if !heads
+            # Decodes the rest of the reply without the draft head, from the state after `history` (its length is `pos`).
+            function decode_plain!(history, pos)
                 post = wants_probs && spec.post_sampling_probs
                 sampler = Sampler(spec.sampling, st.logits; seed = spec.seed, probs = post)
                 window = AnviLLM.history_window(spec.sampling)
-                history = collect(Int32, tokens)
-                pos = n
                 while true
                     # The model's own distribution: the sampler changes the logits in place.
                     raw = wants_probs && !post ? Array(st.logits) : nothing
@@ -541,10 +539,34 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                     push!(e.held, token)
                     pos += 1
                 end
-            else
-                speculate!(e, consume, tokens, spec)
+                return nothing
             end
-            if isnothing(e.draft) || heads
+            # A reply under a grammar is decoded without the draft head, which would have to follow the grammar
+            # too; the state then holds tokens the head has not seen. A lazy grammar leaves the reply free until
+            # its trigger, so that part is decoded with the head, and the rest without it from the trigger token on.
+            paused, trigger = false, Int32(0)
+            if !heads
+                decode_plain!(collect(Int32, tokens), n)
+            else
+                function speculated(token)
+                    isnothing(active) || constrain!(active, st, nothing, token)
+                    consume(token) && return true
+                    if !isnothing(active) && !active.awaiting
+                        paused, trigger = true, token
+                        return true
+                    end
+                    return false
+                end
+                speculate!(e, speculated, tokens, spec)
+                if paused
+                    # The state and the head agree here; the trigger token is the first the head has not seen.
+                    keep!(e, length(e.held))
+                    AnviLLM.prefill!(st, m, Int32[trigger], length(e.held))
+                    push!(e.held, trigger)
+                    decode_plain!(collect(Int32, e.held), length(e.held))
+                end
+            end
+            if isnothing(e.draft) || heads && !paused
                 keep!(e, length(e.held))
             else
                 fall_back!(e)

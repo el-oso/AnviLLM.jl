@@ -285,8 +285,16 @@ end
             @test sp.cycles > 0 && sp.accepted > 0.7 * sp.drafted
             agree(body(user("List the planets of the solar system in order from the sun."); max_tokens = 200, think = true))
             tools = [Dict("type" => "function", "function" => Dict("name" => "get_weather", "description" => "Get the current weather for a city.", "parameters" => Dict("type" => "object", "properties" => Dict("city" => Dict("type" => "string")), "required" => ["city"])))]
-            tool_plain, _ = agree(body(user("What is the weather in Paris? Use the tool."); max_tokens = 400, tools))
-            @test length(tool_plain.reply.calls) == 1
+            # Tools that are not called: a lazy grammar waits for its trigger, so the head decodes the whole reply and the
+            # state is the one decoding without it leaves.
+            no_call, _ = agree(body(user("Say hello in one short sentence."); max_tokens = 300, tools))
+            @test isempty(no_call.reply.calls) && no_call.finish == :stop
+            # A call: the head decodes up to the trigger, the grammar and plain decoding the rest. The head has seen
+            # the tokens before the trigger and not the trigger, so the state afterwards is the one at that point, a
+            # prefix of the one plain decoding keeps, and the reply is the same.
+            (tool_plain, held_ref), (tool_got, held_got), _ = both(body(user("What is the weather in Paris? Use the tool."); max_tokens = 400, tools))
+            @test length(tool_plain.reply.calls) == 1 && key(tool_got) == key(tool_plain)
+            @test length(held_got) >= tool_got.prompt_tokens && length(held_got) < length(held_ref) && held_got == held_ref[1:length(held_got)]
             short, _ = agree(body(user("Say hello in one short sentence."); max_tokens = 300))
             @test short.finish == :stop
 
