@@ -55,24 +55,40 @@ function chat_completions(e, r, body)
         logprobs = isempty(c.probs) ? nothing : probs_json(c.probs, post)
         return send_json!(r, 200, chat_response(id, e.alias, c.reply, differ.ids, c.finish, c.prompt_tokens, c.completion_tokens; logprobs))
     end
-    # The latest token's probabilities go out with the next chunk that has a delta, as llama-server sends them.
+    # With probabilities, a token's go out with the chunks its text causes, as llama-server sends them: on the last of
+    # the token's chunks, and on none when the token causes none, except that the first token's go on the role chunk
+    # when it causes no other (the role chunk waits for the first token).
+    wants = spec.n_probs > 0
     latest = Ref{Union{Nothing, TokenProbs}}(nothing)
+    role_pending, ntokens = wants, 0
+    function take()
+        t = latest[]
+        latest[] = nothing
+        return isnothing(t) ? nothing : probs_json((t,), post)
+    end
+    function send_role(logprobs)
+        role_pending = false
+        return sse!(r, sse(chunk_json(id, e.alias, obj("role" => "assistant", "content" => nothing); logprobs)))
+    end
+    settle() = role_pending && ntokens > 0 && send_role(take())
     function emit(reply)
         d = advance!(differ, reply)
         isempty(d) && return nothing
-        logprobs = isnothing(latest[]) ? nothing : probs_json((latest[],), post)
-        latest[] = nothing
-        return sse!(r, sse(chunk_json(id, e.alias, d; logprobs)))
+        role_pending && send_role(nothing)
+        return sse!(r, sse(chunk_json(id, e.alias, d; logprobs = take())))
     end
-    function begin_stream(_)
-        start_sse!(r)
-        return sse!(r, sse(chunk_json(id, e.alias, obj("role" => "assistant", "content" => nothing))))
-    end
-    options = spec.n_probs > 0 ? (; on_token = t -> (latest[] = t)) : (;)
+    begin_stream(_) = (start_sse!(r); wants ? nothing : send_role(nothing))
+    on_token(t) = (settle(); ntokens += 1; latest[] = t)
+    options = wants ? (; on_token) : (;)
     c = complete(e, body, spec; on_start = begin_stream, on_reply = emit, options...)
-    # Text held back until the end belongs to the last token, whose entry carries it.
-    isnothing(latest[]) || (latest[] = last(c.probs))
+    # Text the stop filter held back is sent with the end-of-generation token and with no other.
+    ended_by_eog_token = c.finish === :stop && isnothing(c.stop_string)
+    last_token = latest[]
+    latest[] = ended_by_eog_token && !isnothing(last_token) ? last(c.probs) : nothing
     emit(c.reply)
+    latest[] = last_token
+    settle()
+    role_pending && send_role(nothing)
     sse!(r, sse(chunk_json(id, e.alias, obj(), openai_finish(c.finish, c.reply))))
     spec.include_usage && sse!(r, sse(usage_chunk_json(id, e.alias, c.prompt_tokens, c.completion_tokens)))
     return sse!(r, sse("[DONE]"))

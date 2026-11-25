@@ -449,11 +449,12 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
             run_prompt!(e, tokens, start)
             t1 = time()
             log_request("prompt: ", n - start, " tokens in ", seconds(t1 - t0), " s")
-            decoder, stopper, bytes = TextDecoder(), StopFilter(spec.stops), UInt8[]
+            tt, bytes = TokenText(spec.stops), UInt8[]
+            stopper = tt.stopper
+            eog_token = nothing
             text, generated, finish = "", 0, :length
             entries = TokenProbs[]
-            # A token's text with the control tokens left out, as llama-server names the candidates.
-            piece(id) = String(detokenize!(UInt8[], e.tokenizer, (id,); special = false))
+            piece(id) = token_piece(i -> String(detokenize!(UInt8[], e.tokenizer, (i,); special = false)), e.tokenizer.nvocab, id)
             # Keeps the probabilities `probs = (prob, top)` of `token`, which added `sent` to the reply.
             function record!(token, probs, sent)
                 isnothing(probs) && return nothing
@@ -466,15 +467,15 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                 progress!()
                 if is_eog(e.tokenizer, token)
                     finish = :stop
-                    record!(token, probs, piece(token))
+                    eog_token = token
+                    at_boundary(tt) && record!(token, probs, piece(token))
                     return true
                 end
                 generated += 1
                 empty!(bytes)
                 detokenize!(bytes, e.tokenizer, (token,); special = true)
-                released = feed!(stopper, decode!(decoder, bytes))
-                # A token that ends inside a character has no entry, as in llama-server; the token that completes it carries the text.
-                isempty(decoder.pending) && record!(token, probs, released)
+                released, complete = release_token!(tt, bytes)
+                complete && record!(token, probs, released)
                 if !isempty(released)
                     text *= released
                     on_reply(constrained_reply(spec, parse_reply(e.format, genprompt, text, spec.tools, true), true))
@@ -500,13 +501,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                     sample!(st, sampler, view(history, max(firstindex(history), lastindex(history) - window + 1):lastindex(history)))
                     token = only(Array(st.row))
                     isnothing(active) || (token = constrain!(active, st, sampler, token))
-                    probs = if !wants_probs
-                        nothing
-                    elseif post
-                        post_sampling_probs(sampler.host, token, spec.n_probs, piece)
-                    else
-                        pre_sampling_probs(view(raw, 1:min(length(raw), e.tokenizer.nvocab)), token, spec.n_probs, piece)
-                    end
+                    probs = wants_probs ? draw_probs(sampler, raw, token, spec.n_probs, e.tokenizer.nvocab, piece) : nothing
                     consume(token, probs) && break
                     push!(history, token)
                     if e.context_shift && length(e.held) + 1 >= e.nctx
@@ -534,16 +529,8 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                 )
             end
             log_request("reply: ", generated, " tokens in ", seconds(time() - t1), " s, ", finish)
-            text *= feed!(stopper, flush!(decoder))
-            if isnothing(stopper.hit)
-                held = finish!(stopper)
-                text *= held
-                # The held text is sent with the last token, as llama-server sends it.
-                if !isempty(held) && !isempty(entries)
-                    final = pop!(entries)
-                    push!(entries, TokenProbs(final.id, final.text * held, final.prob, final.top))
-                end
-            elseif !spec.stream && !isempty(entries)
+            text *= finish_text!(tt, entries, eog_token)
+            if !isnothing(stopper.hit) && !spec.stream && !isempty(entries)
                 # A reply that ends at a stop string reports without as many tokens as the string has, as llama-server does.
                 stop_tokens = AnviLLM.tokenize(e.tokenizer, stopper.hit; parse_special = false, add_special = false)
                 resize!(entries, length(entries) - min(length(stop_tokens), length(entries)))

@@ -161,31 +161,38 @@ end
     using AnviLLMServer
     const S = AnviLLMServer
 
-    # A stand-in engine that generates `script`, a vector of `(piece, released)` per token: `released` is the text the
-    # reply gains with the token (empty for a held-back or unfinished piece).
+    # A stand-in engine that generates the tokens of `script`, each the bytes of its text, with the reply's text
+    # split among them as `Engine` splits it; the reply ends with an end-of-generation token when `eog`, else at the
+    # token limit. Token `i` has the id `100 + i`.
     struct Scripted
         alias::String
         defaults::Dict{String, Any}
-        script::Vector{Tuple{String, String}}
+        script::Vector{Vector{UInt8}}
+        eog::Bool
     end
-    Scripted(script) = Scripted("m", Dict{String, Any}(), script)
+    Scripted(script; eog = false) = Scripted("m", Dict{String, Any}(), [Vector{UInt8}(codeunits(s)) for s in script], eog)
 
     entry(i, text) = S.TokenProbs(100 + i, text, 0.5f0, [S.TokenProb(100 + i, text, 0.5f0), S.TokenProb(200 + i, "x", 0.25f0)])
 
     function S.complete(e::Scripted, body, spec; on_start = identity, on_reply = identity, on_token = identity)
         on_start(3)
+        tt = S.TokenText(spec.stops)
         text, entries = "", S.TokenProbs[]
-        for (i, (_, released)) in enumerate(e.script)
-            t = entry(i, released)
-            push!(entries, t)
-            spec.n_probs > 0 && on_token(t)
+        record!(i, sent) = spec.n_probs > 0 && (t = entry(i, sent); push!(entries, t); on_token(t))
+        for (i, bytes) in enumerate(e.script)
+            released, complete = S.release_token!(tt, bytes)
+            complete && record!(i, released)
             if !isempty(released)
                 text *= released
                 on_reply(S.parse_reply(S.PlainReply(), "", text, spec.tools, true))
             end
+            isnothing(tt.stopper.hit) || break
         end
+        eog = e.eog && isnothing(tt.stopper.hit)
+        eog && S.at_boundary(tt) && record!(length(e.script) + 1, "")
+        text *= S.finish_text!(tt, entries, eog ? 100 + length(e.script) + 1 : nothing)
         reply = S.parse_reply(S.PlainReply(), "", text, spec.tools, false)
-        return S.Completion(reply, :stop, nothing, 3, length(e.script), 3, spec.n_probs > 0 ? entries : S.TokenProbs[])
+        return S.Completion(reply, eog || !isnothing(tt.stopper.hit) ? :stop : :length, tt.stopper.hit, 3, length(e.script), 3, entries)
     end
 
     mutable struct Recorder
@@ -199,33 +206,163 @@ end
     S.sse!(r::Recorder, text::AbstractString) = (isempty(text) || push!(r.events, text); nothing)
 end
 
+@testitem "logprobs: a token's text is what the reply gains with it, as llama-server splits it" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+
+    release(t, s) = S.release_token!(t, Vector{UInt8}(codeunits(s)))
+    # A token that ends inside a character releases nothing; the one that completes it releases the text since the last release.
+    t = S.TokenText(String[])
+    @test release(t, "ab\xe2") == ("", false) && !S.at_boundary(t)
+    @test release(t, "\x82\xac") == ("ab€", true) && S.at_boundary(t)
+    @test release(t, "c") == ("c", true)
+    # The stop filter sees the carried text too.
+    t = S.TokenText(["b€"])
+    @test release(t, "ab\xe2") == ("", false)
+    @test release(t, "\x82\xac") == ("a", true) && t.stopper.hit == "b€"
+
+    # Held text at the end: with the end-of-generation token it belongs to that token's entry, after a limit to none.
+    function ending(eog)
+        t = S.TokenText(["primary colors are blue"])
+        @test release(t, "The ") == ("The ", true) && release(t, "primary colors") == ("", true)
+        entries = [S.TokenProbs(1, "The ", 0.5f0, S.TokenProb[]), S.TokenProbs(2, "", 0.5f0, S.TokenProb[])]
+        return S.finish_text!(t, entries, eog ? 2 : nothing), entries
+    end
+    rest, entries = ending(false)
+    @test rest == "primary colors" && [e.text for e in entries] == ["The ", ""]
+    rest, entries = ending(true)
+    @test rest == "primary colors" && [e.text for e in entries] == ["The ", "primary colors"]
+    # A stop string drops the held text.
+    t = S.TokenText(["ab"])
+    release(t, "xa")
+    release(t, "b")
+    @test S.finish_text!(t, S.TokenProbs[], nothing) == "" && t.stopper.hit == "ab"
+    # An unfinished character at the end becomes U+FFFD in the reply and in no entry.
+    t = S.TokenText(String[])
+    release(t, "a\xe2")
+    @test S.finish_text!(t, S.TokenProbs[], nothing) == "a�"
+
+    # Candidates beyond the vocabulary (the logits can be longer) have no text rather than an error.
+    @test S.token_piece(i -> "t$i", 4, 3) == "t3" && S.token_piece(i -> error("no piece"), 4, 4) == ""
+end
+
 @testitem "logprobs: replies and streams carry each token's probabilities" setup = [ProbsEngine] begin
     using AnviLLMServer, JSON
     const S = AnviLLMServer
     using .ProbsEngine: Scripted, Recorder
 
-    engine = Scripted([("Hel", "Hel"), ("l", ""), ("o", "lo"), ("!", "!")])
-    ask(extra) = (r = Recorder(); S.chat_completions(engine, r, JSON.parse("""{"messages":[{"role":"user","content":"hi"}],$extra}""")); r)
+    ask(engine, extra) = (r = Recorder(); S.chat_completions(engine, r, JSON.parse("""{"messages":[{"role":"user","content":"hi"}],$extra}""")); r)
+    chunks(r) = [JSON.parse(m[1]) for m in eachmatch(r"data: (\{.*\})\n\n", join(r.events))]
+    delta(c) = c["choices"][1]["delta"]
+    ids(c) = haskey(c["choices"][1], "logprobs") ? [e["id"] for e in c["choices"][1]["logprobs"]["content"]] : nothing
+    asked = """ "logprobs":true,"top_logprobs":2 """
 
     # Whole: every token, in the choice's `logprobs`; nothing without the request.
-    r = ask(""" "logprobs":true,"top_logprobs":2 """)
+    engine = Scripted(["Hel", "l", "o", "!"])
+    r = ask(engine, asked)
     content = r.body["choices"][1]["logprobs"]["content"]
-    @test [e["id"] for e in content] == [101, 102, 103, 104] && [e["token"] for e in content] == ["Hel", "", "lo", "!"]
+    @test [e["id"] for e in content] == [101, 102, 103, 104] && [e["token"] for e in content] == ["Hel", "l", "o", "!"]
     @test all(e -> length(e["top_logprobs"]) == 2, content)
-    @test !haskey(ask(""" "max_tokens":3 """).body["choices"][1], "logprobs")
-
-    # Streamed: a chunk with text has the probabilities of the token that produced it, and one without has none, so the
-    # held-back token's are not sent.
-    r = ask(""" "logprobs":true,"top_logprobs":2,"stream":true """)
-    chunks = [JSON.parse(m[1]) for m in eachmatch(r"data: (\{.*\})\n\n", join(r.events))]
-    withtext = [c for c in chunks if haskey(c["choices"][1]["delta"], "content") && !isnothing(c["choices"][1]["delta"]["content"])]
-    @test [c["choices"][1]["delta"]["content"] for c in withtext] == ["Hel", "lo", "!"]
-    @test [[e["id"] for e in c["choices"][1]["logprobs"]["content"]] for c in withtext] == [[101], [103], [104]]
-    others = [c for c in chunks if !(c in withtext)]
-    @test !isempty(others) && all(c -> !haskey(c["choices"][1], "logprobs"), others)
-    @test all(c -> length(c["choices"][1]["logprobs"]["content"][1]["top_logprobs"]) == 2, withtext)
-    # After sampling: `prob` and `top_probs`.
-    r = ask(""" "logprobs":true,"top_logprobs":2,"post_sampling_probs":true """)
+    @test !haskey(ask(engine, """ "max_tokens":3 """).body["choices"][1], "logprobs")
+    r = ask(engine, """ "logprobs":true,"top_logprobs":2,"post_sampling_probs":true """)
     e = r.body["choices"][1]["logprobs"]["content"][1]
     @test e["prob"] == 0.5 && length(e["top_probs"]) == 2 && !haskey(e, "logprob")
+
+    # Streamed: a token's entry is on the chunk its text causes and on no other.
+    cs = chunks(ask(engine, asked * ",\"stream\":true"))
+    @test delta(cs[1]) == Dict("role" => "assistant", "content" => nothing) && isnothing(ids(cs[1]))
+    @test [(get(delta(c), "content", nothing), ids(c)) for c in cs[2:(end - 1)]] == [("Hel", [101]), ("l", [102]), ("o", [103]), ("!", [104])]
+    @test isempty(delta(cs[end])) && isnothing(ids(cs[end]))
+
+    # A character split over two tokens: one chunk and one entry, with the bytes of both.
+    cs = chunks(ask(Scripted(["ab\xe2", "\x82\xac"]), asked * ",\"stream\":true"))
+    text = [c for c in cs[2:(end - 1)]]
+    @test length(text) == 1 && delta(text[1])["content"] == "ab€" && ids(text[1]) == [102]
+    @test text[1]["choices"][1]["logprobs"]["content"][1]["bytes"] == [97, 98, 226, 130, 172]
+    content = ask(Scripted(["ab\xe2", "\x82\xac"]), asked).body["choices"][1]["logprobs"]["content"]
+    @test [(e["id"], e["token"]) for e in content] == [(102, "ab€")]
+
+    # A first token without text puts its entry on the role chunk; a later one without text loses it.
+    cs = chunks(ask(Scripted(["", "Hi", "", "!"]), asked * ",\"stream\":true"))
+    @test ids(cs[1]) == [101] && delta(cs[1])["role"] == "assistant"
+    @test [(get(delta(c), "content", nothing), ids(c)) for c in cs[2:(end - 1)]] == [("Hi", [102]), ("!", [104])]
+    # A first token with text leaves the role chunk bare.
+    cs = chunks(ask(Scripted(["Hi", "!"]), asked * ",\"stream\":true"))
+    @test isnothing(ids(cs[1])) && ids(cs[2]) == [101]
+    # Without probabilities the role chunk comes first as always.
+    cs = chunks(ask(Scripted(["Hi"]), """ "stream":true """))
+    @test delta(cs[1])["role"] == "assistant" && all(c -> isnothing(ids(c)), cs)
+
+    # Text held for a stop string when a limit ends the reply is in the content but in no entry, and no chunk carries the
+    # last token's entry; with the end-of-generation token the held text goes with that token's entry.
+    stop = asked * ",\"stop\":[\"primary colors are blue\"]"
+    limited = Scripted(["The ", "primary colors"])
+    content = ask(limited, stop).body
+    @test content["choices"][1]["message"]["content"] == "The primary colors"
+    @test [e["token"] for e in content["choices"][1]["logprobs"]["content"]] == ["The ", ""]
+    cs = chunks(ask(limited, stop * ",\"stream\":true"))
+    @test [(get(delta(c), "content", nothing), ids(c)) for c in cs[2:(end - 1)]] == [("The ", [101]), ("primary colors", nothing)]
+    ended = Scripted(["The ", "primary colors"]; eog = true)
+    @test [e["token"] for e in ask(ended, stop).body["choices"][1]["logprobs"]["content"]] == ["The ", "", "primary colors"]
+    cs = chunks(ask(ended, stop * ",\"stream\":true"))
+    @test [(get(delta(c), "content", nothing), ids(c)) for c in cs[2:(end - 1)]] == [("The ", [101]), ("primary colors", [103])]
+    # A stop string ends the reply: its text is not sent.
+    cs = chunks(ask(Scripted(["The ", "primary", " colors"]), asked * ",\"stop\":[\"primary\"],\"stream\":true"))
+    @test [(get(delta(c), "content", nothing), ids(c)) for c in cs[2:(end - 1)]] == [("The ", [101])]
+end
+
+@testitem "logprobs: probabilities after sampling against a Float64 reference" begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+    const AL = AnviLLM
+
+    # llama.cpp's chain: top-k keeps the k largest, top-p the smallest set whose probabilities reach p (softmax of the
+    # kept logits), then the temperature and the last softmax.
+    function reference(logits, k, p, temperature)
+        order = sortperm(logits; rev = true, alg = MergeSort)[1:k]
+        x = Float64.(logits[order])
+        probs = exp.(x .- maximum(x)) ./ sum(exp.(x .- maximum(x)))
+        keep = something(findfirst(>=(p), cumsum(probs)), k)
+        x = x[1:keep] ./ temperature
+        return order[1:keep] .- 1, exp.(x .- maximum(x)) ./ sum(exp.(x .- maximum(x)))
+    end
+    logits = Float32[2.0, 4.0, 3.5, -1.0, 3.9, 0.5, 3.0, 1.0]
+    for (k, p, temperature) in ((5, 0.8, 0.7), (3, 1.0, 1.3), (8, 0.5, 1.0), (2, 0.99, 0.2))
+        params = SamplingParams(; temperature = Float32(temperature), top_k = k, top_p = Float32(p), min_p = 0.0f0)
+        ch = AL.SamplerChain(params, length(logits); seed = 7, probs = true)
+        token = AL.chain_sample!(ch, logits, Int32[])
+        prob, top = S.post_sampling_probs(ch, token, 100, id -> "t$id")
+        want_ids, want = reference(logits, k, p, temperature)
+        @test [t.id for t in top] == want_ids
+        @test all(i -> isapprox(top[i].prob, want[i]; rtol = 1.0e-5), eachindex(want))
+        @test sum(t.prob for t in top) ≈ 1 atol = 1.0e-6
+        @test isapprox(prob, want[findfirst(==(token), want_ids)]; rtol = 1.0e-5)
+        # Asked for fewer, the first are the most probable.
+        @test [t.id for t in last(S.post_sampling_probs(ch, token, 2, id -> "t$id"))] == want_ids[1:min(2, end)]
+    end
+end
+
+@testitem "logprobs: the model's probabilities ignore the logit bias and the penalties" begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+    const AL = AnviLLM
+
+    logits = Float32[1.0, 4.0, 3.0, 0.0, 2.0, 3.5]
+    x = Float64.(logits)
+    ref = exp.(x .- maximum(x)) ./ sum(exp.(x .- maximum(x)))
+    # The token with the largest logit is biased out and the second largest penalized: the draw is another token.
+    params = SamplingParams(temperature = 0, logit_bias = [Int32(1) => -Inf32], repeat_penalty = 3.0f0, penalty_last_n = 8)
+    ch = AL.SamplerChain(params, 6; seed = 1)
+    raw = copy(logits)
+    token = AL.chain_sample!(ch, logits, Int32[5])
+    @test token == 2
+    prob, top = S.draw_probs((; host = ch), raw, token, 3, 6, id -> "t$id")
+    @test [t.id for t in top] == [1, 5, 2]
+    @test top[1].prob ≈ ref[2] rtol = 1.0e-5
+    @test isapprox(prob, ref[3]; rtol = 1.0e-5)
+    @test all(t -> isapprox(t.prob, ref[t.id + 1]; rtol = 1.0e-5), top)
+    # The logits the vocabulary does not cover are not part of the distribution.
+    padded = Float32[1.0, 4.0, 3.0, 100.0]
+    prob, top = S.draw_probs(nothing, padded, 2, 2, 3, id -> "t$id")
+    @test [t.id for t in top] == [1, 2] && isapprox(prob, exp(3 - 4) / (1 + exp(-1) + exp(-3)); rtol = 1.0e-5)
 end

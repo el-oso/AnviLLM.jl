@@ -24,21 +24,22 @@
             # weights): by up to 0.3 for the likely tokens and by a few percent for the improbable ones, whose order among
             # themselves (ranks beyond `exact`) the rounding can change.
             exact = 1
-            close(a, b) = abs(a - b) <= 0.5 + 0.1 * abs(b)
+            # Probabilities after sampling are within 0.05 of each other here (0.92 against 0.95, 0.67 against 0.72).
+            near(a, b, value) = value == "prob" ? abs(a - b) <= 0.08 : abs(a - b) <= 0.5 + 0.1 * abs(b)
             function same(ours, theirs; strict = true)
                 @test collect(keys(ours)) == collect(keys(theirs))
                 value = haskey(theirs, "logprob") ? "logprob" : "prob"
                 top = haskey(theirs, "top_logprobs") ? "top_logprobs" : "top_probs"
                 if strict
                     @test ours["id"] == theirs["id"] && ours["token"] == theirs["token"] && ours["bytes"] == theirs["bytes"]
-                    @test close(ours[value], theirs[value])
+                    @test near(ours[value], theirs[value], value)
                 end
                 @test length(ours[top]) == length(theirs[top])
                 for (rank, (a, b)) in enumerate(zip(ours[top], theirs[top]))
                     @test collect(keys(a)) == collect(keys(b))
                     if rank <= exact
                         @test a["id"] == b["id"] && a["token"] == b["token"] && a["bytes"] == b["bytes"]
-                        @test close(a[value], b[value])
+                        @test near(a[value], b[value], value)
                     end
                 end
                 return nothing
@@ -122,6 +123,12 @@
                 @test issorted([x.prob for x in t.top]; rev = true) && all(x -> x.prob > 0, t.top)
                 @test any(x -> x.id == t.id, t.top) && t.prob == t.top[findfirst(x -> x.id == t.id, t.top)].prob
             end
+            # The probabilities are the model's: a logit bias that removes the likeliest token changes the draw and not them.
+            biased = merge(body, Dict("logit_bias" => Dict(string(with_probs.probs[1].id) => false), "max_tokens" => 1))
+            b = S.complete(engine, biased, S.gen_spec(biased; tokenizer = engine.tokenizer))
+            b.probs[1].id != with_probs.probs[1].id
+            b.probs[1].top == with_probs.probs[1].top
+
             # A request with stop strings: the stop string's tokens are not reported for a whole reply, and a limit that
             # ends the reply reports every token.
             stopped = merge(body, Dict("stop" => ["primary"], "max_tokens" => 20))

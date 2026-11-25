@@ -155,3 +155,69 @@ function probs_json(entries, post::Bool)
     end
     return obj("content" => content)
 end
+
+"""
+    TokenText(stops)
+
+Splits a reply's text among its tokens as llama-server does (`process_token`): a token that ends inside a
+character releases nothing and has no entry, and the token that completes the character releases the text
+since the last release, the stop filter's decision included.
+"""
+mutable struct TokenText
+    decoder::TextDecoder
+    stopper::StopFilter
+    carry::String # text decoded by tokens that ended inside a character, not yet passed to the stop filter
+end
+TokenText(stops) = TokenText(TextDecoder(), StopFilter(stops), "")
+
+"""
+    release_token!(t::TokenText, bytes) -> (text, complete)
+
+The text a token with the given `bytes` adds to the reply, and whether it ends at a character boundary (if not, `text`
+is empty and the token has no entry).
+"""
+function release_token!(t::TokenText, bytes)
+    decoded = decode!(t.decoder, bytes)
+    isempty(t.decoder.pending) || return (t.carry *= decoded; ("", false))
+    text = feed!(t.stopper, t.carry * decoded)
+    t.carry = ""
+    return text, true
+end
+
+"""
+    finish_text!(t::TokenText, entries, eog_token) -> String
+
+The text a reply gains once its tokens have ended: what an unfinished character left and the stop filter's held
+text. When the reply ended with the end-of-generation token `eog_token` (`nothing` otherwise), the held text also
+belongs to that token's entry, the last of `entries`, as llama-server sends it; a reply that a limit ended keeps it
+out of the entries.
+"""
+function finish_text!(t::TokenText, entries, eog_token)
+    rest = feed!(t.stopper, t.carry * flush!(t.decoder))
+    t.carry = ""
+    isnothing(t.stopper.hit) || return rest
+    held = finish!(t.stopper)
+    if !isempty(held) && !isnothing(eog_token) && !isempty(entries) && last(entries).id == eog_token
+        final = pop!(entries)
+        push!(entries, TokenProbs(final.id, final.text * held, final.prob, final.top))
+    end
+    return rest * held
+end
+
+# A token's text with the control tokens left out, as llama-server names the candidates; ids beyond the
+# vocabulary (the logits can be longer) have none.
+token_piece(render, nvocab, id) = id < nvocab ? render(id) : ""
+
+"""
+    draw_probs(sampler, raw, token, n, nvocab, piece) -> (prob, top)
+
+The probabilities of the token `sampler` drew: from the candidates of its chain's draw when `raw` is `nothing`, otherwise
+from the `raw` logits copied before the draw (which changes the logits it is given by the logit bias and the penalties).
+"""
+function draw_probs(sampler, raw, token, n, nvocab, piece)
+    isnothing(raw) && return post_sampling_probs(sampler.host, token, n, piece)
+    return pre_sampling_probs(view(raw, 1:min(length(raw), nvocab)), token, n, piece)
+end
+
+"Whether the text so far ends at a character boundary, that is, whether a token that ends the reply has an entry."
+at_boundary(t::TokenText) = isempty(t.decoder.pending)
