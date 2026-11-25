@@ -308,7 +308,12 @@ end
     @test S.gen_spec(JSON.parse("""{"stop":"x"}""")).stops == ["x"]
     @test_throws "'temperature' must be a number" S.gen_spec(JSON.parse("""{"temperature":"hot"}"""))
     @test_throws "'stop' must be a string" S.gen_spec(JSON.parse("""{"stop":3}"""))
-    @test_throws "each tool needs a function with a name" S.gen_spec(JSON.parse("""{"tools":[{}]}"""))
+    err = try
+        S.gen_spec(JSON.parse("""{"tools":[{}]}"""))
+    catch e
+        e
+    end
+    @test err isa S.ApiError && err.status == 500 && err.message == "Failed to parse tools: Missing tool type: {}; tools = [\n  {}\n]"
 
     anth = JSON.parse(
         """{"model":"x","max_tokens":100,"system":[{"type":"text","text":"Be brief."},{"type":"text","text":" Really."}],

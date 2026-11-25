@@ -37,7 +37,16 @@ end
 
 abstract type ReplyFormat end
 struct PlainReply <: ReplyFormat end
-struct QwenReply <: ReplyFormat end
+"""
+    QwenReply(thinking)
+
+The Qwen reply format; `thinking` is whether the template opens a `<think>` block (Qwen3.5, Ornith)
+rather than being Qwen3-Coder's, which does not think.
+"""
+struct QwenReply <: ReplyFormat
+    thinking::Bool
+end
+QwenReply() = QwenReply(true)
 struct GemmaReply <: ReplyFormat end
 
 """
@@ -49,7 +58,7 @@ template text; templates of other families give plain content.
 function reply_format(src::AbstractString)
     occursin("<atem:function_calls>", src) && occursin("<|eom|>", src) && return MuseReply()
     occursin("'<|tool_call>call:'", src) && return GemmaReply()
-    all(m -> occursin(m, src), ("<tool_call>", "<function=", "<parameter=")) && return QwenReply()
+    all(m -> occursin(m, src), ("<tool_call>", "<function=", "<parameter=")) && return QwenReply(occursin("<think>", src))
     return PlainReply()
 end
 

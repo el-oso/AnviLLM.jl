@@ -151,6 +151,38 @@ Decoding 160 tokens of JSON under the JSON grammar took 10.26 ms per token again
 without it; the schema-constrained requests, which the model had to be steered into, took 10.5
 ms per token over 40 tokens, of which up to a quarter were redrawn.
 
+## Tool choice and tool-call grammars
+
+For a chat request with `tools`, the reply of a model whose template is read as Qwen (Qwen3.5,
+Qwen3-Coder, Ornith), Gemma 4 or Muse Glimmer is constrained to the tool-call syntax of that
+template, as llama-server constrains it: the grammar writes each call in the model's format
+with the arguments following the tool's parameter schema (its types, enums, required and
+optional properties), and the calls are parsed as before. The grammar text, its triggers and
+the tokens the format keeps are llama.cpp's (`common_chat_params_init_qwen3_coder`, `_gemma4`
+and `_muse_glimmer`); `test/tool_grammars` compares them with what llama.cpp's own program
+makes, for tool sets of every schema keyword the format handles.
+
+- `tool_choice: "auto"` (the default) makes the grammar lazy: the model reasons and writes
+  content freely until it starts a call (a trigger: `<tool_call>` in the Qwen format,
+  `<|tool_call>` in Gemma's, ` to=NAME<|message|>` for a tool in Muse's), and from there the
+  grammar holds. Triggers inside the reasoning block are not seen.
+- `"required"` makes the grammar hold from the first token of the reply (the template's
+  generation prompt is taken into it), with at least one call.
+- `"none"` gives no grammar and no call is parsed from the reply.
+- The object that names a function is read as `"auto"`, as llama-server reads it; any string
+  other than these three is a 400 (`Invalid tool_choice: ...`).
+- `parallel_tool_calls: false` lets the grammar accept one call, and `true` several; absent,
+  it is whether the chat template renders more than one call of a turn, found by probing the
+  template as llama.cpp does.
+- `tools` that are not an array of `{"type": "function", "function": {"name": ...}}` are a 500
+  with llama-server's text (`Failed to parse tools: ...; tools = ...`), a parameter schema
+  that cannot be converted a 500 or 400 with the reason, and `grammar` with tools a 400.
+
+A lazy grammar costs the host a few byte comparisons per token while it waits and the cost of
+a grammar afterwards; a request with tools is decoded without the draft head.
+Templates of other families have no grammar: their tool calls are not parsed either, and
+`tool_choice: "required"` does not force one.
+
 ## Requests, clients that leave, and the watchdog
 
 One task, the worker, runs every request that uses the model or the device, one at a time

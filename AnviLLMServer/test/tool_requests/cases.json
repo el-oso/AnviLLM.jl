@@ -1,0 +1,422 @@
+[
+  {
+    "fragment": {
+      "tool_choice": "bogus"
+    },
+    "status": 400,
+    "message": "Invalid tool_choice: bogus"
+  }
+,  {
+    "fragment": {
+      "tool_choice": "required"
+    },
+    "status": 200,
+    "message": ""
+  }
+,  {
+    "fragment": {
+      "tool_choice": "none"
+    },
+    "status": 200,
+    "message": ""
+  }
+,  {
+    "fragment": {
+      "tool_choice": "auto"
+    },
+    "status": 200,
+    "message": ""
+  }
+,  {
+    "fragment": {
+      "tool_choice": null
+    },
+    "status": 200,
+    "message": ""
+  }
+,  {
+    "fragment": {
+      "tool_choice": 5
+    },
+    "status": 200,
+    "message": ""
+  }
+,  {
+    "fragment": {
+      "tool_choice": true
+    },
+    "status": 200,
+    "message": ""
+  }
+,  {
+    "fragment": {
+      "tool_choice": {
+        "type": "function",
+        "function": {
+          "name": "get_weather"
+        }
+      }
+    },
+    "status": 200,
+    "message": ""
+  }
+,  {
+    "fragment": {
+      "tool_choice": "Required"
+    },
+    "status": 400,
+    "message": "Invalid tool_choice: Required"
+  }
+,  {
+    "fragment": {
+      "tool_choice": ""
+    },
+    "status": 400,
+    "message": "Invalid tool_choice: "
+  }
+,  {
+    "fragment": {
+      "parallel_tool_calls": "yes"
+    },
+    "status": 200,
+    "message": ""
+  }
+,  {
+    "fragment": {
+      "parallel_tool_calls": false
+    },
+    "status": 200,
+    "message": ""
+  }
+,  {
+    "fragment": {
+      "tools": []
+    },
+    "status": 200,
+    "message": ""
+  }
+,  {
+    "fragment": {
+      "tools": null
+    },
+    "status": 200,
+    "message": ""
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function"
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: Missing tool function: {\"type\":\"function\"}; tools = [\n  {\n    \"type\": \"function\"\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "description": "x"
+          }
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: [json.exception.out_of_range.403] key 'name' not found; tools = [\n  {\n    \"type\": \"function\",\n    \"function\": {\n      \"description\": \"x\"\n    }\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": {
+        "a": 1
+      }
+    },
+    "status": 500,
+    "message": "Failed to parse tools: Expected 'tools' to be an array, got {\"a\":1}; tools = {\n  \"a\": 1\n}"
+  }
+,  {
+    "fragment": {
+      "tools": "x"
+    },
+    "status": 500,
+    "message": "Failed to parse tools: Expected 'tools' to be an array, got \"x\"; tools = \"x\""
+  }
+,  {
+    "fragment": {
+      "tools": 5
+    },
+    "status": 500,
+    "message": "Failed to parse tools: Expected 'tools' to be an array, got 5; tools = 5"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "foo",
+          "function": {
+            "name": "a"
+          }
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: Unsupported tool type: {\"type\":\"foo\",\"function\":{\"name\":\"a\"}}; tools = [\n  {\n    \"type\": \"foo\",\n    \"function\": {\n      \"name\": \"a\"\n    }\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": 5,
+          "function": {
+            "name": "a"
+          }
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: Unsupported tool type: {\"type\":5,\"function\":{\"name\":\"a\"}}; tools = [\n  {\n    \"type\": 5,\n    \"function\": {\n      \"name\": \"a\"\n    }\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "function": {
+            "name": "a"
+          }
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: Missing tool type: {\"function\":{\"name\":\"a\"}}; tools = [\n  {\n    \"function\": {\n      \"name\": \"a\"\n    }\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        "x"
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: Missing tool type: \"x\"; tools = [\n  \"x\"\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        null
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: Missing tool type: null; tools = [\n  null\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        [
+          1,
+          2
+        ]
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: Missing tool type: [1,2]; tools = [\n  [\n    1,\n    2\n  ]\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "function": "str"
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: [json.exception.type_error.304] cannot use at() with string; tools = [\n  {\n    \"type\": \"function\",\n    \"function\": \"str\"\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "function": [
+            1
+          ]
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: [json.exception.type_error.304] cannot use at() with array; tools = [\n  {\n    \"type\": \"function\",\n    \"function\": [\n      1\n    ]\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "function": null
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: [json.exception.type_error.304] cannot use at() with null; tools = [\n  {\n    \"type\": \"function\",\n    \"function\": null\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": 7
+          }
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: [json.exception.type_error.302] type must be string, but is number; tools = [\n  {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": 7\n    }\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": null
+          }
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: [json.exception.type_error.302] type must be string, but is null; tools = [\n  {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": null\n    }\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "a",
+            "description": 5
+          }
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: [json.exception.type_error.302] type must be string, but is number; tools = [\n  {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"a\",\n      \"description\": 5\n    }\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "a",
+            "defer_loading": 3
+          }
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: Expected 'defer_loading' to be a boolean, got 3; tools = [\n  {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"a\",\n      \"defer_loading\": 3\n    }\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "defer_loading": "yes",
+          "function": {
+            "name": "a"
+          }
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: Expected 'defer_loading' to be a boolean, got \"yes\"; tools = [\n  {\n    \"type\": \"function\",\n    \"defer_loading\": \"yes\",\n    \"function\": {\n      \"name\": \"a\"\n    }\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": 5,
+            "x": 1.50,
+            "y": [
+              1,
+              "a/b\n\u0001",
+              "é\"\\"
+            ],
+            "z": 1E+20,
+            "w": -0.0,
+            "v": 12345678901234567890,
+            "u": [],
+            "t": {},
+            "s": null,
+            "r": true,
+            "q": 0.1,
+            "p": 1E-7,
+            "o": 3.0,
+            "n": 123456789012345.0,
+            "m": 1.5E+300,
+            "l": 0.00001234
+          }
+        }
+      ]
+    },
+    "status": 500,
+    "message": "Failed to parse tools: [json.exception.type_error.302] type must be string, but is number; tools = [\n  {\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": 5,\n      \"x\": 1.5,\n      \"y\": [\n        1,\n        \"a/b\\n\\u0001\",\n        \"é\\\"\\\\\"\n      ],\n      \"z\": 1e+20,\n      \"w\": -0.0,\n      \"v\": 12345678901234567890,\n      \"u\": [],\n      \"t\": {},\n      \"s\": null,\n      \"r\": true,\n      \"q\": 0.1,\n      \"p\": 1e-07,\n      \"o\": 3.0,\n      \"n\": 123456789012345.0,\n      \"m\": 1.5e+300,\n      \"l\": 1.234e-05\n    }\n  }\n]"
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "a",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "grammar": "root ::= \"a\""
+    },
+    "status": 400,
+    "message": "Cannot use custom grammar constraints with tools."
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "a"
+          }
+        }
+      ],
+      "tool_choice": "none",
+      "grammar": "root ::= \"a\""
+    },
+    "status": 200,
+    "message": ""
+  }
+,  {
+    "fragment": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "a"
+          }
+        }
+      ],
+      "tool_choice": "bogus"
+    },
+    "status": 400,
+    "message": "Invalid tool_choice: bogus"
+  }
+]

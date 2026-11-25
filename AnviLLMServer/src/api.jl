@@ -42,6 +42,7 @@ struct GenSpec
     constraint::Union{Nothing, Constraint}
     n_probs::Int # candidate tokens reported per generated token (0: none), see `probs_fields`
     post_sampling_probs::Bool # report the probabilities after the sampler chain, not the model's
+    tool_spec::ToolSpec # the request's `tools`, `tool_choice` and `parallel_tool_calls`
 end
 
 # An integer-valued request field of at least `lo`.
@@ -280,11 +281,11 @@ function gen_spec(body::AbstractDict; default_constraint = nothing, tokenizer = 
     stop = get(body, "stop", nothing)
     stops = stop isa AbstractString ? [String(stop)] : stop isa AbstractVector && all(x -> x isa AbstractString, stop) ? String.(stop) :
         isnothing(stop) ? String[] : throw(bad_request("'stop' must be a string or an array of strings"))
+    tool_spec = request_tools(body)
     tools = Dict{String, Any}()
-    if get(body, "tool_choice", "auto") != "none"
-        for tool in get(body, "tools", Any[])
-            fn = get(tool, "function", nothing)
-            fn isa AbstractDict && haskey(fn, "name") || throw(bad_request("each tool needs a function with a name"))
+    if tool_spec.choice !== :none
+        for tool in tool_spec.tools
+            fn = tool["function"]
             tools[String(fn["name"])] = get(fn, "parameters", obj())
         end
     end
@@ -297,7 +298,7 @@ function gen_spec(body::AbstractDict; default_constraint = nothing, tokenizer = 
     constraint = request_constraint(body, tools_active ? nothing : default_constraint)
     isnothing(constraint) || constraint.kind !== :json_schema || empty!(tools)
     n_probs, post_sampling_probs = probs_fields(body)
-    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage, n_keep, n_discard, constraint, n_probs, post_sampling_probs)
+    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage, n_keep, n_discard, constraint, n_probs, post_sampling_probs, tool_spec)
 end
 
 const BILLING_HEADER = "x-anthropic-billing-header:"
@@ -403,7 +404,6 @@ function anthropic_to_openai(body::AbstractDict)
         type = get(choice, "type", "")
         type == "auto" && (out["tool_choice"] = "auto")
         type in ("any", "tool") && (out["tool_choice"] = "required")
-        type == "none" && (out["tool_choice"] = "none")
     end
     haskey(body, "stop_sequences") && (out["stop"] = body["stop_sequences"])
     for key in ("temperature", "top_p", "top_k", "stream", "chat_template_kwargs")

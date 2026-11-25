@@ -1798,12 +1798,15 @@ struct ChatTemplate
     body::Vector{Stmt}
     supports_string_content::Bool
     supports_typed_content::Bool
+    supports_parallel_tool_calls::Bool
+    supports_object_arguments::Bool
 end
 
 function ChatTemplate(source::AbstractString)
     body = parse_template(String(source))
     string_content, typed_content = probe_content_support(body)
-    return ChatTemplate(String(source), body, string_content, typed_content)
+    object_arguments, parallel = probe_tool_calls(body)
+    return ChatTemplate(String(source), body, string_content, typed_content, parallel, object_arguments)
 end
 
 const CONTENT_PROBE_MARKER = "STRING_MARKER"
@@ -1829,13 +1832,16 @@ function probe_content_support(body::Vector{Stmt})
 end
 
 # The rendering of `body` for one user message with `content`, or `nothing` when the template raises.
-function render_probe(body::Vector{Stmt}, content)
+render_probe(body::Vector{Stmt}, content) = render_messages_probe(body, Any[JSON.Object{String, Any}("role" => "user", "content" => content)])
+
+# The rendering of `body` for `messages` and `tools`, or `nothing` when the template raises.
+function render_messages_probe(body::Vector{Stmt}, messages::AbstractVector, tools::AbstractVector = Any[])
     sc = Scope(
         NOW_KEY => time(),
         "true" => true, "True" => true, "false" => false, "False" => false,
         "none" => nothing, "None" => nothing,
-        "messages" => Any[JSON.Object{String, Any}("role" => "user", "content" => content)],
-        "tools" => Any[],
+        "messages" => messages,
+        "tools" => tools,
         "bos_token" => "",
         "eos_token" => "",
         "add_generation_prompt" => true,
@@ -1846,6 +1852,81 @@ function render_probe(body::Vector{Stmt}, content)
         e isa ChatTemplateError || rethrow()
         nothing
     end
+end
+
+# A mapping that remembers which of its keys the template read, by looking one up or by going
+# through its entries.
+struct ProbeDict <: AbstractDict{String, Any}
+    items::JSON.Object{String, Any}
+    read::Set{String}
+end
+
+ProbeDict(pairs::Pair...) = ProbeDict(JSON.Object{String, Any}(pairs...), Set{String}())
+
+Base.length(d::ProbeDict) = length(d.items)
+Base.haskey(d::ProbeDict, key) = haskey(d.items, key)
+Base.getindex(d::ProbeDict, key) = (push!(d.read, String(key)); d.items[key])
+Base.get(d::ProbeDict, key, default) = haskey(d.items, key) ? d[key] : default
+function Base.iterate(d::ProbeDict, state...)
+    r = iterate(d.items, state...)
+    isnothing(r) || push!(d.read, first(first(r)))
+    return r
+end
+
+const PROBE_TOOLS = Any[
+    JSON.Object{String, Any}(
+        "name" => "tool", "type" => "function", "function" => JSON.Object{String, Any}(
+            "name" => "tool1", "description" => "Tool description", "parameters" => JSON.Object{String, Any}(
+                "type" => "object", "properties" => JSON.Object{String, Any}("arg" => JSON.Object{String, Any}("type" => "string", "description" => "Arg description")),
+                "required" => Any["arg"],
+            ),
+        ),
+    ),
+]
+
+# A conversation with an assistant turn that calls `calls`, as caps.cpp builds it.
+function tool_call_probe(calls)
+    obj(pairs...) = JSON.Object{String, Any}(pairs...)
+    return Any[
+        obj("role" => "user", "content" => "User message"),
+        obj("role" => "assistant", "content" => "", "tool_calls" => calls),
+        obj("role" => "tool", "content" => "Tool response", "tool_call_id" => "call00001"),
+        obj("role" => "assistant", "content" => "The tool response was 'tool response'"),
+        obj("role" => "user", "content" => "User message"),
+    ]
+end
+
+function probe_call(id, arguments)
+    obj(pairs...) = JSON.Object{String, Any}(pairs...)
+    return ProbeDict("id" => id, "type" => "function", "function" => obj("name" => "tool1", "arguments" => arguments))
+end
+
+# The render of a conversation that has assistant turns; some templates need a `reasoning_content`
+# on each of them, which a second try supplies.
+function render_with_calls(body, messages)
+    out = render_messages_probe(body, messages, PROBE_TOOLS)
+    isnothing(out) || return out
+    added = false
+    for m in messages
+        m["role"] == "assistant" && !haskey(m, "reasoning_content") && (m["reasoning_content"] = ""; added = true)
+    end
+    return added ? render_messages_probe(body, messages, PROBE_TOOLS) : nothing
+end
+
+# llama.cpp's probes of tool calls in history (common/jinja/caps.cpp): whether the template reads the
+# arguments of a call as a mapping (`supports_object_arguments`: it reads the argument `arg` of a
+# call whose arguments are an object), and whether it reads the second of two calls in one turn
+# (`supports_parallel_tool_calls`; true unless the render fails or never touches that call).
+function probe_tool_calls(body::Vector{Stmt})
+    arguments = ProbeDict("arg" => "value")
+    call = probe_call("call00001", arguments)
+    rendered = render_with_calls(body, tool_call_probe(Any[call]))
+    object_arguments = !isnothing(rendered) && "arg" in arguments.read
+    args = object_arguments ? JSON.Object{String, Any}("arg" => "value") : "{\"arg\": \"value\"}"
+    second = probe_call("call00002", args)
+    rendered = render_with_calls(body, tool_call_probe(Any[probe_call("call00001", args), second]))
+    parallel = !isnothing(rendered) && "function" in second.read
+    return object_arguments, parallel
 end
 
 """

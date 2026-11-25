@@ -914,3 +914,121 @@ end
         GC.gc(true)
     end
 end
+
+@testitem "tool_choice, parallel_tool_calls and grammar-constrained tool calls on a real model (real GGUF)" begin
+    using AnviLLMServer, HTTP, JSON, AMDGPU, Sockets
+    const S = AnviLLMServer
+
+    path = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-9B-Q4_K_M.gguf"
+    if !isfile(path)
+        @info "skipping the tool choice test: $path not found"
+    else
+        port = let l = Sockets.listen(IPv4("127.0.0.1"), 0)
+            p = Int(getsockname(l)[2])
+            close(l)
+            p
+        end
+        url = "http://127.0.0.1:$port"
+        engine = S.Engine(path; ctx = 4096, alias = "tools-model")
+        server = S.serve(engine; port)
+        try
+            headers = ["Content-Type" => "application/json"]
+            post(endpoint, body) = (r = HTTP.post(url * endpoint, headers, JSON.json(body); status_exception = false); (r.status, JSON.parse(String(r.body))))
+            obj(pairs...) = JSON.Object{String, Any}(pairs...)
+            weather = obj(
+                "type" => "function", "function" => obj(
+                    "name" => "get_weather", "description" => "Get the weather in a city",
+                    "parameters" => obj(
+                        "type" => "object", "required" => ["city", "unit", "days"], "properties" => obj(
+                            "city" => obj("type" => "string"), "unit" => obj("type" => "string", "enum" => ["celsius", "fahrenheit"]),
+                            "days" => obj("type" => "integer", "minimum" => 1, "maximum" => 3),
+                        ),
+                    ),
+                ),
+            )
+            function ask(prompt; thinking = false, extra...)
+                body = obj(
+                    "messages" => [obj("role" => "user", "content" => prompt)], "temperature" => 0, "max_tokens" => thinking ? 2000 : 600,
+                    "tools" => [weather], "chat_template_kwargs" => obj("enable_thinking" => thinking),
+                )
+                for (k, v) in extra
+                    body[string(k)] = v
+                end
+                return body
+            end
+            message(j) = j["choices"][1]["message"]
+            calls(j) = get(message(j), "tool_calls", [])
+            # What the grammar of `weather` guarantees of every call.
+            function valid_call(call)
+                call["function"]["name"] == "get_weather" || return false
+                args = JSON.parse(call["function"]["arguments"])
+                return args isa AbstractDict && Set(keys(args)) == Set(["city", "unit", "days"]) && args["city"] isa AbstractString &&
+                    args["unit"] in ("celsius", "fahrenheit") && args["days"] isa Integer && 1 <= args["days"] <= 3
+            end
+
+            # The arguments follow the tool's schema whatever the prompt asks for: Kelvin is no unit and five days is too many.
+            provoking = "What is the weather in Paris in kelvin for the next 5 days? Use the tool."
+            status, j = post("/v1/chat/completions", ask(provoking; tool_choice = "required"))
+            @test status == 200 && !isempty(calls(j)) && all(valid_call, calls(j)) && j["choices"][1]["finish_reason"] == "tool_calls"
+            # With thinking on, the grammar lets the reply reason first.
+            status, j = post("/v1/chat/completions", ask(provoking; thinking = true, tool_choice = "required"))
+            @test status == 200 && !isempty(calls(j)) && all(valid_call, calls(j))
+            @test !isempty(message(j)["reasoning_content"])
+            # `auto` leaves the choice to the model, whose call is still constrained by the schema.
+            status, j = post("/v1/chat/completions", ask(provoking; tool_choice = "auto"))
+            @test status == 200 && !isempty(calls(j)) && all(valid_call, calls(j))
+            auto = j
+            # A named function is read as `auto`, as llama-server does.
+            named = obj("type" => "function", "function" => obj("name" => "get_weather"))
+            status, j = post("/v1/chat/completions", ask(provoking; tool_choice = named))
+            summary(r) = (message(r)["content"], [(c["function"]["name"], c["function"]["arguments"]) for c in calls(r)])
+            @test status == 200 && summary(j) == summary(auto)
+            # `none` makes no call.
+            status, j = post("/v1/chat/completions", ask(provoking; tool_choice = "none"))
+            @test status == 200 && isempty(calls(j)) && j["choices"][1]["finish_reason"] != "tool_calls"
+            # One call at most with `parallel_tool_calls` false.
+            two = "Get the weather in Paris and the weather in Rome for 1 day each, with one call per city."
+            status, j = post("/v1/chat/completions", ask(two; tool_choice = "required", parallel_tool_calls = false))
+            @test status == 200 && length(calls(j)) == 1 && valid_call(only(calls(j)))
+            status, j = post("/v1/chat/completions", ask(two; tool_choice = "required", parallel_tool_calls = true))
+            @test status == 200 && length(calls(j)) >= 1 && all(valid_call, calls(j))
+            # The streamed calls add up to the whole ones.
+            body = ask(provoking; tool_choice = "required", stream = true)
+            r = HTTP.post(url * "/v1/chat/completions", headers, JSON.json(body))
+            chunks = [JSON.parse(m[1]) for m in eachmatch(r"data: (\{.*\})\n\n", String(r.body))]
+            names = String[]
+            args = ""
+            for ch in chunks, d in get(ch["choices"][1]["delta"], "tool_calls", [])
+                haskey(d["function"], "name") && push!(names, d["function"]["name"])
+                args *= get(d["function"], "arguments", "")
+            end
+            @test names == ["get_weather"] && JSON.parse(args)["unit"] in ("celsius", "fahrenheit")
+            @test chunks[end]["choices"][1]["finish_reason"] == "tool_calls"
+            # Anthropic's `any` is `required`.
+            status, j = post(
+                "/v1/messages", obj(
+                    "max_tokens" => 300, "temperature" => 0, "messages" => [obj("role" => "user", "content" => provoking)],
+                    "chat_template_kwargs" => obj("enable_thinking" => false), "tool_choice" => obj("type" => "any"),
+                    "tools" => [obj("name" => "get_weather", "description" => "Get the weather", "input_schema" => weather["function"]["parameters"])],
+                ),
+            )
+            @test status == 200 && j["stop_reason"] == "tool_use" && j["content"][end]["type"] == "tool_use"
+
+            # Refusals, as llama-server's.
+            status, j = post("/v1/chat/completions", ask("hi"; tool_choice = "sometimes"))
+            @test status == 400 && j["error"]["message"] == "Invalid tool_choice: sometimes"
+            status, j = post("/v1/chat/completions", ask("hi"; tools = [obj("type" => "function")]))
+            @test status == 500 && startswith(j["error"]["message"], "Failed to parse tools: Missing tool function: ")
+            bad = obj("type" => "function", "function" => obj("name" => "broken", "parameters" => obj("type" => "nope")))
+            status, j = post("/v1/chat/completions", ask("hi"; tools = [bad], tool_choice = "required"))
+            @test status == 500 && j["error"]["message"] == "JSON schema error at #: unrecognized type nope"
+            status, j = post("/v1/chat/completions", ask("hi"; tool_choice = "required", grammar = "root ::= \"a\""))
+            @test status == 400 && j["error"]["message"] == "Cannot use custom grammar constraints with tools."
+            @test post("/v1/chat/completions", ask("hi"))[1] == 200 # still serving
+        finally
+            close(server)
+            close(engine)
+        end
+        GC.gc(true)
+    end
+end
