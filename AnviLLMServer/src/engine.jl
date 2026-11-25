@@ -471,10 +471,10 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
         st, m = e.state, e.model
         # Before the reply starts, so that a grammar that does not parse is an error response.
         active = begin_constraint(e, spec, genprompt)
-        # The draft head decodes only requests whose sampling the rejection rule reproduces, and a constrained
-        # request only until its lazy grammar starts: until then the reply is free.
+        # The draft head decodes only requests whose sampling the rejection rule reproduces. Under a constraint it
+        # proposes freely and the target takes the tokens the constraint allows.
         wants_probs = spec.n_probs > 0
-        heads = !isnothing(e.draft) && (isnothing(active) || active isa ToolConstraint && active.awaiting) && !wants_probs && AnviLLM.draft_compatible(spec.sampling)
+        heads = !isnothing(e.draft) && !wants_probs && AnviLLM.draft_compatible(spec.sampling)
         on_start(n)
         on_prefill(constrained_reply(spec, parse_reply(e.format, genprompt, "", spec.tools, true), true))
         t0 = time()
@@ -546,35 +546,12 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                 end
                 return nothing
             end
-            # A reply under a grammar is decoded without the draft head, which would have to follow the grammar
-            # too; the state then holds tokens the head has not seen. A lazy grammar leaves the reply free until
-            # its trigger, so that part is decoded with the head, and the rest without it from the trigger token on.
-            paused, trigger = false, Int32(0)
-            if !heads
-                decode_plain!(collect(Int32, tokens), n)
-            else
-                function speculated(token)
-                    isnothing(active) || constrain!(active, st, nothing, token)
-                    consume(token) && return true
-                    if !isnothing(active) && !active.awaiting
-                        paused, trigger = true, token
-                        return true
-                    end
-                    return false
-                end
-                speculate!(e, speculated, tokens, spec)
-                if paused
-                    # The state and the head agree here; the trigger token is the first the head has not seen.
-                    keep!(e, length(e.held))
-                    AnviLLM.prefill!(st, m, Int32[trigger], length(e.held))
-                    push!(e.held, trigger)
-                    decode_plain!(collect(Int32, e.held), length(e.held))
-                end
-            end
-            if isnothing(e.draft) || heads && !paused
+            if heads
+                speculate!(e, consume, tokens, spec; constraint = active)
                 keep!(e, length(e.held))
             else
-                fall_back!(e)
+                decode_plain!(collect(Int32, tokens), n)
+                isnothing(e.draft) ? keep!(e, length(e.held)) : fall_back!(e)
             end
             if !isnothing(active)
                 s = finish_constraint!(active)
@@ -719,11 +696,11 @@ end
 # and says whether the reply ends with it. Cycles are sized so that the tokens they choose
 # stay within `max_tokens` and the context; a stop string or end-of-generation token can
 # fall inside a cycle, and `settle!` then leaves the state as plain decoding would.
-function speculate!(e::Engine, consume, tokens, spec::GenSpec)
+function speculate!(e::Engine, consume, tokens, spec::GenSpec; constraint = nothing)
     sp = e.draft.speculator
     n = length(tokens)
     AnviLLM.configure!(sp, spec.sampling, spec.seed)
-    new = [AnviLLM.first_token!(sp, tokens)]
+    new = [AnviLLM.first_token!(sp, tokens; constraint)]
     consumed = 0
     done = false
     while !done
@@ -736,7 +713,7 @@ function speculate!(e::Engine, consume, tokens, spec::GenSpec)
         end
         done && break
         remaining = spec.max_tokens < 0 ? typemax(Int) : spec.max_tokens - consumed - 1
-        new = AnviLLM.cycle!(sp; nmax = max(0, min(e.draft.nmax, remaining, e.nctx - 1 - sp.n)))
+        new = AnviLLM.cycle!(sp; nmax = max(0, min(e.draft.nmax, remaining, e.nctx - 1 - sp.n)), constraint)
     end
     # Plain decoding leaves the last token chosen, an end-of-generation token included, unrun.
     len = n + consumed - 1

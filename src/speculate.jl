@@ -78,6 +78,25 @@ function warm_chunks!(sp::Speculator)
 end
 
 """
+    constrained_now(c) -> Bool
+    token_allowed(c, token) -> Bool
+    token_mask(c) -> (words, offset, allowed)
+    take_token!(c, token) -> Bool
+
+What a decoder asks of a constraint on the tokens it chooses (a grammar, for the server): whether the
+constraint restricts the next token at all, whether a token is allowed by it, the bitset of the allowed tokens
+(`words` a device vector of `UInt32` and the `offset` of its words in it, `allowed` their number, as
+[`resample!`](@ref) takes them), and passing a chosen token to it, which moves it on; that returns true for a token that
+ends generation. [`first_token!`](@ref) and [`cycle!`](@ref) choose among the allowed tokens only, as
+llama.cpp's `common_sampler_sample_and_accept_n` does: the sampler's own choice when it is allowed, else a
+choice made with the disallowed tokens removed first.
+"""
+function constrained_now end
+function token_allowed end
+function token_mask end
+function take_token! end
+
+"""
     configure!(sp::Speculator, sampling, seed = 0) -> sp
 
 Sets how `sp` chooses tokens from now on: greedily for `sampling = nothing` or a temperature
@@ -128,12 +147,25 @@ end
 
 Starts decoding after `prompt`, which the target and the draft head have run (the target's
 state and the head's cache hold all of it, `sp.pending` is the target's output at its last
-position); returns the first token the target chooses. `cycle!` continues.
+position); returns the first token the target chooses, among those a `constraint` allows. `cycle!` continues.
 """
-function first_token!(sp::Speculator, prompt::AbstractVector{<:Integer})
+function first_token!(sp::Speculator, prompt::AbstractVector{<:Integer}; constraint = nothing)
     (; m, st, ds) = sp
     isnothing(sp.rejection) ? (add_bias!(sp, st.logits); greedy!(st)) : sample!(st.row, st.logits, sp.rejection.target, prompt)
     first_token = Int(only(Array(st.row)))
+    if !isnothing(constraint)
+        if constrained_now(constraint) && !token_allowed(constraint, first_token)
+            words, offset, allowed = token_mask(constraint)
+            if isnothing(sp.rejection)
+                apply_token_mask!(st.logits, words, offset)
+                greedy!(st)
+            else
+                resample!(st.row, st.logits, sp.rejection.target, words, offset, allowed)
+            end
+            first_token = Int(only(Array(st.row)))
+        end
+        take_token!(constraint, first_token)
+    end
     sp.history = [Int.(prompt); first_token]
     sp.n = length(prompt)
     sp.rows = [first_token]
@@ -170,7 +202,7 @@ end
 
 # One cycle after `first_token!`: the tokens the target chooses next (one more than the drafts
 # kept), the last of which has not yet been run through the target. At most `nmax` drafts.
-function cycle!(sp::Speculator; nmax::Integer = sp.nmax)
+function cycle!(sp::Speculator; nmax::Integer = sp.nmax, constraint = nothing)
     (; m, head, st, ds) = sp
     nmax <= sp.nmax || throw(ArgumentError(lazy"nmax = $nmax exceeds the speculator's $(sp.nmax)"))
     n = m.nembd
@@ -212,9 +244,32 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax)
         while a < k && chosen[a + 1] == drafts[a + 1]
             a += 1
         end
-        extra = chosen[a + 1]
+        if isnothing(constraint)
+            extra = chosen[a + 1]
+        else
+            # The same proposals, taken in order while the constraint allows what the target chose.
+            a = 0
+            extra = 0
+            for j in 1:(k + 1)
+                t = chosen[j]
+                if constrained_now(constraint) && !token_allowed(constraint, t)
+                    words, offset, _ = token_mask(constraint)
+                    r = view(sp.logits, ((j - 1) * V + 1):(j * V))
+                    apply_token_mask!(r, words, offset)
+                    greedy!(view(sp.next, j:j), r, st.bestv, st.besti)
+                    t = Int(Array(view(sp.next, j:j))[1])
+                end
+                ended = take_token!(constraint, t)
+                if j <= k && !ended && t == drafts[j]
+                    a += 1
+                else
+                    extra = t
+                    break
+                end
+            end
+        end
     else
-        a, extra = verify!(sp.next, sp.rejection, sp.logits, drafts, sp.history)
+        a, extra = verify!(sp.next, sp.rejection, sp.logits, drafts, sp.history; constraint)
     end
     a < k && rollback!(st, a + 1)
     sp.cycles += 1

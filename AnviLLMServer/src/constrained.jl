@@ -474,3 +474,52 @@ function begin_tool_constraint(e, spec, genprompt)
     end
     return ToolConstraint(inner, true, token_triggers, triggers, gate, UInt8[], Tuple{Int32, Int, Int}[])
 end
+
+# --- the constraint as the draft head's decoder takes it (`AnviLLM.constrained_now` and the functions after it) ---
+
+AnviLLM.constrained_now(::ActiveConstraint) = true
+AnviLLM.token_allowed(c::ActiveConstraint, token) = !iszero(accept_token(c.grammar, c.trie, c.state, token))
+AnviLLM.constrained_now(c::ToolConstraint) = !c.awaiting && (isnothing(c.gate) || watching(c.gate))
+AnviLLM.token_allowed(c::ToolConstraint, token) = AnviLLM.token_allowed(c.inner, token)
+
+function AnviLLM.token_mask(c::ActiveConstraint)
+    entry = try
+        mask_for!(c.grammar, c.trie, c.state)
+    catch err
+        err isa GrammarError && throw(bad_request(err.message))
+        rethrow()
+    end
+    return c.pool.words, slot_for!(c.pool, entry), entry.allowed
+end
+AnviLLM.token_mask(c::ToolConstraint) = AnviLLM.token_mask(c.inner)
+
+# Moves the grammar past `token`, which it allows; true for a token that ends generation.
+function AnviLLM.take_token!(c::ActiveConstraint, token)
+    next = try
+        accept_token(c.grammar, c.trie, c.state, token)
+    catch err
+        err isa GrammarError && throw(bad_request(err.message))
+        rethrow()
+    end
+    iszero(next) && error("the token ", token, " was not accepted by the grammar that chose it")
+    c.stats.tokens += 1
+    c.state = next
+    return insorted(Int32(token), c.trie.eog_ids)
+end
+
+function AnviLLM.take_token!(c::ToolConstraint, token)
+    gate = c.gate
+    applies = isnothing(gate) || watching(gate)
+    if applies && !c.awaiting
+        ended = AnviLLM.take_token!(c.inner, token)
+        isnothing(gate) || gate_accept!(gate, token)
+        return ended
+    end
+    closing = isnothing(gate) ? nothing : gate_accept!(gate, token)
+    if applies
+        watch!(c, token)
+    elseif !isnothing(closing)
+        foreach(t -> watch!(c, t), closing)
+    end
+    return insorted(Int32(token), c.inner.trie.eog_ids)
+end

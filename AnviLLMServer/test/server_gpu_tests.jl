@@ -245,7 +245,7 @@ end
 end
 
 @testitem "draft head: greedy replies, limits and stop strings equal decoding without it (real GGUF)" setup = [DraftServer] begin
-    using AnviLLMServer, AnviLLM, AMDGPU
+    using AnviLLMServer, AnviLLM, AMDGPU, JSON
     const S = AnviLLMServer
 
     if !DraftServer.available()
@@ -285,16 +285,21 @@ end
             @test sp.cycles > 0 && sp.accepted > 0.7 * sp.drafted
             agree(body(user("List the planets of the solar system in order from the sun."); max_tokens = 200, think = true))
             tools = [Dict("type" => "function", "function" => Dict("name" => "get_weather", "description" => "Get the current weather for a city.", "parameters" => Dict("type" => "object", "properties" => Dict("city" => Dict("type" => "string")), "required" => ["city"])))]
-            # Tools that are not called: a lazy grammar waits for its trigger, so the head decodes the whole reply and the
-            # state is the one decoding without it leaves.
+            # Under a constraint the head proposes freely and the target takes the tokens the constraint allows, so the
+            # reply and the state afterwards are those of decoding without the head: a lazy tool grammar whose tool is
+            # not called, one that is, `required`, a named function (read as `auto`) and a JSON schema.
             no_call, _ = agree(body(user("Say hello in one short sentence."); max_tokens = 300, tools))
             @test isempty(no_call.reply.calls) && no_call.finish == :stop
-            # A call: the head decodes up to the trigger, the grammar and plain decoding the rest. The head has seen
-            # the tokens before the trigger and not the trigger, so the state afterwards is the one at that point, a
-            # prefix of the one plain decoding keeps, and the reply is the same.
-            (tool_plain, held_ref), (tool_got, held_got), _ = both(body(user("What is the weather in Paris? Use the tool."); max_tokens = 400, tools))
-            @test length(tool_plain.reply.calls) == 1 && key(tool_got) == key(tool_plain)
-            @test length(held_got) >= tool_got.prompt_tokens && length(held_got) < length(held_ref) && held_got == held_ref[1:length(held_got)]
+            weather = user("What is the weather in Paris? Use the tool.")
+            tool_plain, _ = agree(body(weather; max_tokens = 400, tools))
+            @test length(tool_plain.reply.calls) == 1
+            required, _ = agree(body(weather; max_tokens = 400, tools, tool_choice = "required"))
+            @test length(required.reply.calls) >= 1
+            named = Dict("type" => "function", "function" => Dict("name" => "get_weather"))
+            agree(body(weather; max_tokens = 400, tools, tool_choice = named))
+            schema = Dict("type" => "object", "properties" => Dict("city" => Dict("type" => "string"), "days" => Dict("type" => "integer", "minimum" => 1, "maximum" => 5)), "required" => ["city", "days"])
+            json_reply, _ = agree(body(user("Invent a trip to a city."); max_tokens = 200, json_schema = schema))
+            @test haskey(JSON.parse(json_reply.reply.content), "days")
             short, _ = agree(body(user("Say hello in one short sentence."); max_tokens = 300))
             @test short.finish == :stop
 
@@ -1042,6 +1047,95 @@ end
             @test post("/v1/chat/completions", ask("hi"))[1] == 200 # still serving
         finally
             close(server)
+            close(engine)
+        end
+        GC.gc(true)
+    end
+end
+
+@testitem "draft head under a constraint: speculative sampling takes the tokens a constraint allows, with llama.cpp's rule" begin
+    using AnviLLM, AMDGPU
+    const A = AnviLLM
+
+    # A constraint that allows the even tokens only, as llama.cpp's grammar sampler would for a grammar of even tokens.
+    struct EvenTokens
+        words::ROCVector{UInt32}
+        taken::Vector{Int}
+    end
+    A.constrained_now(::EvenTokens) = true
+    A.token_allowed(::EvenTokens, token) = iseven(token)
+    A.token_mask(c::EvenTokens) = (c.words, 0, 32)
+    A.take_token!(c::EvenTokens, token) = (push!(c.taken, token); false)
+
+    V = 64
+    target = Float32[sin(0.7i) * 2 for i in 1:V] # one position's logits, repeated for the position after the proposal
+    draft = Float32[cos(1.3i) * 2 for i in 1:V]
+    params = A.SamplingParams(temperature = 1.0, top_k = 0, top_p = 1.0, min_p = 0.0)
+    logits = ROCArray(vcat(target, target))
+    dlogits = ROCArray(draft)
+    out = ROCArray(zeros(Int32, 1))
+    r = A.Rejection(params, ROCArray(target), 1; seed = 7)
+    constraint = EvenTokens(ROCArray(fill(0x55555555, 2)), Int[])
+
+    # The first token chosen, over many draws.
+    n = 6000
+    function draws(constraint)
+        counts = zeros(Int, V)
+        kept = 0
+        for _ in 1:n
+            A.propose!(out, r, 1, copy(dlogits), ())
+            d = Int(Array(out)[1])
+            k, token = A.verify!(out, r, copy(logits), [d], (); constraint)
+            kept += k
+            counts[(k == 1 ? d : token) + 1] += 1
+        end
+        return counts, kept
+    end
+    near(counts, p) = all(abs.(counts ./ n .- p) .< 5 .* sqrt.(p .* (1 .- p) ./ n) .+ 1.0e-3)
+
+    # With the constraint: the target's distribution with the odd tokens removed and the rest rescaled.
+    counts, kept = draws(constraint)
+    @test all(iseven, constraint.taken) && !isempty(constraint.taken)
+    @test all(iszero, counts[2:2:end]) # token 0 is counts[1]: the odd ids are the even positions
+    @test kept > 0 # some proposals are kept
+    p = exp.(target[1:2:end])
+    p ./= sum(p)
+    @test near(counts[1:2:end], p)
+
+    # Without one: the target's own distribution.
+    counts, _ = draws(nothing)
+    p = exp.(target)
+    p ./= sum(p)
+    @test near(counts, p)
+end
+
+@testitem "draft head under a constraint: sampled replies follow the grammar and the head still drafts (real GGUF)" setup = [DraftServer] begin
+    using AnviLLMServer, AnviLLM, AMDGPU, JSON
+    const S = AnviLLMServer
+
+    if !DraftServer.available()
+        @info "skipping: model files not found"
+    else
+        engine = Engine(DraftServer.MODEL; ctx = 4096, chunk = 512, alias = "test-model", draft = DraftServer.DRAFT, draft_max = 2)
+        try
+            sp = engine.draft.speculator
+            user(text) = [Dict("role" => "user", "content" => text)]
+            schema = Dict("type" => "object", "properties" => Dict("city" => Dict("type" => "string"), "days" => Dict("type" => "integer", "minimum" => 1, "maximum" => 5)), "required" => ["city", "days"])
+            for seed in 1:4
+                b = DraftServer.body(user("Invent a trip to a city."); max_tokens = 150, json_schema = schema, temperature = 0.8, seed)
+                sp.cycles = sp.accepted = 0
+                c = complete(engine, b, S.gen_spec(b))
+                reply = JSON.parse(c.reply.content)
+                @test reply["city"] isa AbstractString && reply["days"] isa Integer && 1 <= reply["days"] <= 5
+                @test sp.cycles > 0 && sp.accepted > 0
+            end
+            tools = [Dict("type" => "function", "function" => Dict("name" => "get_weather", "parameters" => Dict("type" => "object", "properties" => Dict("city" => Dict("type" => "string")), "required" => ["city"])))]
+            for seed in 1:3
+                b = DraftServer.body(user("What is the weather in Paris? Use the tool."); max_tokens = 200, tools, tool_choice = "required", temperature = 0.8, seed)
+                c = complete(engine, b, S.gen_spec(b))
+                @test length(c.reply.calls) >= 1 && all(call -> call.name == "get_weather" && haskey(JSON.parse(call.arguments), "city"), c.reply.calls)
+            end
+        finally
             close(engine)
         end
         GC.gc(true)

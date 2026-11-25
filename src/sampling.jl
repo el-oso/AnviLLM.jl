@@ -665,9 +665,10 @@ end
 The distribution `sample!` draws from, over the vocabulary, into the device vector `probs`
 (the `logit_bias` and the penalties change `logits` in place, as in `sample!`). With a temperature of zero, all
 the probability is on the largest logit (the first among equals). Does not advance the
-sampler's random stream.
+sampler's random stream. `allowed` is the number of tokens that are not `-Inf` in `logits`, when some were removed with
+[`apply_token_mask!`](@ref) (see [`resample!`](@ref)).
 """
-function sample_probs!(probs::DenseVector{Float32}, logits::DenseVector{Float32}, s::Sampler, history = ())
+function sample_probs!(probs::DenseVector{Float32}, logits::DenseVector{Float32}, s::Sampler, history = (); allowed::Integer = typemax(Int))
     isempty(logits) && throw(ArgumentError("no logits"))
     length(probs) == length(logits) || throw(DimensionMismatch(lazy"probs has $(length(probs)) values, logits $(length(logits))"))
     isnothing(s.host) || throw(ArgumentError("sample_probs! is not defined for a sampler that runs on the host"))
@@ -679,7 +680,8 @@ function sample_probs!(probs::DenseVector{Float32}, logits::DenseVector{Float32}
         onehot_kernel!(backend, 1)(probs, s.maxi; ndrange = 1)
         return probs
     end
-    use_cut, minp_log = sample_filter!(s, logits)
+    # As in `resample!`, top-k keeps every allowed token when there are no more than k of them.
+    use_cut, minp_log = sample_filter!(s, logits; top_k = allowed <= s.params.top_k ? 0 : s.params.top_k)
     use_cut || !isinf(minp_log) || greedy!(s.maxi, logits, s.bestv, s.besti)
     wg = 256
     W = default_reduction_width(backend)
@@ -711,11 +713,36 @@ Sets to `-Inf` the logits of the tokens that the bitset in the `UInt32` device v
 `mask` does not allow, the `cld(length(logits), 32)` words after the first `offset`: token `id`
 (0-based) is allowed when bit `id & 31` of `mask[offset + (id >> 5) + 1]` is set.
 """
-function apply_token_mask!(logits::DenseVector{Float32}, mask::DenseVector{UInt32}, offset::Integer = 0)
+function apply_token_mask!(logits::AbstractVector{Float32}, mask::DenseVector{UInt32}, offset::Integer = 0)
     0 <= offset && offset + cld(length(logits), 32) <= length(mask) ||
         throw(DimensionMismatch(lazy"the $(cld(length(logits), 32)) words of a mask after offset $offset do not fit in the $(length(mask)) words of mask"))
     token_mask_kernel!(get_backend(logits), 256)(logits, mask, offset; ndrange = length(logits))
     return logits
+end
+
+# As `token_mask_kernel!`, for probabilities: the ones the mask does not allow become 0.
+@kernel function probability_mask_kernel!(probs, mask, offset)
+    i = @index(Global, Linear)
+    if i <= length(probs)
+        id = (i - 1) % UInt32
+        w = mask[offset + (id >> 5) % Int + 1]
+        if iszero((w >> (id & UInt32(31))) & UInt32(1))
+            probs[i] = 0.0f0
+        end
+    end
+end
+
+"""
+    mask_probabilities!(probs, mask, offset = 0) -> probs
+
+Sets to 0 the probabilities of the tokens that the bitset `mask` at `offset` does not allow
+(as [`apply_token_mask!`](@ref) does for logits); `probs` is not renormalized.
+"""
+function mask_probabilities!(probs::AbstractVector{Float32}, mask::DenseVector{UInt32}, offset::Integer = 0)
+    0 <= offset && offset + cld(length(probs), 32) <= length(mask) ||
+        throw(DimensionMismatch(lazy"the $(cld(length(probs), 32)) words of a mask after offset $offset do not fit in the $(length(mask)) words of mask"))
+    probability_mask_kernel!(get_backend(probs), 256)(probs, mask, offset; ndrange = length(probs))
+    return probs
 end
 
 """
