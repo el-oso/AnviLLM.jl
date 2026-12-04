@@ -8,7 +8,9 @@
 #   julia --startup-file=no bench/remeasure/tokenizer_reference.jl <tokenize_ref> <model.gguf> [out] [byte-level]
 #
 # `out` defaults to test/data/gemma4_tokenizer_ref.txt; a fourth argument adds `BYTE_LEVEL_CASES`
-# (test/data/qwen35_tokenizer_ref.txt was written with it, for a qwen35 GGUF).
+# (test/data/qwen35_tokenizer_ref.txt was written with it, for a qwen35 GGUF); `qwen4` adds
+# `qwen4_cases()` (test/data/qwen4_tokenizer_ref.txt, from a qwen4exp GGUF without split keys: llama.cpp
+# loads every shard otherwise, even vocab only).
 const TOKENIZER_CASES = [
     "",
     " ",
@@ -68,8 +70,32 @@ const BYTE_LEVEL_CASES = [
     "a" * "\u0301"^20 * " " * "!"^50 * "\n\r\n\r",
 ]
 
+# Cases for Qwen4's byte-level vocabulary (ignore_merges): chat-template text, whole-word
+# tokens, long runs, code, CJK, emoji, numbers and chunks of this repository's own text.
+function qwen4_cases()
+    root = joinpath(@__DIR__, "..", "..")
+    chunks = [first(read(joinpath(root, f), String), n) for (f, n) in (("DESIGN.md", 3000), ("src/rope.jl", 2500), ("FEATURE_GAPS.md", 2000))]
+    return [
+        "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        "<|im_start|>assistant\n<think>\nHmm</think><tool_call>\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call><|im_end|>",
+        "<|im_start|>tool\n<tool_response>ok</tool_response><|im_end|><|endoftext|><|vision_start|><|image_pad|><|vision_end|>",
+        "the quick brown fox jumps over the lazy dog; The Quick Brown Fox. THE QUICK",
+        "internationalization antidisestablishmentarianism Konstantinopel supercalifragilistic",
+        "def f(x):\n    return [i**2 for i in range(10) if i % 2 < 1]  # evens\n",
+        "fn main() -> Result<(), Box<dyn std::error::Error>> { let v: Vec<u8> = vec![0; 1 << 20]; Ok(()) }",
+        "SELECT a.id, COUNT(*) FROM t a JOIN u b ON a.id = b.id WHERE a.x >= 10 GROUP BY a.id;",
+        "你好，世界！今天天气很好。我们去公园散步吧。東京都千代田区、こんにちは。안녕하세요 여러분",
+        "😀😃😄😁 🧑🏽‍💻 🏳️‍🌈 ✌️ 1️⃣ 🇯🇵🇺🇸",
+        "0 00 000 0000 00000 1234567890123 3.14159265358979 1,000,000 2026-12-04T19:45:04Z",
+        "  \n\n   \t\t \r\n\r\n          x           y",
+        "x"^500, " "^300, "\n"^64, "ab "^100, "日本"^100,
+        chunks...,
+    ]
+end
+
 function main(tool, gguf, out = joinpath(@__DIR__, "..", "..", "test", "data", "gemma4_tokenizer_ref.txt"), byte_level = false)
-    cases = byte_level ? [TOKENIZER_CASES; BYTE_LEVEL_CASES] : TOKENIZER_CASES
+    cases = byte_level == "qwen4" ? filter(isvalid, [TOKENIZER_CASES; BYTE_LEVEL_CASES; qwen4_cases()]) :
+        byte_level ? [TOKENIZER_CASES; BYTE_LEVEL_CASES] : TOKENIZER_CASES
     mkpath(dirname(out))
     open(out, "w") do io
         for text in cases, ps in (0, 1)
@@ -85,5 +111,5 @@ function main(tool, gguf, out = joinpath(@__DIR__, "..", "..", "test", "data", "
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    main(ARGS[1], ARGS[2], get(ARGS, 3, joinpath(@__DIR__, "..", "..", "test", "data", "gemma4_tokenizer_ref.txt")), length(ARGS) >= 4)
+    main(ARGS[1], ARGS[2], get(ARGS, 3, joinpath(@__DIR__, "..", "..", "test", "data", "gemma4_tokenizer_ref.txt")), length(ARGS) >= 4 && (ARGS[4] == "qwen4" ? "qwen4" : true))
 end

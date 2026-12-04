@@ -2174,3 +2174,50 @@ end
     @test all(isfreed, held)
     release!(m)
 end
+
+@testitem "read_split_gguf joins shards into one tensor namespace and fails fast on a bad set" begin
+    using AnviLLM, GGUFForge
+    import GGUFForge: write_gguf, read_gguf, tensor_data, raw_tensor_bytes
+
+    dir = mktempdir()
+    shard(k, n) = joinpath(dir, "m-$(lpad(k, 5, '0'))-of-$(lpad(n, 5, '0')).gguf")
+    a = Float32.(reshape(1:12, 3, 4)); b = Float32.(1:7); c = Float32.(reshape(1:6, 2, 3)); d = Float32[42]
+    function write_shards(; no = [0, 1, 2], count = [3, 3, 3], tensors = 4, names = ["a", "b", "c", "d"], alignment = nothing)
+        sets = [["a" => a, "d" => d], ["b" => b], ["c" => c]]
+        for k in 1:3
+            kvs = Pair{String, Any}[]
+            k == 1 && push!(kvs, "general.architecture" => "test", "general.alignment" => UInt32(32))
+            push!(kvs, "split.no" => UInt16(no[k]), "split.count" => UInt16(count[k]))
+            k == 1 && push!(kvs, "split.tensors.count" => Int32(tensors))
+            write_gguf(shard(k, 3), kvs, Pair{String, AbstractArray}[sets[k]...])
+        end
+    end
+    write_shards()
+    f = read_split_gguf(shard(1, 3))
+    @test f.metadata["general.architecture"] == "test"
+    @test sort(GGUFForge.tensor_names(f)) == ["a", "b", "c", "d"]
+    @test tensor_data(f, "a") == a && tensor_data(f, "b") == b && tensor_data(f, "c") == c && tensor_data(f, "d") == d
+    @test raw_tensor_bytes(f, "c") == raw_tensor_bytes(read_gguf(shard(3, 3)), "c")
+    @test typeof(raw_tensor_bytes(f, "b")) == typeof(raw_tensor_bytes(read_gguf(shard(2, 3)), "b"))
+    # A single file reads as `read_gguf` does.
+    single = write_gguf(joinpath(dir, "one.gguf"), Pair{String, Any}["general.architecture" => "test"], Pair{String, AbstractArray}["a" => a])
+    @test tensor_data(read_split_gguf(single), "a") == a
+
+    @test_throws "open the first shard" read_split_gguf(shard(2, 3))
+    rm(shard(3, 3))
+    @test_throws "shard 3 of 3 is missing" read_split_gguf(shard(1, 3))
+    write_shards(no = [0, 2, 1])
+    @test_throws "has split.no = 2 and split.count = 3; expected 1 and 3" read_split_gguf(shard(1, 3))
+    write_shards(count = [3, 3, 4])
+    @test_throws "split.count = 4; expected 2 and 3" read_split_gguf(shard(1, 3))
+    write_shards(tensors = 5)
+    @test_throws "hold 4 tensors; split.tensors.count says 5" read_split_gguf(shard(1, 3))
+    write_shards()
+    cp(shard(2, 3), joinpath(dir, "renamed.gguf"))
+    # Shard 1 under a name that is not a shard name.
+    cp(shard(1, 3), joinpath(dir, "first.gguf"))
+    @test_throws "its name is not" read_split_gguf(joinpath(dir, "first.gguf"))
+    # The same tensor in two shards.
+    write_gguf(shard(2, 3), Pair{String, Any}["split.no" => UInt16(1), "split.count" => UInt16(3)], Pair{String, AbstractArray}["a" => a])
+    @test_throws "tensor a is in more than one shard" read_split_gguf(shard(1, 3))
+end

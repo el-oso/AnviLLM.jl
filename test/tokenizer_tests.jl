@@ -356,3 +356,36 @@ end
     # A BOS the text spells out is a token whatever `add_special` says.
     @test tokenize(tok, "<bos>hi"; parse_special = true, add_special = false)[1] == tok.bos
 end
+
+@testitem "qwen4 tokenizer matches llama.cpp (Qwen4-35B-A3B shard 1)" begin
+    using AnviLLM, GGUFForge
+
+    const SHARD1 = "/home/el_oso/Documents/claude/ornith15/models/qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+    f = read_gguf(SHARD1)
+    @test f.metadata["tokenizer.ggml.pre"] == "qwen4"
+    tok = GGUFTokenizer(f)
+    @test !tok.add_bos
+    @test !isempty(tok.word_ids)
+
+    # Reference ids from llama.cpp's llama_tokenize (c3e91d61a, vocab only), written by
+    # bench/remeasure/tokenizer_reference.jl with the `qwen4` mode.
+    cases = Tuple{Bool, String, Vector{Int32}}[]
+    for line in eachline(joinpath(@__DIR__, "data", "qwen4_tokenizer_ref.txt"))
+        ps, txt, ids = split(line, '\t'; limit = 3)
+        push!(cases, (ps == "1", unescape_string(txt), isempty(ids) ? Int32[] : parse.(Int32, split(ids, ','))))
+    end
+    @test length(cases) == 138
+    for pass in 1:2, (parse_special, text, ref) in cases
+        @test tokenize(tok, text; parse_special) == ref
+    end
+
+    # Every 40th vocabulary token's text, one per line: whole-word tokens that ignore_merges
+    # must emit as themselves, where the merge rules alone give other ids.
+    words = read(joinpath(@__DIR__, "data", "qwen4_vocab_words.txt"), String)
+    ref = parse.(Int32, readlines(joinpath(@__DIR__, "data", "qwen4_vocab_words_ids.txt")))
+    @test tokenize(tok, words) == ref
+
+    ids = tokenize(tok, "<|im_start|>user\nHi<|im_end|>"; parse_special = true)
+    @test ids == Int32[248045, 846, 198, 12675, 248046]
+    @test is_eog(tok, Int32(248046))
+end

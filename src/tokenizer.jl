@@ -160,6 +160,8 @@ same token ids as llama.cpp's `llama_tokenize`. The scheme follows the metadata:
 - `tokenizer.ggml.model == "gpt2"` with `tokenizer.ggml.pre == "qwen35"`: byte-level BPE
   (each byte a symbol, named by GPT-2's byte alphabet) within the words of llama.cpp's
   Qwen3.5 pre-tokenizer (`word_end`);
+- `tokenizer.ggml.model == "gpt2"` with `tokenizer.ggml.pre == "qwen4"`: the same as qwen35, with
+  llama.cpp's `ignore_merges`: a word that is a vocabulary token is that token;
 - `tokenizer.ggml.model == "gpt2"` with `tokenizer.ggml.pre == "llama4"`: the same
   byte-level BPE within the words of llama.cpp's GPT-4o pattern (`word_end_llama4`).
 
@@ -204,6 +206,10 @@ struct GGUFTokenizer <: AbstractTokenizer
     pair_real::Vector{Int32}            # merge-order number + 1 => id
     pair_bufs::Tuple{HugeVector{UInt32}, HugeVector{UInt64}}
     short_bpe::Bool
+    # Byte-level with `ignore_merges` (pre "qwen4"): the hash (`word_hash`) of the bytes of each
+    # normal token => its id; a word that is a token is that token, whatever the merges say.
+    # Empty otherwise.
+    word_ids::Dict{UInt64, Int32}
     # adjacent character pairs (left id << 32 | right id) inside some interned string;
     # open addressing, EMPTY_KEY marks a free slot
     joins::Vector{UInt64}
@@ -337,14 +343,14 @@ function GGUFTokenizer(md::AbstractDict{String})
     pre = get(md, "tokenizer.ggml.pre", nothing)
     scheme = if model == "gemma4"
         SCHEME_SPACE_MARKER
-    elseif model == "gpt2" && (pre == "qwen35" || pre == "llama4")
+    elseif model == "gpt2" && (pre == "qwen35" || pre == "qwen4" || pre == "llama4")
         SCHEME_BYTE_LEVEL
     elseif model == "gpt2"
         throw(ArgumentError(lazy"AnviLLM has no pre-tokenizer for tokenizer.ggml.pre = $(repr(pre)) (tokenizer.ggml.model = \"gpt2\")"))
     else
         throw(ArgumentError(lazy"AnviLLM has no tokenizer for tokenizer.ggml.model = $(repr(model))"))
     end
-    pretok = pre == "qwen35" ? PRE_QWEN35 : pre == "llama4" ? PRE_LLAMA4 : PRE_NONE
+    pretok = pre == "qwen35" || pre == "qwen4" ? PRE_QWEN35 : pre == "llama4" ? PRE_LLAMA4 : PRE_NONE
     tokens = md["tokenizer.ggml.tokens"]::Vector{String}
     types = md["tokenizer.ggml.token_type"]
     merges = md["tokenizer.ggml.merges"]::Vector{String}
@@ -418,6 +424,7 @@ function GGUFTokenizer(md::AbstractDict{String})
     end
 
     pair_bufs, merge_result, pair_compact, pair_real, short_bpe = pair_tables(scheme, triples, length(strs), byte_sym)
+    word_ids = Dict{UInt64, Int32}()
 
     specials = Int32[i - 1 for i in eachindex(tokens) if !iszero(attr[i] & ATTR_SPECIAL)]
     sort!(specials; by = t -> -ncodeunits(tokens[t + 1]))
@@ -462,9 +469,15 @@ function GGUFTokenizer(md::AbstractDict{String})
     eos = Int32(get(md, "tokenizer.ggml.eos_token_id", -1))
     add_bos && bos < 0 && throw(ArgumentError("the vocabulary adds BOS but has no tokenizer.ggml.bos_token_id"))
     add_eos && eos < 0 && throw(ArgumentError("the vocabulary adds EOS but has no tokenizer.ggml.eos_token_id"))
+    if pre == "qwen4"
+        for (i, a) in pairs(attr)
+            iszero(a & ATTR_NORMAL) && continue
+            get!(word_ids, word_hash(pieces, pieceoff[i], pieceoff[i + 1] - 1), Int32(i - 1))
+        end
+    end
     tok = GGUFTokenizer(
         scheme, pretok, Int32(length(tokens)), attr, sort!(collect(eog)), table, merges_buf, pair_bufs[1].v, pair_bufs[2].v, merge_result, pair_compact, pair_real, pair_bufs, short_bpe,
-        joins, joinbits, class_id, asciicuts, chars, ascii, newline_runs,
+        word_ids, joins, joinbits, class_id, asciicuts, chars, ascii, newline_runs,
         byte_token, byte_sym, specials, special_next, bos, eos, add_bos, add_eos, pieces, pieceoff, CachedPiece[], BPEWorkspace[], Vector{Int32}[], BPEWorkspace[],
         Ref(false), ReentrantLock(),
     )
@@ -2536,9 +2549,34 @@ function bpe_piece_short!(out, ws, tok, buf, a, b)
     end
     return out
 end
+# FNV-1a of `src[a:b]`.
+function word_hash(src, a, b)
+    h = 0xcbf29ce484222325
+    for i in a:b
+        h = (h ⊻ src[i]) * 0x00000100000001b3
+    end
+    return h
+end
+
+# Whether the text of token `t` is exactly `src[a:b]`.
+function same_bytes_of(tok::GGUFTokenizer, t, src, a, b)
+    lo, hi = Int(tok.pieceoff[t + 1]), Int(tok.pieceoff[t + 2]) - 1
+    hi - lo == b - a || return false
+    for i in 0:(b - a)
+        tok.pieces[lo + i] == src[a + i] || return false
+    end
+    return true
+end
+
 # BPE of the word `src[a:b]` over GPT-2's byte alphabet: one symbol per byte, its id that
 # of the byte's character.
 function bpe_bytes!(out, ws, tok, src, a, b)
+    if !isempty(tok.word_ids)
+        t = get(tok.word_ids, word_hash(src, a, b), Int32(-1))
+        if t >= 0 && same_bytes_of(tok, t, src, a, b)
+            return push!(out, t)
+        end
+    end
     tok.short_bpe && b - a + 1 <= SHORT_BPE_MAX && return bpe_short!(out, ws, tok, src, a, b)
     id, start, len, prev, next, heap = ws.id, ws.start, ws.len, ws.prev, ws.next, ws.heap
     foreach(empty!, (id, start, len, prev, next, heap))
