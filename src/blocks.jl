@@ -439,14 +439,15 @@ residual!(st::ModelState, m::Model, s::Sublayer, nxt, a::BranchSum) =
     residual_norm_add!(st.x, st.h, a.a, a.wa, a.b, a.wb, s.post, nxt.pre, s.scale, m.eps; gate = a.g, post_eps = post_norm_eps(s, m))
 # Formed into `st.o` only for an observer.
 observe_middle(observe, name, i, a::BranchSum, st, m) =
-    observe === no_observe || observe(name, i, norm_add!(st.o, a.a, a.wa, a.b, a.wb, m.eps; gate = a.g))
+    observe === no_observe || observe(name, i, norm_add!(view(st.o, eachindex(a.a)), a.a, a.wa, a.b, a.wb, m.eps; gate = a.g))
 
 """
-    DeltaNetSpec(nk, nv, dk, dv, kw)
+    DeltaNetSpec(nk, nv, dk, dv, kw; sigmoid_gate = false)
 
 The shape of a gated delta-net mixer: `nk` key heads of `dk` values (queries alike), `nv`
 value heads of `dv` values (value head `h` reads key head `h % nk`), and a causal
-convolution of width `kw` over the queries, keys and values.
+convolution of width `kw` over the queries, keys and values. The output gate is `silu`
+of the projection `z`, or with `sigmoid_gate` its `sigmoid`.
 """
 struct DeltaNetSpec
     nk::Int
@@ -454,7 +455,9 @@ struct DeltaNetSpec
     dk::Int
     dv::Int
     kw::Int
+    sigmoid_gate::Bool
 end
+DeltaNetSpec(nk, nv, dk, dv, kw; sigmoid_gate = false) = DeltaNetSpec(nk, nv, dk, dv, kw, sigmoid_gate)
 
 conv_channels(s::DeltaNetSpec) = 2 * s.nk * s.dk + s.nv * s.dv
 projection_rows(s::DeltaNetSpec) = conv_channels(s) + s.nv * s.dv + 2 * s.nv
@@ -549,7 +552,7 @@ function middle!(d::GatedDeltaNet, r::RecurrentState, st, m, pos)
         att, r.s, view(mix, 1:nq), view(mix, (nq + 1):2nq), view(mix, (2nq + 1):C),
         alpha, beta, d.dt_bias, d.a, S.nk, S.nv, S.dk, S.dv,
     )
-    rmsnorm!(att, att, d.norm, m.eps, S.dv; gate = z, act = silu)
+    rmsnorm!(att, att, d.norm, m.eps, S.dv; gate = z, act = S.sigmoid_gate ? sigmoid : silu)
     return att
 end
 
@@ -576,7 +579,7 @@ Copies the state's non-rollbackable parts (see [`Snapshot`](@ref)) as they are n
 is the state after the tokens run so far. Allocates device memory for the copy, as much as
 the recurrent states and sliding-window rings together; `release!` frees it.
 """
-snapshot(st::ModelState) = Snapshot(saved_state(st.states, st.nctx))
+snapshot(st::ModelState) = Snapshot(saved_state((st.states, st.aux), st.nctx))
 
 """
     snapshot!(snap::Snapshot, st::ModelState) -> snap
@@ -584,7 +587,7 @@ snapshot(st::ModelState) = Snapshot(saved_state(st.states, st.nctx))
 Overwrites `snap` with the state's current non-rollbackable parts; `snap` must come from a
 state with the same model and `nctx`.
 """
-snapshot!(snap::Snapshot, st::ModelState) = (transfer_state!(snap.saved, st.states); snap)
+snapshot!(snap::Snapshot, st::ModelState) = (transfer_state!(snap.saved, (st.states, st.aux)); snap)
 
 """
     restore!(st::ModelState, snap::Snapshot) -> st
@@ -594,7 +597,7 @@ after the tokens that were run when `snap` was taken, provided the caches that h
 position still hold those tokens' keys and values at their positions: run the next token
 at the snapshot's position, which overwrites the later positions before anything reads them.
 """
-restore!(st::ModelState, snap::Snapshot) = (transfer_state!(st.states, snap.saved); st)
+restore!(st::ModelState, snap::Snapshot) = (transfer_state!((st.states, st.aux), snap.saved); st)
 
 release!(snap::Snapshot) = (free_arrays!(snap.saved); nothing)
 
@@ -611,6 +614,7 @@ sliding-window ring of keys and values, which a trail does not cover.
 function enable_trail!(st::ModelState, n::Integer)
     n > 0 || throw(ArgumentError(lazy"n = $n must be positive"))
     has_ring(st.states, st.nctx) && throw(ArgumentError("a trail cannot roll back a sliding-window ring: use a Snapshot"))
+    isnothing(st.aux) || throw(ArgumentError("a trail does not cover the state outside the blocks (`st.aux`): use a Snapshot"))
     foreach(v -> map!(x -> grow_trail(x, n), v, v), st.states)
     # Recorded chunks write the trail arrays they were recorded with.
     isnothing(st.graphs) || foreach(c -> c.exec = nothing, st.graphs.chunks)

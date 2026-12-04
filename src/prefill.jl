@@ -241,7 +241,7 @@ function chunk_middle!(d::GatedDeltaNet, r::RecurrentState, st, m, p, T)
     l2norm!(qk, qk, m.eps, S.dk)
     att = view(pre.att, 1:(nvd * T))
     delta_chunk!(att, r.s, qk, v, y, T, R, C + nvd + S.nv, C + nvd, d.dt_bias, d.a, S.nk, S.nv, S.dk, S.dv; trail = trail_or(r.s_trail, r.s), gates = view(pre.buf.gates, 1:(2S.nv * T)))
-    rmsnorm!(att, att, d.norm, m.eps, S.dv; gate = y, act = silu, gate_cols = (R, C, S.nv))
+    rmsnorm!(att, att, d.norm, m.eps, S.dv; gate = y, act = S.sigmoid_gate ? sigmoid : silu, gate_cols = (R, C, S.nv))
     return att
 end
 

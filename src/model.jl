@@ -144,16 +144,18 @@ head(s::Sublayer) = head(s.block)
 head(o::OutputHead) = Matvec(o.w)
 
 """
-    Model(layers; embed, embed_scale, output, eps, ids0, embed_norm = false, offload = nothing)
+    Model(layers; embed, embed_scale, output, eps, ids0, embed_norm = false, offload = nothing, streams = 1, host = nothing)
 
 A loaded model. Each layer is a tuple of [`Sublayer`](@ref)s; layers of the same concrete
 type form a kind, stored together in `kinds` (a tuple of vectors), and `order` lists each
 layer's `(kind, index)`. A token's embedding row is RMS-normalized without a weight
 when `embed_norm`, then multiplied by `embed_scale`. With `offload` (an `ExpertOffload`), the
 model's experts live in host memory and are uploaded to device slots as the tokens choose them.
+With `streams > 1` the residual is `streams` copies of the hidden vector, mixed by the sublayers
+(src/hyperconn.jl); `host` holds the host-side inputs and limits it needs.
 Built by [`load_model`](@ref) from a recipe.
 """
-struct Model{K <: Tuple, E <: QWeight, O <: OutputHead, I, X}
+struct Model{K <: Tuple, E <: QWeight, O <: OutputHead, I, X, P}
     kinds::K
     order::Vector{Tuple{Int, Int}}
     embed::E
@@ -164,9 +166,11 @@ struct Model{K <: Tuple, E <: QWeight, O <: OutputHead, I, X}
     eps::Float32
     ids0::I                 # [0]: the expert id of a dense weight
     offload::X              # the experts' `ExpertOffload`, or `nothing` when they are all on the device
+    streams::Int            # residual streams of `nembd` values each: 1, or the hyper-connection count (src/hyperconn.jl)
+    host::P                 # host-side inputs and limits of a step (`HCHost`), or `nothing`
 end
 
-function Model(layers::AbstractVector; embed::QWeight, embed_scale::Real, output::OutputHead, eps::Real, ids0, embed_norm::Bool = false, offload = nothing)
+function Model(layers::AbstractVector; embed::QWeight, embed_scale::Real, output::OutputHead, eps::Real, ids0, embed_norm::Bool = false, offload = nothing, streams::Integer = 1, host = nothing)
     isempty(layers) && throw(ArgumentError("a model needs at least one layer"))
     types = unique(map(typeof, layers))
     kinds = Tuple(collect(T, filter(l -> typeof(l) === T, layers)) for T in types)
@@ -176,7 +180,7 @@ function Model(layers::AbstractVector; embed::QWeight, embed_scale::Real, output
         counts[k] += 1
         (k, counts[k])
     end
-    return Model(kinds, collect(Tuple{Int, Int}, order), embed, Float32(embed_scale), embed_norm, output, embed.K, Float32(eps), ids0, offload)
+    return Model(kinds, collect(Tuple{Int, Int}, order), embed, Float32(embed_scale), embed_norm, output, embed.K, Float32(eps), ids0, offload, Int(streams), host)
 end
 
 nlayers(m::Model) = length(m.order)
@@ -232,7 +236,7 @@ two, and with one part a mixture of experts routes some tokens to other experts 
 `forward!` does. Two parts suit work that compares a prompt's logits or states with
 the one-token path or a reference, or that needs the experts `forward!` would choose.
 """
-struct ModelState{C <: Tuple, B <: NamedTuple, V, I, S, G, P}
+struct ModelState{C <: Tuple, B <: NamedTuple, V, I, S, G, P, A}
     states::C
     buf::B
     x::V
@@ -247,6 +251,7 @@ struct ModelState{C <: Tuple, B <: NamedTuple, V, I, S, G, P}
     sync::S
     graphs::G
     pre::P
+    aux::A              # per-sequence state outside the blocks (`HCAux`), or `nothing`
 end
 
 """
@@ -341,6 +346,9 @@ function build_state(
         throw(ArgumentError("graphs = true needs persistent = false: the persistent junction chooses its counters on the host at every launch"))
     graphs && !has_graphs(get_backend(m.ids0)) &&
         throw(ArgumentError(lazy"graphs = true needs recorded launches, which $(get_backend(m.ids0)) does not provide"))
+    check_state!(m.host, nctx)
+    m.streams > 1 && chunk > 0 &&
+        throw(ArgumentError(lazy"a model with $(m.streams) residual streams has no chunked prefill: run its prompt through `forward!`"))
     states = map(m.kinds) do layers
         [map(s -> state_for(s.block, Int(nctx), (k = cache_k, v = cache_v), to_device, max(Int(chunk), 1)), layer) for layer in layers]
     end
@@ -360,12 +368,15 @@ function build_state(
     z(n) = to_device(zeros(Float32, n))
     buf = NamedTuple{names}(map(n -> to_device(zeros(lens[n]...)), names))
     return ModelState(
-        states, buf, z(m.nembd), z(ncopies * m.nembd), z(m.nembd), z(m.output.w.M), to_device(Int32[0]), to_device(Int32[0]),
+        states, buf, z(m.streams * m.nembd), z(ncopies * m.nembd), z(m.streams * m.nembd), z(m.output.w.M), to_device(Int32[0]), to_device(Int32[0]),
         z(GREEDY_GROUPS), to_device(zeros(Int32, GREEDY_GROUPS)), Int(nctx), persistent ? GridSync(to_device) : nothing,
         graphs ? StepGraphs(m, get_backend(m.ids0)) : nothing,
         iszero(chunk) ? nothing : prefill_buffers(m, to_device, Int(chunk), Int(prefill_parts); cache_k, cache_v),
+        make_aux(m.host, m, to_device, Int(nctx)),
     )
 end
+
+make_aux(::Nothing, m, to_device, nctx) = nothing
 
 # Where the next step's first operation writes: `buf.y` for a block, the logits for the
 # output head.
@@ -394,6 +405,23 @@ observe_middle(observe, name, i, a, st, m) = observe(name, i, something(a, st.o)
 # returned a `BranchSum`.
 tail!(st::ModelState, m::Model, w::QWeight, a) = matvec!(st.o, w, a, m.ids0)
 tail!(::ModelState, ::Model, ::Nothing, a) = nothing
+
+# The input of the first sublayer: the normalized copies of the embedding.
+first_input!(st::ModelState, m::Model, s::Sublayer) = norm_copies!(st.h, st.x, s.pre, m.eps, m.nembd, 0)
+
+# The embedding (the first `n` values of `x`) in every residual stream.
+function spread_streams!(x, n, streams)
+    streams > 1 || return nothing
+    x2 = reshape(x, n, streams)
+    view(x2, :, 2:streams) .= view(x2, :, 1:1)
+    return nothing
+end
+
+# Host-side input of a step that its launches read from the device (the per-layer token embedding
+# of a model that has one); `token` is the token in `st.row` when the caller knows it.
+before_step!(::Nothing, st, m, pos, token) = nothing
+# Throws when the model cannot run `nctx` positions.
+check_state!(::Nothing, nctx) = nothing
 
 # The normalized copies of `x`, one per weight of `ws`, into `h` one after another.
 @inline norm_copies!(h, x, ::Tuple{}, eps, n, j) = nothing
@@ -439,15 +467,19 @@ step.
 function forward!(st::ModelState, m::Model, token::Integer, pos::Integer; observe = no_observe)
     0 <= token < m.embed.M || throw(ArgumentError(lazy"token $token outside the vocabulary 0:$(m.embed.M - 1)"))
     fill!(st.row, token)
-    return forward!(st, m, pos; observe)
+    return forward_step!(st, m, pos, observe, token)
 end
 
 no_observe(name, layer, x) = nothing
 
-function forward!(st::ModelState, m::Model, pos::Integer; observe = no_observe)
+forward!(st::ModelState, m::Model, pos::Integer; observe = no_observe) = forward_step!(st, m, pos, observe, nothing)
+
+# `token` is the token in `st.row` when the caller knows it, else `nothing`.
+function forward_step!(st::ModelState, m::Model, pos::Integer, observe, token)
     0 <= pos < st.nctx || throw(ArgumentError(lazy"position $pos outside the state's 0:$(st.nctx - 1)"))
     check_sync!(st.sync)
     fill!(st.pos, pos)
+    before_step!(m.host, st, m, pos, token)
     stepping(() -> launch_step!(st.graphs, observe, st, m, pos), m.offload)
     return st.logits
 end
@@ -492,6 +524,7 @@ function launch_step!(st::ModelState, m::Model, pos::Integer, observe)
     launch_dequant_rows!(m.embed.fmt, st.x, m.embed.data, st.row, n)
     m.embed_norm && rmsnorm!(st.x, st.x, nothing, m.eps, n)
     st.x .*= m.embed_scale
+    spread_streams!(st.x, n, m.streams)
     observe("inp_scaled", -1, st.x)
     return launch_layers!(st, m, pos, observe)
 end
@@ -501,7 +534,7 @@ function launch_layers!(st::ModelState, m::Model, pos::Integer, observe)
     n = m.nembd
     with_layer(m, st.states, 1) do layer, _
         s = first(layer)
-        norm_copies!(st.h, st.x, s.pre, m.eps, n, 0)
+        first_input!(st, m, s)
         apply!(head_output(st, s), head(s), st.h, m.ids0)
     end
     for i in eachindex(m.order)
@@ -638,7 +671,7 @@ Clears `st`'s recurrent memory (convolution inputs and delta-rule states), so th
 sequence can start at position 0 in it. Attention caches need no clearing: a position
 attends only to positions at or before it, which the new sequence writes first.
 """
-reset!(st::ModelState) = (clear_recurrent!(st.states); st)
+reset!(st::ModelState) = (clear_recurrent!(st.states); clear_recurrent!(st.aux); st)
 
 clear_recurrent!(a::AbstractArray) = isbitstype(eltype(a)) ? nothing : foreach(clear_recurrent!, a)
 clear_recurrent!(t::Union{Tuple, NamedTuple}) = foreach(clear_recurrent!, t)
@@ -652,6 +685,7 @@ collector finalizes them; `st` must not be used afterwards.
 """
 function release!(st::ModelState)
     free_arrays!(st.states)
+    free_arrays!(st.aux)
     free_arrays!(st.buf)
     foreach(free_arrays!, (st.x, st.h, st.o, st.logits, st.pos, st.row, st.bestv, st.besti))
     isnothing(st.sync) || foreach(free_arrays!, (st.sync.ctr, st.sync.err, st.sync.part))
@@ -700,7 +734,8 @@ reclaim_device_memory!(::KernelAbstractions.Backend) = nothing
 # The file's size is an upper bound: a recipe may leave some of its tensors out.
 function check_fits(f::GGUFForge.GGUFFile, backend; cache_bytes = nothing)
     # With offloaded experts the device holds the cache in place of the expert tensors.
-    held(t) = isnothing(cache_bytes) || !contains(t.name, "_exps.weight")
+    # The per-layer token embedding table stays in host memory (`HCHost`).
+    held(t) = t.name != "per_layer_token_embd.weight" && (isnothing(cache_bytes) || !contains(t.name, "_exps.weight"))
     need = sum(t -> held(t) ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos; init = something(cache_bytes, 0))
     free = free_device_memory(backend)
     (isnothing(free) || free >= need) && return nothing
