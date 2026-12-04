@@ -678,6 +678,10 @@ end
         # A draft file whose shape differs from every model: never chosen.
         qwen_file(joinpath(dir, "mtp-Z.gguf"); blocks = 9, nextn = 1, tensor_blocks = [8])
         qwen_file(joinpath(dir, "Z.gguf"); vocab = 9)
+        # A split model: one entry named after the first shard, the other shard skipped.
+        split_kv(no) = Pair{String, Any}["split.no" => UInt16(no), "split.count" => UInt16(2), "split.tensors.count" => Int32(4)]
+        qwen_file(joinpath(dir, "split", "S-00001-of-00002.gguf"); tensor_blocks = 0:1, extra = split_kv(0))
+        qwen_file(joinpath(dir, "split", "S-00002-of-00002.gguf"); tensor_blocks = 2:3, extra = split_kv(1))
         # Files that are not models: a projector, no template, an architecture without a
         # recipe, a file of prediction blocks only (as gemma4-assistant), a broken file.
         qwen_file(joinpath(dir, "mmproj-A-F16.gguf"))
@@ -691,12 +695,15 @@ end
         entries = S.discover_models(dir; log)
         text = String(take!(log))
         byid = Dict(e.id => e for e in entries)
-        @test sort(collect(keys(byid))) == ["A-Q4_K_M", "B-Q4_K_M", "C", "M", "Z"]
+        @test sort(collect(keys(byid))) == ["A-Q4_K_M", "B-Q4_K_M", "C", "M", "S", "Z"]
         @test byid["A-Q4_K_M"].draft == joinpath(dir, "mtp", "mtp-A-Q8_0.gguf") && byid["A-Q4_K_M"].draft_max == 3
         @test byid["B-Q4_K_M"].draft == joinpath(dir, "sub", "B-Q4_K_M.gguf") && byid["B-Q4_K_M"].draft_max == 3
         @test byid["C"].draft == joinpath(dir, "other-draft.gguf")
         @test byid["M"].draft == joinpath(dir, "M.gguf") && byid["M"].draft_max == 1
         @test isnothing(byid["Z"].draft) && iszero(byid["Z"].draft_max)
+        @test byid["S"].path == joinpath(dir, "split", "S-00001-of-00002.gguf") && byid["S"].arch == "qwen35"
+        @test byid["S"].layout.weights == 4 * 64 * 4 # the tensors of both shards
+        @test occursin("skipping $(joinpath(dir, "split", "S-00002-of-00002.gguf")): shard 2 of a split model", text)
         @test byid["A-Q4_K_M"].trained == 65536 && byid["A-Q4_K_M"].arch == "qwen35"
         for (file, reason) in (
                 "mmproj-A-F16.gguf" => "a multimodal projector", "notemplate.gguf" => "no chat template",

@@ -310,7 +310,7 @@ end
 # The file name without `.gguf` and without a trailing quantization tag (`-Q4_K_M`,
 # `-UD-Q4_K_XL`, `-Q8_0`, `-BF16`).
 function base_name(path)
-    stem = first(splitext(basename(path)))
+    stem = model_stem(path)
     return replace(stem, r"-(UD-)?(I?Q\d\w*|BF16|F16|F32|MXFP4\w*)$"i => "")
 end
 
@@ -441,14 +441,22 @@ function read_override(path::AbstractString)
     return t
 end
 
-override_path(model_path) = joinpath(dirname(model_path), first(splitext(basename(model_path))) * ".anvillm.toml")
+# The shard number and count of a file named `<prefix>-0000K-of-0000N.gguf`, else `nothing`.
+split_shard(name) = (m = match(r"-(\d{5})-of-(\d{5})\.gguf$"i, name); isnothing(m) ? nothing : (parse(Int, m[1]), parse(Int, m[2])))
+
+# The file name without `.gguf` and, for a split model, without the shard suffix.
+model_stem(path) = replace(first(splitext(basename(path))), r"-\d{5}-of-\d{5}$"i => "")
+
+override_path(model_path) = joinpath(dirname(model_path), model_stem(model_path) * ".anvillm.toml")
 
 """
     discover_models(dir; chunk = 512, snapshots = 4, cache_type_k = "f16", cache_type_v = "f16",
                     log = devnull) -> Vector{ModelEntry}
 
 The models under `dir` (searched recursively, in name order): every GGUF file
-[`gguf_role`](@ref) calls `:main`, with id the file name without `.gguf`. A model's draft
+[`gguf_role`](@ref) calls `:main`, with id the file name without `.gguf`. A split model
+(`NAME-00001-of-0000N.gguf` ...) is one entry, id `NAME`, read from all its shards
+(`AnviLLM.read_split_gguf`); its other shards are skipped. A model's draft
 head is its own next-token-prediction block when the file has one, else a matching
 draft-only file ([`sidecar_draft`](@ref)), used with [`DEFAULT_DRAFT_MAX`](@ref) proposals;
 architectures without a draft recipe, or without a default, decode without one. A file
@@ -473,7 +481,7 @@ function discover_models!(
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16", log::IO = devnull,
         rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
     )
-    read_mapped(p) = (f = read_gguf(p); push!(files, f); f)
+    read_mapped(p) = (f = AnviLLM.read_split_gguf(p); push!(files, f); f)
     isdir(dir) || throw(ArgumentError("no such directory: $dir"))
     cache_format(cache_type_k), cache_format(cache_type_v) # fail before reading the models
     paths = String[]
@@ -483,6 +491,11 @@ function discover_models!(
     sort!(paths)
     mains, drafts = Pair{String, Any}[], Pair{String, Any}[]
     for p in paths
+        shard = split_shard(basename(p))
+        if !isnothing(shard) && first(shard) != 1
+            println(log, "skipping $p: shard $(first(shard)) of a split model, listed by its first shard")
+            continue
+        end
         f = try
             read_mapped(p)
         catch e
@@ -499,7 +512,7 @@ function discover_models!(
     for (p, f) in mains
         md = f.metadata
         arch = String(md["general.architecture"])
-        id = first(splitext(basename(p)))
+        id = model_stem(p)
         o, err = Dict{String, Any}(), nothing
         if isfile(override_path(p))
             try

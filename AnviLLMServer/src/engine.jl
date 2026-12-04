@@ -215,10 +215,10 @@ end
 
 # The memory object whose finalizer unmaps the file `f` was read from (`Mmap.mmap` attaches it
 # to the array's memory, not to the array).
-mapping(f::GGUFForge.GGUFFile) = parent(f.data).ref.mem
-
 # Unmaps the file of `f` now. Nothing may read `f`'s tensors afterwards.
-unmap!(f::GGUFForge.GGUFFile) = finalize(mapping(f))
+unmap!(f::GGUFForge.GGUFFile) = unmap_data!(f.data)
+unmap_data!(data::AbstractVector{UInt8}) = finalize(parent(data).ref.mem)
+unmap_data!(data::AnviLLM.ShardedBytes) = foreach(unmap_data!, data.shards)
 
 function Engine(
         path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4,
