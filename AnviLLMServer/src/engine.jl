@@ -233,7 +233,7 @@ function Engine(
     check_cache_format(cache_k)
     check_cache_format(cache_v)
     keep >= -1 || throw(ArgumentError(lazy"keep = $keep must be at least -1 (-1 keeps the whole prompt)"))
-    f = read_gguf(path)
+    f = AnviLLM.read_split_gguf(path)
     md = f.metadata
     ctx = slot_ctx(md, ctx, rope)
     sampling_defaults = merge(gguf_sampling(md), defaults)
@@ -262,11 +262,11 @@ function Engine(
     try
         if !isnothing(draft)
             vocab = isnothing(draft_vocab) ? nothing : AnviLLM.read_draft_vocab(draft_vocab)
-            head = AnviLLM.load_draft_head(own ? f : read_gguf(draft), DEVICE[], model; shared = own, vocab, rope, rope_md = md)
+            head = AnviLLM.load_draft_head(own ? f : AnviLLM.read_split_gguf(draft), DEVICE[], model; shared = own, vocab, rope, rope_md = md)
             progress!(false)
         end
         if isnothing(fit_ctx)
-            layout = memory_layout(f; chunk, snapshots, draft = own || isnothing(draft) ? nothing : read_gguf(draft), draft_max = isnothing(draft) ? 0 : draft_max, cache_k, cache_v)
+            layout = memory_layout(f; chunk, snapshots, draft = own || isnothing(draft) ? nothing : AnviLLM.read_split_gguf(draft), draft_max = isnothing(draft) ? 0 : draft_max, cache_k, cache_v)
             check_state_fits(layout, ctx, device_free(); margin = MARGIN)
         else
             ctx = slot_ctx(md, Int(fit_ctx()), rope)

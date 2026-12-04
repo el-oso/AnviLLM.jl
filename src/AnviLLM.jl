@@ -13,6 +13,7 @@ include("quant/iq_grids.jl")
 include("quant/generic.jl")
 include("kvcache.jl")
 include("rope.jl")
+include("split_gguf.jl")
 include("gguf_bridge.jl")
 include("ops.jl")
 include("quant/matmul.jl")
@@ -38,6 +39,7 @@ include("tokenizer.jl")
 include("dry_breakers.jl")
 include("precompile.jl")
 
+export read_split_gguf
 export load_expert_weights, load_fused_weights
 export clear_tuning!
 export RopeScaling, rope_layer, rope_trained_ctx
