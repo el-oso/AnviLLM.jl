@@ -1,0 +1,7 @@
+{
+  "reasoning_effort": "xhigh",
+  "messages": [
+    {"role": "system", "content": "Be thorough."},
+    {"role": "user", "content": "Prove it."}
+  ]
+}

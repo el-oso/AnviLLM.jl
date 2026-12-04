@@ -9,8 +9,10 @@
         "qwen35" => "Qwen3.8-27B-pi-Q4_K_M.gguf",
         "gemma4" => "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
         "gemma4_v2" => "gemma4-v2-Q6_K.gguf",
+        "qwen4" => "qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
     ]
     requests = sort([splitext(f)[1] for f in readdir(joinpath(dir, "requests")) if endswith(f, ".json")])
+    qwen4_requests = sort([splitext(f)[1] for f in readdir(joinpath(dir, "qwen4_requests")) if endswith(f, ".json")])
 
     for (name, gguf) in templates
         path = joinpath(models, gguf)
@@ -25,11 +27,17 @@
         eos = token_text("tokenizer.ggml.eos_token_id")
         template = ChatTemplate(meta["tokenizer.chat_template"])
         # llama.cpp's probe finds these templates take both string and typed content (/props chat_template_caps).
-        @test (template.supports_string_content, template.supports_typed_content) == (true, true)
-        for req in requests
-            request = JSON.parsefile(joinpath(dir, "requests", req * ".json"))
+        name == "qwen4" || @test (template.supports_string_content, template.supports_typed_content) == (true, true)
+        for req in (name == "qwen4" ? [requests; qwen4_requests] : requests)
+            request = JSON.parsefile(joinpath(dir, req in requests ? "requests" : "qwen4_requests", req * ".json"))
             expected = read(joinpath(dir, "expected", name, req * ".txt"), String)
-            prompt = render(template, template_context(request; bos_token = bos, eos_token = eos, content_format = AnviLLMServer.content_format(template)))
+            context() = template_context(request; bos_token = bos, eos_token = eos, content_format = AnviLLMServer.content_format(template))
+            # llama.cpp refuses the request (an unsupported effort level, a template exception).
+            if startswith(expected, "ERROR: ")
+                @test_throws Exception render(template, context())
+                continue
+            end
+            prompt = render(template, context())
             # The tokenizer adds BOS itself, so llama.cpp's prompt text does not start with it.
             !isempty(bos) && startswith(prompt, bos) && (prompt = prompt[(ncodeunits(bos) + 1):end])
             @test prompt == expected

@@ -1,0 +1,58 @@
+<|im_start|>system
+Reasoning effort is set to high.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_weather", "description": "Get the current weather for a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+{"type": "function", "function": {"name": "run_query", "description": "Run a structured query.", "parameters": {"type": "object", "properties": {"table": {"type": "string"}, "limit": {"type": "integer"}, "filters": {"type": "object"}, "columns": {"type": "array", "items": {"type": "string"}}}, "required": ["table"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Compare Paris weather with the stored records.<|im_end|>
+<|im_start|>assistant
+<think>I need the weather and the records.</think>Let me look both up.<tool_call>
+<function=get_weather>
+<parameter=city>
+Paris
+</parameter>
+</function>
+</tool_call><tool_call>
+<function=run_query>
+<parameter=table>
+records
+</parameter>
+<parameter=limit>
+5
+</parameter>
+<parameter=filters>
+{"year": 2024, "ok": true, "ratio": 0.5, "note": "café"}
+</parameter>
+<parameter=columns>
+["a", "b"]
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+Sunny, 21 C
+<|im_end|>
+<|im_start|>tool
+3 rows
+<|im_end|>
+<|im_start|>assistant
+<think></think>Paris is sunny at 21 C and the query returned 3 rows.<|im_end|>
+<|im_start|>user
+Summarize in one line.<|im_end|>
+<|im_start|>assistant
+<think>

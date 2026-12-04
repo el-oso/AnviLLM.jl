@@ -1,0 +1,9 @@
+{
+  "messages": [
+    {"role": "user", "content": "q1"},
+    {"role": "assistant", "reasoning": "r1 \n", "content": "  a1  "},
+    {"role": "user", "content": [{"type": "text", "text": "q2"}, {"type": "image_url", "image_url": {"url": "x"}}]},
+    {"role": "assistant", "reasoning_content": "", "content": "a2"},
+    {"role": "user", "content": "q3"}
+  ]
+}

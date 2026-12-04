@@ -549,6 +549,11 @@ function parse_statement!(p::Parser)
         expect_ident!(p, "endmacro")
         expect!(p, TK_CLOSE_STMT, "%}")
         return stmt
+    elseif name in ("generation", "endgeneration")
+        # Transformers marks the assistant tokens of a training mask with these tags; as in
+        # llama.cpp they render nothing and their body is ordinary template text.
+        expect!(p, TK_CLOSE_STMT, "%}")
+        return TextStmt("")
     end
     return perr(p, "unknown statement '$name'")
 end
@@ -1366,6 +1371,22 @@ function b_reverse(v, pos, kw)
     return v isa AbstractVector ? Any[x for x in reverse(v)] : Any[]
 end
 
+# The items ordered by `attribute` (or themselves); numbers compare with numbers and strings with
+# strings, as llama.cpp's `sort`. Its `case_sensitive` argument is ignored there too.
+function b_sort(v, pos, kw)
+    v isa AbstractVector || tplerror("sort: the input must be an array")
+    descending = argval(pos, kw, "reverse", 1, false) === true
+    attribute = argval(pos, kw, "attribute", 3, UNDEFINED)
+    key(x) = attribute isa Undefined ? x : lookup(x, attribute)
+    function before(a, b)
+        a, b = key(a), key(b)
+        (isnum(a) && isnum(b)) || (a isa AbstractString && b isa AbstractString) ||
+            tplerror("sort: cannot compare these values")
+        return descending ? a > b : a < b
+    end
+    return Any[x for x in sort(collect(Any, v); lt = before)]
+end
+
 function b_map(v, pos, kw)
     v isa AbstractVector || return Any[]
     attribute = argval(pos, kw, "attribute", 99, UNDEFINED)
@@ -1419,7 +1440,7 @@ const BUILTINS = Dict{Symbol, Dict{String, Function}}(
     :array => Dict(
         "default" => b_default, "list" => b_list, "first" => b_first, "last" => b_last,
         "length" => b_length, "string" => b_repr_string, "tojson" => b_tojson,
-        "map" => b_map, "join" => b_join, "reverse" => b_reverse,
+        "map" => b_map, "join" => b_join, "reverse" => b_reverse, "sort" => b_sort,
     ),
     :object => Dict(
         "get" => b_get, "keys" => b_keys, "values" => b_values, "items" => b_items,
@@ -2065,7 +2086,7 @@ The variables llama.cpp's server hands to a chat template for an OpenAI chat-com
 `enable_thinking`, `add_generation_prompt` (set only when true, default true) and every entry
 of `request["chat_template_kwargs"]`. A request's `reasoning_effort` replaces the kwarg of that
 name; a string value is set as both `reasoning_effort` and `reasoning_strength` (unless the
-kwargs set the latter), and `"none"` turns thinking off and leaves both unset.
+kwargs set the latter), and `"none"` or `"off"` turns thinking off and leaves both unset.
 
 Messages are normalized: the `developer` role becomes `system`; `content_format` (see
 [`content_format`](@ref), which derives it from a template) sets the content: `:joined` makes
@@ -2089,7 +2110,7 @@ function template_context(
     kwargs = get(request, "chat_template_kwargs", JSON.Object{String, Any}())
     kwargs isa AbstractDict || tplerror("'chat_template_kwargs' must be an object")
     effort = get(request, "reasoning_effort", nothing)
-    effort == "none" && (enable_thinking = false)
+    effort in ("none", "off") && (enable_thinking = false)
     ctx = JSON.Object{String, Any}()
     ctx["messages"] = Any[message_context(m, content_format, object_arguments) for m in messages]
     ctx["bos_token"] = String(bos_token)
@@ -2101,7 +2122,7 @@ function template_context(
     end
     if effort isa AbstractString && !isempty(effort)
         kwargs = copy(kwargs)
-        effort == "none" ? delete!(kwargs, "reasoning_effort") : (kwargs["reasoning_effort"] = String(effort))
+        effort in ("none", "off") ? delete!(kwargs, "reasoning_effort") : (kwargs["reasoning_effort"] = String(effort))
     end
     # A string `reasoning_effort` also sets `reasoning_strength`, the name some templates read
     # (Muse Glimmer); an explicit `reasoning_strength` in the kwargs wins.

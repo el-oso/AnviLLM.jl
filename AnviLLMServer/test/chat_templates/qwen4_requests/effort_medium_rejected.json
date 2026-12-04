@@ -1,0 +1,6 @@
+{
+  "reasoning_effort": "medium",
+  "messages": [
+    {"role": "user", "content": "Hi."}
+  ]
+}

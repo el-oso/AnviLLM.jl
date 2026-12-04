@@ -1,0 +1,12 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>system
+You are terse.Answer in one line.<|im_end|>
+<|im_start|>user
+First part.Second part.<|im_end|>
+<|im_start|>assistant
+<think></think>Noted.<|im_end|>
+<|im_start|>user
+Go on.<|im_end|>
+<|im_start|>assistant
+<think>

@@ -12,6 +12,7 @@
 
 using Downloads, JSON, GGUFForge
 
+# LLAMA_SERVER may be a command with arguments (`llama-cli serve`).
 const LLAMA_SERVER = get(ENV, "LLAMA_SERVER", "/home/el_oso/Documents/claude/llama.cpp-v1/build/bin/llama-server")
 const MODELS = "/home/el_oso/Documents/claude/ornith15/models"
 const PORT = 8099
@@ -24,6 +25,7 @@ const TEMPLATES = [
     "qwen35" => ("Qwen3.8-27B-pi-Q4_K_M.gguf", "Ornith-1.5-9B-Q4_K_M.gguf"),
     "gemma4" => ("gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "gemma4-v2-Q6_K.gguf"),
     "gemma4_v2" => ("gemma4-v2-Q6_K.gguf", "gemma4-v2-Q6_K.gguf"),
+    "qwen4" => ("qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", "Ornith-1.5-9B-Q4_K_M.gguf"),
     "muse" => ("muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf", "muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"),
 ]
 
@@ -62,17 +64,23 @@ function generate(name, template, host_gguf; prefix = "", work_dir = mktempdir()
     host = joinpath(MODELS, host_gguf)
     log = joinpath(work_dir, "llama-server-$name.log")
     device = NGL == "0" ? `--device none` : ``
-    cmd = `taskset -c $CPUS $LLAMA_SERVER -m $host -ngl $NGL $device --no-warmup --no-repack -c 4096 --port $PORT --jinja --chat-template-file $template_file`
+    cmd = `taskset -c $CPUS $(split(LLAMA_SERVER)) -m $host -ngl $NGL $device --no-warmup --no-repack -c 4096 --port $PORT --jinja --chat-template-file $template_file`
     proc = run(pipeline(cmd; stdout = log, stderr = log); wait = false)
     try
         wait_healthy(proc, log)
         outdir = joinpath(HERE, "expected", name)
         mkpath(outdir)
         # muse_requests/ holds requests written for the Muse Glimmer template alone.
-        dirs = name == "muse" ? ["requests", "muse_requests"] : ["requests"]
+        dirs = name == "muse" ? ["requests", "muse_requests"] : name == "qwen4" ? ["requests", "qwen4_requests"] : ["requests"]
         for dir in dirs, file in sort(readdir(joinpath(HERE, dir)))
             endswith(file, ".json") && startswith(file, prefix) || continue
-            prompt = apply_template(read(joinpath(HERE, dir, file), String))
+            # A request the server refuses is recorded as `ERROR: <message>`.
+            prompt = try
+                apply_template(read(joinpath(HERE, dir, file), String))
+            catch e
+                e isa ErrorException && occursin(r"^apply-template returned (400|500)", e.msg) || rethrow()
+                "ERROR: " * e.msg
+            end
             write(joinpath(outdir, replace(file, ".json" => ".txt")), prompt)
             println(name, "/", file, ": ", ncodeunits(prompt), " bytes")
         end

@@ -1,0 +1,27 @@
+{
+  "reasoning_effort": "low",
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city.",
+        "parameters": {
+          "type": "object",
+          "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+          "required": ["city"]
+        }
+      }
+    }
+  ],
+  "messages": [
+    {"role": "system", "content": "You can call tools."},
+    {"role": "user", "content": "Weather in Paris and Rome?"},
+    {"role": "assistant", "reasoning_content": "Two calls.", "content": "", "tool_calls": [
+      {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris", "days": 2}}},
+      {"id": "c2", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Rome"}}}
+    ]},
+    {"role": "tool", "tool_call_id": "c2", "content": "Hot"},
+    {"role": "tool", "tool_call_id": "c1", "content": "Mild"}
+  ]
+}

@@ -1,0 +1,32 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+go<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=f>
+<parameter=a>
+1
+</parameter>
+</function>
+</tool_call><tool_call>
+<function=g>
+<parameter=b>
+[1, 2]
+</parameter>
+<parameter=c>
+{"d": null}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+second
+<|im_end|>
+<|im_start|>tool
+no id
+<|im_end|>
+<|im_start|>tool
+first
+<|im_end|>
+<|im_start|>assistant
+<think>

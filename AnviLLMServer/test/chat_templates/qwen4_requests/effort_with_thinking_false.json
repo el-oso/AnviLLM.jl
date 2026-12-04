@@ -1,0 +1,7 @@
+{
+  "reasoning_effort": "high",
+  "chat_template_kwargs": {"enable_thinking": false},
+  "messages": [
+    {"role": "user", "content": "Hi."}
+  ]
+}

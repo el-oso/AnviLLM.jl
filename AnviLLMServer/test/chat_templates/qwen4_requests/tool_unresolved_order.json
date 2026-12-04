@@ -1,0 +1,12 @@
+{
+  "messages": [
+    {"role": "user", "content": "go"},
+    {"role": "assistant", "content": "", "tool_calls": [
+      {"id": "x1", "type": "function", "function": {"name": "f", "arguments": {"a": "1"}}},
+      {"id": "x2", "type": "function", "function": {"name": "g", "arguments": {"b": [1, 2], "c": {"d": null}}}}
+    ]},
+    {"role": "tool", "tool_call_id": "x2", "content": "second"},
+    {"role": "tool", "content": "no id"},
+    {"role": "tool", "tool_call_id": "x1", "content": "first"}
+  ]
+}
