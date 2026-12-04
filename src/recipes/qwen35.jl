@@ -33,14 +33,12 @@ function qwen35_recurrent(md)
     return [L < nmain && !iszero((L + 1) % k) for L in 0:(n - 1)]
 end
 
-# The tensor readers, specs and layer builder shared by the model and its draft head.
-function qwen35_parts(f::GGUFForge.GGUFFile, to_device)
+# The attention and delta-net specs of a qwen35-family file, the rope factors and the row order
+# that moves the gate of `attn_q`'s interleaved queries and gates after all queries. The
+# delta-net output gate is `sigmoid` with `sigmoid_gate` (`qwen4exp`), else `silu`.
+function qwen35_shapes(f::GGUFForge.GGUFFile, to_device; sigmoid_gate::Bool = false)
     md = f.metadata
     key(k) = qwen35_key(md, k)
-    v32(name) = to_device(Float32.(vec(collect(GGUFForge.tensor_data(f, name)))))
-    q(name) = QWeight(f, name, to_device)
-    # In the file's own order (ggml's: the first dimension fastest).
-    raw32(name) = to_device(Vector{Float32}(reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, name))))
     nh = Int(key("attention.head_count"))
     nkv = Int(key("attention.head_count_kv"))
     hd = Int(key("attention.key_length"))
@@ -52,26 +50,45 @@ function qwen35_parts(f::GGUFForge.GGUFFile, to_device)
     )
     factors = isnothing(rope_factors) ? nothing : to_device(rope_factors)
     nv = Int(key("ssm.time_step_rank"))
-    D = DeltaNetSpec(Int(key("ssm.group_count")), nv, Int(key("ssm.state_size")), Int(key("ssm.inner_size")) ÷ nv, Int(key("ssm.conv_kernel")))
+    D = DeltaNetSpec(Int(key("ssm.group_count")), nv, Int(key("ssm.state_size")), Int(key("ssm.inner_size")) ÷ nv, Int(key("ssm.conv_kernel")); sigmoid_gate)
     # attn_q gives, per head, the queries then the gate; the rows are regrouped so all
     # queries come first, then all gates.
     qrows = [h * 2hd + g * hd + r for g in 0:1 for h in 0:(nh - 1) for r in 0:(hd - 1)]
-    recurrent = qwen35_recurrent(md)
-    function ffn(p, L, prenorm)
-        haskey(f.index, p * "ffn_gate_inp.weight") || return GLU(q(p * "ffn_gate.weight"), q(p * "ffn_up.weight"), q(p * "ffn_down.weight"), silu_glu)
-        router = q(p * "ffn_gate_inp.weight")
-        k = Int(key("expert_used_count"))
-        offload = offload_of(to_device)
-        experts = if isnothing(offload)
-            MoE(router, q([p * "ffn_gate_exps.weight", p * "ffn_up_exps.weight"]), q(p * "ffn_down_exps.weight"), nothing, silu_glu, k, 1, 1)
-        else
-            layer, gate_up, down = expert_layer!(first(offload), last(offload), L, router, prenorm, nothing, k)
-            MoE(router, gate_up, down, nothing, silu_glu, k, 1, 1; offload = layer)
-        end
-        shared = GLU(q(p * "ffn_gate_shexp.weight"), q(p * "ffn_up_shexp.weight"), q(p * "ffn_down_shexp.weight"), silu_glu)
-        gate = v32(p * "ffn_gate_inp_shexp.weight")
-        return Parallel(shared, experts, NoNorm(), NoNorm(); gate = QWeight(gate, F32Format(), length(gate), 1))
+    return (; A, D, factors, qrows)
+end
+
+# The feed-forward block of layer `L` (tensors `p`): SiLU-gated, or experts beside a shared block
+# when the file has `ffn_gate_inp`. `prenorm` is the norm weight of the block's input, which an
+# expert offload predicts the next layer's experts from.
+function qwen35_ffn(f::GGUFForge.GGUFFile, to_device, p, L, prenorm)
+    q(name) = QWeight(f, name, to_device)
+    v32(name) = to_device(Float32.(vec(collect(GGUFForge.tensor_data(f, name)))))
+    haskey(f.index, p * "ffn_gate_inp.weight") || return GLU(q(p * "ffn_gate.weight"), q(p * "ffn_up.weight"), q(p * "ffn_down.weight"), silu_glu)
+    router = q(p * "ffn_gate_inp.weight")
+    k = Int(qwen35_key(f.metadata, "expert_used_count"))
+    offload = offload_of(to_device)
+    experts = if isnothing(offload)
+        MoE(router, q([p * "ffn_gate_exps.weight", p * "ffn_up_exps.weight"]), q(p * "ffn_down_exps.weight"), nothing, silu_glu, k, 1, 1)
+    else
+        layer, gate_up, down = expert_layer!(first(offload), last(offload), L, router, prenorm, nothing, k)
+        MoE(router, gate_up, down, nothing, silu_glu, k, 1, 1; offload = layer)
     end
+    shared = GLU(q(p * "ffn_gate_shexp.weight"), q(p * "ffn_up_shexp.weight"), q(p * "ffn_down_shexp.weight"), silu_glu)
+    gate = v32(p * "ffn_gate_inp_shexp.weight")
+    return Parallel(shared, experts, NoNorm(), NoNorm(); gate = QWeight(gate, F32Format(), length(gate), 1))
+end
+
+# The tensor readers, specs and layer builder shared by the model and its draft head.
+function qwen35_parts(f::GGUFForge.GGUFFile, to_device)
+    md = f.metadata
+    key(k) = qwen35_key(md, k)
+    v32(name) = to_device(Float32.(vec(collect(GGUFForge.tensor_data(f, name)))))
+    q(name) = QWeight(f, name, to_device)
+    # In the file's own order (ggml's: the first dimension fastest).
+    raw32(name) = to_device(Vector{Float32}(reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, name))))
+    (; A, D, factors, qrows) = qwen35_shapes(f, to_device)
+    recurrent = qwen35_recurrent(md)
+    ffn(p, L, prenorm) = qwen35_ffn(f, to_device, p, L, prenorm)
     function layer(L)
         p = "blk.$L."
         mixer = if recurrent[L + 1]

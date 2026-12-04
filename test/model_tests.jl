@@ -1231,7 +1231,7 @@ end
     @test_throws "AnviLLM has no kernel for ggml type Q8_1 (tensor d)" AnviLLM.synthetic_gguf(Dict{String, Any}(), [("d", :Q8_1, [256])])
 
     archs = AnviLLM.recipe_archs()
-    @test sort(archs) == [:gemma4, Symbol("muse-glimmer"), :qwen35, :qwen35moe]
+    @test sort(archs) == [:gemma4, Symbol("muse-glimmer"), :qwen35, :qwen35moe, :qwen4exp]
     for arch in archs
         files = AnviLLM.synthetic_ggufs(Val(arch))
         @test !isempty(files)
