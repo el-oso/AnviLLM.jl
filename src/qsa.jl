@@ -57,7 +57,8 @@ end
     QSAState(kv, ik, pk)
 
 A QSA layer's per-sequence state: the key/value cache `kv`, and the indexer's keys `ik` (`dim`
-values per position) and block keys `pk` (`dim` values per block), both `Float16`.
+values per position) and block keys `pk` (`dim` values per block), both rows of the key cache's format (`BlockRows` for
+a block format).
 """
 struct QSAState{C <: KVCache, F}
     kv::C
@@ -83,7 +84,7 @@ function state_for(q::QSAttention, nctx::Int, cache, to_device, chunk::Int = 1)
     i = q.idx
     kv = state_for(q.attn, nctx, cache, to_device, chunk)
     kv.nslots == nctx || throw(ArgumentError("a QSA layer keeps every position"))
-    return QSAState(kv, to_device(zeros(Float16, nctx * i.dim)), to_device(zeros(Float16, qsa_pools(i, nctx) * i.dim)))
+    return QSAState(kv, kv_array(to_device, cache.k, i.dim, nctx), kv_array(to_device, cache.k, i.dim, qsa_pools(i, nctx)))
 end
 
 # Grids of the sparse path follow the number of blocks, in steps of `QSA_STEP`; below `dense_until` all is dense.
@@ -94,13 +95,6 @@ struct QSAGrid
 end
 grid_keys(q::QSAttention) = (grid_keys(q.attn)..., QSAGrid(dense_until(q.idx), q.idx.kpool))
 grid_key(k::QSAGrid, pos) = pos < k.until ? 0 : 1 + cld((pos + 1) ÷ k.kpool, QSA_STEP)
-
-# Throws unless the key/value caches of `s` hold plain values, which the sparse kernels read.
-function check_sparse_caches(s::QSAState)
-    s.kv.k isa DenseVector{<:AbstractFloat} && s.kv.v isa DenseVector{<:AbstractFloat} ||
-        throw(ArgumentError("positions past the dense limit of a QSA layer need Float16 or Float32 key and value caches"))
-    return nothing
-end
 
 # The parts the cells of a token are split into, each attended by one workgroup: a few tokens have
 # too few workgroups otherwise.
@@ -127,11 +121,18 @@ buffers(q::QSAttention, s::QSAState) = merge_buffers(buffers(q.attn, s.kv), qsa_
 @inline fma_heads(accs::NTuple{G, Float32}, qs, d, k, ::Val{HD}) where {G, HD} = ntuple(h -> muladd(qs[(h - 1) * HD + d], k, accs[h]), Val(G))
 @inline fma_probs(accs::NTuple{G, Float32}, sc, i, v, ::Val{CH}) where {G, CH} = ntuple(h -> muladd(sc[(h - 1) * CH + i + 1], v, accs[h]), Val(G))
 
-# ik[position * dim + d] = the raw indexer key of token t, as Float16.
-@kernel function qsa_store_keys_kernel!(ik, kraw, positions, ::Val{D}) where {D}
-    i = @index(Global, Linear)
-    t, d = divrem(i - 1, D)
-    ik[Int(positions[t + 1]) * D + d + 1] = Float16(kraw[i])
+# The values one thread of a store kernel writes: a block of `fmt`, or one value of a plain cache.
+store_unit(::Nothing) = 1
+store_unit(fmt) = block_elems(fmt)
+@inline put_unit!(c, ::Nothing, o, x, xo) = (c[o + 1] = eltype(c)(x[xo + 1]))
+@inline put_unit!(c, fmt, o, x, xo) = quantize_cache_block!(c, o ÷ block_elems(fmt) * block_bytes(fmt), fmt, x, xo)
+
+# ik[position * dim + d] = the raw indexer key of token t, in the cache's format.
+@kernel function qsa_store_keys_kernel!(ik, ikfmt, kraw, positions, ::Val{D}) where {D}
+    i = @index(Global, Linear) - 1
+    n = store_unit(ikfmt)
+    t, u = divrem(i, D ÷ n)
+    put_unit!(ik, ikfmt, Int(positions[t + 1]) * D + u * n, kraw, t * D + u * n)
 end
 
 # The blocks that complete within the `T` positions from `positions[1]`: the first has number
@@ -139,7 +140,7 @@ end
 @inline qsa_new_blocks(p0, T, KP) = (j0 = cld(p0 + 1, KP) - 1; (j0, (p0 + T) ÷ KP - j0))
 
 # scratch[b * D + d] = the mean over the cells of new block b of their raw keys.
-@kernel function qsa_pool_mean_kernel!(scratch, ik, positions, T, ::Val{D}, ::Val{KP}) where {D, KP}
+@kernel function qsa_pool_mean_kernel!(scratch, ik, ikfmt, positions, T, ::Val{D}, ::Val{KP}) where {D, KP}
     i = @index(Global, Linear)
     b, d = divrem(i - 1, D)
     j0, nact = qsa_new_blocks(Int(positions[1]), T, KP)
@@ -147,14 +148,14 @@ end
         j = j0 + b
         acc = 0.0f0
         for c in 0:(KP - 1)
-            acc += Float32(ik[(j * KP + c) * D + d + 1])
+            acc += cache_value(ik, ikfmt, (j * KP + c) * D + d + 1)
         end
         scratch[i] = acc * (1.0f0 / KP)
     end
 end
 
 # pk[j * D .+ (1:D)] = the normalized, rotated key of new block j.
-@kernel function qsa_pool_key_kernel!(pk, scratch, w, positions, T, base, eps, ::Val{D}, ::Val{KP}, ::Val{ROT}, ::Val{WG}, ::Val{W}, backend) where {D, KP, ROT, WG, W}
+@kernel function qsa_pool_key_kernel!(pk, pkfmt, scratch, w, positions, T, base, eps, ::Val{D}, ::Val{KP}, ::Val{ROT}, ::Val{WG}, ::Val{W}, backend) where {D, KP, ROT, WG, W}
     li = @index(Local, Linear)
     b = @index(Group, Linear) - 1
     hv = @localmem Float32 (D,)
@@ -163,7 +164,7 @@ end
     j0, nact = qsa_new_blocks(Int(positions[1]), T, KP)
     if b < nact
         j = j0 + b
-        norm_rope_head!(pk, j * D, scratch, b * D, w, true, true, 1.0f0, 1.0f0, nothing, j * KP, base, eps, hv, buf, part, li, Val(D), Val(ROT), Val(WG), Val(W), backend)
+        cache_head!(pk, pkfmt, j, scratch, b * D, w, true, true, 1.0f0, nothing, j * KP, base, eps, hv, buf, part, li, Val(D), Val(ROT), Val(WG), Val(W), backend)
     end
 end
 
@@ -180,7 +181,7 @@ end
 
 # scores[t * LD + j] = sum over heads of relu(q . pk[j]) * scale, for the blocks j below `NJ` that are
 # complete before token t. A workgroup takes `WG` blocks of one token; each thread reads its block's key once.
-@kernel function qsa_score_kernel!(scores, qn, pk, positions, scale, LD, NJ, ::Val{NH}, ::Val{D}, ::Val{KP}, ::Val{WG}) where {NH, D, KP, WG}
+@kernel function qsa_score_kernel!(scores, qn, pk, pkfmt, positions, scale, LD, NJ, ::Val{NH}, ::Val{D}, ::Val{KP}, ::Val{WG}) where {NH, D, KP, WG}
     li = @index(Local, Linear)
     gi = @index(Group, Linear) - 1
     t, tile = divrem(gi, cld(NJ, WG))
@@ -194,7 +195,7 @@ end
     if j < nv && j < NJ
         accs = ntuple(_ -> 0.0f0, Val(NH))
         for d in 1:D
-            accs = fma_heads(accs, qs, d, Float32(pk[j * D + d]), Val(D))
+            accs = fma_heads(accs, qs, d, cache_value(pk, pkfmt, j * D + d), Val(D))
         end
         s = 0.0f0
         for h in 1:NH
@@ -293,7 +294,7 @@ end
 # `pacc`, the values weighted by those exponentials. One workgroup per (token, kvh, part); a cell's key and
 # value are read once for all `G` heads.
 @kernel function qsa_attn_part_kernel!(
-        pm, pl, pacc, q, kc, vc, sel, positions, qstride, ::Val{G}, ::Val{NKV}, ::Val{HD}, ::Val{NS}, ::Val{CH}, ::Val{SPLIT}, ::Val{KP}, ::Val{TOP}, ::Val{WG}, ::Val{W}, backend
+        pm, pl, pacc, q, kc, vc, kfmt, vfmt, sel, positions, qstride, ::Val{G}, ::Val{NKV}, ::Val{HD}, ::Val{NS}, ::Val{CH}, ::Val{SPLIT}, ::Val{KP}, ::Val{TOP}, ::Val{WG}, ::Val{W}, backend
     ) where {G, NKV, HD, NS, CH, SPLIT, KP, TOP, WG, W}
     li = @index(Local, Linear)
     gi = @index(Group, Linear) - 1
@@ -319,7 +320,7 @@ end
         row = ((pos % NS) * NKV + kvh) * HD
         accs = ntuple(_ -> 0.0f0, Val(G))
         for d in 1:HD
-            kv = Float32(kc[row + d])
+            kv = cache_value(kc, kfmt, row + d)
             accs = fma_heads(accs, qs, d, kv, Val(HD))
         end
         for h in 1:G
@@ -350,7 +351,7 @@ end
         accs = ntuple(_ -> 0.0f0, Val(G))
         for i in 0:(nloc - 1)
             pos = qsa_cell(sel, t, s0 + i, cnt, nv, Val(KP), Val(TOP))
-            vv = Float32(vc[((pos % NS) * NKV + kvh) * HD + d])
+            vv = cache_value(vc, vfmt, ((pos % NS) * NKV + kvh) * HD + d)
             accs = fma_probs(accs, sc, i, vv, Val(CH))
         end
         for h in 1:G
@@ -383,11 +384,11 @@ end
 function qsa_index_keys!(s::QSAState, i::QSAIndexer, b, kraw, positions, T, eps)
     backend = get_backend(kraw)
     D = i.dim
-    qsa_store_keys_kernel!(backend, 256)(s.ik, kraw, positions, Val(D); ndrange = T * D)
+    qsa_store_keys_kernel!(backend, 256)(cache_data(s.ik), cache_block_format(s.ik), kraw, positions, Val(D); ndrange = T * D ÷ store_unit(cache_block_format(s.ik)))
     nbmax = cld(T, i.kpool) + 1
-    qsa_pool_mean_kernel!(backend, 256)(b.idx_pool, s.ik, positions, T, Val(D), Val(i.kpool); ndrange = nbmax * D)
+    qsa_pool_mean_kernel!(backend, 256)(b.idx_pool, cache_data(s.ik), cache_block_format(s.ik), positions, T, Val(D), Val(i.kpool); ndrange = nbmax * D)
     W = default_reduction_width(backend)
-    qsa_pool_key_kernel!(backend, 128)(s.pk, b.idx_pool, i.k_norm, positions, T, i.rope_base, Float32(eps), Val(D), Val(i.kpool), Val(i.rot), Val(128), Val(W), backend; ndrange = 128 * nbmax)
+    qsa_pool_key_kernel!(backend, 128)(cache_data(s.pk), cache_block_format(s.pk), b.idx_pool, i.k_norm, positions, T, i.rope_base, Float32(eps), Val(D), Val(i.kpool), Val(i.rot), Val(128), Val(W), backend; ndrange = 128 * nbmax)
     return nothing
 end
 
@@ -398,9 +399,9 @@ function qsa_choose!(s::QSAState, i::QSAIndexer, b, qraw, positions, T, njmax, e
     D, NH = i.dim, i.nh
     W = default_reduction_width(backend)
     qsa_query_kernel!(backend, 128)(b.idx_qn, qraw, i.q_norm, positions, i.rope_base, Float32(eps), Val(NH), Val(D), Val(i.rot), Val(128), Val(W), backend; ndrange = 128 * NH * T)
-    LD = length(s.pk) ÷ D
+    LD = cache_length(s.pk) ÷ D
     nj = min(njmax, LD)
-    qsa_score_kernel!(backend, 128)(b.idx_sc, b.idx_qn, s.pk, positions, 1.0f0 / sqrt(Float32(D)), LD, nj, Val(NH), Val(D), Val(i.kpool), Val(128); ndrange = 128 * T * cld(nj, 128))
+    qsa_score_kernel!(backend, 128)(b.idx_sc, b.idx_qn, cache_data(s.pk), cache_block_format(s.pk), positions, 1.0f0 / sqrt(Float32(D)), LD, nj, Val(NH), Val(D), Val(i.kpool), Val(128); ndrange = 128 * T * cld(nj, 128))
     qsa_select_kernel!(backend, 256)(b.idx_sel, b.idx_sc, positions, LD, Val(i.kpool), Val(i.top), Val(256), Val(W), backend; ndrange = 256 * T)
     return nothing
 end
@@ -415,7 +416,7 @@ function qsa_attend!(att, q, qstride, s::QSAState, i::QSAIndexer, sp::AttentionS
     SPLIT = qsa_split(T)
     CH = cld(qsa_slots(i), SPLIT)
     qsa_attn_part_kernel!(backend, 256)(
-        b.qsa_m, b.qsa_l, b.qsa_acc, q, c.k, c.v, b.idx_sel, positions, qstride, Val(NH ÷ NKV), Val(NKV), Val(HD), Val(c.nslots), Val(CH), Val(SPLIT), Val(i.kpool), Val(i.top), Val(256), Val(W), backend;
+        b.qsa_m, b.qsa_l, b.qsa_acc, q, cache_data(c.k), cache_data(c.v), cache_block_format(c.k), cache_block_format(c.v), b.idx_sel, positions, qstride, Val(NH ÷ NKV), Val(NKV), Val(HD), Val(c.nslots), Val(CH), Val(SPLIT), Val(i.kpool), Val(i.top), Val(256), Val(W), backend;
         ndrange = 256 * T * NKV * SPLIT,
     )
     qsa_attn_combine_kernel!(backend, 256)(att, b.qsa_m, b.qsa_l, b.qsa_acc, Val(HD), Val(SPLIT); ndrange = T * NH * HD)
@@ -449,7 +450,6 @@ function middle!(q::QSAttention, s::QSAState, st, m, pos)
     if pos < dense_until(i)
         attention!(att, qv, c.k, c.v, buf.scores, 0, pos, sp.hd, sp.nh, sp.nkv, c.nslots; last_from = st.pos, sp.window)
     else
-        check_sparse_caches(s)
         qraw = view(buf.idx_q, 1:(i.nh * i.dim))
         matvec!(qraw, i.q_proj, h, m.ids0)
         qsa_choose!(s, i, buf, qraw, st.pos, 1, qsa_njmax(i, pos), Float32(m.eps))
@@ -475,7 +475,7 @@ function sparse_start(st::ModelState, m::Model)
     for (kind, states) in zip(m.kinds, st.states), (layer, ls) in zip(kind, states), (sub, s) in zip(layer, ls)
         q = qsa_of(sub)
         isnothing(q) && continue
-        s isa QSAState && s.kv.k isa DenseVector{<:AbstractFloat} && s.kv.v isa DenseVector{<:AbstractFloat} || return nothing
+        s isa QSAState || return nothing
         start = min(something(start, typemax(Int)), dense_until(q.idx))
     end
     return start

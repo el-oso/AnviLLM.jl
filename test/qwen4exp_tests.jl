@@ -261,29 +261,65 @@ end
         @test sort(Int.(got)) == sort(want)
     end
 
-    # Attention over the chosen cells and the incomplete block's.
-    q = randn(rng, Float32, AH * HD, T)
-    kc = randn(rng, Float16, NKV * HD, NS)
-    vc = randn(rng, Float16, NKV * HD, NS)
-    copyto!(cache.k, vec(kc))
-    copyto!(cache.v, vec(vc))
-    att = DevArray(zeros(Float32, AH * HD * T))
-    AnviLLM.qsa_attend!(att, DevArray(vec(q)), AH * HD, s, idx, AnviLLM.AttentionSpec(HD, AH, NKV, 0, false, 1.0f4), b, DevArray(pos), T)
-    got = reshape(Array(att), AH * HD, T)
-    for t in 1:T
-        r = pos[t]
-        nv = (r + 1) ÷ KP
-        blocks = nv <= TOP ? collect(0:(nv - 1)) : Int.(sel[:, t])
-        cells = vcat([collect((j * KP):(j * KP + KP - 1)) for j in blocks]..., collect((nv * KP):r))
-        for h in 1:AH
-            kvh = (h - 1) ÷ (AH ÷ NKV)
-            K = Float64.(kc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1])
-            V = Float64.(vc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1])
-            sc = K' * Float64.(q[((h - 1) * HD + 1):(h * HD), t])
-            pr = exp.(sc .- maximum(sc))
-            pr ./= sum(pr)
-            want = V * pr
-            @test maximum(abs.(got[((h - 1) * HD + 1):(h * HD), t] .- want)) < 2.0e-5 * maximum(abs, want) + 1.0e-6
+    # Attention over the chosen cells and the incomplete block's, over caches of each format: the reference
+    # reads the values the cache holds.
+    q = randn(rng, Float32, AH * HD, T) ./ 4    # scores of spread 4: the softmax is not so sharp that rounding order matters
+    for fmt in (F16Format(), Q8_0Format(), Q4_0Format())
+        rows(x) = eachcol(reshape(x, HD, :))
+        function store(x)
+            fmt isa F16Format && return DevArray(Float16.(vec(x))), Float64.(Float16.(x))
+            bytes = reduce(vcat, [AnviLLM.quantize_kv_row!(zeros(UInt8, AnviLLM.kv_row_bytes(fmt, HD)), fmt, r) for r in rows(x)])
+            held = reduce(vcat, [AnviLLM.dequantize_kv_row!(zeros(Float32, HD), fmt, r) for r in eachcol(reshape(bytes, :, NKV * NS))])
+            return AnviLLM.BlockRows(fmt, DevArray(bytes)), reshape(Float64.(held), NKV * HD, NS)
+        end
+        kd, kc = store(randn(rng, Float32, NKV * HD, NS))
+        vd, vc = store(randn(rng, Float32, NKV * HD, NS))
+        sq = AnviLLM.QSAState(AnviLLM.KVCache(kd, vd, NS), s.ik, s.pk)
+        att = DevArray(zeros(Float32, AH * HD * T))
+        AnviLLM.qsa_attend!(att, DevArray(vec(q)), AH * HD, sq, idx, AnviLLM.AttentionSpec(HD, AH, NKV, 0, false, 1.0f4), b, DevArray(pos), T)
+        got = reshape(Array(att), AH * HD, T)
+        for t in 1:T
+            r = pos[t]
+            nv = (r + 1) ÷ KP
+            blocks = nv <= TOP ? collect(0:(nv - 1)) : Int.(sel[:, t])
+            cells = vcat([collect((j * KP):(j * KP + KP - 1)) for j in blocks]..., collect((nv * KP):r))
+            for h in 1:AH
+                kvh = (h - 1) ÷ (AH ÷ NKV)
+                K = kc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1]
+                V = vc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1]
+                sc = K' * Float64.(q[((h - 1) * HD + 1):(h * HD), t])
+                pr = exp.(sc .- maximum(sc))
+                pr ./= sum(pr)
+                want = V * pr
+                @test maximum(abs.(got[((h - 1) * HD + 1):(h * HD), t] .- want)) < 2.0e-5 * maximum(abs, want) + 1.0e-6
+            end
+        end
+    end
+    # Indexer keys stored in a block format: the raw keys read back as their quantization, and each block key is the
+    # norm and rotation of the mean of those to within a step of the format.
+    for fmt in (Q8_0Format(), Q4_0Format())
+        zbytes(n) = AnviLLM.BlockRows(fmt, DevArray(zeros(UInt8, AnviLLM.kv_row_bytes(fmt, D) * n)))
+        sb = AnviLLM.QSAState(cache, zbytes(NS), zbytes(NP))
+        function feedb!(range)
+            T1 = length(range)
+            copyto!(view(b.idx_k, 1:(D * T1)), vec(kraw_all[:, range .+ 1]))
+            AnviLLM.qsa_index_keys!(sb, idx, b, view(b.idx_k, 1:(D * T1)), DevArray(Int32.(range)), T1, eps)
+        end
+        for r in 0:(p0 - 1)
+            feedb!(r:r)
+        end
+        feedb!(p0:(p0 + 19))
+        feedb!((p0 + 20):(p0 + T - 1))
+        held(c, n) = reduce(hcat, [AnviLLM.dequantize_kv_row!(zeros(Float32, D), fmt, r) for r in eachcol(reshape(Array(AnviLLM.cache_data(c)), :, n))])
+        ikb = Float64.(held(sb.ik, NS))
+        want_ik = Float64.(reduce(hcat, [AnviLLM.dequantize_kv_row!(zeros(Float32, D), fmt, AnviLLM.quantize_kv_row!(zeros(UInt8, AnviLLM.kv_row_bytes(fmt, D)), fmt, kraw_all[:, c])) for c in 1:(p0 + T)]))
+        @test ikb[:, 1:(p0 + T)] == want_ik
+        pkb = Float64.(held(sb.pk, NP))
+        step = fmt isa Q8_0Format ? 1 / 127 : 1 / 7
+        for j in 0:(((p0 + T) ÷ KP) - 1)
+            mean = sum(ikb[:, j * KP + c + 1] for c in 0:(KP - 1)) ./ KP
+            want = rope(gnorm(mean, kn_w), j * KP)
+            @test maximum(abs.(pkb[:, j + 1] .- want)) <= step * maximum(abs, want)
         end
     end
 end
@@ -307,16 +343,34 @@ end
     forward!(ref, m, Int32(5), length(toks))
     @test Array(st.logits) == Array(ref.logits)
     @test st.aux.tokens[1:length(toks)] == toks
-    # A cache of block-format values cannot serve the sparse positions.
-    q8 = ModelState(m, DevArray; nctx = 256, cache_k = Q8_0Format(), cache_v = Q8_0Format())
-    for p in 0:18
-        forward!(q8, m, Int32(1), p)
-    end
-    @test_throws "need Float16 or Float32 key and value caches" forward!(q8, m, Int32(1), 19)
-    release!(q8)
     release!(st)
     release!(ref)
     release!(m)
+
+    # Every block is chosen while a token has at most `top_k` of them (positions below 68 here; the first 64 are run), so sparse attention
+    # equals dense attention over the same caches, whatever their format.
+    dense = load_model(AnviLLM.qwen4exp_synthetic(4096), DevArray; warm = false, nctx = 256)
+    sparse = load_model(f, DevArray; warm = false, nctx = 256)
+    for fmt in (F16Format(), Q8_0Format(), Q4_0Format()), chunk in (1, 16)
+        sd = ModelState(dense, DevArray; nctx = 256, chunk, cache_k = fmt, cache_v = fmt)
+        ss = ModelState(sparse, DevArray; nctx = 256, chunk, cache_k = fmt, cache_v = fmt)
+        if chunk == 1
+            for (p, t) in enumerate(toks[1:64])
+                forward!(sd, dense, t, p - 1)
+                forward!(ss, sparse, t, p - 1)
+            end
+        else
+            prefill!(sd, dense, toks[1:64])
+            prefill!(ss, sparse, toks[1:64])
+        end
+        want, got = Array(sd.logits), Array(ss.logits)
+        @test all(isfinite, got)
+        @test maximum(abs.(got .- want)) <= 1.0e-4 * maximum(abs, want)
+        release!(sd)
+        release!(ss)
+    end
+    release!(dense)
+    release!(sparse)
 end
 
 @testitem "a trail rolls back qwen4exp's recurrent and per-layer embedding state to any position of a chunk" setup = [Dev] begin

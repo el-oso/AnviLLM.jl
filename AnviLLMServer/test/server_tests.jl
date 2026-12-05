@@ -1332,6 +1332,8 @@ end
     @test length(recurrent) == 7 && recurrent[end] == 4 * 9 * 2 * 256
     # Per position and QSA layer: raw keys (128 Float16) and one block key (128 Float16) per 4 positions; the chunk's scores.
     @test S.indexer_bytes(md, 512) == 2 * (2 * 128 + cld(2 * 128, 4)) + cld(4 * 512, 4)
+    # With a key cache of q4_0 blocks the indexer's keys are rows of 4 blocks of 18 bytes.
+    @test S.indexer_bytes(md, 512; cache_k = AnviLLM.Q4_0Format()) == 2 * (72 + cld(72, 4)) + cld(4 * 512, 4)
     @test S.indexer_bytes(Dict{String, Any}("general.architecture" => "qwen35"), 512) == 0
     l = S.memory_layout(f; chunk = 512)
     @test l.weights == S.tensor_bytes(f) && l.per_position > S.indexer_bytes(md, 512)
@@ -1392,23 +1394,18 @@ end
     end
 end
 
-@testitem "sparse attention past its dense limit refuses key and value caches that are not f16 or f32" begin
+@testitem "a qwen4exp model's memory layout shrinks with its key and value cache formats, indexer keys included" begin
     using AnviLLMServer, AnviLLM
     const S = AnviLLMServer
 
-    f = AnviLLM.qwen4exp_synthetic(16)    # dense limit 16 + 4 - 1 = 19 positions
-    q4, f16, f32 = AnviLLM.Q4_0Format(), AnviLLM.F16Format(), AnviLLM.F32Format()
-    for ctx in (19, 20, 4096)
-        for (k, v) in ((f16, f16), (f32, f32), (f16, f32))
-            @test isnothing(S.sparse_cache_unsupported(f.metadata, ctx, k, v))
-        end
+    f = AnviLLM.qwen4exp_synthetic(16)
+    f.metadata["tokenizer.ggml.tokens"] = fill("t", 512)
+    f16, q8, q4 = AnviLLM.F16Format(), AnviLLM.Q8_0Format(), AnviLLM.Q4_0Format()
+    per_position(k, v) = S.memory_layout(f; chunk = 512, cache_k = k, cache_v = v).per_position
+    # Two attention layers of one key/value head of 128 values; the indexers' keys follow the key cache's format.
+    kv(k, v) = 2 * (AnviLLM.kv_row_bytes(k, 128) + AnviLLM.kv_row_bytes(v, 128)) + S.indexer_bytes(f.metadata, 512; cache_k = k)
+    for (k, v) in ((q8, q8), (q4, q4), (q8, q4), (f16, q4))
+        @test per_position(f16, f16) - per_position(k, v) == kv(f16, f16) - kv(k, v)
     end
-    for (k, v) in ((q4, q4), (f16, q4), (q4, f16), (AnviLLM.Q8_0Format(), AnviLLM.Q8_0Format()))
-        @test isnothing(S.sparse_cache_unsupported(f.metadata, 19, k, v))
-        @test_throws "needs f16 or f32 key and value caches" S.check_sparse_cache(f.metadata, 20, k, v)
-        @test occursin("set cache_type_k and cache_type_v to f16", S.sparse_cache_unsupported(f.metadata, 4096, k, v))
-    end
-    # A model without an indexer is not affected.
-    g = first(AnviLLM.synthetic_ggufs(Val(:qwen35moe)))
-    @test isnothing(S.sparse_cache_unsupported(g.metadata, 4096, q4, q4))
+    @test per_position(q4, q4) < per_position(q8, q8) < per_position(f16, f16)
 end

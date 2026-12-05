@@ -102,7 +102,6 @@ function chunk_middle!(q::QSAttention, s::QSAState, st, m, p, T)
     if p + T - 1 < dense_until(i)
         chunk_dense_attention!(att, a, c, st, m, p, T, y, R)
     else
-        check_sparse_caches(s)
         qraw = view(pre.buf.idx_q, 1:(i.nh * i.dim * T))
         chunk_matmul!(pre, qraw, i.q_proj, pre.h, T)
         qsa_choose!(s, i, pre.buf, qraw, positions, T, qsa_njmax(i, p + T - 1), Float32(m.eps))

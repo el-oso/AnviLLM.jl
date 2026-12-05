@@ -118,9 +118,9 @@ function state_layout(attention, recurrent, chunk, copies; cache_k = AnviLLM.F16
 end
 
 # The bytes per position of the indexers of a QSA model's attention layers (their raw and block keys
-# in `Float16`, and the chunk's scores of every block), and zero for any other architecture; with `head`,
+# in the key cache's format `cache_k`, and the chunk's scores of every block), and zero for any other architecture; with `head`,
 # of the draft head's one layer only.
-function indexer_bytes(md::AbstractDict, chunk; head::Bool = false)
+function indexer_bytes(md::AbstractDict, chunk; head::Bool = false, cache_k = AnviLLM.F16Format())
     arch = String(md["general.architecture"])
     haskey(md, "$arch.attention.indexer.key_length") || return 0
     key(k) = Int(md["$arch.$k"])
@@ -130,7 +130,8 @@ function indexer_bytes(md::AbstractDict, chunk; head::Bool = false)
     isempty(layers) && return 0
     head && (layers = layers[1:1])
     dim = key("attention.indexer.key_length")
-    return sum(r -> 2dim + cld(2dim, r), layers) + cld(4chunk, minimum(layers))
+    row = AnviLLM.kv_row_bytes(cache_k, dim)
+    return sum(r -> row + cld(row, r), layers) + cld(4chunk, minimum(layers))
 end
 
 # Prompt-chunk buffers, logits and the speculator's rows: an estimate from the model's widths
@@ -179,14 +180,14 @@ function memory_layout(
     attention, recurrent = layer_shapes(md)
     drafting = draft_max > 0
     per_position, fixed = state_layout(attention, recurrent, chunk, 1 + snapshots + (drafting ? draft_max + 1 : 0); cache_k, cache_v)
-    per_position += indexer_bytes(md, chunk)
+    per_position += indexer_bytes(md, chunk; cache_k)
     fixed += scratch_bytes(md, chunk, drafting ? draft_max : 0)
     weights = tensor_bytes(f)
     isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f))
     if drafting
         # The head is one full-attention layer of the target's shape (qwen35's nextn block).
         hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v)
-        per_position += hp + indexer_bytes(md, chunk; head = true)
+        per_position += hp + indexer_bytes(md, chunk; head = true, cache_k)
         fixed += hf + scratch_bytes(md, chunk, 0)
         isnothing(draft) || (weights += tensor_bytes(draft))
     end
@@ -568,9 +569,6 @@ function discover_models!(
             e isa ArgumentError || rethrow()
             println(log, "skipping $p: ", e.msg)
             continue
-        end
-        if isnothing(err) && haskey(o, "ctx")
-            err = sparse_cache_unsupported(md, get(o, "ctx", nothing), cache_k, cache_v)
         end
         context_shift = get(o, "context_shift", false)
         if context_shift && isnothing(err)
