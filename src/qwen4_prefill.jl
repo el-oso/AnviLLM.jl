@@ -53,7 +53,7 @@ function hc_chunk_input!(st, m, nxt, T)
     pre = st.pre
     mm!(y, w, x) = chunk_matmul!(pre, y, w, x, T)
     ple = ple_of(nxt)
-    isnothing(ple) || ple_core!(pre.x, pre.buf, st.aux, m.eps, ple, T, mm!)
+    isnothing(ple) || ple_core!(pre.x, pre.buf, st.aux, m.eps, ple, T, mm!; trail = isempty(st.aux.hist_trail) ? st.aux.hist : st.aux.hist_trail)
     hc_pre_core!(pre.x, pre.h, pre.buf, m.eps, hc_mix_of(nxt), T, mm!)
     return nothing
 end

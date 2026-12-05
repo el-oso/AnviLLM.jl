@@ -609,13 +609,14 @@ positions' predecessors: slot `j` of a mixer's trail is its state after the chun
 `j` tokens (`j = 0` is the state the chunk started from), for `j < n`. [`rollback!`](@ref)
 puts a slot back as the state. Allocates the slots (as much device memory as `n` copies of
 the recurrent states); `release!(st)` frees them. Throws `ArgumentError` for a state with a
-sliding-window ring of keys and values, which a trail does not cover.
+sliding-window ring of keys and values, which a trail does not cover. A state outside the blocks
+(`st.aux`) has its own trail slots.
 """
 function enable_trail!(st::ModelState, n::Integer)
     n > 0 || throw(ArgumentError(lazy"n = $n must be positive"))
     has_ring(st.states, st.nctx) && throw(ArgumentError("a trail cannot roll back a sliding-window ring: use a Snapshot"))
-    isnothing(st.aux) || throw(ArgumentError("a trail does not cover the state outside the blocks (`st.aux`): use a Snapshot"))
     foreach(v -> map!(x -> grow_trail(x, n), v, v), st.states)
+    isnothing(st.aux) || grow_trail(st.aux, n)
     # Recorded chunks write the trail arrays they were recorded with.
     isnothing(st.graphs) || foreach(c -> c.exec = nothing, st.graphs.chunks)
     return st
@@ -642,7 +643,7 @@ Puts the recurrent states back as they were after the first `j` tokens of the la
 the next token at the position after those `j` overwrites the later ones before anything
 reads them.
 """
-rollback!(st::ModelState, j::Integer) = (foreach(v -> foreach(x -> rollback_to!(x, j), v), st.states); st)
+rollback!(st::ModelState, j::Integer) = (foreach(v -> foreach(x -> rollback_to!(x, j), v), st.states); isnothing(st.aux) || rollback_to!(st.aux, j); st)
 
 function rollback_to!(r::RecurrentState, j)
     0 <= j < trail_slots(r) || throw(ArgumentError(lazy"no trail slot $j: the trail holds $(trail_slots(r)) slots"))

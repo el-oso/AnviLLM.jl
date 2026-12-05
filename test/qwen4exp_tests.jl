@@ -318,3 +318,63 @@ end
     release!(ref)
     release!(m)
 end
+
+@testitem "a trail rolls back qwen4exp's recurrent and per-layer embedding state to any position of a chunk" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.qwen4exp_synthetic(16)
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    toks = Int32.(mod.(7 .* (1:30) .+ 3, 500))
+    st = ModelState(m, DevArray; nctx = 256, chunk = 16)
+    AnviLLM.enable_trail!(st, 4)
+    prefill!(st, m, toks[1:20])
+    prefill!(st, m, toks[21:24])   # the trail's slots follow this chunk
+    for j in 0:3
+        AnviLLM.rollback!(st, j)
+        ref = ModelState(m, DevArray; nctx = 256)
+        for (p, t) in enumerate(toks[1:(20 + j)])
+            forward!(ref, m, t, p - 1)
+        end
+        # The state after 20 + j tokens continues as a state that ran them one by one.
+        forward!(ref, m, toks[25], 20 + j)
+        forward!(st, m, toks[25], 20 + j)
+        @test Array(st.logits) ≈ Array(ref.logits) rtol = 1.0e-5
+        release!(ref)
+        # Run the kept tokens again from the chunk's start so that the next slot is rolled back from the same chunk.
+        reset!(st)
+        prefill!(st, m, toks[1:20])
+        prefill!(st, m, toks[21:24])
+    end
+    @test_throws "no trail slot 4" AnviLLM.rollback!(st, 4)
+    release!(st)
+    release!(m)
+end
+
+@testitem "qwen4exp's draft head speculates to the tokens plain greedy decoding gives" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.qwen4exp_synthetic(16; mtp = true)    # sparse attention past 19 positions
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    head = load_draft_head(f, DevArray, m; shared = true)
+    @test head.model.streams == 2 && length(head.hnorm) == 2 * m.nembd
+    prompt = Int.(mod.(11 .* (1:30) .+ 5, 500))
+    ntokens = 40
+
+    ref = ModelState(m, DevArray; nctx = 256, chunk = 8)
+    prefill!(ref, m, prompt)
+    want = Int[]
+    for p in length(prompt):(length(prompt) + ntokens - 1)
+        greedy!(ref)
+        t = Int(only(Array(ref.row)))
+        push!(want, t)
+        forward!(ref, m, Int32(t), p)
+    end
+
+    st = ModelState(m, DevArray; nctx = 256, chunk = 8)
+    ds = DraftState(head, DevArray; nctx = 256, chunk = 8)
+    sp = Speculator(m, head, st, ds; nmax = 3)
+    got = generate!(sp, prompt, ntokens)
+    @test got == want
+    @test sp.drafted > 0 && sp.cycles > 0
+    foreach(release!, (ref, st, ds, sp, head, m))
+end

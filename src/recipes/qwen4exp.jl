@@ -49,10 +49,10 @@ function qwen4exp_ple(f::GGUFForge.GGUFFile, to_device, nlayers)
     return (layers, host)
 end
 
-function recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device)
+# What the layers of a file share: the tensor loaders and `layer(L)`, block `L`'s two sublayers.
+function qwen4exp_parts(f::GGUFForge.GGUFFile, to_device)
     md = f.metadata
     key(k) = qwen35_key(md, k)
-    isnothing(offload_of(to_device)) || throw(ArgumentError("qwen4exp has no expert offload: its hidden streams are not the input of the next layer's router"))
     v32(name) = to_device(Float32.(vec(collect(GGUFForge.tensor_data(f, name)))))
     q(name) = QWeight(f, name, to_device)
     raw32(name) = to_device(Vector{Float32}(reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, name))))
@@ -103,14 +103,44 @@ function recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device)
             Sublayer(HCBlock(qwen35_ffn(f, to_device, p, L, nothing), hc(p, "ffn"), nothing), NoNorm(), NoNorm(), 1.0f0),
         )
     end
+    return (; key, v32, q, S, n, nl, host, layer, eps = Float32(key("attention.layer_norm_rms_epsilon")))
+end
+
+function recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device)
+    isnothing(offload_of(to_device)) || throw(ArgumentError("qwen4exp has no expert offload: its hidden streams are not the input of the next layer's router"))
+    (; v32, q, S, n, nl, host, layer, eps) = qwen4exp_parts(f, to_device)
     layers = map(layer, 0:(nl - 1))
     embd = q("token_embd.weight")
     out = haskey(f.index, "output.weight") ? q("output.weight") : embd
     head = HCMix(v32("output_hc_norm.weight"), q("output_hc_down.weight"), q("output_hc_up.weight"), S, n, 0)
     return Model(
-        layers; embed = embd, embed_scale = 1, output = OutputHead(out, head, 0.0f0), eps = Float32(key("attention.layer_norm_rms_epsilon")),
+        layers; embed = embd, embed_scale = 1, output = OutputHead(out, head, 0.0f0), eps,
         ids0 = to_device(Int32[0]), streams = S, host,
     )
+end
+
+# The next-token-prediction block of file `f` (its tensors `blk.<block_count - 1>.*`, the layer's
+# attention with its indexer and the experts, and `nextn.*`): llama.cpp's `graph_mtp` in
+# `src/models/qwen4exp.cpp`. The head's output mixer is `nextn.hc_head_*`; `token_embd.weight` and
+# `output.weight` are the file's own unless it is `shared` with `target` (see `draft_recipe` for
+# qwen35).
+function draft_recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device, target, shared, vocab)
+    (; key, v32, q, S, n, layer, eps) = qwen4exp_parts(f, to_device)
+    nextn = Int(qwen35_key(f.metadata, "nextn_predict_layers", 0))
+    nextn == 1 || throw(ArgumentError(lazy"the file has nextn_predict_layers = $nextn; the draft head needs exactly 1"))
+    L = Int(key("block_count")) - 1
+    p = "blk.$L.nextn."
+    out = if !shared && haskey(f.index, "output.weight")
+        isnothing(vocab) ? q("output.weight") : output_rows(f, "output.weight", vocab, to_device)
+    else
+        w = from_target(target, :output).w
+        isnothing(vocab) ? w : output_rows(w, vocab, to_device)
+    end
+    embd = !shared && haskey(f.index, "token_embd.weight") ? q("token_embd.weight") : from_target(target, :embed)
+    mix = HCMix(v32(p * "hc_head_norm.weight"), q(p * "hc_head_down.weight"), q(p * "hc_head_up.weight"), S, n, 0)
+    head = Model([layer(L)]; embed = embd, embed_scale = 1, output = OutputHead(out, mix, 0.0f0), eps, ids0 = to_device(Int32[0]), streams = S)
+    ids = isnothing(vocab) ? nothing : to_device(vocab)
+    return DraftHead(head, v32(p * "enorm.weight"), v32(p * "hnorm.weight"), q(p * "eh_proj.weight"), ids)
 end
 
 # A small model with two hyper-connection streams: three delta-net layers then one attention
@@ -118,14 +148,15 @@ end
 # shared block.
 synthetic_ggufs(::Val{:qwen4exp}) = [qwen4exp_synthetic()]
 
-function qwen4exp_synthetic(top_k = 4096)
+# With `mtp`, the file also holds a next-token-prediction block after the layers.
+function qwen4exp_synthetic(top_k = 4096; mtp::Bool = false)
     arch = "qwen4exp"
     ne, eff = 8, 256
     n, nh, nkv, hd, ff, nvocab = 256, 2, 1, 128, 512, 512
     ng, nv, ds, kc = 2, 4, 128, 4
-    nl, S, rank = 8, 2, 32
+    nl, S, rank = 8 + mtp, 2, 32
     pdim, pheads_per = 32, 4
-    recurrent = [L % 4 != 3 for L in 0:(nl - 1)]
+    recurrent = [L % 4 != 3 && L < 8 for L in 0:(nl - 1)]
     md = Dict{String, Any}(
         "general.architecture" => arch,
         "$arch.embedding_length" => UInt32(n), "$arch.block_count" => UInt32(nl),
@@ -137,7 +168,7 @@ function qwen4exp_synthetic(top_k = 4096)
         "$arch.ssm.conv_kernel" => UInt32(kc), "$arch.ssm.group_count" => UInt32(ng),
         "$arch.ssm.inner_size" => UInt32(nv * ds), "$arch.ssm.state_size" => UInt32(ds),
         "$arch.ssm.time_step_rank" => UInt32(nv),
-        "$arch.expert_count" => UInt32(ne), "$arch.expert_used_count" => UInt32(2),
+        "$arch.nextn_predict_layers" => UInt32(mtp), "$arch.expert_count" => UInt32(ne), "$arch.expert_used_count" => UInt32(2),
         "$arch.hyper_connection.count" => UInt32(S), "$arch.hyper_connection.low_rank" => UInt32(rank),
         "$arch.ple.layers" => Int32[1], "$arch.ple.ngram_size" => UInt32(3), "$arch.ple.heads_per_ngram" => UInt32(pheads_per),
         "$arch.ple.conv_kernel" => UInt32(4), "$arch.ple.eos_token_id" => UInt32(3), "$arch.embedding_length_per_layer_input" => UInt32(pdim),
@@ -192,6 +223,15 @@ function qwen4exp_synthetic(top_k = 4096)
         t(p * "ffn_gate_shexp.weight", w, n, ff)
         t(p * "ffn_up_shexp.weight", w, n, ff)
         t(p * "ffn_down_shexp.weight", w, ff, n)
+    end
+    if mtp
+        p = "blk.$(nl - 1).nextn."
+        t(p * "eh_proj.weight", :Q8_0, 2n, n)
+        t(p * "enorm.weight", :Float32, n)
+        t(p * "hnorm.weight", :Float32, S * n)
+        t(p * "hc_head_norm.weight", :Float32, S * n)
+        t(p * "hc_head_down.weight", BF16_DTYPE, S * n, rank)
+        t(p * "hc_head_up.weight", BF16_DTYPE, rank, S * n)
     end
     t("output_hc_norm.weight", :Float32, S * n)
     t("output_hc_down.weight", BF16_DTYPE, S * n, rank)

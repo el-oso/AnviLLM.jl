@@ -106,13 +106,16 @@ end
 # too few workgroups otherwise.
 qsa_split(T) = T <= 4 ? 16 : 4
 
+# The most (position, part) pairs a step of up to `T` positions has: fewer positions take more parts each.
+qsa_parts(T) = max(16 * min(T, 4), 4 * T)
+
 # Scratch of a sparse step of `T` positions in a cache of `nctx`.
 function qsa_buffers(a::Attention, i::QSAIndexer, nctx, T)
     s = spec(a)
     return (
         idx_k = i.dim * T, idx_q = i.nh * i.dim * T, idx_qn = i.nh * i.dim * T, idx_pool = i.dim * (cld(T, i.kpool) + 1),
         idx_sc = qsa_pools(i, nctx) * T, idx_sel = (Int32, i.top * T),
-        qsa_m = s.nh * qsa_split(T) * T, qsa_l = s.nh * qsa_split(T) * T, qsa_acc = s.nh * qsa_split(T) * s.hd * T,
+        qsa_m = s.nh * qsa_parts(T), qsa_l = s.nh * qsa_parts(T), qsa_acc = s.nh * qsa_parts(T) * s.hd,
     )
 end
 
@@ -455,3 +458,44 @@ function middle!(q::QSAttention, s::QSAState, st, m, pos)
     sp.gated && (att .*= sigmoid.(view(buf.y, (nq + 1):(2nq))))
     return att
 end
+
+qsa_of(::Any) = nothing
+qsa_of(s::Sublayer) = qsa_of(s.block)
+qsa_of(h::HCBlock) = qsa_of(h.inner)
+qsa_of(q::QSAttention) = q
+
+"""
+    sparse_start(st::ModelState, m::Model) -> Union{Nothing, Int}
+
+The first position at which a QSA layer of `m` attends sparsely and `st`'s caches can serve it, or
+`nothing` for a model without QSA layers.
+"""
+function sparse_start(st::ModelState, m::Model)
+    start = nothing
+    for (kind, states) in zip(m.kinds, st.states), (layer, ls) in zip(kind, states), (sub, s) in zip(layer, ls)
+        q = qsa_of(sub)
+        isnothing(q) && continue
+        s isa QSAState && s.kv.k isa DenseVector{<:AbstractFloat} && s.kv.v isa DenseVector{<:AbstractFloat} || return nothing
+        start = min(something(start, typemax(Int)), dense_until(q.idx))
+    end
+    return start
+end
+
+"""
+    warm_prompt!(st::ModelState, m::Model) -> st
+
+Runs a prompt and a step past the start of sparse attention (`sparse_start`) through `st`, which compiles
+the kernels of those paths, then resets the state. It does nothing for a model without QSA layers, a state
+without prompt chunks or a context too short to reach them.
+"""
+function warm_prompt!(st::ModelState, m::Model)
+    start = sparse_start(st, m)
+    (isnothing(start) || isnothing(st.pre) || start + 9 >= st.nctx) && return st
+    prefill!(st, m, warm_tokens(start + 8))
+    forward!(st, m, Int32(0), start + 8)
+    reset!(st)
+    return st
+end
+
+# Token ids for warm-up runs: varied ones, so that the indexer scores differ.
+warm_tokens(n::Integer) = mod.(7 .* (1:n) .+ 3, 100)

@@ -115,10 +115,11 @@ function DraftState(
     try
         return freeing_on_error(to_device) do td
             n = head.model.nembd
+            S = head.model.streams
             z(len) = td(zeros(Float32, len))
-            packed = td(zeros(Float16, matmul_scratch_length(head.eh.fmt, head.eh.K, chunk; parts = st.pre.parts)))
+            packed = td(zeros(Float16, matmul_scratch_length(head.eh.fmt, head.eh.K, S * chunk; parts = st.pre.parts)))
             logits = isnothing(head.vocab) ? st.logits : td(fill(-Inf32, head.model.embed.M))
-            return DraftState(st, logits, z(n * chunk), z(n * chunk), z(n * chunk), z(2n * chunk), z(n * chunk), packed, Int(chunk))
+            return DraftState(st, logits, z(n * chunk), z(n * chunk), z(S * n * chunk), z(2n * S * chunk), z(S * n * chunk), packed, Int(chunk))
         end
     catch
         release!(st)
@@ -145,21 +146,38 @@ function release!(ds::DraftState)
     return nothing
 end
 
-# The residual stream entering the head's layer for tokens `rows` (device ids) and the
-# normalized target outputs `h` before them (`n` values per token), into `x`.
+# The width of the hidden state a draft head reads at each position: the target's normalized
+# output for a model with one residual stream, else the residual streams after the last layer,
+# before the output mixer.
+hidden_width(m::Model) = m.streams * m.nembd
+
+# The hidden states of the `T` positions of the latest chunk `st` ran (`pre.x` holds the streams
+# after the last layer, `pre.h` the normalized output), and of its latest step.
+chunk_hidden(st::ModelState, m::Model, T::Integer) = m.streams == 1 ? view(st.pre.h, 1:(m.nembd * T)) : view(st.pre.x, 1:(hidden_width(m) * T))
+step_hidden(st::ModelState, m::Model) = m.streams == 1 ? view(st.h, 1:m.nembd) : view(st.x, 1:hidden_width(m))
+
+# The residual streams entering the head's layer for tokens `rows` (device ids) and the hidden
+# states `h` before them (`hidden_width` values per token), into `x`: each stream is `eh` on the
+# token's normalized embedding and that stream's normalized hidden state. `matmul(y, w, x, c)` is
+# the product of `w` with `c` columns of `x`.
 function draft_input!(matmul, x, ds::DraftState, head::DraftHead, rows, h, T)
     m = head.model
     n = m.nembd
+    S = m.streams
     emb = view(ds.emb, 1:(n * T))
     en = view(ds.en, 1:(n * T))
-    hn = view(ds.hn, 1:(n * T))
+    hn = view(ds.hn, 1:(S * n * T))
     launch_dequant_rows!(m.embed.fmt, emb, m.embed.data, rows, n)
     rmsnorm!(en, emb, head.enorm, m.eps, n)
-    rmsnorm!(hn, view(h, 1:(n * T)), head.hnorm, m.eps, n)
-    cat = reshape(view(ds.cat, 1:(2n * T)), 2n, T)
-    cat[1:n, :] .= reshape(en, n, T)
-    cat[(n + 1):(2n), :] .= reshape(hn, n, T)
-    matmul(x, head.eh, view(ds.cat, 1:(2n * T)))
+    if S == 1
+        rmsnorm!(hn, view(h, 1:(n * T)), head.hnorm, m.eps, n)
+    else
+        hc_norm!(hn, view(h, 1:(S * n * T)), head.hnorm, m.eps, n)
+    end
+    cat = reshape(view(ds.cat, 1:(2n * S * T)), 2n, S, T)
+    cat[1:n, :, :] .= reshape(en, n, 1, T)
+    cat[(n + 1):(2n), :, :] .= reshape(hn, n, S, T)
+    matmul(x, head.eh, view(ds.cat, 1:(2n * S * T)), S * T)
     return x
 end
 
@@ -167,9 +185,9 @@ end
     draft_rows!(ds, head, tokens, h, pos) -> logits
 
 Runs the head on `tokens` (a host vector of at most `ds.chunk`) at positions `pos .+ (0:length(tokens)-1)`,
-adding their keys and values to its cache; `h` holds the target's normalized output before each
-token, `n` values per token. Returns the last row's logits (`ds.logits`); that row's
-normalized output is `last_hidden(ds, head, length(tokens))`.
+adding their keys and values to its cache; `h` holds the target's hidden state before each
+token, `hidden_width` values per token. Returns the last row's logits (`ds.logits`); that row's
+hidden state is `last_hidden(ds, head, length(tokens))`.
 """
 function draft_rows!(ds::DraftState, head::DraftHead, tokens::AbstractVector{<:Integer}, h, pos::Integer)
     st = ds.st
@@ -180,22 +198,22 @@ function draft_rows!(ds::DraftState, head::DraftHead, tokens::AbstractVector{<:I
     0 <= pos && pos + T <= st.nctx || throw(ArgumentError(lazy"positions $pos:$(pos + T - 1) outside the state's 0:$(st.nctx - 1)"))
     all(t -> 0 <= t < m.embed.M, tokens) || throw(ArgumentError(lazy"tokens outside the vocabulary 0:$(m.embed.M - 1)"))
     copyto!(pre.rows, 1, Int32.(tokens), 1, T)
-    draft_input!(view(pre.x, 1:(m.nembd * T)), ds, head, view(pre.rows, 1:T), h, T) do y, w, x
-        T <= COLS_MAX ? matvec_cols!(y, w, x, T) : matmul!(y, w.data, x, w.fmt, w.K, w.M; pre.parts, ds.packed)
+    draft_input!(view(pre.x, 1:(hidden_width(m) * T)), ds, head, view(pre.rows, 1:T), h, T) do y, w, x, c
+        c <= COLS_MAX ? matvec_cols!(y, w, x, c) : matmul!(y, w.data, x, w.fmt, w.K, w.M; pre.parts, ds.packed)
     end
     prefill_layers!(st, m, pos, T)
     return spread_logits!(ds, head)
 end
 
-last_hidden(ds::DraftState, head::DraftHead, T::Integer) = view(ds.st.pre.h, ((T - 1) * head.model.nembd + 1):(T * head.model.nembd))
+last_hidden(ds::DraftState, head::DraftHead, T::Integer) = view(chunk_hidden(ds.st, head.model, T), ((T - 1) * hidden_width(head.model) + 1):(T * hidden_width(head.model)))
 
 """
     draft_step!(ds, head, h, pos; token = nothing) -> logits
 
 Runs the head on one token at position `pos` with the target's (or the previous draft's)
-normalized output `h` before it: `token`, or the token in `ds.st.row`, which `greedy!` sets
-from the returned logits (`ds.logits`) on the device. The step's normalized output is
-`view(ds.st.h, 1:n)`.
+hidden state `h` before it: `token`, or the token in `ds.st.row`, which `greedy!` sets
+from the returned logits (`ds.logits`) on the device. The step's hidden state is
+`step_hidden(ds.st, head.model)`.
 """
 function draft_step!(ds::DraftState, head::DraftHead, h, pos::Integer; token::Union{Nothing, Integer} = nothing)
     st = ds.st
@@ -203,8 +221,8 @@ function draft_step!(ds::DraftState, head::DraftHead, h, pos::Integer; token::Un
     0 <= pos < st.nctx || throw(ArgumentError(lazy"position $pos outside the state's 0:$(st.nctx - 1)"))
     isnothing(token) || (0 <= token < m.embed.M ? fill!(st.row, token) : throw(ArgumentError(lazy"token $token outside the vocabulary 0:$(m.embed.M - 1)")))
     fill!(st.pos, pos)
-    draft_input!(st.x, ds, head, st.row, h, 1) do y, w, x
-        matvec!(y, w, x, m.ids0)
+    draft_input!(st.x, ds, head, st.row, h, 1) do y, w, x, c
+        isone(c) ? matvec!(y, w, x, m.ids0) : matvec_cols!(y, w, x, c)
     end
     launch_layers!(st, m, pos, no_observe)
     return spread_logits!(ds, head)

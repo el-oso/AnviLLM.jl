@@ -216,8 +216,13 @@ end
 end
 
 # The history after a chunk of `T` tokens: the last `H` values of the history followed by the chunk's.
-@kernel function ple_hist_kernel!(hist, nrm, T, C, ::Val{H}) where {H}
+# Slot `j < nsave` of `trail` receives the history after the first `j` tokens.
+@kernel function ple_hist_kernel!(hist, nrm, T, C, ::Val{H}, trail, nsave) where {H}
     c = @index(Global, Linear) - 1
+    for j in 0:(nsave - 1), i in 0:(H - 1)
+        q = j + i
+        trail[j * C * H + c * H + i + 1] = q < H ? hist[c * H + q + 1] : nrm[(q - H) * C + c + 1]
+    end
     for j in 0:(H - 1)
         q = T + j
         hist[c * H + j + 1] = q < H ? hist[c * H + q + 1] : nrm[(q - H) * C + c + 1]
@@ -226,7 +231,7 @@ end
 
 # The per-layer embedding step before a sublayer's input, for the `T` tokens whose streams are `x`
 # and embeddings `b.ple_emb`: adds to `x`; `mm!` as for `hc_pre_core!`.
-function ple_core!(x, b, aux, eps, p::PLEBlock, T, mm!)
+function ple_core!(x, b, aux, eps, p::PLEBlock, T, mm!; trail = aux.hist)
     n = p.n
     S = p.streams
     C = S * n
@@ -246,7 +251,8 @@ function ple_core!(x, b, aux, eps, p::PLEBlock, T, mm!)
     ple_gate_kernel!(backend, wg)(gated, key, q, val, Val(n), Val(S), Val(wg), Val(W), backend; ndrange = wg * S * T)
     hc_norm!(nrm, gated, p.norm_conv, eps, n)
     ple_conv_kernel!(backend, 256)(view(x, 1:(C * T)), gated, nrm, aux.hist, p.conv, C, Val(p.kernel), Val(p.dilation); ndrange = C * T)
-    ple_hist_kernel!(backend, 256)(aux.hist, nrm, T, C, Val(ple_history(p)); ndrange = C)
+    nsave = trail === aux.hist ? 0 : min(T, length(trail) ÷ length(aux.hist))
+    ple_hist_kernel!(backend, 256)(aux.hist, nrm, T, C, Val(ple_history(p)), trail, nsave; ndrange = C)
     return nothing
 end
 
@@ -302,22 +308,38 @@ end
 # --- The sequence state outside the blocks ---------------------------------------------------
 
 """
-    HCAux(hist, tokens, emb)
+    HCAux(hist, tokens, emb, hist_trail = similar(hist, 0))
 
 The sequence state of a model with per-layer token embeddings that is not any block's: the
 convolution's history (`hist`, `ple_history` values per channel, oldest first, on the device)
 and the token at each position (on the host, `-1` where none was run), whose predecessors
 the n-gram hash reads; `emb` is the host scratch of a step's embedding.
 """
-struct HCAux{C}
+mutable struct HCAux{C}
     hist::C
     tokens::Vector{Int32}
     emb::Vector{Float32}
+    hist_trail::C   # slot `j` (from 0) of `length(hist)` values: `hist` after the first `j` tokens of the latest chunk
 end
+HCAux(hist, tokens, emb) = HCAux(hist, tokens, emb, similar(hist, 0))
 
-free_arrays!(a::HCAux) = free_arrays!(a.hist)
+free_arrays!(a::HCAux) = (free_arrays!(a.hist); free_arrays!(a.hist_trail))
 clear_recurrent!(a::HCAux) = (fill!(a.hist, 0); fill!(a.tokens, -1); nothing)
 saved_state(a::HCAux, nctx) = HCAux(copy(a.hist), a.tokens, a.emb)
+trail_slots(a::HCAux) = length(a.hist_trail) ÷ length(a.hist)
+
+function grow_trail(a::HCAux, n)
+    trail_slots(a) >= n && return a
+    free_arrays!(a.hist_trail)
+    a.hist_trail = similar(a.hist, n * length(a.hist))
+    return a
+end
+
+function rollback_to!(a::HCAux, j)
+    0 <= j < trail_slots(a) || throw(ArgumentError(lazy"no trail slot $j: the trail holds $(trail_slots(a)) slots"))
+    copyto!(a.hist, 1, a.hist_trail, j * length(a.hist) + 1, length(a.hist))
+    return nothing
+end
 transfer_state!(dst::HCAux, src::HCAux) = (copyto!(dst.hist, src.hist); nothing)
 
 # --- Host-side inputs ------------------------------------------------------------------------
