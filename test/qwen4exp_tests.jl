@@ -495,10 +495,22 @@ end
     want = generate!(Speculator(m, head, st, ds; nmax = 3), Int.(toks[1:30]), 40)
     foreach(release!, (st, ds, head, m))
 
-    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = 64)
+    # The smallest cache that loads: each pool holds just over one layer's experts, so decode evicts and
+    # the experts of a chunk beyond the slots are uploaded again.
+    mib = findfirst(1:64) do mib
+        try
+            release!(load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib))
+            true
+        catch e
+            e isa ArgumentError && occursin("a prompt chunk needs at least", e.msg) || rethrow()
+            false
+        end
+    end
+    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib)
     @test run(m) == expected
     s = offload_stats(m)
     @test s.predicted > 0
+    @test s.demand_misses > 0
     head = load_draft_head(f, DevArray, m; shared = true)
     st = ModelState(m, DevArray; nctx = 256, chunk = 8)
     ds = DraftState(head, DevArray; nctx = 256, chunk = 8)
