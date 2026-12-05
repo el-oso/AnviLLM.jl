@@ -109,15 +109,17 @@ function qwen4exp_parts(f::GGUFForge.GGUFFile, to_device)
 end
 
 function recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device)
-    isnothing(offload_of(to_device)) || throw(ArgumentError("qwen4exp has no expert offload: its hidden streams are not the input of the next layer's router"))
     (; v32, q, S, n, nl, host, layer, eps) = qwen4exp_parts(f, to_device)
     layers = map(layer, 0:(nl - 1))
+    offload = offload_of(to_device)
+    isnothing(offload) || link_layers!(first(offload))
     embd = q("token_embd.weight")
     out = haskey(f.index, "output.weight") ? q("output.weight") : embd
     head = HCMix(v32("output_hc_norm.weight"), q("output_hc_down.weight"), q("output_hc_up.weight"), S, n, 0)
     return Model(
         layers; embed = embd, embed_scale = 1, output = OutputHead(out, head, 0.0f0), eps,
         ids0 = to_device(Int32[0]), streams = S, host,
+        offload = isnothing(offload) ? nothing : first(offload),
     )
 end
 

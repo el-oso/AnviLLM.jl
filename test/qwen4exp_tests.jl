@@ -460,3 +460,50 @@ end
     f = AnviLLM.qwen4exp_synthetic(16)
     @test_throws "is Q4_K, not BF16, F16 or F32" AnviLLM.float_tensor(f, "blk.1.ple_key.weight")
 end
+
+@testitem "qwen4exp expert offload: chunks, decode steps and speculation equal the all-on-device model's bit for bit" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.qwen4exp_synthetic(16; mtp = true)    # QSA past 19 positions
+    toks = Int32.(mod.(7 .* (1:70) .+ 3, 500))
+    function run(m)
+        st = ModelState(m, DevArray; nctx = 256, chunk = 16)
+        h = UInt[]
+        logits_hash() = push!(h, hash(reinterpret(UInt32, Array(st.logits))))
+        prefill!(st, m, toks)
+        logits_hash()
+        for r in 0:2
+            prefill!(st, m, Int32.(mod.(13 .* (1:3) .+ r, 500)), 70 + 3r)
+            logits_hash()
+        end
+        greedy!(st)
+        out = Int[]
+        for p in 79:110
+            push!(out, only(Array(st.row)))
+            forward!(st, m, p)
+            logits_hash()
+            greedy!(st)
+        end
+        release!(st)
+        return h, out
+    end
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    expected = run(m)
+    head = load_draft_head(f, DevArray, m; shared = true)
+    st = ModelState(m, DevArray; nctx = 256, chunk = 8)
+    ds = DraftState(head, DevArray; nctx = 256, chunk = 8)
+    want = generate!(Speculator(m, head, st, ds; nmax = 3), Int.(toks[1:30]), 40)
+    foreach(release!, (st, ds, head, m))
+
+    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = 64)
+    @test run(m) == expected
+    s = offload_stats(m)
+    @test s.predicted > 0
+    head = load_draft_head(f, DevArray, m; shared = true)
+    st = ModelState(m, DevArray; nctx = 256, chunk = 8)
+    ds = DraftState(head, DevArray; nctx = 256, chunk = 8)
+    sp = Speculator(m, head, st, ds; nmax = 3)
+    @test generate!(sp, Int.(toks[1:30]), 40) == want
+    @test sp.drafted > 0
+    foreach(release!, (sp, st, ds, head, m))
+end
