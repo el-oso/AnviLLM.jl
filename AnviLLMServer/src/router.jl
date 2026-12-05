@@ -292,7 +292,7 @@ ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING)
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
-const DEFAULT_DRAFT_MAX = Dict("qwen35" => 3, "qwen35moe" => 1, "qwen4exp" => 3)
+const DEFAULT_DRAFT_MAX = Dict("qwen35" => 3, "qwen35moe" => 1, "qwen4exp" => 2)
 
 archs_of(f) = [m.sig.parameters[2].parameters[1] for m in methods(f) if m.sig isa DataType]
 
