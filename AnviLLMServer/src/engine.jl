@@ -129,6 +129,34 @@ function shift_unsupported(md, ctx, chunk)
 end
 
 """
+    sparse_cache_unsupported(md, ctx, cache_k, cache_v) -> Union{Nothing, String}
+
+Why a model with GGUF metadata `md` cannot run a context of `ctx` positions with key and value
+caches in formats `cache_k` and `cache_v`, or `nothing` when it can. The sparse attention (QSA) of a
+model with an attention indexer reads plain values, so a position at or past its dense limit
+(`top_k + ratio - 1` of the layer with the smallest) needs `f16` or `f32` caches.
+"""
+function sparse_cache_unsupported(md, ctx, cache_k, cache_v)
+    arch = String(md["general.architecture"])
+    haskey(md, "$arch.attention.indexer.top_k") || return nothing
+    (cache_k isa Union{AnviLLM.F16Format, AnviLLM.F32Format} && cache_v isa Union{AnviLLM.F16Format, AnviLLM.F32Format}) && return nothing
+    ratios = Int.(md["$arch.attention.compress_ratios"])
+    recurrent = AnviLLM.qwen35_recurrent(md)
+    layers = [r for (r, rec) in zip(ratios, recurrent) if r > 0 && !rec]
+    isempty(layers) && return nothing
+    limit = Int(md["$arch.attention.indexer.top_k"]) + minimum(layers) - 1
+    ctx > limit || return nothing
+    return "$arch uses sparse attention past $limit positions, which needs f16 or f32 key and value caches; the caches are $(cache_name(cache_k)) (keys) and $(cache_name(cache_v)) (values) and the context is $ctx: set cache_type_k and cache_type_v to f16 (or lower ctx to at most $limit)"
+end
+
+# Throws `ArgumentError` with the reason `sparse_cache_unsupported` gives.
+function check_sparse_cache(md, ctx, cache_k, cache_v)
+    reason = sparse_cache_unsupported(md, ctx, cache_k, cache_v)
+    isnothing(reason) || throw(ArgumentError(reason))
+    return nothing
+end
+
+"""
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2,
            draft_vocab = nothing, defaults = Dict(), constraint = nothing, fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
            context_shift = false, keep = 0, expert_cache_mib = nothing, rope = RopeScaling())
@@ -245,6 +273,7 @@ function Engine(
     f = AnviLLM.read_split_gguf(path)
     md = f.metadata
     ctx = slot_ctx(md, ctx, rope)
+    isnothing(fit_ctx) && check_sparse_cache(md, ctx, cache_k, cache_v)
     sampling_defaults = merge(gguf_sampling(md), defaults)
     msg = penalty_error(get(sampling_defaults, "repeat_penalty", 1), get(sampling_defaults, "frequency_penalty", 0), get(sampling_defaults, "presence_penalty", 0))
     isnothing(msg) || throw(ArgumentError("the sampling defaults are invalid: $msg"))
@@ -280,6 +309,7 @@ function Engine(
             check_state_fits(layout, ctx, device_free(); margin = MARGIN)
         else
             ctx = slot_ctx(md, Int(fit_ctx()), rope)
+            check_sparse_cache(md, ctx, cache_k, cache_v)
             reason = context_shift ? shift_unsupported(md, ctx, chunk) : nothing
             isnothing(reason) || throw(ArgumentError(reason))
         end

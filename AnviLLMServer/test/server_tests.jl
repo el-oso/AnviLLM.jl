@@ -1391,3 +1391,24 @@ end
         @test Set(rejected) == Set(["minimal", "medium", "max"])
     end
 end
+
+@testitem "sparse attention past its dense limit refuses key and value caches that are not f16 or f32" begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+
+    f = AnviLLM.qwen4exp_synthetic(16)    # dense limit 16 + 4 - 1 = 19 positions
+    q4, f16, f32 = AnviLLM.Q4_0Format(), AnviLLM.F16Format(), AnviLLM.F32Format()
+    for ctx in (19, 20, 4096)
+        for (k, v) in ((f16, f16), (f32, f32), (f16, f32))
+            @test isnothing(S.sparse_cache_unsupported(f.metadata, ctx, k, v))
+        end
+    end
+    for (k, v) in ((q4, q4), (f16, q4), (q4, f16), (AnviLLM.Q8_0Format(), AnviLLM.Q8_0Format()))
+        @test isnothing(S.sparse_cache_unsupported(f.metadata, 19, k, v))
+        @test_throws "needs f16 or f32 key and value caches" S.check_sparse_cache(f.metadata, 20, k, v)
+        @test occursin("set cache_type_k and cache_type_v to f16", S.sparse_cache_unsupported(f.metadata, 4096, k, v))
+    end
+    # A model without an indexer is not affected.
+    g = first(AnviLLM.synthetic_ggufs(Val(:qwen35moe)))
+    @test isnothing(S.sparse_cache_unsupported(g.metadata, 4096, q4, q4))
+end

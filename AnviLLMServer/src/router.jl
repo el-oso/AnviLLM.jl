@@ -569,6 +569,9 @@ function discover_models!(
             println(log, "skipping $p: ", e.msg)
             continue
         end
+        if isnothing(err) && haskey(o, "ctx")
+            err = sparse_cache_unsupported(md, get(o, "ctx", nothing), cache_k, cache_v)
+        end
         context_shift = get(o, "context_shift", false)
         if context_shift && isnothing(err)
             err = isnothing(draft) ? shift_unsupported(md, get(o, "ctx", nothing), chunk) : "context shift cannot be used with a draft head"
