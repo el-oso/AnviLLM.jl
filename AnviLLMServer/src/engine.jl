@@ -44,6 +44,14 @@ function gguf_sampling(md)
     return s
 end
 
+# Sampling settings per architecture for replies without thinking.
+const NON_THINKING_SAMPLING = Dict{String, Dict{String, Any}}(
+    "qwen4exp" => Dict{String, Any}("temperature" => 0.7, "top_p" => 0.8, "top_k" => 20, "presence_penalty" => 1.5),
+)
+
+# The architecture's settings for replies without thinking, except those the operator's `defaults` set.
+non_thinking_sampling(md, defaults) = filter(kv -> !haskey(defaults, first(kv)), get(NON_THINKING_SAMPLING, String(md["general.architecture"]), Dict{String, Any}()))
+
 """
     gguf_suppress_tokens(metadata) -> Vector{Int32}
 
@@ -203,6 +211,7 @@ mutable struct Engine
     tick::Int
     draft::Union{Nothing, Drafting}
     defaults::Dict{String, Any}
+    non_thinking::Dict{String, Any} # sampling defaults of requests that turn thinking off, over `defaults`
     context_shift::Bool # discard old tokens when generation fills the context
     keep::Int # the default `n_keep`: tokens a context shift keeps from the start
     constraint::Union{Nothing, Constraint} # applies to requests that name none
@@ -288,7 +297,7 @@ function Engine(
             model, state, GGUFTokenizer(f), template, reply_format(template_source, template), ctx,
             something(alias, first(splitext(basename(path)))), String(path), (cache_name(cache_k), cache_name(cache_v)),
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
-            Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, sampling_defaults, context_shift, Int(keep),
+            Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, sampling_defaults, non_thinking_sampling(md, defaults), context_shift, Int(keep),
             constraint, ConstraintRuntime(), offloaded, gguf_suppress_tokens(md), BreakerCache(),
         )
     catch
@@ -359,6 +368,16 @@ function with_template_kwargs(e, body::AbstractDict)
     request = get(body, "chat_template_kwargs", nothing)
     merged = request isa AbstractDict ? merge(defaults, request) : defaults
     return merge(body, obj("chat_template_kwargs" => merged))
+end
+
+# Whether `body` turns thinking off: a `reasoning_effort` of "none" or "off", or chat template variables (the request's over the server's)
+# that set `enable_thinking` to false or `reasoning_effort` to "off".
+function thinking_off(e, body::AbstractDict)
+    effort = get(body, "reasoning_effort", nothing)
+    effort in ("none", "off") && return true
+    kwargs = get(with_template_kwargs(e, body), "chat_template_kwargs", nothing)
+    kwargs isa AbstractDict || return false
+    return get(kwargs, "enable_thinking", nothing) === false || (isnothing(effort) && get(kwargs, "reasoning_effort", nothing) == "off")
 end
 
 # The variables the engine's chat template renders `body` with.

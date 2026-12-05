@@ -292,6 +292,44 @@ end
     @test p["temperature"] ≈ 1.0 && p["top_k"] == 30 && p["top_p"] ≈ 0.95 && p["min_p"] ≈ 0.05
 end
 
+@testitem "requests: qwen4exp's sampling defaults without thinking" begin
+    using AnviLLMServer, JSON
+    const S = AnviLLMServer
+
+    gguf = Dict{String, Any}("temperature" => 1.0f0, "top_k" => 20, "top_p" => 0.95f0)
+    qwen4 = Dict{String, Any}("general.architecture" => "qwen4exp")
+    off = (; defaults = gguf, non_thinking = S.non_thinking_sampling(qwen4, Dict{String, Any}()))
+    @test off.non_thinking == Dict("temperature" => 0.7, "top_p" => 0.8, "top_k" => 20, "presence_penalty" => 1.5)
+    request(s) = JSON.parse(s)
+    sampling(e, s) = S.gen_spec(S.with_defaults(e, request(s))).sampling
+    nothink = S.SamplingParams(temperature = 0.7, top_k = 20, top_p = 0.8, presence_penalty = 1.5)
+    think = S.SamplingParams(temperature = 1.0, top_k = 20, top_p = 0.95)
+    msg = """"messages":[{"role":"user","content":"hi"}]"""
+
+    # Every way to turn thinking off.
+    for extra in (""""reasoning_effort":"none",""", """"reasoning_effort":"off",""", """"chat_template_kwargs":{"enable_thinking":false},""", """"chat_template_kwargs":{"reasoning_effort":"off"},""")
+        @test sampling(off, "{$extra$msg}") == nothink
+    end
+    # Thinking on, or unspecified: the file's settings.
+    for extra in ("", """"reasoning_effort":"high",""", """"chat_template_kwargs":{"enable_thinking":true},""")
+        @test sampling(off, "{$extra$msg}") == think
+    end
+    # The server's template variables turn thinking off too, unless the request names an effort.
+    served = (; defaults = merge(gguf, Dict("chat_template_kwargs" => Dict("enable_thinking" => false))), non_thinking = off.non_thinking)
+    @test sampling(served, "{$msg}") == nothink
+    @test sampling(served, """{"chat_template_kwargs":{"enable_thinking":true},$msg}""") == think
+
+    # A field the client sends wins; the others take the non-thinking value.
+    @test sampling(off, """{"reasoning_effort":"none","temperature":0.2,"presence_penalty":0,$msg}""") ==
+        S.SamplingParams(temperature = 0.2, top_k = 20, top_p = 0.8, presence_penalty = 0)
+
+    # Settings the operator's defaults name are left to them; other architectures have none.
+    @test S.non_thinking_sampling(qwen4, Dict{String, Any}("temperature" => 0.1)) == Dict("top_p" => 0.8, "top_k" => 20, "presence_penalty" => 1.5)
+    @test isempty(S.non_thinking_sampling(Dict{String, Any}("general.architecture" => "qwen35moe"), Dict{String, Any}()))
+    # An engine without the field (or with none for its architecture) is unchanged.
+    @test S.with_defaults((; defaults = gguf), request("""{"reasoning_effort":"none",$msg}""")) == merge(gguf, request("""{"reasoning_effort":"none",$msg}"""))
+end
+
 @testitem "requests: settings and the Anthropic mapping" begin
     using AnviLLMServer, JSON
     const S = AnviLLMServer

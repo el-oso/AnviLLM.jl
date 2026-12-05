@@ -30,8 +30,13 @@ function sse!(r::Responder, text::AbstractString)
     return nothing
 end
 
-# The request body with the engine's defaults for the fields it leaves out.
-with_defaults(e, body) = isempty(e.defaults) ? body : merge(e.defaults, body)
+# The request body with the engine's defaults for the fields it leaves out; a request that turns thinking off gets the
+# architecture's settings for that (`Engine.non_thinking`) over the model's.
+function with_defaults(e, body)
+    defaults = e.defaults
+    hasproperty(e, :non_thinking) && !isempty(e.non_thinking) && thinking_off(e, body) && (defaults = merge(defaults, e.non_thinking))
+    return isempty(defaults) ? body : merge(defaults, body)
+end
 
 # The constraint that applies to requests that name none: the server's `--grammar` or `--json-schema`.
 default_constraint(e::Engine) = e.constraint
