@@ -378,3 +378,69 @@ end
     @test sp.drafted > 0 && sp.cycles > 0
     foreach(release!, (ref, st, ds, sp, head, m))
 end
+
+@testitem "QSA selection resolves exactly equal scores to the lower block, in the order of the blocks" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random
+
+    rng = Xoshiro(5)
+    D, NH, KP, TOP, ROT = 32, 2, 4, 6, 16
+    NS = 128
+    NP = NS ÷ KP + 1
+    dummy = AnviLLM.QWeight(DevArray(zeros(Float32, 8)), F32Format(), 8, 1)
+    idx = AnviLLM.QSAIndexer(dummy, dummy, DevArray(ones(Float32, D)), DevArray(ones(Float32, D)), NH, D, KP, TOP, ROT, 1.0f4)
+    cache = AnviLLM.KVCache(DevArray(zeros(Float16, 8)), DevArray(zeros(Float16, 8)), NS)
+    T = 9
+    pos = Int32.(100:(100 + T - 1))
+    z(n) = DevArray(zeros(Float32, n))
+    b = (
+        idx_q = z(NH * D * T), idx_qn = z(NH * D * T), idx_sc = z(NP * T), idx_sel = DevArray(zeros(Int32, TOP * T)),
+    )
+    # Every complete block before the positions has the same key (zero: every score is exactly 0), or a few have a
+    # key the queries score above 0.
+    function choose(pk_cols)
+        pk = zeros(Float16, D, NP)
+        for (j, c) in pk_cols
+            pk[:, j + 1] .= c
+        end
+        s = AnviLLM.QSAState(cache, DevArray(zeros(Float16, NS * D)), DevArray(vec(pk)))
+        qraw = abs.(randn(rng, Float32, NH * D, T)) .+ 0.1f0
+        copyto!(view(b.idx_q, 1:(NH * D * T)), vec(qraw))
+        AnviLLM.qsa_choose!(s, idx, b, view(b.idx_q, 1:(NH * D * T)), DevArray(pos), T, NP, 1.0f-6)
+        return reshape(Array(b.idx_sel), TOP, T)
+    end
+    # All scores tie: the first TOP blocks, in order.
+    sel = choose(Pair{Int, Float16}[])
+    @test all(t -> sel[:, t] == 0:(TOP - 1), 1:T)
+    # A few blocks score higher: those first (in order), then the lowest of the tied ones.
+    sel = choose([3 => Float16(1), 7 => Float16(1)])
+    # The query's rotation changes the score of a block with a constant key by position, so only the set and the tie
+    # order of the rest are fixed: the tied blocks that are chosen are the lowest ones.
+    for t in 1:T
+        chosen = Int.(sel[:, t])
+        @test length(unique(chosen)) == TOP
+        tied = filter(j -> j != 3 && j != 7, chosen)
+        @test tied == sort(tied)
+        @test maximum(tied) == length(tied) + count(in((3, 7)), 0:maximum(tied)) - 1
+    end
+end
+
+@testitem "qwen4exp prompts of repeated tokens run in chunks shorter than 16 and match forward!" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.qwen4exp_synthetic(16)    # sparse attention past 19 positions
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    ref = ModelState(m, DevArray; nctx = 256)
+    for toks in (zeros(Int32, 91), repeat(Int32[5, 17, 3, 9], 23))    # the last chunk of 8 has 3 positions
+        st = ModelState(m, DevArray; nctx = 256, chunk = 8)
+        logits = Array(prefill!(st, m, toks))
+        reset!(ref)
+        for (p, t) in enumerate(toks)
+            forward!(ref, m, t, p - 1)
+        end
+        @test all(isfinite, logits)
+        @test logits == Array(ref.logits)
+        release!(st)
+    end
+    release!(ref)
+    release!(m)
+end

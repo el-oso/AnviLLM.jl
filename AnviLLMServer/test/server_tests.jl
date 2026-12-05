@@ -63,7 +63,9 @@ end
     # Qwen: the generation prompt already opened <think>.
     qwen = "<|im_start|>assistant\n<think>\n"
     r = S.parse_reply(S.QwenReply(), qwen, "I should greet.\n</think>\n\nHello!", none, false)
-    @test r.reasoning == "I should greet.\n" # reasoning keeps its trailing newline
+    # One newline before </think> is not reasoning: the reasoning body ends at "\n</think>" in llama.cpp-v1 (b1b770d)
+    # common/parsers/qwen3-coder.cpp:78-79 and llama.cpp-qwen4 (c3e91d61a) common/parsers/qwen3-coder.cpp:84-87.
+    @test r.reasoning == "I should greet."
     @test r.content == "Hello!" # whitespace after </think> is dropped
     @test isempty(r.calls)
 
@@ -74,7 +76,12 @@ end
 
     # A model that opens <think> itself, and one that never closes it.
     r = S.parse_reply(S.QwenReply(), "<|im_start|>assistant\n", "<think>\n  hmm\n</think>answer", none, false)
-    @test (r.reasoning, r.content) == ("hmm\n", "answer")
+    @test (r.reasoning, r.content) == ("hmm", "answer")
+    # Only that one newline goes; while streaming, a newline that may open "\n</think>" waits.
+    r = S.parse_reply(S.QwenReply(), qwen, "a\n\n</think>b", none, false)
+    @test (r.reasoning, r.content) == ("a\n", "b")
+    @test S.parse_reply(S.QwenReply(), qwen, "thinking\n", none, true).reasoning == "thinking"
+    @test S.parse_reply(S.QwenReply(), qwen, "thinking\n", none, false).reasoning == "thinking\n"
     r = S.parse_reply(S.QwenReply(), qwen, "still thinking", none, false)
     @test (r.reasoning, r.content) == ("still thinking", "")
 
@@ -119,7 +126,7 @@ end
         return prev
     end
     last_reply = grows(full)
-    @test (last_reply.reasoning, last_reply.content) == ("plan it\n", "The result is ready.")
+    @test (last_reply.reasoning, last_reply.content) == ("plan it", "The result is ready.")
 end
 
 @testitem "tool calls are parsed from both reply formats, whole and streamed" begin
@@ -167,7 +174,7 @@ end
         "<parameter=filters>\n{\"year\": 2024, \"ok\": true}\n</parameter>\n<parameter=columns>\n[\"a\", \"b\"]\n</parameter>\n" *
         "<parameter=note>\nline one\nline \"two\"\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=ping>\n</function>\n</tool_call>"
     r = S.parse_reply(S.QwenReply(), gp, text, tools, false)
-    @test r.reasoning == "Need both.\n"
+    @test r.reasoning == "Need both."
     @test r.content == "Let me look.\n\n"
     @test [c.name for c in r.calls] == ["get_weather", "run_query", "ping"]
     @test JSON.parse(r.calls[1].arguments) == Dict("city" => "Paris")

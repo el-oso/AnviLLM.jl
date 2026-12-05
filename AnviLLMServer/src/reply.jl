@@ -108,11 +108,12 @@ function parse_reply(::QwenReply, genprompt, text, tools, partial)
     i = startswith(s, QWEN_ROLE) ? ncodeunits(QWEN_ROLE) + 1 : 1
     reasoning = ""
     if startswith_at(s, "<think>", i)
-        # Whitespace after the opening tag is dropped; the text ends at `</think>`, or at a
-        # `<tool_call>` that the model opens without closing the reasoning.
-        reasoning, hit = take_until(s, skip_space(s, i + 7), ("</think>", "<tool_call>"), partial)
+        # Whitespace after the opening tag is dropped; the text ends at `</think>` (the template writes a newline
+        # before it, which is not reasoning), or at a `<tool_call>` that the model opens without closing the
+        # reasoning: llama.cpp's `common/parsers/qwen3-coder.cpp`, `think_body` and `think_close`.
+        reasoning, hit = take_until(s, skip_space(s, i + 7), ("\n</think>", "</think>", "<tool_call>"), partial)
         isnothing(hit) && return ParsedReply(reasoning, "", ToolCall[])
-        i = hit.delimiter == "</think>" ? hit.pos + ncodeunits("</think>") : hit.pos
+        i = hit.delimiter == "<tool_call>" ? hit.pos : hit.pos + ncodeunits(hit.delimiter)
     end
     i = skip_space(s, i) # whitespace between the reasoning and the content is dropped
     starts = isempty(tools) ? String[] : ["<tool_call>"; ["<function=$name>" for name in keys(tools)]]
