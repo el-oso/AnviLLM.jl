@@ -370,11 +370,25 @@ struct HCHost{T, F}
     channels::Int
 end
 
+# Tells the kernel the pages of `bytes` (a mapped file) are read at scattered rows, so a fault reads
+# the page itself rather than a readahead window many times its size.
+function advise_random!(bytes::AbstractVector{UInt8})
+    page = 4096
+    p = UInt(pointer(bytes))
+    lo = cld(p, page) * page
+    hi = (p + length(bytes)) ÷ page * page
+    hi > lo || return nothing
+    r = ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), Ptr{Cvoid}(lo), hi - lo, 1)
+    r == 0 || throw(SystemError("madvise(MADV_RANDOM) of the per-layer embedding table", Libc.errno()))
+    return nothing
+end
+
 function HCHost(table, fmt, multipliers, offsets, vocab; dim, heads_per_ngram, ngram, eos, max_context, hist_len, channels)
     heads = (ngram - 1) * heads_per_ngram
     ngram in 2:3 || throw(ArgumentError(lazy"$ngram-gram hashes are not implemented: the context window holds the token and two predecessors"))
     length(multipliers) >= ngram || throw(ArgumentError(lazy"$(length(multipliers)) hash multipliers for $ngram-grams"))
     length(offsets) >= heads && length(vocab) >= heads || throw(ArgumentError(lazy"$heads heads need that many offsets and vocabulary sizes"))
+    advise_random!(table)
     nrows = length(table) ÷ (dim ÷ block_elems(fmt) * block_bytes(fmt))
     for h in 1:heads
         offsets[h] + vocab[h] <= nrows || throw(ArgumentError(lazy"head $h reads rows up to $(offsets[h] + vocab[h]) of a table of $nrows"))

@@ -385,7 +385,10 @@ function wait_until(done, u::Uploader, what)
     t0 = time_ns()
     while !done()
         istaskfailed(u.task) && fetch(u.task)
-        time_ns() - t0 > WAIT_NS && throw(ErrorException(lazy"timed out waiting for $what"))
+        if time_ns() - t0 > WAIT_NS
+            state = istaskdone(u.task) ? "ended" : "not ended"
+            throw(ErrorException(lazy"timed out waiting for $what ($(u.outstanding[]) uploads outstanding, $(u.queued[]) queued, the upload task has $state)"))
+        end
         yield()
     end
     return nothing
