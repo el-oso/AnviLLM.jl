@@ -1273,3 +1273,23 @@ end
     # Clamped fields take them too.
     @test S.sampling_params(parse("""{"top_k":1e300,"mirostat":1e300,"temperature":1e300}""")).top_k == typemax(Int32)
 end
+
+@testitem "memory layout of a qwen4exp model counts its indexers and per-layer embedding" begin
+    using AnviLLMServer, AnviLLM, GGUFForge
+    const S = AnviLLMServer
+
+    f = AnviLLM.qwen4exp_synthetic()
+    md = f.metadata
+    md["tokenizer.ggml.tokens"] = fill("t", 512)
+    attention, recurrent = S.layer_shapes(md)
+    @test length(attention) == 2 && all(a -> a == (; hd = 128, nh = 2, nkv = 1, window = 0), attention)
+    # Six delta-net layers, then the convolution history of the per-layer embedding: 9 positions of 2 streams of 256 values.
+    @test length(recurrent) == 7 && recurrent[end] == 4 * 9 * 2 * 256
+    # Per position and QSA layer: raw keys (128 Float16) and one block key (128 Float16) per 4 positions; the chunk's scores.
+    @test S.indexer_bytes(md, 512) == 2 * (2 * 128 + cld(2 * 128, 4)) + cld(4 * 512, 4)
+    @test S.indexer_bytes(Dict{String, Any}("general.architecture" => "qwen35"), 512) == 0
+    l = S.memory_layout(f; chunk = 512)
+    @test l.weights == S.tensor_bytes(f) && l.per_position > S.indexer_bytes(md, 512)
+    # The model fits its trained context: 1 << 20 positions are far past any device, so the context is what fits.
+    @test S.fit_context(32 << 30, l; margin = 1 << 30, trained = 1 << 20, loaded = true) <= 1 << 20
+end

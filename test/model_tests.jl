@@ -1246,7 +1246,7 @@ end
                 end
                 @test all(isfinite, Array(st.logits))
                 @test 0 <= only(Array(st.row)) < length(st.logits)
-                caches = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.KVCache]
+                caches = [s isa AnviLLM.QSAState ? s.kv : s for kind in st.states for layer in kind for s in layer if s isa Union{AnviLLM.KVCache, AnviLLM.QSAState}]
                 @test !isempty(caches)
                 for c in caches
                     @test c.k isa (cache_k isa F16Format ? DenseVector{Float16} : cache_k isa F32Format ? DenseVector{Float32} : AnviLLM.BlockRows{typeof(cache_k)})

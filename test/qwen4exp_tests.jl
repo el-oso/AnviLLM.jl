@@ -140,15 +140,15 @@ end
     end
 end
 
-@testitem "qwen4exp runs positions up to its context bound, snapshots the per-layer state, and refuses past it" setup = [Dev] begin
+@testitem "qwen4exp runs positions, snapshots the per-layer state, and refuses past the file's context length" setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     f = first(AnviLLM.synthetic_ggufs(Val(:qwen4exp)))
-    bound = Int(f.metadata["qwen4exp.attention.indexer.top_k"])
+    bound = 4096
+    limit = Int(f.metadata["qwen4exp.context_length"])
     m = load_model(f, DevArray; warm = false, nctx = bound)
-    @test m.streams == 2 && m.host.max_context == bound
-    @test_throws "nctx = $(bound + 1) is past $bound positions" ModelState(m, DevArray; nctx = bound + 1)
-    @test_throws "no chunked prefill" ModelState(m, DevArray; nctx = 32, chunk = 8)
+    @test m.streams == 2 && m.host.max_context == limit
+    @test_throws "nctx = $(limit + 1) is past the model's $limit positions" ModelState(m, DevArray; nctx = limit + 1)
 
     toks = Int32[5, 17, 3, 5, 5, 17, 9, 100, 2, 7, 3, 3]
     st = ModelState(m, DevArray; nctx = bound)
@@ -175,9 +175,146 @@ end
     reset!(st2)
     forward!(st2, m, toks[1], 0)
     @test Array(st2.logits) == logits[1]
-    @test_throws "position $bound is past the model's $bound positions" AnviLLM.before_step!(m.host, st2, m, bound, 1)
+    @test_throws "position $limit is past the model's $limit positions" AnviLLM.before_step!(m.host, st2, m, limit, 1)
     release!(snap[])
     release!(st)
     release!(st2)
+    release!(m)
+end
+
+@testitem "QSA's block keys, selection and attention equal a Float64 transcription of llama.cpp's graph" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random
+
+    rng = Xoshiro(11)
+    D, NH, KP, TOP, ROT = 32, 2, 4, 6, 16
+    HD, AH, NKV, NS = 256, 4, 2, 128
+    base = 1.0f4
+    eps = 1.0f-6
+    dummy = AnviLLM.QWeight(DevArray(zeros(Float32, 8)), F32Format(), 8, 1)
+    qn_w = 1 .+ 0.3f0 .* randn(rng, Float32, D)
+    kn_w = 1 .+ 0.3f0 .* randn(rng, Float32, D)
+    idx = AnviLLM.QSAIndexer(dummy, dummy, DevArray(qn_w), DevArray(kn_w), NH, D, KP, TOP, ROT, base)
+    cache = AnviLLM.KVCache(DevArray(zeros(Float16, NS * NKV * HD)), DevArray(zeros(Float16, NS * NKV * HD)), NS)
+    NP = NS ÷ KP + 1
+    z(n) = DevArray(zeros(Float32, n))
+    T = 61
+    p0 = 10
+    pos = Int32.(p0:(p0 + T - 1))
+    b = (
+        idx_k = z(D * T), idx_q = z(NH * D * T), idx_qn = z(NH * D * T), idx_pool = z(D * (cld(T, KP) + 1)),
+        idx_sc = z(NP * T), idx_sel = DevArray(zeros(Int32, TOP * T)),
+        qsa_m = z(AH * AnviLLM.qsa_split(T) * T), qsa_l = z(AH * AnviLLM.qsa_split(T) * T), qsa_acc = z(AH * AnviLLM.qsa_split(T) * HD * T),
+    )
+    function fresh()
+        return AnviLLM.QSAState(cache, DevArray(zeros(Float16, NS * D)), DevArray(zeros(Float16, NP * D)))
+    end
+
+    # The raw keys of positions 0:(p0 + T - 1), stored in chunks as a prompt arrives: single tokens, then chunks.
+    kraw_all = randn(rng, Float32, D, p0 + T)
+    s = fresh()
+    function feed!(range)
+        T1 = length(range)
+        copyto!(view(b.idx_k, 1:(D * T1)), vec(kraw_all[:, range .+ 1]))
+        AnviLLM.qsa_index_keys!(s, idx, b, view(b.idx_k, 1:(D * T1)), DevArray(Int32.(range)), T1, eps)
+    end
+    for r in 0:(p0 - 1)
+        feed!(r:r)
+    end
+    feed!(p0:(p0 + 19))
+    feed!((p0 + 20):(p0 + T - 1))
+
+    ik = Float64.(Array(s.ik)) |> v -> reshape(v, D, NS)
+    @test ik[:, 1:(p0 + T)] == Float64.(Float16.(kraw_all))
+    gnorm(x, w) = x ./ sqrt(sum(abs2, x) / length(x) + Float64(eps)) .* Float64.(w)
+    function rope(x, pos)
+        y = copy(x)
+        half = ROT ÷ 2
+        for i in 0:(half - 1)
+            θ = pos * Float64(base)^(-2i / ROT)
+            c, sn = cos(θ), sin(θ)
+            y[i + 1] = x[i + 1] * c - x[i + half + 1] * sn
+            y[i + half + 1] = x[i + 1] * sn + x[i + half + 1] * c
+        end
+        return y
+    end
+    pk = reshape(Float64.(Array(s.pk)), D, NP)
+    nblocks = (p0 + T) ÷ KP
+    for j in 0:(nblocks - 1)
+        mean = sum(ik[:, j * KP + c + 1] for c in 0:(KP - 1)) ./ KP
+        want = rope(gnorm(mean, kn_w), j * KP)
+        @test maximum(abs.(pk[:, j + 1] .- want)) <= 2.0e-3 * maximum(abs, want)
+    end
+    @test all(iszero, pk[:, (nblocks + 1):end])
+
+    # Selection: the TOP best blocks by relu-summed score among those complete before each position.
+    qraw = randn(rng, Float32, NH * D, T)
+    copyto!(view(b.idx_q, 1:(NH * D * T)), vec(qraw))
+    AnviLLM.qsa_choose!(s, idx, b, view(b.idx_q, 1:(NH * D * T)), DevArray(pos), T, NP, eps)
+    sel = reshape(Array(b.idx_sel), TOP, T)
+    for t in 1:T
+        r = pos[t]
+        nv = (r + 1) ÷ KP
+        qh = [rope(gnorm(Float64.(qraw[((h - 1) * D + 1):(h * D), t]), qn_w), r) for h in 1:NH]
+        score(j) = sum(max(sum(qh[h] .* pk[:, j + 1]), 0.0) for h in 1:NH) / sqrt(D)
+        got = nv <= TOP ? sel[1:nv, t] : sel[:, t]
+        want = nv <= TOP ? collect(0:(nv - 1)) : sort(0:(nv - 1); by = score, rev = true)[1:TOP]
+        @test sort(Int.(got)) == sort(want)
+    end
+
+    # Attention over the chosen cells and the incomplete block's.
+    q = randn(rng, Float32, AH * HD, T)
+    kc = randn(rng, Float16, NKV * HD, NS)
+    vc = randn(rng, Float16, NKV * HD, NS)
+    copyto!(cache.k, vec(kc))
+    copyto!(cache.v, vec(vc))
+    att = DevArray(zeros(Float32, AH * HD * T))
+    AnviLLM.qsa_attend!(att, DevArray(vec(q)), AH * HD, s, idx, AnviLLM.AttentionSpec(HD, AH, NKV, 0, false, 1.0f4), b, DevArray(pos), T)
+    got = reshape(Array(att), AH * HD, T)
+    for t in 1:T
+        r = pos[t]
+        nv = (r + 1) ÷ KP
+        blocks = nv <= TOP ? collect(0:(nv - 1)) : Int.(sel[:, t])
+        cells = vcat([collect((j * KP):(j * KP + KP - 1)) for j in blocks]..., collect((nv * KP):r))
+        for h in 1:AH
+            kvh = (h - 1) ÷ (AH ÷ NKV)
+            K = Float64.(kc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1])
+            V = Float64.(vc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1])
+            sc = K' * Float64.(q[((h - 1) * HD + 1):(h * HD), t])
+            pr = exp.(sc .- maximum(sc))
+            pr ./= sum(pr)
+            want = V * pr
+            @test maximum(abs.(got[((h - 1) * HD + 1):(h * HD), t] .- want)) < 2.0e-5 * maximum(abs, want) + 1.0e-6
+        end
+    end
+end
+
+@testitem "qwen4exp prompt chunks run every block kind and leave the state forward! would" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.qwen4exp_synthetic(16)    # QSA past 19 positions
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    toks = Int32.(mod.(7 .* (1:70) .+ 3, 500))
+    st = ModelState(m, DevArray; nctx = 256, chunk = 16)
+    ref = ModelState(m, DevArray; nctx = 256)
+    for (p, t) in enumerate(toks)
+        forward!(ref, m, t, p - 1)
+    end
+    logits = prefill!(st, m, toks)
+    @test all(isfinite, Array(logits))
+    @test Array(logits) == Array(ref.logits)
+    # The state continues as forward!'s does: same history, so the same next logits.
+    forward!(st, m, Int32(5), length(toks))
+    forward!(ref, m, Int32(5), length(toks))
+    @test Array(st.logits) == Array(ref.logits)
+    @test st.aux.tokens[1:length(toks)] == toks
+    # A cache of block-format values cannot serve the sparse positions.
+    q8 = ModelState(m, DevArray; nctx = 256, cache_k = Q8_0Format(), cache_v = Q8_0Format())
+    for p in 0:18
+        forward!(q8, m, Int32(1), p)
+    end
+    @test_throws "need Float16 or Float32 key and value caches" forward!(q8, m, Int32(1), 19)
+    release!(q8)
+    release!(st)
+    release!(ref)
     release!(m)
 end

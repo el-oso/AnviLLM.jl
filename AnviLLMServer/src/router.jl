@@ -54,7 +54,7 @@ function layer_shapes(md::AbstractDict)
     nh = key("attention.head_count")
     nkv = key("attention.head_count_kv")
     attention, recurrent = AttentionShape[], Int[]
-    if arch in ("qwen35", "qwen35moe")
+    if arch in ("qwen35", "qwen35moe", "qwen4exp")
         hd = Int(key("attention.key_length"))
         rec = AnviLLM.qwen35_recurrent(md)
         nv, nk, dk = Int(key("ssm.time_step_rank")), Int(key("ssm.group_count")), Int(key("ssm.state_size"))
@@ -63,6 +63,9 @@ function layer_shapes(md::AbstractDict)
         for L in 0:(Int(key("block_count")) - Int(key("nextn_predict_layers", 0)) - 1)
             rec[L + 1] ? push!(recurrent, rbytes) : push!(attention, (; hd, nh = at(nh, L), nkv = at(nkv, L), window = 0))
         end
+        # qwen4exp's per-layer embedding keeps the history of its convolution (`Float32`) beside the layers' states.
+        arch == "qwen4exp" && haskey(md, "qwen4exp.ple.layers") &&
+            push!(recurrent, 4 * (Int(key("ple.conv_kernel")) - 1) * Int(key("ple.ngram_size")) * Int(key("hyper_connection.count")) * Int(key("embedding_length")))
     elseif arch in ("gemma4", "muse-glimmer")
         swa = key("attention.sliding_window_pattern")
         window = Int(key("attention.sliding_window"))
@@ -114,12 +117,26 @@ function state_layout(attention, recurrent, chunk, copies; cache_k = AnviLLM.F16
     return per_position, fixed
 end
 
+# The bytes per position of the indexers of a QSA model's attention layers (their raw and block keys
+# in `Float16`, and the chunk's scores of every block), and zero for any other architecture.
+function indexer_bytes(md::AbstractDict, chunk)
+    arch = String(md["general.architecture"])
+    haskey(md, "$arch.attention.indexer.key_length") || return 0
+    key(k) = Int(md["$arch.$k"])
+    ratios = Int.(md["$arch.attention.compress_ratios"])
+    rec = AnviLLM.qwen35_recurrent(md)
+    layers = [r for (r, recurrent) in zip(ratios, rec) if r > 0 && !recurrent]
+    isempty(layers) && return 0
+    dim = key("attention.indexer.key_length")
+    return sum(r -> 2dim + cld(2dim, r), layers) + cld(4chunk, minimum(layers))
+end
+
 # Prompt-chunk buffers, logits and the speculator's rows: an estimate from the model's widths
 # (the residual stream and its normalized copies, the widest projection) for `chunk` rows.
 function scratch_bytes(md::AbstractDict, chunk, draft_max)
     arch = String(md["general.architecture"])
     key(k) = Int(get(md, "$arch.$k", 0))
-    n = key("embedding_length")
+    n = key("embedding_length") * max(key("hyper_connection.count"), 1)
     wide = max(2key("feed_forward_length"), key("expert_used_count") * 2key("expert_feed_forward_length"), 4n)
     vocab = length(md["tokenizer.ggml.tokens"])
     return 4 * (chunk * (8n + 2wide) + vocab * (draft_max + 3))
@@ -159,6 +176,7 @@ function memory_layout(
     attention, recurrent = layer_shapes(md)
     drafting = draft_max > 0
     per_position, fixed = state_layout(attention, recurrent, chunk, 1 + snapshots + (drafting ? draft_max + 1 : 0); cache_k, cache_v)
+    per_position += indexer_bytes(md, chunk)
     fixed += scratch_bytes(md, chunk, drafting ? draft_max : 0)
     weights = tensor_bytes(f)
     isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f))

@@ -10,12 +10,10 @@
 #   `attn_qkv_gate` (queries, keys, values, then z) and `ssm_beta_alpha`;
 # - the layers listed in `ple.layers` first add the per-layer token embedding (`PLEBlock`),
 #   whose table `per_layer_token_embd` stays in host memory (`HCHost`);
-# - full-attention layers pick the cells they attend with a quantized sparse attention (QSA):
-#   an indexer scores blocks of `compress_ratio` cells, and a position attends to the
-#   `indexer.top_k / compress_ratio` best blocks and to the cells of its own incomplete
-#   block. With at most `indexer.top_k` positions that is every earlier cell, so these layers
-#   are dense causal attention, exact up to that many positions; `HCHost.max_context` makes a
-#   state or step past it throw.
+# - full-attention layers pick the cells they attend with a quantized sparse attention (QSA,
+#   src/qsa.jl): an indexer scores blocks of `compress_ratio` cells, and a position attends to the
+#   `indexer.top_k / compress_ratio` best blocks and to the cells of its own incomplete block.
+#   `HCHost.max_context` is the file's `context_length`.
 #
 # The multi-section rope reduces to plain NEOX rotation of the first `rope.dimension_count`
 # values of each head, as in qwen35, since a text token's positions are all its position.
@@ -41,9 +39,7 @@ function qwen4exp_ple(f::GGUFForge.GGUFFile, to_device, nlayers)
     isnothing(fmt) && throw(ArgumentError(lazy"AnviLLM has no kernel for ggml type $(tkey.dtype) (tensor per_layer_token_embd.weight)"))
     dim = Int(key("embedding_length_per_layer_input"))
     tkey.dims[end] == dim || throw(ArgumentError(lazy"per_layer_token_embd.weight has rows of $(tkey.dims[end]) values, the file says $dim"))
-    ratios = Int.(qwen35_key(md, "attention.compress_ratios", zeros(Int32, nlayers)))
-    qsa = any(>(0), ratios)
-    max_context = qsa ? Int(key("attention.indexer.top_k")) : typemax(Int)
+    max_context = Int(key("context_length"))
     host = HCHost(
         GGUFForge.raw_tensor_bytes(f, "per_layer_token_embd.weight"), fmt, key("ple.layer_multipliers"), key("ple.head_offsets"), key("ple.head_vocab_sizes");
         dim, heads_per_ngram = Int(key("ple.heads_per_ngram")), ngram = Int(key("ple.ngram_size")), eos = Int(key("ple.eos_token_id")),
@@ -66,6 +62,7 @@ function recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device)
     (; A, D, factors, qrows) = qwen35_shapes(f, to_device; sigmoid_gate = true)
     recurrent = qwen35_recurrent(md)
     ple_layers, host = qwen4exp_ple(f, to_device, nl)
+    ratios = Int.(qwen35_key(md, "attention.compress_ratios", zeros(Int32, nl)))
 
     function hc(p, which)
         merged = p * "hc_$(which)_down_inject.weight"
@@ -79,6 +76,14 @@ function recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device)
             v32(p * "ple_norm_conv.weight"), to_device(bf16_tensor(f, p * "ple_conv1d.weight")), S, n, kernel, Int(key("ple.ngram_size")),
         )
     end
+    function indexer(p, ratio)
+        top_k = Int(key("attention.indexer.top_k"))
+        iszero(top_k % ratio) || throw(ArgumentError(lazy"indexer.top_k = $top_k is not a multiple of the compress ratio $ratio"))
+        return QSAIndexer(
+            q(p * "indexer.q_proj.weight"), q(p * "indexer.k_proj.weight"), v32(p * "indexer.q_norm.weight"), v32(p * "indexer.k_norm.weight"),
+            Int(key("attention.indexer.head_count")), Int(key("attention.indexer.key_length")), ratio, top_k ÷ ratio, Int(key("rope.dimension_count")), A.rope_base,
+        )
+    end
     function layer(L)
         p = "blk.$L."
         mixer = if recurrent[L + 1]
@@ -87,10 +92,11 @@ function recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device)
                 raw32(p * "ssm_conv1d.weight"), v32(p * "ssm_dt.bias"), v32(p * "ssm_a"), v32(p * "ssm_norm.weight"), q(p * "ssm_out.weight"),
             )
         else
-            Attention{A}(
+            attn = Attention{A}(
                 projections(f, [p * "attn_q.weight" => qrows, p * "attn_k.weight", p * "attn_v.weight"], to_device),
                 q(p * "attn_output.weight"), v32(p * "attn_q_norm.weight"), v32(p * "attn_k_norm.weight"), factors,
             )
+            ratios[L + 1] > 0 && haskey(f.index, p * "indexer.q_proj.weight") ? QSAttention(attn, indexer(p, ratios[L + 1])) : attn
         end
         return (
             Sublayer(HCBlock(mixer, hc(p, "attn"), L in ple_layers ? ple(p) : nothing), NoNorm(), NoNorm(), 1.0f0),
@@ -112,7 +118,7 @@ end
 # shared block.
 synthetic_ggufs(::Val{:qwen4exp}) = [qwen4exp_synthetic()]
 
-function qwen4exp_synthetic()
+function qwen4exp_synthetic(top_k = 4096)
     arch = "qwen4exp"
     ne, eff = 8, 256
     n, nh, nkv, hd, ff, nvocab = 256, 2, 1, 128, 512, 512
@@ -126,7 +132,7 @@ function qwen4exp_synthetic()
         "$arch.attention.head_count" => UInt32(nh), "$arch.attention.head_count_kv" => UInt32(nkv),
         "$arch.attention.key_length" => UInt32(hd), "$arch.attention.value_length" => UInt32(hd),
         "$arch.attention.layer_norm_rms_epsilon" => 1.0f-6, "$arch.attention.recurrent_layers" => recurrent,
-        "$arch.attention.compress_ratios" => Int32[r ? 0 : 4 for r in recurrent], "$arch.attention.indexer.top_k" => UInt32(4096),
+        "$arch.attention.compress_ratios" => Int32[r ? 0 : 4 for r in recurrent], "$arch.attention.indexer.top_k" => UInt32(top_k), "$arch.attention.indexer.head_count" => UInt32(2), "$arch.attention.indexer.key_length" => UInt32(128), "$arch.context_length" => UInt32(1 << 20),
         "$arch.rope.dimension_count" => UInt32(64), "$arch.rope.freq_base" => 1.0f7,
         "$arch.ssm.conv_kernel" => UInt32(kc), "$arch.ssm.group_count" => UInt32(ng),
         "$arch.ssm.inner_size" => UInt32(nv * ds), "$arch.ssm.state_size" => UInt32(ds),
@@ -160,6 +166,10 @@ function qwen4exp_synthetic()
             t(p * "attn_output.weight", w, nh * hd, n)
             t(p * "attn_q_norm.weight", :Float32, hd)
             t(p * "attn_k_norm.weight", :Float32, hd)
+            t(p * "indexer.q_proj.weight", BF16_DTYPE, n, 2 * 128)
+            t(p * "indexer.k_proj.weight", BF16_DTYPE, n, 128)
+            t(p * "indexer.q_norm.weight", :Float32, 128)
+            t(p * "indexer.k_norm.weight", :Float32, 128)
         end
         for which in ("attn", "ffn")
             t(p * "hc_$(which)_norm.weight", :Float32, S * n)

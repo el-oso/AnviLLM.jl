@@ -8,7 +8,7 @@
     end
     f = AnviLLM.read_split_gguf(path)
     tok = AnviLLM.GGUFTokenizer(f)
-    nctx = 2048
+    nctx = 4096
     m = load_model(f, ROCArray; nctx)
     @test m.streams == 4
     template = AnviLLMServer.ChatTemplate(f.metadata["tokenizer.chat_template"])
@@ -41,6 +41,26 @@
             pos += 1
         end
         release!(st)
+    end
+    # Prompt chunks leave the logits forward! gives: a short prompt, a long one through the dense kernels, and one past the
+    # point where QSA chooses cells (the first 2600 tokens of DESIGN.md).
+    req = JSON.parsefile(joinpath(@__DIR__, "qwen4", "req_plain.json"))
+    ctx = AnviLLMServer.template_context(req; content_format = AnviLLMServer.content_format(template))
+    short = tokenize(tok, AnviLLMServer.render(template, ctx); parse_special = true)
+    toks = tokenize(tok, read(joinpath(@__DIR__, "..", "..", "DESIGN.md"), String))[1:2600]
+    for prompt in (short, toks)
+        st = ModelState(m, ROCArray; nctx, chunk = 512)
+        ref = ModelState(m, ROCArray; nctx)
+        for (p, t) in enumerate(prompt)
+            forward!(ref, m, t, p - 1)
+        end
+        got = Float64.(Array(prefill!(st, m, prompt)))
+        want = Float64.(Array(ref.logits))
+        top = partialsortperm(want, 1:20; rev = true)
+        @test argmax(got) == argmax(want)
+        @test maximum(abs.(got[top] .- want[top])) < 0.5
+        release!(st)
+        release!(ref)
     end
     release!(m)
 end

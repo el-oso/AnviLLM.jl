@@ -347,8 +347,6 @@ function build_state(
     graphs && !has_graphs(get_backend(m.ids0)) &&
         throw(ArgumentError(lazy"graphs = true needs recorded launches, which $(get_backend(m.ids0)) does not provide"))
     check_state!(m.host, nctx)
-    m.streams > 1 && chunk > 0 &&
-        throw(ArgumentError(lazy"a model with $(m.streams) residual streams has no chunked prefill: run its prompt through `forward!`"))
     states = map(m.kinds) do layers
         [map(s -> state_for(s.block, Int(nctx), (k = cache_k, v = cache_v), to_device, max(Int(chunk), 1)), layer) for layer in layers]
     end
@@ -371,7 +369,7 @@ function build_state(
         states, buf, z(m.streams * m.nembd), z(ncopies * m.nembd), z(m.streams * m.nembd), z(m.output.w.M), to_device(Int32[0]), to_device(Int32[0]),
         z(GREEDY_GROUPS), to_device(zeros(Int32, GREEDY_GROUPS)), Int(nctx), persistent ? GridSync(to_device) : nothing,
         graphs ? StepGraphs(m, get_backend(m.ids0)) : nothing,
-        iszero(chunk) ? nothing : prefill_buffers(m, to_device, Int(chunk), Int(prefill_parts); cache_k, cache_v),
+        iszero(chunk) ? nothing : prefill_buffers(m, to_device, Int(chunk), Int(prefill_parts); cache_k, cache_v, nctx = Int(nctx)),
         make_aux(m.host, m, to_device, Int(nctx)),
     )
 end

@@ -43,6 +43,8 @@ end
 chunk_rows(b) = throw(ArgumentError(lazy"prompt chunks are not implemented for $(nameof(typeof(b))) blocks"))
 chunk_att(b) = 0
 chunk_buffers(b, chunk) = (;)
+# `chunk_buffers` of a block in a state of `nctx` positions.
+chunk_buffers(b, chunk, nctx) = chunk_buffers(b, chunk)
 chunk_experts(b) = (0, 0)
 chunk_packed(b, chunk, parts) = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk; parts), chunk_weights(b))
 
@@ -110,14 +112,14 @@ function chunk_staging(blocks, chunk, parts, cache_k, cache_v)
     return (stage_k = (Float16, STAGE_POSITIONS * W), stage_v = (Float16, STAGE_POSITIONS * W), stage_acc = acc)
 end
 
-function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = F16Format(), cache_v = F16Format())
+function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = F16Format(), cache_v = F16Format(), nctx::Int = 0)
     blocks = [s.block for kind in m.kinds for layer in kind for s in layer]
     ncopies = maximum(s -> length(s.pre), (s for kind in m.kinds for layer in kind for s in layer))
     rows = maximum(chunk_rows, blocks)
     att = maximum(chunk_att, blocks)
-    packed = maximum(b -> chunk_packed(b, chunk, parts), blocks)
+    packed = max(maximum(b -> chunk_packed(b, chunk, parts), blocks), head_packed(m.output.pre, chunk, parts))
     spec(s) = s isa Integer ? (Float32, Int(s)) : (s[1], Int(s[2]))
-    named = foldl(merge_buffers, (chunk_buffers(b, chunk) for b in blocks); init = (;))
+    named = foldl(merge_buffers, (chunk_buffers(b, chunk, nctx) for b in blocks); init = (;))
     named = merge_buffers(named, chunk_staging(blocks, chunk, parts, cache_k, cache_v))
     buf = map(s -> to_device(zeros(spec(s)...)), named)
     E, k = foldl((a, b) -> max.(a, b), (chunk_experts(b) for b in blocks); init = (0, 0))
@@ -125,10 +127,13 @@ function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = 
     n = m.nembd
     z(len) = to_device(zeros(Float32, len))
     return PrefillBuffers(
-        z(n * chunk), z(ncopies * n * chunk), z(n * chunk), z(max(rows, 1) * chunk), z(max(att, 1) * chunk),
+        z(m.streams * n * chunk), z(ncopies * n * chunk), z(n * chunk), z(max(rows, 1) * chunk), z(max(att, 1) * chunk),
         to_device(zeros(Float16, packed)), to_device(zeros(Int32, chunk)), to_device(zeros(Int32, chunk)), buf, slots, chunk, parts,
     )
 end
+
+# The scratch the output head's own products need beyond the blocks'.
+head_packed(pre, chunk, parts) = 0
 
 # `y[t * ldy + yoff .+ (1:w.M)] = w * x[t * w.K .+ (1:w.K)]` for the chunk's `T` tokens.
 chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, x, T; ldy = w.M, yoff = 0) =
@@ -290,21 +295,11 @@ function chunk_moe!(out, moe::MoE, st, m, T, overlap = Returns(nothing))
     return out
 end
 
-function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
+# The chunk's dense causal attention over the cache: `att` from the queries in the columns of `y`.
+function chunk_dense_attention!(att, a::Attention, c::KVCache, st, m, p, T, y, R)
     pre = st.pre
     s = spec(a)
-    R = projection_rows(s)
-    chunk_rest_projections!(pre, a, T)
     nq = s.hd * s.nh
-    nk = s.hd * s.nkv
-    ko = s.gated ? 2nq : nq
-    vo = s.values_are_keys ? ko : ko + nk
-    y = view(pre.y, 1:(R * T))
-    attn_heads!(
-        y, R, 0, ko, vo, c.k, c.v, a.q_norm, a.k_norm, a.factors, view(pre.pos, 1:T), s.rope_base, m.eps, s.hd, s.nh, s.nkv;
-        rot = s.rot, vnorm = s.vnorm, qscale = s.scale, mscale = s.rope_mscale,
-    )
-    att = view(pre.att, 1:(nq * T))
     if T > COLS_MAX && mma_products(get_backend(att))
         staging = haskey(pre.buf, :stage_k) ? (k = pre.buf.stage_k, v = pre.buf.stage_v, acc = pre.buf.stage_acc) : nothing
         chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window, pre.parts, staging)
@@ -324,6 +319,25 @@ function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
             )
         end
     end
+    return att
+end
+
+function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
+    pre = st.pre
+    s = spec(a)
+    R = projection_rows(s)
+    chunk_rest_projections!(pre, a, T)
+    nq = s.hd * s.nh
+    nk = s.hd * s.nkv
+    ko = s.gated ? 2nq : nq
+    vo = s.values_are_keys ? ko : ko + nk
+    y = view(pre.y, 1:(R * T))
+    attn_heads!(
+        y, R, 0, ko, vo, c.k, c.v, a.q_norm, a.k_norm, a.factors, view(pre.pos, 1:T), s.rope_base, m.eps, s.hd, s.nh, s.nkv;
+        rot = s.rot, vnorm = s.vnorm, qscale = s.scale, mscale = s.rope_mscale,
+    )
+    att = view(pre.att, 1:(nq * T))
+    chunk_dense_attention!(att, a, c, st, m, p, T, y, R)
     if s.gated
         ar = reshape(att, nq, T)
         ar .*= sigmoid.(view(reshape(y, R, T), (nq + 1):(2nq), :))
@@ -369,6 +383,9 @@ function chunk_sublayers!(st, m, subs::Tuple{Any}, ss::Tuple{Any}, i, p, T, head
     return nothing
 end
 
+# Host-side inputs of a chunk that its launches read from the device.
+before_chunk!(::Nothing, st, m, tokens, p) = nothing
+
 function prefill_chunk!(st::ModelState, m::Model, tokens, p::Integer; logits = nothing)
     pre = st.pre
     T = length(tokens)
@@ -376,6 +393,7 @@ function prefill_chunk!(st::ModelState, m::Model, tokens, p::Integer; logits = n
     view(pre.pos, 1:T) .= Int32(p):Int32(p + T - 1)
     # With a few positions' logits wanted, the product with every position's output gives the last one too.
     head = isnothing(logits) || T > COLS_MAX
+    before_chunk!(m.host, st, m, tokens, p)
     stepping(() -> launch_chunk!(st.graphs, st, m, p, T, head), m.offload)
     isnothing(logits) || all_logits!(logits, st, m, T, head)
     return nothing
@@ -404,12 +422,30 @@ end
 
 function chunk_launches!(st::ModelState, m::Model, p, T, head)
     pre = st.pre
+    chunk_embed!(st, m, T)
+    return chunk_layers!(st, m, p, T, head)
+end
+
+# The chunk's embeddings into the residual `pre.x`.
+function chunk_embed!(st, m, T)
+    pre = st.pre
     n = m.nembd
     x = view(pre.x, 1:(n * T))
     launch_dequant_rows!(m.embed.fmt, x, m.embed.data, view(pre.rows, 1:T), n)
     m.embed_norm && rmsnorm!(x, x, nothing, m.eps, n)
     x .*= m.embed_scale
-    return chunk_layers!(st, m, p, T, head)
+    return nothing
+end
+
+# The normalized copies of the chunk's residual for the first sublayer.
+function chunk_first_input!(st, m, s::Sublayer, T)
+    pre = st.pre
+    n = m.nembd
+    x = view(pre.x, 1:(n * T))
+    for (j, w) in enumerate(s.pre)
+        rmsnorm!(view(pre.h, ((j - 1) * n * T + 1):(j * n * T)), x, w, m.eps, n)
+    end
+    return nothing
 end
 
 # A chunk of `T` positions from `p` after the embedding: `pre.x` holds their residual
@@ -430,9 +466,7 @@ function chunk_layers!(st::ModelState, m::Model, p, T, head)
     x = view(pre.x, 1:(n * T))
     with_layer(m, st.states, 1) do layer, _
         s = first(layer)
-        for (j, w) in enumerate(s.pre)
-            rmsnorm!(view(pre.h, ((j - 1) * n * T + 1):(j * n * T)), x, w, m.eps, n)
-        end
+        chunk_first_input!(st, m, s, T)
         chunk_head!(pre, s.block, T)
     end
     for i in eachindex(m.order)

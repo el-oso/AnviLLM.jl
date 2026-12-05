@@ -18,7 +18,7 @@
 # `before_step!` gathers them for the token and its predecessors, and the convolution's
 # history is part of the sequence state (`HCAux`).
 
-@kernel function hc_norm_kernel!(y, x, w, eps, ::Val{N}, ::Val{WG}, ::Val{W}, backend) where {N, WG, W}
+@kernel function hc_norm_kernel!(y, x, w, eps, ::Val{N}, ::Val{S}, ::Val{WG}, ::Val{W}, backend) where {N, S, WG, W}
     li = @index(Local, Linear)
     gi = @index(Group, Linear)
     buf = @localmem Float32 (WG,)
@@ -31,48 +31,55 @@
     end
     scale = 1.0f0 / sqrt(group_sum!(buf, part, li, acc, Val(WG), Val(W), backend) / N + eps)
     for i in li:WG:N
-        y[base + i] = x[base + i] * scale * w[base + i]
+        y[base + i] = x[base + i] * scale * w[((gi - 1) % S) * N + i]
     end
 end
 
-# Each consecutive group of `n` values of `x` normalized on its own and scaled by the
-# matching `n` values of `w` (a weight per group, unlike `rmsnorm!`'s one). `y` may be `x`.
+# Each consecutive group of `n` values of `x` normalized on its own and scaled by the weight of
+# its stream: `w` holds `S` groups of `n` values, and group `g` of `x` (a stream of some token) is
+# scaled by group `g % S` of `w`. `y` may be `x`.
 function hc_norm!(y::AbstractVector{Float32}, x::AbstractVector{Float32}, w::AbstractVector{Float32}, eps::Real, n::Integer)
     n > 0 && iszero(length(x) % n) || throw(ArgumentError(lazy"length(x) = $(length(x)) is not a multiple of n = $n"))
-    length(y) == length(x) == length(w) || throw(DimensionMismatch(lazy"y, x and w have $(length(y)), $(length(x)) and $(length(w)) values"))
+    length(y) == length(x) && iszero(length(x) % length(w)) && iszero(length(w) % n) ||
+        throw(DimensionMismatch(lazy"y, x and w have $(length(y)), $(length(x)) and $(length(w)) values: x must hold whole tokens of the streams' $n values"))
     backend = get_backend(x)
     W = default_reduction_width(backend)
     wg = clamp(nextpow(2, n), W, 256)
-    hc_norm_kernel!(backend, wg)(y, x, w, Float32(eps), Val(Int(n)), Val(wg), Val(W), backend; ndrange = wg * (length(x) ÷ n))
+    hc_norm_kernel!(backend, wg)(y, x, w, Float32(eps), Val(Int(n)), Val(length(w) ÷ Int(n)), Val(wg), Val(W), backend; ndrange = wg * (length(x) ÷ n))
     return y
 end
 
-# `lo[1:rank]` becomes `silu(lo * inv)` and `inj` the `ninject` values after them, times `inv`.
-@kernel function hc_low_kernel!(lo, inj, rank, inv)
+# For token `t` and its `M = rank + ninject` low-rank values `lo`: `act[t * rank .+ (1:rank)] = silu(lo * inv)`
+# and `inj[t * ninject .+ (1:ninject)]` the rest times `inv`.
+@kernel function hc_low_kernel!(lo, act, inj, rank, ninject, M, inv)
     i = @index(Global, Linear)
+    t, r = divrem(i - 1, M)
     v = lo[i] * inv
-    if i <= rank
-        lo[i] = silu(v)
+    if r < rank
+        act[t * rank + r + 1] = silu(v)
     else
-        inj[i - rank] = v
+        inj[t * ninject + (r - rank) + 1] = v
     end
 end
 
-# h[i] = mean over the streams of xn[s, i] * sigmoid(gate[s, i]).
+# h[t * n + i] = mean over the streams of xn[t * S * n + s * n + i] * sigmoid(gate[the same]).
 @kernel function hc_mix_kernel!(h, xn, gate, ::Val{S}, n) where {S}
-    i = @index(Global, Linear)
+    j = @index(Global, Linear)
+    t, i = divrem(j - 1, n)
     acc = 0.0f0
     for s in 0:(S - 1)
-        acc += xn[s * n + i] * sigmoid(gate[s * n + i])
+        k = t * S * n + s * n + i + 1
+        acc += xn[k] * sigmoid(gate[k])
     end
-    h[i] = acc / S
+    h[j] = acc / S
 end
 
-# x[s, i] += o[i] * 2 sigmoid(inj[s]).
-@kernel function hc_combine_kernel!(x, o, inj, n)
+# x[t * S * n + s * n + i] += o[t * n + i] * 2 sigmoid(inj[t * S + s]).
+@kernel function hc_combine_kernel!(x, o, inj, n, S)
     j = @index(Global, Linear)
-    s, i = divrem(j - 1, n)
-    x[j] += o[i + 1] * (2.0f0 * sigmoid(inj[s + 1]))
+    t, r = divrem(j - 1, S * n)
+    s, i = divrem(r, n)
+    x[j] += o[t * n + i + 1] * (2.0f0 * sigmoid(inj[t * S + s + 1]))
 end
 
 """
@@ -103,33 +110,44 @@ hc_rank(mix::HCMix) = mix.down.M - mix.ninject
 
 function hc_buffers(mix::HCMix)
     C = mix.streams * mix.n
-    return (hc_xn = C, hc_lo = mix.down.M, hc_gate = C, hc_inj = max(mix.ninject, 1))
+    return (hc_xn = C, hc_lo = mix.down.M, hc_act = hc_rank(mix), hc_gate = C, hc_inj = max(mix.ninject, 1))
 end
 
-# `st.h[1:n]` becomes the block input formed from the streams `st.x`; `buf.hc_inj` the
-# injection logits of the sublayer's output.
-function hc_pre!(st, m, mix::HCMix)
-    buf = st.buf
+# The same for a chunk of `T` tokens.
+function hc_chunk_buffers(mix::HCMix, T)
+    return map(n -> n isa Integer ? n * T : n, hc_buffers(mix))
+end
+
+# The block inputs of the `T` tokens whose streams are `x` (`streams * n` values each) into `h` (`n`
+# values each), and their injection logits into `b.hc_inj`; `mm!(y, w, x)` is the product of weight `w`
+# with the `T` columns of `x`.
+function hc_pre_core!(x, h, b, eps, mix::HCMix, T, mm!)
     S, n = mix.streams, mix.n
     C = S * n
     rank = hc_rank(mix)
-    xn = view(buf.hc_xn, 1:C)
-    lo = view(buf.hc_lo, 1:(rank + mix.ninject))
-    hc_norm!(xn, view(st.x, 1:C), mix.norm, m.eps, n)
-    matvec!(lo, mix.down, xn, m.ids0)
-    inj = view(buf.hc_inj, 1:max(mix.ninject, 1))
-    hc_low_kernel!(get_backend(lo), 64)(lo, inj, rank, 1.0f0 / S; ndrange = rank + mix.ninject)
-    gate = view(buf.hc_gate, 1:C)
-    matvec!(gate, mix.up, view(lo, 1:rank), m.ids0)
-    hc_mix_kernel!(get_backend(gate), 256)(view(st.h, 1:n), xn, gate, Val(S), n; ndrange = n)
+    M = mix.down.M
+    backend = get_backend(x)
+    xn = view(b.hc_xn, 1:(C * T))
+    hc_norm!(xn, view(x, 1:(C * T)), mix.norm, eps, n)
+    lo = view(b.hc_lo, 1:(M * T))
+    mm!(lo, mix.down, xn)
+    act = view(b.hc_act, 1:(rank * T))
+    inj = view(b.hc_inj, 1:(max(mix.ninject, 1) * T))
+    hc_low_kernel!(backend, 256)(lo, act, inj, rank, mix.ninject, M, 1.0f0 / S; ndrange = M * T)
+    gate = view(b.hc_gate, 1:(C * T))
+    mm!(gate, mix.up, act)
+    hc_mix_kernel!(backend, 256)(view(h, 1:(n * T)), xn, gate, Val(S), n; ndrange = n * T)
     return nothing
 end
 
-# The sublayer output `st.o[1:n]` joins every stream.
-function hc_combine!(st, mix::HCMix)
-    hc_combine_kernel!(get_backend(st.x), 256)(st.x, st.o, st.buf.hc_inj, mix.n; ndrange = mix.streams * mix.n)
+hc_pre!(st, m, mix::HCMix) = hc_pre_core!(st.x, st.h, st.buf, m.eps, mix, 1, (y, w, x) -> matvec!(y, w, x, m.ids0))
+
+# The sublayer outputs `o` (`n` values per token) of `T` tokens join every stream of `x`.
+function hc_combine_core!(x, o, b, mix::HCMix, T)
+    hc_combine_kernel!(get_backend(x), 256)(x, o, b.hc_inj, mix.n, mix.streams; ndrange = mix.streams * mix.n * T)
     return nothing
 end
+hc_combine!(st, mix::HCMix) = hc_combine_core!(st.x, st.o, st.buf, mix, 1)
 
 """
     PLEBlock(key, value, norm_key, norm_query, norm_conv, conv, streams, n, kernel, dilation)
@@ -161,12 +179,15 @@ function ple_buffers(p::PLEBlock)
     return (ple_emb = p.key.K, ple_key = C, ple_q = C, ple_val = p.n, ple_gated = C, ple_nrm = C)
 end
 
-@kernel function ple_gate_kernel!(gated, key, query, value, ::Val{N}, ::Val{WG}, ::Val{W}, backend) where {N, WG, W}
+# Group `g = t * S + s` (stream `s` of token `t`): the gate from the dot product of `key` and `query`
+# over the group, and `gated[group] = value[t * N .+ (1:N)] * gate`.
+@kernel function ple_gate_kernel!(gated, key, query, value, ::Val{N}, ::Val{S}, ::Val{WG}, ::Val{W}, backend) where {N, S, WG, W}
     li = @index(Local, Linear)
     gi = @index(Group, Linear)
     buf = @localmem Float32 (WG,)
     part = @localmem Float32 (32,)
     base = (gi - 1) * N
+    vbase = ((gi - 1) ÷ S) * N
     acc = 0.0f0
     for i in li:WG:N
         acc = muladd(key[base + i], query[base + i], acc)
@@ -174,54 +195,62 @@ end
     s = group_sum!(buf, part, li, acc, Val(WG), Val(W), backend) / sqrt(Float32(N))
     g = sigmoid(sign(s) * sqrt(max(abs(s), 1.0f-6)))
     for i in li:WG:N
-        gated[base + i] = value[i] * g
+        gated[base + i] = value[vbase + i] * g
     end
 end
 
-# Channel `c`: out = sum_k w[k] * padded[k * dilation], padded = the `H = (kernel - 1) * dilation`
-# values of history then the current one; the history then drops its oldest value and keeps the
-# current one; `x[c] += gated[c] + silu(out)`.
-@kernel function ple_conv_kernel!(x, gated, nrm, hist, w, ::Val{K}, ::Val{D}) where {K, D}
-    c = @index(Global, Linear)
+# Channel `c` of token `t` of a chunk (`C` channels, `H = (K - 1) * D` positions of history): the
+# convolution `out = sum_k w[k] * padded[t + k * D]`, `padded` the history then the chunk's `nrm`, and
+# `x[t * C + c] += gated + silu(out)`.
+@kernel function ple_conv_kernel!(x, gated, nrm, hist, w, C, ::Val{K}, ::Val{D}) where {K, D}
+    i = @index(Global, Linear)
+    t, c = divrem(i - 1, C)
     H = (K - 1) * D
-    cur = nrm[c]
-    hb = (c - 1) * H
     acc = 0.0f0
     for k in 0:(K - 1)
-        p = k * D
-        v = p < H ? hist[hb + p + 1] : cur
-        acc = muladd(w[(c - 1) * K + k + 1], v, acc)
+        p = t + k * D
+        v = p < H ? hist[c * H + p + 1] : nrm[(p - H) * C + c + 1]
+        acc = muladd(w[c * K + k + 1], v, acc)
     end
-    for j in 1:(H - 1)
-        hist[hb + j] = hist[hb + j + 1]
-    end
-    hist[hb + H] = cur
-    x[c] += gated[c] + silu(acc)
+    x[i] += gated[i] + silu(acc)
 end
 
-# The per-layer embedding step before a sublayer's input: adds to `st.x`.
-function ple_apply!(st, m, p::PLEBlock)
-    buf, aux = st.buf, st.aux
+# The history after a chunk of `T` tokens: the last `H` values of the history followed by the chunk's.
+@kernel function ple_hist_kernel!(hist, nrm, T, C, ::Val{H}) where {H}
+    c = @index(Global, Linear) - 1
+    for j in 0:(H - 1)
+        q = T + j
+        hist[c * H + j + 1] = q < H ? hist[c * H + q + 1] : nrm[(q - H) * C + c + 1]
+    end
+end
+
+# The per-layer embedding step before a sublayer's input, for the `T` tokens whose streams are `x`
+# and embeddings `b.ple_emb`: adds to `x`; `mm!` as for `hc_pre_core!`.
+function ple_core!(x, b, aux, eps, p::PLEBlock, T, mm!)
     n = p.n
-    C = p.streams * n
-    key = view(buf.ple_key, 1:C)
-    q = view(buf.ple_q, 1:C)
-    val = view(buf.ple_val, 1:n)
-    gated = view(buf.ple_gated, 1:C)
-    nrm = view(buf.ple_nrm, 1:C)
-    emb = view(buf.ple_emb, 1:p.key.K)
-    matvec!(key, p.key, emb, m.ids0)
-    matvec!(val, p.value, emb, m.ids0)
-    hc_norm!(key, key, p.norm_key, m.eps, n)
-    hc_norm!(q, view(st.x, 1:C), p.norm_query, m.eps, n)
+    S = p.streams
+    C = S * n
+    key = view(b.ple_key, 1:(C * T))
+    q = view(b.ple_q, 1:(C * T))
+    val = view(b.ple_val, 1:(n * T))
+    gated = view(b.ple_gated, 1:(C * T))
+    nrm = view(b.ple_nrm, 1:(C * T))
+    emb = view(b.ple_emb, 1:(p.key.K * T))
+    mm!(key, p.key, emb)
+    mm!(val, p.value, emb)
+    hc_norm!(key, key, p.norm_key, eps, n)
+    hc_norm!(q, view(x, 1:(C * T)), p.norm_query, eps, n)
     backend = get_backend(key)
     W = default_reduction_width(backend)
     wg = clamp(nextpow(2, n), W, 256)
-    ple_gate_kernel!(backend, wg)(gated, key, q, val, Val(n), Val(wg), Val(W), backend; ndrange = wg * p.streams)
-    hc_norm!(nrm, gated, p.norm_conv, m.eps, n)
-    ple_conv_kernel!(backend, 256)(view(st.x, 1:C), gated, nrm, aux.hist, p.conv, Val(p.kernel), Val(p.dilation); ndrange = C)
+    ple_gate_kernel!(backend, wg)(gated, key, q, val, Val(n), Val(S), Val(wg), Val(W), backend; ndrange = wg * S * T)
+    hc_norm!(nrm, gated, p.norm_conv, eps, n)
+    ple_conv_kernel!(backend, 256)(view(x, 1:(C * T)), gated, nrm, aux.hist, p.conv, C, Val(p.kernel), Val(p.dilation); ndrange = C * T)
+    ple_hist_kernel!(backend, 256)(aux.hist, nrm, T, C, Val(ple_history(p)); ndrange = C)
     return nothing
 end
+
+ple_apply!(st, m, p::PLEBlock) = ple_core!(st.x, st.buf, st.aux, m.eps, p, 1, (y, w, x) -> matvec!(y, w, x, m.ids0))
 
 """
     HCBlock(inner, mix, ple)
@@ -337,8 +366,7 @@ end
 ple_heads(h::HCHost) = (h.ngram - 1) * h.heads_per_ngram
 
 function check_state!(h::HCHost, nctx)
-    nctx <= h.max_context ||
-        throw(ArgumentError(lazy"nctx = $nctx is past $(h.max_context) positions: the model's attention selects blocks of the context beyond that, and the dense attention this model has is exact only up to it"))
+    nctx <= h.max_context || throw(ArgumentError(lazy"nctx = $nctx is past the model's $(h.max_context) positions"))
     return nothing
 end
 
@@ -384,18 +412,38 @@ function ple_rows(h::HCHost, token::Integer, prev1::Integer, prev2::Integer)
     return rows
 end
 
-function before_step!(h::HCHost, st, m, pos, token)
-    pos < h.max_context ||
-        throw(ArgumentError(lazy"position $pos is past the model's $(h.max_context) positions: its attention selects blocks of the context beyond that, and the dense attention this model has is exact only up to it"))
-    aux = st.aux
-    tok = isnothing(token) ? Int(only(Array(st.row))) : Int(token)
+# The per-layer embedding of the token `tok` at `pos` into `emb` (`ple_heads * dim` values), after
+# recording the token in the sequence's history.
+function ple_embedding!(emb, h::HCHost, aux, pos, tok)
     aux.tokens[pos + 1] = tok
     p1 = pos >= 1 ? aux.tokens[pos] : -1
     p2 = pos >= 2 ? aux.tokens[pos - 1] : -1
-    rows = ple_rows(h, tok, p1, p2)
-    for (k, r) in pairs(rows)
-        ple_row!(view(aux.emb, ((k - 1) * h.dim + 1):(k * h.dim)), h, r)
+    for (k, r) in pairs(ple_rows(h, tok, p1, p2))
+        ple_row!(view(emb, ((k - 1) * h.dim + 1):(k * h.dim)), h, r)
     end
+    return emb
+end
+
+function before_step!(h::HCHost, st, m, pos, token)
+    pos < h.max_context ||
+        throw(ArgumentError(lazy"position $pos is past the model's $(h.max_context) positions"))
+    aux = st.aux
+    tok = isnothing(token) ? Int(only(Array(st.row))) : Int(token)
+    ple_embedding!(aux.emb, h, aux, pos, tok)
     copyto!(view(st.buf.ple_emb, eachindex(aux.emb)), aux.emb)
+    return nothing
+end
+
+# The embeddings of a chunk's tokens (positions `p` on) into `st.pre.buf.ple_emb`.
+function before_chunk!(h::HCHost, st, m, tokens, p)
+    p + length(tokens) <= h.max_context ||
+        throw(ArgumentError(lazy"positions $p:$(p + length(tokens) - 1) are past the model's $(h.max_context) positions"))
+    aux = st.aux
+    w = length(aux.emb)
+    emb = Vector{Float32}(undef, w * length(tokens))
+    for (t, tok) in enumerate(tokens)
+        ple_embedding!(view(emb, ((t - 1) * w + 1):(t * w)), h, aux, p + t - 1, Int(tok))
+    end
+    copyto!(view(st.pre.buf.ple_emb, eachindex(emb)), emb)
     return nothing
 end
