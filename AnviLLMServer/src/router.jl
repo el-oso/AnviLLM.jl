@@ -144,7 +144,8 @@ function scratch_bytes(md::AbstractDict, chunk, draft_max)
     return 4 * (chunk * (8n + 2wide) + vocab * (draft_max + 3))
 end
 
-tensor_bytes(f) = sum(t -> length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos; init = 0)
+# The bytes a file's tensors take on the device: the per-layer embedding table stays in host memory.
+tensor_bytes(f) = sum(t -> t.name == "per_layer_token_embd.weight" ? 0 : length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos; init = 0)
 
 # The bytes of the expert tensors of the model's own layers (not those of a next-token-prediction block),
 # which `load_model` keeps in host memory when given an `expert_cache_mib`.

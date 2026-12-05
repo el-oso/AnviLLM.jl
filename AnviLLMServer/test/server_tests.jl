@@ -1290,6 +1290,13 @@ end
     @test S.indexer_bytes(Dict{String, Any}("general.architecture" => "qwen35"), 512) == 0
     l = S.memory_layout(f; chunk = 512)
     @test l.weights == S.tensor_bytes(f) && l.per_position > S.indexer_bytes(md, 512)
+    # The per-layer embedding table stays in host memory.
+    @test S.tensor_bytes(f) + length(GGUFForge.raw_tensor_bytes(f, "per_layer_token_embd.weight")) == sum(t -> length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos)
+    # A file with its own draft head: the head's attention layer, its keys and its indexer's keys add per position.
+    g = AnviLLM.qwen4exp_synthetic(; mtp = true)
+    g.metadata["tokenizer.ggml.tokens"] = fill("t", 512)
+    @test S.has_draft_block(g)
+    @test S.memory_layout(g; chunk = 512, draft_max = 3).per_position > S.memory_layout(g; chunk = 512).per_position + S.indexer_bytes(g.metadata, 512; head = true)
     # The model fits its trained context: 1 << 20 positions are far past any device, so the context is what fits.
     @test S.fit_context(32 << 30, l; margin = 1 << 30, trained = 1 << 20, loaded = true) <= 1 << 20
 end
