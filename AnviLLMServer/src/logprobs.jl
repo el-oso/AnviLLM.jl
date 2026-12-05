@@ -2,9 +2,6 @@
 # `completion_token_output` in tools/server): the request fields, the probabilities of one
 # generated token, and their JSON.
 
-# The name nlohmann::json gives a value's type in its `type_error` messages.
-json_type_name(v) = isnothing(v) ? "null" : v isa Bool ? "boolean" : v isa Real ? "number" : v isa AbstractString ? "string" : v isa AbstractVector ? "array" : "object"
-
 # A JSON value as nlohmann's `get<int>()` reads it: a number (an integer wraps to 32 bits, a float is
 # truncated, one out of range being x86's `INT_MIN`) or a boolean; `nothing` for any other type.
 function json_int(v)
