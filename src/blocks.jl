@@ -260,7 +260,7 @@ moe!(out, moe::MoE, st, m) = moe!(out, moe, st, m, moe.offload)
 moe!(out, moe::MoE, st, m, ::Nothing) = moe_column!(out, moe, j -> view(st.h, ((j - 1) * moe.router.K + 1):(j * moe.router.K)), st.buf, m.ids0)
 function moe!(out, moe::MoE, st, m, ::ExpertLayer)
     n = moe.router.K
-    return moe_offloaded!(out, moe, (_, j) -> view(st.h, ((j - 1) * n + 1):(j * n)), st.buf, m, 1, prediction_input(m, st.x, st.h))
+    return moe_offloaded!(out, moe, (_, j) -> view(st.h, ((j - 1) * n + 1):(j * n)), st.buf, m, 1, st.x)
 end
 
 # The block's output for one position into `out`, its `j`-th normalized copy `copy_view(j)`,
@@ -278,15 +278,11 @@ function moe_column!(out, moe::MoE, copy_view, buf, ids0)
     return out
 end
 
-# What the next layer's experts are predicted from: the residual stream `x`, whose positions are `n` values
-# apart, or with several hyper-connection streams the block input `h`, which has that layout.
-prediction_input(m, x, h) = m.streams == 1 ? x : h
-
 # The output of a block with offloaded experts for `T` positions (at most `COLS_MAX`) into `out`,
 # column `t`'s `j`-th normalized copy `copy_view(t, j)`, as `moe_column!` computes each: the
 # routers first, then the break (src/offload.jl), which leaves the experts' slot numbers in
-# `buf.sids`, then each position's experts. `x` holds the values (`prediction_input`), `n`
-# per position, to which the next layer's router is applied to predict its experts.
+# `buf.sids`, then each position's experts. `x` holds the residual stream entering the block, `n`
+# values per position, to which the next layer's router is applied to predict its experts.
 # `overlap()` runs between the point a recorded step publishes the router's choice and the point it
 # waits for the experts, when the device would otherwise wait for uploads (in a direct step, before
 # `run_break!`): it may compute whatever does not use this block's `buf` entries
@@ -398,7 +394,7 @@ function branches!(ya, yb, a, sa, b, sb, st, m, pos)
 end
 function branches!(ya, yb, a, sa, moe::MoE{<:Any, <:Any, <:Any, <:Any, <:Any, <:ExpertLayer}, ::Nothing, st, m, pos)
     n = moe.router.K
-    moe_offloaded!(yb, moe, (_, j) -> view(st.h, ((j - 1) * n + 1):(j * n)), st.buf, m, 1, prediction_input(m, st.x, st.h), () -> branch!(ya, a, sa, st, m, pos))
+    moe_offloaded!(yb, moe, (_, j) -> view(st.h, ((j - 1) * n + 1):(j * n)), st.buf, m, 1, st.x, () -> branch!(ya, a, sa, st, m, pos))
     return nothing
 end
 

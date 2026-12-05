@@ -271,7 +271,7 @@ function chunk_moe!(out, moe::MoE, st, m, T, overlap = Returns(nothing))
         throw(ArgumentError("prompt chunks of more than $COLS_MAX positions with offloaded experts need the tile multiplies"))
     end
     if T <= COLS_MAX || !mma_products(get_backend(out))
-        isnothing(moe.offload) || return moe_offloaded!(out, moe, (t, j) -> view(hcopy(j), ((t - 1) * n + 1):(t * n)), b, m, T, prediction_input(m, pre.x, pre.h), overlap)
+        isnothing(moe.offload) || return moe_offloaded!(out, moe, (t, j) -> view(hcopy(j), ((t - 1) * n + 1):(t * n)), b, m, T, pre.x, overlap)
         for t in 0:(T - 1)
             col = (t * n + 1):((t + 1) * n)
             moe_column!(view(out, col), moe, j -> view(hcopy(j), col), b, m.ids0)

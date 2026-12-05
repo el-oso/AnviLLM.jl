@@ -509,7 +509,6 @@ end
     m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib)
     @test run(m) == expected
     s = offload_stats(m)
-    @test s.predicted > 0
     @test s.demand_misses > 0
     head = load_draft_head(f, DevArray, m; shared = true)
     st = ModelState(m, DevArray; nctx = 256, chunk = 8)

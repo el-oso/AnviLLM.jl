@@ -112,7 +112,8 @@ function recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device)
     (; v32, q, S, n, nl, host, layer, eps) = qwen4exp_parts(f, to_device)
     layers = map(layer, 0:(nl - 1))
     offload = offload_of(to_device)
-    isnothing(offload) || link_layers!(first(offload))
+    # No layer predicts the next layer's experts (`link_layers!`): the streams' mix is a poor stand-in for the next
+    # router's input, and uploading on demand alone decodes faster.
     embd = q("token_embd.weight")
     out = haskey(f.index, "output.weight") ? q("output.weight") : embd
     head = HCMix(v32("output_hc_norm.weight"), q("output_hc_down.weight"), q("output_hc_up.weight"), S, n, 0)
