@@ -248,6 +248,7 @@ function Engine(
     tokens = md["tokenizer.ggml.tokens"]
     token_text(key) = haskey(md, key) ? String(tokens[Int(md[key]) + 1]) : ""
     template_source = String(md["tokenizer.chat_template"])
+    template = ChatTemplate(template_source)
     offloaded = isnothing(expert_cache_mib) ? GGUFForge.GGUFFile[] : [f]
     model = try
         load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib, rope)
@@ -274,6 +275,7 @@ function Engine(
             isnothing(reason) || throw(ArgumentError(reason))
         end
         state = ModelState(model, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
+        AnviLLM.warm_prompt!(state, model)
         progress!(false)
         reason = context_shift ? AnviLLM.shift_refusal(state, model) : nothing
         isnothing(reason) || throw(ArgumentError("context shift is not supported: " * reason))
@@ -283,7 +285,7 @@ function Engine(
             drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = draft_max), draft_max)
         end
         return Engine(
-            model, state, GGUFTokenizer(f), ChatTemplate(template_source), reply_format(template_source), ctx,
+            model, state, GGUFTokenizer(f), template, reply_format(template_source, template), ctx,
             something(alias, first(splitext(basename(path)))), String(path), (cache_name(cache_k), cache_name(cache_v)),
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
             Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, sampling_defaults, context_shift, Int(keep),
@@ -360,7 +362,18 @@ function with_template_kwargs(e, body::AbstractDict)
 end
 
 # The variables the engine's chat template renders `body` with.
-prompt_context(e, body::AbstractDict) = template_context(with_template_kwargs(e, body); bos_token = e.bos, eos_token = e.eos, content_format = content_format(e.template))
+function prompt_context(e, body::AbstractDict)
+    effort = get(body, "reasoning_effort", nothing)
+    levels = String[]
+    if effort isa AbstractString && !isempty(effort)
+        levels, rejected = reasoning_effort_levels(e.template)
+        effort in rejected && throw(ChatTemplateError("reasoning_effort \"$effort\" is not supported by the chat template, supported levels: " * join(levels, ", ")))
+    end
+    ctx = template_context(with_template_kwargs(e, body); bos_token = e.bos, eos_token = e.eos, content_format = content_format(e.template))
+    # A template that lists "none" among its levels is told so when thinking is turned off.
+    effort in ("none", "off") && effort in levels && (ctx["reasoning_effort"] = ctx["reasoning_strength"] = effort)
+    return ctx
+end
 
 # The prompt of a request that continues its last message and the turn it ends with, which the reply parser
 # needs to see; `nothing` when the request continues no message, or the reply format has no turn to continue.

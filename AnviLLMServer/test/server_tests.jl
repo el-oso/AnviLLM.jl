@@ -1293,3 +1293,49 @@ end
     # The model fits its trained context: 1 << 20 positions are far past any device, so the context is what fits.
     @test S.fit_context(32 << 30, l; margin = 1 << 30, trained = 1 << 20, loaded = true) <= 1 << 20
 end
+
+@testitem "Qwen4's compact thinking is parsed, continued and closed as llama.cpp does" begin
+    using AnviLLMServer, GGUFForge, JSON
+    const S = AnviLLMServer
+    none = Dict{String, Any}()
+    compact = S.QwenReply(true, true)
+    qwen = "<|im_start|>assistant\n<think>"
+
+    r = S.parse_reply(compact, qwen, "I'm\nthinking</think>Hello, world!\nWhat's up?", none, false)
+    @test (r.reasoning, r.content) == ("I'm\nthinking", "Hello, world!\nWhat's up?")
+    # Thinking off: the template wrote an empty block.
+    r = S.parse_reply(compact, "<|im_start|>assistant\n<think></think>", "Hello, world!", none, false)
+    @test (r.reasoning, r.content) == ("", "Hello, world!")
+    tools = Dict{String, Any}("special_function" => Dict{String, Any}("properties" => Dict{String, Any}("arg1" => Dict{String, Any}("type" => "integer"))))
+    r = S.parse_reply(compact, qwen, "I'm\nthinking</think><tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call>", tools, false)
+    @test r.reasoning == "I'm\nthinking" && isempty(r.content)
+    @test [(c.name, JSON.parse(c.arguments)) for c in r.calls] == [("special_function", Dict("arg1" => 1))]
+
+    # A continued message is written back as the template renders it.
+    msg = Dict{String, Any}("role" => "assistant", "content" => "Hello, ", "reasoning_content" => "I'm thinking")
+    for (mode, want) in ((:content, "<|im_start|>assistant\n<think>I'm thinking</think>Hello, "), (:reasoning, "<|im_start|>assistant\n<think>I'm thinking"))
+        @test S.continuation_prompt(compact, "", S.Continuation(mode, msg)) == want
+    end
+
+    # The grammar's reasoning budget closes with the bare tag.
+    tool = Dict{String, Any}(
+        "type" => "function", "function" => Dict{String, Any}(
+            "name" => "special_function",
+            "parameters" => Dict{String, Any}("type" => "object", "properties" => Dict{String, Any}("arg1" => Dict{String, Any}("type" => "integer")), "required" => ["arg1"]),
+        )
+    )
+    @test S.tool_grammar(compact, [tool], :auto, false).thinking_ends == ["</think>", "<tool_call>"]
+    @test S.tool_grammar(S.QwenReply(true), [tool], :auto, false).thinking_ends == ["\n</think>", "</think>", "<tool_call>"]
+
+    # The format is found from the template: a generation prompt that ends with `<think></think>` when thinking is off.
+    path = "/home/el_oso/Documents/claude/ornith15/models/qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+    if isfile(path)
+        source = String(read_gguf(path).metadata["tokenizer.chat_template"])
+        template = S.ChatTemplate(source)
+        @test S.reply_format(source, template) == S.QwenReply(true, true)
+        # llama.cpp's probe (common/jinja/caps.cpp) finds these levels (tests/test-chat.cpp, test_reasoning_effort_caps).
+        levels, rejected = S.reasoning_effort_levels(template)
+        @test levels == ["low", "high", "xhigh"]
+        @test Set(rejected) == Set(["minimal", "medium", "max"])
+    end
+end

@@ -2138,3 +2138,62 @@ function template_context(
     end
     return ctx
 end
+
+const EFFORT_CANDIDATES = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+const EFFORT_PROBES = Dict{String, Tuple{Vector{String}, Vector{String}}}()
+const EFFORT_LOCK = ReentrantLock()
+
+"""
+    reasoning_effort_levels(t::ChatTemplate) -> (levels, rejected)
+
+The reasoning effort levels a template honors and the ones it refuses, found as llama.cpp's
+capability probe does (`common/jinja/caps.cpp`): each of `none minimal low medium high xhigh
+max` is rendered into a one-message conversation; a level whose render raises is `rejected`
+(`none` never is: the server answers it by turning thinking off), a level that renders as an unknown
+level does is not honored, and levels that render alike are aliases of which the highest is kept.
+A template that reads neither `reasoning_effort` nor `reasoning_strength` has no levels.
+"""
+function reasoning_effort_levels(t::ChatTemplate)
+    (occursin("reasoning_effort", t.source) || occursin("reasoning_strength", t.source)) || return (String[], String[])
+    return lock(EFFORT_LOCK) do
+        get!(EFFORT_PROBES, t.source) do
+            probe_effort_levels(t)
+        end
+    end
+end
+
+function probe_effort_levels(t::ChatTemplate)
+    request = JSON.Object{String, Any}("messages" => Any[JSON.Object{String, Any}("role" => "user", "content" => "User message")])
+    function rendered(effort)
+        ctx = template_context(request; content_format = content_format(t))
+        ctx["reasoning_effort"] = ctx["reasoning_strength"] = effort
+        try
+            return render(t, ctx)
+        catch e
+            e isa ChatTemplateError || rethrow()
+            return nothing
+        end
+    end
+    unknown = rendered("REASONING_EFFORT_UNKNOWN")
+    renders = String[]
+    levels = String[]
+    rejected = String[]
+    for level in EFFORT_CANDIDATES
+        r = rendered(level)
+        if isnothing(r)
+            level == "none" || push!(rejected, level)
+            continue
+        end
+        r == unknown && continue
+        i = findfirst(==(r), renders)
+        if isnothing(i)
+            push!(renders, r)
+            push!(levels, level)
+        else
+            levels[i] = level
+        end
+    end
+    # A template that honors no level fails the probe for another reason: its failures say nothing about the levels.
+    isempty(levels) && empty!(rejected)
+    return (levels, rejected)
+end

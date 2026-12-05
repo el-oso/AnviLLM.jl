@@ -38,14 +38,17 @@ end
 abstract type ReplyFormat end
 struct PlainReply <: ReplyFormat end
 """
-    QwenReply(thinking)
+    QwenReply(thinking, compact = false)
 
 The Qwen reply format; `thinking` is whether the template opens a `<think>` block (Qwen3.5, Ornith)
-rather than being Qwen3-Coder's, which does not think.
+rather than being Qwen3-Coder's, which does not think. With `compact`, the template writes
+`<think>reasoning</think>content` with no newlines (Qwen4) rather than `<think>\nreasoning\n</think>\n\ncontent`.
 """
 struct QwenReply <: ReplyFormat
     thinking::Bool
+    compact::Bool
 end
+QwenReply(thinking::Bool) = QwenReply(thinking, false)
 QwenReply() = QwenReply(true)
 struct GemmaReply <: ReplyFormat end
 
@@ -60,6 +63,25 @@ function reply_format(src::AbstractString)
     occursin("'<|tool_call>call:'", src) && return GemmaReply()
     all(m -> occursin(m, src), ("<tool_call>", "<function=", "<parameter=")) && return QwenReply(occursin("<think>", src))
     return PlainReply()
+end
+
+"""
+    reply_format(template_source, template::ChatTemplate) -> ReplyFormat
+
+[`reply_format`](@ref) of the source, a Qwen format marked `compact` when `template` ends its generation prompt with
+`<think></think>` for a conversation with thinking turned off, as llama.cpp's qwen3-coder parser tests.
+"""
+function reply_format(src::AbstractString, template::ChatTemplate)
+    format = reply_format(src)
+    format isa QwenReply && format.thinking || return format
+    request = JSON.Object{String, Any}("messages" => Any[JSON.Object{String, Any}("role" => "user", "content" => "x")])
+    compact = try
+        endswith(render(template, template_context(request; enable_thinking = false, content_format = content_format(template))), "<think></think>")
+    catch e
+        e isa ChatTemplateError || rethrow()
+        false # a template that cannot render without thinking keeps the default layout
+    end
+    return QwenReply(true, compact)
 end
 
 # The JSON text of a string, without the quotes.

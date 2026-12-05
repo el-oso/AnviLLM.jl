@@ -92,8 +92,8 @@ continuation_prompt(::ReplyFormat, rendered, c::Continuation) = nothing
 function continuation_prompt(format::QwenReply, rendered, c::Continuation)
     turn = QWEN_GENERATION_PREFIX
     if format.thinking
-        turn *= "<think>\n" * reasoning_text(c.message)
-        c.mode === :content && (turn *= "\n</think>\n\n")
+        turn *= (format.compact ? "<think>" : "<think>\n") * reasoning_text(c.message)
+        c.mode === :content && (turn *= format.compact ? "</think>" : "\n</think>\n\n")
     end
     c.mode === :content && (turn *= content_text(c.message))
     return turn

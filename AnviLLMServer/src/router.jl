@@ -118,8 +118,9 @@ function state_layout(attention, recurrent, chunk, copies; cache_k = AnviLLM.F16
 end
 
 # The bytes per position of the indexers of a QSA model's attention layers (their raw and block keys
-# in `Float16`, and the chunk's scores of every block), and zero for any other architecture.
-function indexer_bytes(md::AbstractDict, chunk)
+# in `Float16`, and the chunk's scores of every block), and zero for any other architecture; with `head`,
+# of the draft head's one layer only.
+function indexer_bytes(md::AbstractDict, chunk; head::Bool = false)
     arch = String(md["general.architecture"])
     haskey(md, "$arch.attention.indexer.key_length") || return 0
     key(k) = Int(md["$arch.$k"])
@@ -127,6 +128,7 @@ function indexer_bytes(md::AbstractDict, chunk)
     rec = AnviLLM.qwen35_recurrent(md)
     layers = [r for (r, recurrent) in zip(ratios, rec) if r > 0 && !recurrent]
     isempty(layers) && return 0
+    head && (layers = layers[1:1])
     dim = key("attention.indexer.key_length")
     return sum(r -> 2dim + cld(2dim, r), layers) + cld(4chunk, minimum(layers))
 end
@@ -183,7 +185,7 @@ function memory_layout(
     if drafting
         # The head is one full-attention layer of the target's shape (qwen35's nextn block).
         hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v)
-        per_position += hp
+        per_position += hp + indexer_bytes(md, chunk; head = true)
         fixed += hf + scratch_bytes(md, chunk, 0)
         isnothing(draft) || (weights += tensor_bytes(draft))
     end
@@ -289,7 +291,7 @@ ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING)
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
-const DEFAULT_DRAFT_MAX = Dict("qwen35" => 3, "qwen35moe" => 1)
+const DEFAULT_DRAFT_MAX = Dict("qwen35" => 3, "qwen35moe" => 1, "qwen4exp" => 3)
 
 archs_of(f) = [m.sig.parameters[2].parameters[1] for m in methods(f) if m.sig isa DataType]
 

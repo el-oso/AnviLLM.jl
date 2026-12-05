@@ -161,7 +161,7 @@ end
 
 const QWEN_GENERATION_PREFIX = "<|im_start|>assistant\n"
 
-function qwen_grammar(tools, choice::Symbol, parallel::Bool, thinking::Bool)
+function qwen_grammar(tools, choice::Symbol, parallel::Bool, thinking::Bool, compact::Bool = false)
     a = GpArena()
     is_coder = !thinking
     generation_prompt = gp_literal(a, QWEN_GENERATION_PREFIX)
@@ -252,7 +252,7 @@ function qwen_grammar(tools, choice::Symbol, parallel::Bool, thinking::Bool)
     thinking && append!(preserved, ("<think>", "</think>"))
     return ToolGrammar(
         text, lazy, lazy ? Pair{Symbol, String}[:word => s for s in starts] : Pair{Symbol, String}[], preserved,
-        thinking ? "<think>" : "", thinking ? ["\n</think>", "</think>", "<tool_call>"] : String[],
+        thinking ? "<think>" : "", thinking ? (compact ? ["</think>", "<tool_call>"] : ["\n</think>", "</think>", "<tool_call>"]) : String[],
     )
 end
 
@@ -616,7 +616,7 @@ whose parameters are not a schema it can convert.
 """
 function tool_grammar(format::ReplyFormat, tools, choice::Symbol, parallel::Bool)
     (isempty(tools) || choice === :none) && return nothing
-    format isa QwenReply && return qwen_grammar(tools, choice, parallel, format.thinking)
+    format isa QwenReply && return qwen_grammar(tools, choice, parallel, format.thinking, format.compact)
     format isa GemmaReply && return gemma_grammar(tools, choice, parallel)
     format isa MuseReply && return muse_tool_grammar(tools, choice, parallel)
     return nothing
