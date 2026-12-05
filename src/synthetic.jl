@@ -18,7 +18,7 @@ function synthetic_gguf(metadata::Dict{String, Any}, tensors)
     for (name, dtype, dims) in tensors
         fmt = quant_format(dtype)
         isnothing(fmt) && throw(ArgumentError(lazy"AnviLLM has no kernel for ggml type $dtype (tensor $name)"))
-        gtype = dtype === :Float32 ? GGUFForge.GGML_TYPE_F32 : dtype === BF16_DTYPE ? GGUFForge.GGML_TYPE_BF16 : getfield(GGUFForge, Symbol(:GGML_TYPE_, dtype))
+        gtype = dtype === :Float32 ? GGUFForge.GGML_TYPE_F32 : dtype === :Float16 ? GGUFForge.GGML_TYPE_F16 : dtype === BF16_DTYPE ? GGUFForge.GGML_TYPE_BF16 : getfield(GGUFForge, Symbol(:GGML_TYPE_, dtype))
         push!(infos, GGUFForge.GGUFTensorInfo(name, collect(Int, dims), gtype, UInt64(nbytes)))
         nbytes += cld(prod(dims) * block_bytes(fmt) ÷ block_elems(fmt), alignment) * alignment
     end

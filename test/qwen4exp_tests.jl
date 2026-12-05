@@ -444,3 +444,19 @@ end
     release!(ref)
     release!(m)
 end
+
+@testitem "qwen4exp reads the per-layer embedding convolution stored as BF16, F16 or F32" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    for dtype in (AnviLLM.BF16_DTYPE, :Float16, :Float32)
+        f = AnviLLM.qwen4exp_synthetic(16; ple_conv = dtype)
+        w = AnviLLM.float_tensor(f, "blk.1.ple_conv1d.weight")
+        @test eltype(w) == Float32 && length(w) == 4 * 2 * 256
+        @test all(==(dtype === :Float32 ? 1.0f0 : 0.0f0), w)
+        m = load_model(f, DevArray; warm = false, nctx = 32)
+        @test m.streams == 2
+        release!(m)
+    end
+    f = AnviLLM.qwen4exp_synthetic(16)
+    @test_throws "is Q4_K, not BF16, F16 or F32" AnviLLM.float_tensor(f, "blk.1.ple_key.weight")
+end

@@ -64,3 +64,47 @@
     end
     release!(m)
 end
+
+@testitem "qwen4exp's Unsloth file runs with the draft head it holds, and its greedy tokens follow llama.cpp's" begin
+    using AnviLLM, AnviLLMServer, GGUFForge, AMDGPU, JSON
+
+    path = "/home/el_oso/Documents/claude/ornith15/models/qwen4-unsloth/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    if !isfile(path)
+        @info "skipping the Unsloth qwen4exp model test: $path not found"
+        return
+    end
+    f = AnviLLM.read_split_gguf(path)
+    @test AnviLLMServer.has_draft_block(f)
+    tok = AnviLLM.GGUFTokenizer(f)
+    nctx = 1024
+    m = load_model(f, ROCArray; nctx)
+    template = AnviLLMServer.ChatTemplate(f.metadata["tokenizer.chat_template"])
+    lines = filter(l -> !startswith(l, "#"), readlines(joinpath(@__DIR__, "qwen4", "ref_unsloth_plain.txt")))
+    ref = [(hex2bytes(split(l, '\t')[1]), parse(Float64, split(l, '\t')[2])) for l in lines]
+    req = JSON.parsefile(joinpath(@__DIR__, "qwen4", "req_plain.json"))
+    ctx = AnviLLMServer.template_context(req; content_format = AnviLLMServer.content_format(template))
+    ids = tokenize(tok, AnviLLMServer.render(template, ctx); parse_special = true)
+    st = ModelState(m, ROCArray; nctx, chunk = 64)
+    for (p, t) in enumerate(ids)
+        forward!(st, m, t, p - 1)
+    end
+    plain = Int[]
+    for i in 1:35
+        lg = Float64.(Array(st.logits))
+        mx = maximum(lg)
+        lp = lg .- (mx + log(sum(exp.(lg .- mx))))
+        next = argmax(lg) - 1
+        @test codeunits(detokenize(tok, Int32[next]; special = true)) == ref[i][1]
+        @test abs(lp[next + 1] - ref[i][2]) < 0.3
+        push!(plain, next)
+        forward!(st, m, Int32(next), length(ids) + i - 1)
+    end
+
+    # The head the file holds drafts for the target, which checks every token: the result is plain decoding's.
+    head = AnviLLM.load_draft_head(f, ROCArray, m; shared = true)
+    ds = AnviLLM.DraftState(head, ROCArray; nctx, chunk = 64)
+    sp = AnviLLM.Speculator(m, head, st, ds; nmax = 3)
+    @test generate!(sp, ids, 35) == plain
+    @test sp.accepted > 0
+    foreach(release!, (sp, ds, head, st, m))
+end

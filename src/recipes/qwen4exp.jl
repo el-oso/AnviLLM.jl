@@ -19,12 +19,14 @@
 # values of each head, as in qwen35, since a text token's positions are all its position.
 # The vision tower is not loaded.
 
-# The BF16 tensor `name` as Float32, in the file's own order.
-function bf16_tensor(f::GGUFForge.GGUFFile, name)
+# The BF16, F16 or F32 tensor `name` as Float32, in the file's own order.
+function float_tensor(f::GGUFForge.GGUFFile, name)
     meta = GGUFForge.tensor_meta(f, name)
-    meta.dtype === BF16_DTYPE || throw(ArgumentError(lazy"tensor $name is $(meta.dtype), not BF16"))
-    bits = collect(reinterpret(UInt16, GGUFForge.raw_tensor_bytes(f, name)))
-    return reinterpret(Float32, UInt32.(bits) .<< 16)
+    raw = GGUFForge.raw_tensor_bytes(f, name)
+    meta.dtype === BF16_DTYPE && return reinterpret(Float32, UInt32.(collect(reinterpret(UInt16, raw))) .<< 16)
+    meta.dtype === :Float16 && return Float32.(collect(reinterpret(Float16, raw)))
+    meta.dtype === :Float32 && return collect(reinterpret(Float32, raw))
+    throw(ArgumentError(lazy"tensor $name is $(meta.dtype), not BF16, F16 or F32"))
 end
 
 function qwen4exp_ple(f::GGUFForge.GGUFFile, to_device, nlayers)
@@ -73,7 +75,7 @@ function qwen4exp_parts(f::GGUFForge.GGUFFile, to_device)
         kernel = Int(key("ple.conv_kernel"))
         return PLEBlock(
             q(p * "ple_key.weight"), q(p * "ple_value.weight"), v32(p * "ple_norm_key.weight"), v32(p * "ple_norm_query.weight"),
-            v32(p * "ple_norm_conv.weight"), to_device(bf16_tensor(f, p * "ple_conv1d.weight")), S, n, kernel, Int(key("ple.ngram_size")),
+            v32(p * "ple_norm_conv.weight"), to_device(float_tensor(f, p * "ple_conv1d.weight")), S, n, kernel, Int(key("ple.ngram_size")),
         )
     end
     function indexer(p, ratio)
@@ -148,8 +150,9 @@ end
 # shared block.
 synthetic_ggufs(::Val{:qwen4exp}) = [qwen4exp_synthetic()]
 
-# With `mtp`, the file also holds a next-token-prediction block after the layers.
-function qwen4exp_synthetic(top_k = 4096; mtp::Bool = false)
+# With `mtp`, the file also holds a next-token-prediction block after the layers. `ple_conv` is the type of the per-layer
+# embedding convolution weight.
+function qwen4exp_synthetic(top_k = 4096; mtp::Bool = false, ple_conv::Symbol = BF16_DTYPE)
     arch = "qwen4exp"
     ne, eff = 8, 256
     n, nh, nkv, hd, ff, nvocab = 256, 2, 1, 128, 512, 512
@@ -213,7 +216,7 @@ function qwen4exp_synthetic(top_k = 4096; mtp::Bool = false)
             for nm in ("ple_norm_key", "ple_norm_query", "ple_norm_conv")
                 t(p * "$nm.weight", :Float32, S * n)
             end
-            t(p * "ple_conv1d.weight", BF16_DTYPE, 4, S * n)
+            t(p * "ple_conv1d.weight", ple_conv, 4, S * n)
         end
         t(p * "ffn_gate_inp.weight", :Float32, n, ne)
         t(p * "ffn_gate_exps.weight", w, n, eff, ne)
