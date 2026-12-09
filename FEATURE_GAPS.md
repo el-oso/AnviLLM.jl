@@ -152,7 +152,7 @@ The default sampler order (penalties, top-k, top-p, min-p, temperature) runs on 
 | Multiple models, autoload | `--models-dir`, `--models-max`, `--models-autoload` | Partial | `server.jl:480`, `docs/src/server.md:176-190` | `--models-dir` with load on first request and unload; one model loaded at a time (`max_instances` 1). No `--models-preset`, `--models-max`, `POST/DELETE /models`. |
 | Model from URL / HF | `-hf`, `-mu` | Missing | `server.jl:449` | Local GGUF path only. |
 | Weight formats | GGUF quant types | Has | `INFERENCE_PLAN.md:229-238` | All 25 ggml weight types; `src/quant/`. |
-| Architectures | n/a | Partial | `src/recipes/` | gemma4, qwen35, qwen35moe, muse-glimmer only. |
+| Architectures | n/a | Partial | `src/recipes/` | gemma4, qwen35, qwen35moe, muse-glimmer, qwen4exp (Qwen4-35B-A3B / Qwen3.8-Flash-Next: QSA sparse attention, hyper-connections, host-resident PLE table; MTP via sidecar GGUF). |
 | GPU layers / split / devices | `-ngl`, `-sm`, `-ts`, `-dev` | Missing | `INFERENCE_PLAN.md:196` | All weights on one device; refuses a file that does not fit. |
 | CPU MoE offload | `--cpu-moe`, `--n-cpu-moe` | Missing | `INFERENCE_PLAN.md:198-206` | Listed in the backlog. |
 | mmap / mlock / direct IO | `--mmap`, `--mlock`, `-dio` | Missing | n/a | Weights are read and uploaded. |
