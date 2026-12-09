@@ -20,6 +20,17 @@ on the same model:
 4. The context `fit_context` reports equals what loads: no over-subscription (a failed
    allocation on this stack does not raise an out-of-memory error).
 5. Prefix-reuse snapshots restore bit for bit, as for `Float16`.
+6. KL drift against `Float16` (`bench/remeasure/kl.jl`): full-vocabulary per-position KL,
+   top-1 agreement, Δlog p and Δlse, two cache types of one loaded model teacher-forced
+   in lockstep. The harness self-validates before any type is judged: f16 against f16 must
+   give KL exactly 0 and 100% top-1; f16 against f32 must give a small non-zero KL (on
+   Qwen4-35B-A3B-Q4_K_M, 230 scored positions of `bench/remeasure/kl_corpus.txt`: mean
+   0.0066, median 0.00024, max 0.234, top-1 98.26%). A candidate type's KL against f16
+   must not exceed the accepted baseline's on the same corpus; `kl.jl record` writes a
+   per-position golden (`test/data/qwen4exp_35b_kl_f16_ref.txt`) and `kl.jl compare`
+   diffs goldens to catch drift after kernel changes. Baseline — the shipped sidecar
+   combination q8_0/q4_0 on that model and corpus: mean KL 0.0204, median 0.0020, max
+   0.393, top-1 96.96%, perplexity 2.7446 against f16's 2.7990.
 
 ## What the code does today (read, not yet measured)
 
