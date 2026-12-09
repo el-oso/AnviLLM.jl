@@ -16,7 +16,7 @@
         const devfill = AMDGPU.fill
         const devsync = AMDGPU.synchronize
         const DEV_BACKEND = ROCBackend()
-        const DEV_TRAP = ErrorException  # what a kernel that traps throws
+        const DEV_TRAP = AMDGPU.KernelException  # what a kernel that traps throws
     elseif NAME == "metal"
         using Metal
         const DevArray = MtlArray
