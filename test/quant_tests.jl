@@ -118,6 +118,7 @@ end
             ("Qwen3.8-27B-pi-Q4_K_M.gguf", "blk.51.ffn_down.weight", Int32[0]),
             ("davidau/Qwen3.8-27B-Turbo-Brilliance-50X-RI-NEO-MAX-MTP-Q4_K_M.gguf", "output.weight", Int32[0]),
         )
+        isfile(joinpath(MODELS, file)) || continue  # skip model files absent on this machine (e.g. davidau/)
         f = read_gguf(joinpath(MODELS, file))
         wh, dt, K, M = load_expert_weights(f, name)
         fmt = quant_format(dt)
