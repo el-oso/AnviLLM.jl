@@ -465,9 +465,12 @@ after the radix select):
 The weights one token reads sum to 3273 MB (`bench/remeasure/step_weight_bytes.jl`,
 computed from tensor sizes with 8 of 256 experts per layer, not counted on the device).
 The output head reads 540 MB in 0.89 ms (~610 GB/s, near the card's ~640). The
-matvec family reads roughly 2.2 GB in 7.3 ms (~300 GB/s) and the hyper-connection weights
-0.52 GB in 1.9 ms (~270 GB/s): those two are the decode lever. Unexplained: the timing
-script's recorded step is 14.2 ms (70.5 tok/s) where the decode loop runs 84.7 tok/s.
+hyper-connection weights read 0.52 GB in 1.9 ms (~270 GB/s). The 4K plain profile above comes from one slow run: its
+recorded step is 14.2 ms, where four repeats of the same script and the decode loop give
+11.9–12.1 ms (the graph-recorded step the server runs), so its absolute times are ~18% high.
+Per kernel, the large matvecs (QKV gate, output head, fused q/k/v) run at 513–623 GB/s; the
+matvec family reads 2.64 GB, not 2.2, and its loss is about 590 launches of 9 MB or less
+that sit near a 3–6 µs per-launch floor (an empty kernel costs 2.8 µs back to back).
 
 In an nmax 2 cycle (2.28 tokens, 22.5 ms net at 4K) the matvec family is 11.4 ms, the
 router 2.5 ms (`route_topk` alone 1.4 ms over 124 one-workgroup launches) and the output
@@ -482,10 +485,14 @@ a bug; exact equality would need bit-identical chunk and step kernels.
 
 ### Order after the baseline
 
-1. Matvec bandwidth: routed-expert and dense matvecs at ~300 of ~640 GB/s.
+Strata's own R9700 numbers (`docs/QWEN4_35B.md:407-415`, IQ3_S, int8 KV) are 85.4 tok/s plain
+and 145.9 with three drafts: level with AnviLLM plain, ahead with drafts. Its hyper-connection
+half-layer is two launches (norm+down+inject, then up+mix, with the combine folded into the
+next read) where AnviLLM uses six (487 launches, ~26% of a step).
+
+1. Hyper-connection fusion to Strata's two launches per half-layer.
 2. Speculation window: confidence stop, cost-aware length, the draft head in a graph,
    and the router's `route_topk` in a cycle.
-3. Hyper-connection fusion (~13% of a step).
-4. Prefill at long depth (behind llama.cpp at 125K), then B.
-5. Later: A, C, E (rotation measured no gain and 4–6% slower decode — decision open),
+3. Prefill at long depth (behind llama.cpp at 125K), then B.
+4. Later: A, C, E (rotation measured no gain and 4–6% slower decode — decision open),
    G, H, I.
