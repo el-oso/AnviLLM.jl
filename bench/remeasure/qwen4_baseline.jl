@@ -2,7 +2,7 @@
 # and with the sidecar draft head at each `nmax`, plus the head's cycles, drafted and accepted
 # counts.
 #
-#   [CACHE=q8_0,q4_0] [DEPTHS=1024,4096,...] [NMAXS=1,2,3] [REPS=3] [NTOKENS=128] [DRAFT_VOCAB=ids.txt] \
+#   [CACHE=q8_0,q4_0] [DEPTHS=1024,4096,...] [NMAXS=1,2,3 (empty: no drafts)] [REPS=3] [NTOKENS=128] [DRAFT_VOCAB=ids.txt] \
 #     taskset -c 0-5,12-17 julia --project=bench bench/remeasure/qwen4_baseline.jl
 #
 # The context is the first `depth` tokens of the repository's source and design text; the
@@ -22,7 +22,7 @@ const CACHE_NAMES = Dict(
     "f32" => F32Format(), "f16" => F16Format(), "q8_0" => Q8_0Format(), "q4_0" => Q4_0Format(),
 )
 depths = parse.(Int, split(get(ENV, "DEPTHS", "1024,4096,16384,32768,65536,125000"), ","))
-nmaxs = parse.(Int, split(get(ENV, "NMAXS", "1,2,3"), ","))
+nmaxs = parse.(Int, filter(!isempty, split(get(ENV, "NMAXS", "1,2,3"), ",")))
 reps = parse(Int, get(ENV, "REPS", "3"))
 ntokens = parse(Int, get(ENV, "NTOKENS", "128"))
 cache_names = split(get(ENV, "CACHE", "f16"), ",")
