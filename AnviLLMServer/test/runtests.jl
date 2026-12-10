@@ -8,4 +8,5 @@ get!(ENV, "DEBUG_HIP_MEM_POOL_VMHEAP", "0")
 # ANVILLM_TEST_ONLY, when set, is a regular expression: only the test items whose names
 # match it run.
 const ONLY = get(ENV, "ANVILLM_TEST_ONLY", "")
-@run_package_tests filter = ti -> occursin(Regex(ONLY), ti.name)
+# ANVILLM_TEST_VERBOSE=1 prints each test item's own summary line with its wall time.
+@run_package_tests verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" filter = ti -> occursin(Regex(ONLY), ti.name)
