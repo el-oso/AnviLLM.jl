@@ -4,7 +4,7 @@
     include(joinpath(pkgdir(AnviLLM), "test", "draft_ref.jl"))
 end
 
-@testitem "qwen35 draft head: hidden state and logits equal a Float64 host computation (real GGUF)" setup = [DraftRef, Dev] begin
+@testitem "qwen35 draft head: hidden state and logits equal a Float64 host computation (real GGUF)" tags = [:real_model] setup = [DraftRef, Dev] begin
     using AnviLLM, GGUFForge, Random
 
     path = joinpath(MODELS, "mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf")
@@ -38,7 +38,7 @@ end
     release!(head)
 end
 
-@testitem "qwen35 speculative decoding equals decoding without drafts (real GGUF)" setup = [Dev] begin
+@testitem "qwen35 speculative decoding equals decoding without drafts (real GGUF)" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     models = MODELS
@@ -104,7 +104,7 @@ end
     release!(m)
 end
 
-@testitem "qwen35 speculative decoding over FP8 caches equals decoding without drafts (real GGUF)" setup = [Dev] begin
+@testitem "qwen35 speculative decoding over FP8 caches equals decoding without drafts (real GGUF)" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     models = MODELS
@@ -138,7 +138,7 @@ end
     release!(m)
 end
 
-@testitem "qwen35 speculative decoding with a draft vocabulary: greedy equals decoding without drafts, sampled drafts follow the vocabulary's distribution (real GGUF)" setup = [Dev] begin
+@testitem "qwen35 speculative decoding with a draft vocabulary: greedy equals decoding without drafts, sampled drafts follow the vocabulary's distribution (real GGUF)" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge, Random
 
     fm = read_gguf(joinpath(MODELS, "Qwen3.8-27B-pi-Q4_K_M.gguf"))
@@ -220,7 +220,7 @@ end
     release!(m)
 end
 
-@testitem "qwen35moe speculative decoding with the model's own block equals decoding without drafts (real GGUF)" setup = [Dev] begin
+@testitem "qwen35moe speculative decoding with the model's own block equals decoding without drafts (real GGUF)" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     f = read_gguf(joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf"))
@@ -315,7 +315,7 @@ end
     @test_throws "y has" matvec_cols!(devzeros(Float32, 1), w, devzeros(Float32, 512), 2)
 end
 
-@testitem "load_draft_head frees every array it allocated before it failed (real GGUF)" setup = [Dev] skip = !isfile(joinpath(get(ENV, "ANVILLM_TEST_MODELS", "/home/el_oso/Documents/claude/ornith15/models"), "mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf")) begin
+@testitem "load_draft_head frees every array it allocated before it failed (real GGUF)" tags = [:real_model] setup = [Dev] skip = !isfile(joinpath(get(ENV, "ANVILLM_TEST_MODELS", "/home/el_oso/Documents/claude/ornith15/models"), "mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf")) begin
     using AnviLLM, GGUFForge
 
     f = read_gguf(joinpath(MODELS, "mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf"))

@@ -1,4 +1,4 @@
-@testitem "logprobs: llama-server's replies, a reference on the same logits, and sampling that does not change (real GGUF)" setup = [LogprobsFixtures] begin
+@testitem "logprobs: llama-server's replies, a reference on the same logits, and sampling that does not change (real GGUF)" tags = [:real_model] setup = [LogprobsFixtures] begin
     using AnviLLMServer, AnviLLM, AMDGPU, HTTP, JSON, Sockets
     const S = AnviLLMServer
     using .LogprobsFixtures: CASES, logprobs_of
@@ -142,7 +142,7 @@
     end
 end
 
-@testitem "logprobs: a request for probabilities is decoded without the draft head (real GGUF)" setup = [DraftServer] begin
+@testitem "logprobs: a request for probabilities is decoded without the draft head (real GGUF)" tags = [:real_model] setup = [DraftServer] begin
     using AnviLLMServer, AnviLLM, AMDGPU
     const S = AnviLLMServer
 

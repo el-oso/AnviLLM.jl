@@ -20,7 +20,7 @@
     end
 end
 
-@testitem "context shift: engines that cannot shift refuse at startup (real GGUF)" setup = [ShiftModel] begin
+@testitem "context shift: engines that cannot shift refuse at startup (real GGUF)" tags = [:real_model] setup = [ShiftModel] begin
     using AnviLLMServer, AMDGPU
     const S = AnviLLMServer
 
@@ -39,7 +39,7 @@ end
     end
 end
 
-@testitem "context shift: overflow behavior of the engine and the server (gemma4, real GGUF)" setup = [ShiftModel, ShiftSim] begin
+@testitem "context shift: overflow behavior of the engine and the server (gemma4, real GGUF)" tags = [:real_model] setup = [ShiftModel, ShiftSim] begin
     using AnviLLMServer, JSON, AMDGPU, HTTP, Sockets
     const S = AnviLLMServer
 
@@ -169,7 +169,7 @@ end
     end
 end
 
-@testitem "context shift: a grammar-constrained reply crosses shifts and still matches (gemma4, real GGUF)" setup = [ShiftModel, ShiftSim] begin
+@testitem "context shift: a grammar-constrained reply crosses shifts and still matches (gemma4, real GGUF)" tags = [:real_model] setup = [ShiftModel, ShiftSim] begin
     using AnviLLMServer, AMDGPU
     const S = AnviLLMServer
 

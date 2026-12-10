@@ -1,4 +1,4 @@
-@testitem "dequant_rows! equals ggml's dequantizer (every format, real GGUF)" setup = [GGMLRef, Dev] begin
+@testitem "dequant_rows! equals ggml's dequantizer (every format, real GGUF)" tags = [:real_model] setup = [GGMLRef, Dev] begin
     using AnviLLM, GGUFForge
 
     const GEMMA = joinpath(MODELS, "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf")
@@ -274,7 +274,7 @@ end
     end
 end
 
-@testitem "gemma-4-31B forward pass matches llama.cpp (real GGUF)" setup = [Dev] begin
+@testitem "gemma-4-31B forward pass matches llama.cpp (real GGUF)" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge, Random
 
     const GEMMA = joinpath(MODELS, "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf")
@@ -578,7 +578,7 @@ end
     @test Array(out) ≈ reduce(vcat, [sum(rwh[a + 1] .* ys[slot[a + 1] * N .+ (1:N)] for a in (t * k):(t * k + k - 1)) for t in 0:(T - 1)]) rtol = 1.0e-5
 end
 
-@testitem "gemma-4-26B-A4B forward pass matches the Float64 reference (real GGUF)" setup = [Dev] begin
+@testitem "gemma-4-26B-A4B forward pass matches the Float64 reference (real GGUF)" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     const GEMMA = joinpath(MODELS, "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf")
@@ -876,7 +876,7 @@ end
 end
 # The reference data is for ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf; the item is skipped when that
 # file is not in ANVILLM_TEST_MODELS.
-@testitem "qwen35 (Qwen3.8-27B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" setup = [Dev] skip = !isfile(joinpath(get(ENV, "ANVILLM_TEST_MODELS", "/home/el_oso/Documents/claude/ornith15/models"), "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf")) begin
+@testitem "qwen35 (Qwen3.8-27B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" tags = [:real_model] setup = [Dev] skip = !isfile(joinpath(get(ENV, "ANVILLM_TEST_MODELS", "/home/el_oso/Documents/claude/ornith15/models"), "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf")) begin
     using AnviLLM, GGUFForge
 
     const QWEN = joinpath(MODELS, "ThinkingCap-Qwen3.8-27B-Q4_K_M.gguf")
@@ -987,7 +987,7 @@ end
 # A mixed-precision file: 851 tensors in 11 types (IQ3_S, IQ4_XS, IQ3_XXS, IQ2_S, IQ2_XS,
 # IQ2_XXS, IQ1_M, Q2_K, Q4_K, BF16, F32). The item is skipped when the file is not in
 # ANVILLM_TEST_MODELS.
-@testitem "qwen35 mixed IQ formats (Swift-1.5-Qwen3.8-27B IQ3_S) forward pass matches llama.cpp (real GGUF)" setup = [Dev] skip = !isfile(joinpath(get(ENV, "ANVILLM_TEST_MODELS", "/home/el_oso/Documents/claude/ornith15/models"), "ukisai", "Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf")) begin
+@testitem "qwen35 mixed IQ formats (Swift-1.5-Qwen3.8-27B IQ3_S) forward pass matches llama.cpp (real GGUF)" tags = [:real_model] setup = [Dev] skip = !isfile(joinpath(get(ENV, "ANVILLM_TEST_MODELS", "/home/el_oso/Documents/claude/ornith15/models"), "ukisai", "Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf")) begin
     using AnviLLM, GGUFForge
 
     const SWIFT = joinpath(MODELS, "ukisai", "Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf")
@@ -1032,7 +1032,7 @@ end
     release!(m)
 end
 
-@testitem "qwen35moe (Ornith-1.5-35B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" setup = [Dev] begin
+@testitem "qwen35moe (Ornith-1.5-35B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
@@ -1123,7 +1123,7 @@ end
     release!(m)
 end
 
-@testitem "muse-glimmer (Muse-Glimmer-30B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" setup = [Dev] begin
+@testitem "muse-glimmer (Muse-Glimmer-30B) forward pass matches llama.cpp and the Float64 reference (real GGUF)" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     const MUSE = joinpath(MODELS, "muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf")
@@ -1215,7 +1215,7 @@ end
     # The model's device memory must be free for the next test item in this worker.
     release!(m)
 end
-@testitem "synthetic GGUF files: every recipe has them, and they load and run" setup = [Dev] begin
+@testitem "synthetic GGUF files: every recipe has them, and they load and run" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     f = AnviLLM.synthetic_gguf(
@@ -1544,7 +1544,7 @@ end
     end
 end
 
-@testitem "snapshot and restore!: continuing from a snapshot gives a fresh prefill's logits (qwen35, gemma4, real GGUF)" setup = [Dev] begin
+@testitem "snapshot and restore!: continuing from a snapshot gives a fresh prefill's logits (qwen35, gemma4, real GGUF)" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     models = [
@@ -1625,7 +1625,7 @@ end
     @test ModelState(m, Array; nctx = 128, chunk = AnviLLM.COLS_MAX).pre.chunk == AnviLLM.COLS_MAX
 end
 
-@testitem "expert offload (Ornith-1.5-35B, real GGUF): prefill and decode logits equal the all-on-device model's bit for bit" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+@testitem "expert offload (Ornith-1.5-35B, real GGUF): prefill and decode logits equal the all-on-device model's bit for bit" tags = [:real_model] setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
     using AnviLLM, GGUFForge, Random
 
     f = read_gguf(joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf"))
@@ -1687,7 +1687,7 @@ end
     GC.gc(true)
 end
 
-@testitem "expert offload (gemma-4-26B-A4B, real GGUF): prefill and decode logits equal the all-on-device model's bit for bit" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+@testitem "expert offload (gemma-4-26B-A4B, real GGUF): prefill and decode logits equal the all-on-device model's bit for bit" tags = [:real_model] setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
     using AnviLLM, GGUFForge, Random
 
     f = read_gguf(joinpath(MODELS, "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf"))
@@ -1731,7 +1731,7 @@ end
     GC.gc(true)
 end
 
-@testitem "expert offload (Ornith-1.5-35B): speculative cycles, rejected drafts included, equal the all-on-device model's bit for bit" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+@testitem "expert offload (Ornith-1.5-35B): speculative cycles, rejected drafts included, equal the all-on-device model's bit for bit" tags = [:real_model] setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
     using AnviLLM, GGUFForge, Random
 
     f = read_gguf(joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf"))
@@ -1787,7 +1787,7 @@ end
     GC.gc(true)
 end
 
-@testitem "expert offload (Ornith-1.5-35B): a failed or abandoned step leaves the offload usable, release! ends the upload task" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+@testitem "expert offload (Ornith-1.5-35B): a failed or abandoned step leaves the offload usable, release! ends the upload task" tags = [:real_model] setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
     using AnviLLM, GGUFForge, Random
 
     f = read_gguf(joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf"))

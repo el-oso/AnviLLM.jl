@@ -1,4 +1,4 @@
-@testitem "Q4_K correctness (Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+@testitem "Q4_K correctness (Ornith, real GGUF)" tags = [:real_model] setup = [RefCPU, Dev] begin
     using GGUFForge, Random
 
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
@@ -28,7 +28,7 @@
     @test maxrel < 1.0e-4
 end
 
-@testitem "Q6_K correctness (Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+@testitem "Q6_K correctness (Ornith, real GGUF)" tags = [:real_model] setup = [RefCPU, Dev] begin
     using GGUFForge, Random
 
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
@@ -58,7 +58,7 @@ end
     @test maxrel < 1.0e-4
 end
 
-@testitem "Q4_0, Q8_0 and F32 correctness (gemma-4, Qwen3.8-27B-pi MTP, Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+@testitem "Q4_0, Q8_0 and F32 correctness (gemma-4, Qwen3.8-27B-pi MTP, Ornith, real GGUF)" tags = [:real_model] setup = [RefCPU, Dev] begin
     using GGUFForge, Random
 
     const GEMMA = joinpath(MODELS, "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf")
@@ -105,7 +105,7 @@ end
     end
 end
 
-@testitem "every format agrees with ggml's C dequantizers (real GGUF)" setup = [GGMLRef, Dev] begin
+@testitem "every format agrees with ggml's C dequantizers (real GGUF)" tags = [:real_model] setup = [GGMLRef, Dev] begin
     using GGUFForge, Random
 
     rng = MersenneTwister(41)
@@ -204,7 +204,7 @@ end
     end
 end
 
-@testitem "Q6_K gate+up fusion (Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+@testitem "Q6_K gate+up fusion (Ornith, real GGUF)" tags = [:real_model] setup = [RefCPU, Dev] begin
     using GGUFForge, Random
 
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
@@ -248,7 +248,7 @@ end
     @test y2h == Array(s2)
 end
 
-@testitem "load-time fusion of tensors sharing an input (gemma-4, Ornith, real GGUF)" setup = [Dev] begin
+@testitem "load-time fusion of tensors sharing an input (gemma-4, Ornith, real GGUF)" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge, Random
 
     rng = MersenneTwister(31)
@@ -286,7 +286,7 @@ end
     @test_throws "no tensors to fuse" load_fused_weights(gemma, String[])
 end
 
-@testitem "wavefront generalization, non-power-of-two K (QwenPi, real GGUF)" setup = [RefCPU, Dev] begin
+@testitem "wavefront generalization, non-power-of-two K (QwenPi, real GGUF)" tags = [:real_model] setup = [RefCPU, Dev] begin
     using GGUFForge, Random
 
     const QWENPI = joinpath(MODELS, "Qwen3.8-27B-pi-Q4_K_M.gguf")
@@ -320,7 +320,7 @@ end
     @test maxrel < 1.0e-4
 end
 
-@testitem "Q4_K gate+up fusion (Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+@testitem "Q4_K gate+up fusion (Ornith, real GGUF)" tags = [:real_model] setup = [RefCPU, Dev] begin
     using GGUFForge, Random
 
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
@@ -366,7 +366,7 @@ end
     @test y2h == Array(s2)
 end
 
-@testitem "routing-weight-fused matvec, slot count varies at runtime (Ornith, real GGUF)" setup = [RefCPU, Dev] begin
+@testitem "routing-weight-fused matvec, slot count varies at runtime (Ornith, real GGUF)" tags = [:real_model] setup = [RefCPU, Dev] begin
     using GGUFForge, Random
 
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
@@ -513,7 +513,7 @@ end
 # Real tensors of the formats the GGUF files in ANVILLM_TEST_FORMAT_MODELS (default
 # `MODELS/formats`) hold: small models in many quantizations, such as mradermacher's
 # Qwen3-0.6B-i1-GGUF files and Qwen's qwen2.5-0.5b-instruct-fp16.gguf.
-@testitem "every format on real tensors agrees with ggml (small GGUF files)" setup = [Formats, GGMLRef, Dev] begin
+@testitem "every format on real tensors agrees with ggml (small GGUF files)" tags = [:real_model] setup = [Formats, GGMLRef, Dev] begin
     using GGUFForge, Random
 
     dir = get(ENV, "ANVILLM_TEST_FORMAT_MODELS", joinpath(MODELS, "formats"))
@@ -565,7 +565,7 @@ end
     @test pg(8, 256) == 8
 end
 
-@testitem "launch argument validation" setup = [Dev] begin
+@testitem "launch argument validation" tags = [:real_model] setup = [Dev] begin
     using GGUFForge, OffsetArrays
 
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
@@ -622,7 +622,7 @@ end
     end
 end
 
-@testitem "AbstractQuantFormat contract: interface + StrictMode (Ornith, real GGUF)" setup = [Dev] begin
+@testitem "AbstractQuantFormat contract: interface + StrictMode (Ornith, real GGUF)" tags = [:real_model] setup = [Dev] begin
     using GGUFForge, Random, StrictMode
 
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
@@ -693,7 +693,7 @@ end
 # leaves a leaked `SharedSignalPool` signal behind on this toolchain (observed independently
 # of this test, in ordinary correctness runs too) — isolating it to the end of the run keeps
 # that leak from landing in front of an unrelated test item on a reused worker process.
-@testitem "matvec launches trap on out-of-range expert ids (no host check)" tags = [:gpu_trap] setup = [Dev] begin
+@testitem "matvec launches trap on out-of-range expert ids (no host check)" tags = [:gpu_trap, :real_model] setup = [Dev] begin
     using GGUFForge
 
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
@@ -737,7 +737,7 @@ end
     end
 end
 
-@testitem "matmul!: every format, partial tiles, against ggml and a Float64 product (real GGUF)" setup = [GGMLRef, Dev] begin
+@testitem "matmul!: every format, partial tiles, against ggml and a Float64 product (real GGUF)" tags = [:real_model] setup = [GGMLRef, Dev] begin
     using GGUFForge, Random
 
     rng = MersenneTwister(17)
@@ -845,7 +845,7 @@ end
 end
 
 # matmul_experts! takes mma_tile, which the Metal backend does not have.
-@testitem "matmul_experts!: equals matmul! per expert, gathered and in slot order (real GGUF)" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "metal" begin
+@testitem "matmul_experts!: equals matmul! per expert, gathered and in slot order (real GGUF)" tags = [:real_model] setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "metal" begin
     using AnviLLM, GGUFForge, Random
     using AnviLLM: ExpertSlots, expert_slots!, route_topk!, matmul!, matmul_experts!, matmul_scratch_length, load_expert_weights, quant_format, block_elems, block_bytes
 
@@ -892,7 +892,7 @@ end
     @test_throws "x has" matmul_experts!(devzeros(Float32, M * k * T), w, devzeros(Float32, K * T), fmt, K, M, s; packed)
 end
 
-@testitem "dense Q4_K gate+up fusion, few lanes per row (Muse Glimmer 30B, real GGUF)" setup = [GGMLRef, Dev] begin
+@testitem "dense Q4_K gate+up fusion, few lanes per row (Muse Glimmer 30B, real GGUF)" tags = [:real_model] setup = [GGMLRef, Dev] begin
     using GGUFForge, Random
 
     const MUSE = joinpath(MODELS, "muse", "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf")

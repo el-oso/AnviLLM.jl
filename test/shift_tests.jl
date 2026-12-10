@@ -201,7 +201,7 @@ end
 end
 
 
-@testitem "context shift of gemma4 (real GGUF): every layer's keys are rotated back, and the shifted state continues like the unshifted one" setup = [Dev, ShiftRef] begin
+@testitem "context shift of gemma4 (real GGUF): every layer's keys are rotated back, and the shifted state continues like the unshifted one" tags = [:real_model] setup = [Dev, ShiftRef] begin
     using AnviLLM, GGUFForge
     using AnviLLM: Attention, with_layer, nlayers, spec
 

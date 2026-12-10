@@ -78,7 +78,7 @@ end
 # token after a 26 or 27 token prompt, under RoPE scaling settings; the prompts are short, so that a wrong
 # frequency or attention factor at any position shows. Our values differ from its by the forward pass's rounding
 # (measured: mean |difference| 0.06 to 0.19 over the 20 tokens, at most 0.5), so the bound is 0.3 on the mean and 1 at most.
-@testitem "RoPE scaling: logprobs against llama-server's (real GGUF)" begin
+@testitem "RoPE scaling: logprobs against llama-server's (real GGUF)" tags = [:real_model] begin
     using AnviLLM, AMDGPU, GGUFForge, JSON
 
     models = ("/home/el_oso/Documents/claude/ornith15/models", "/home/el_oso/Documents/claude/models")
@@ -115,7 +115,7 @@ end
     end
 end
 
-@testitem "router: an override ctx above the training context is capped (real GGUF)" begin
+@testitem "router: an override ctx above the training context is capped (real GGUF)" tags = [:real_model] begin
     using AnviLLMServer, AnviLLM, AMDGPU, TOML
     const S = AnviLLMServer
 

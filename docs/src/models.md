@@ -105,3 +105,5 @@ are empty (all reasoning).
 
 `ANVILLM_TEST_ONLY` is a regular expression on test item names; when set, `test/runtests.jl`
 runs only the items whose names match. The package requires KernelAbstractions 0.10.1.
+By default `Pkg.test` skips the items tagged `:real_model`, which load model files from
+`ANVILLM_TEST_MODELS`; `ANVILLM_TEST_REAL=1` runs them too.

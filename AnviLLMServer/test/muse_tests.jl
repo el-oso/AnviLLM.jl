@@ -72,7 +72,7 @@ end
     @test ctx["enable_thinking"] == false && !haskey(ctx, "reasoning_effort") && !haskey(ctx, "reasoning_strength")
 end
 
-@testitem "the Muse Glimmer template renders byte for byte as llama.cpp (real GGUF)" begin
+@testitem "the Muse Glimmer template renders byte for byte as llama.cpp (real GGUF)" tags = [:real_model] begin
     using AnviLLMServer, GGUFForge, JSON
 
     path = "/home/el_oso/Documents/claude/ornith15/models/muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"

@@ -1,4 +1,4 @@
-@testitem "chat templates render byte for byte as llama.cpp (real GGUF)" begin
+@testitem "chat templates render byte for byte as llama.cpp (real GGUF)" tags = [:real_model] begin
     using AnviLLMServer, GGUFForge, JSON
 
     models = "/home/el_oso/Documents/claude/ornith15/models"

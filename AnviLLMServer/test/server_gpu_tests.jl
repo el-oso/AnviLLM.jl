@@ -1,4 +1,4 @@
-@testitem "server on a real model: chat, streaming, tool calls, Anthropic" begin
+@testitem "server on a real model: chat, streaming, tool calls, Anthropic" tags = [:real_model] begin
     using AnviLLMServer, HTTP, JSON, AMDGPU, Sockets
 
     path = "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"
@@ -141,7 +141,7 @@
     end
 end
 
-@testitem "a request that extends an earlier one skips the tokens already in the state (real GGUF)" begin
+@testitem "a request that extends an earlier one skips the tokens already in the state (real GGUF)" tags = [:real_model] begin
     using AnviLLMServer, JSON, AMDGPU
 
     path = "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"
@@ -244,7 +244,7 @@ end
     end
 end
 
-@testitem "draft head: greedy replies, limits and stop strings equal decoding without it (real GGUF)" setup = [DraftServer] begin
+@testitem "draft head: greedy replies, limits and stop strings equal decoding without it (real GGUF)" tags = [:real_model] setup = [DraftServer] begin
     using AnviLLMServer, AnviLLM, AMDGPU, JSON
     const S = AnviLLMServer
 
@@ -340,7 +340,7 @@ end
     end
 end
 
-@testitem "draft head: a request that extends an earlier one continues from the saved state (real GGUF)" setup = [DraftServer] begin
+@testitem "draft head: a request that extends an earlier one continues from the saved state (real GGUF)" tags = [:real_model] setup = [DraftServer] begin
     using AnviLLMServer, AnviLLM, AMDGPU
     const S = AnviLLMServer
 
@@ -397,7 +397,7 @@ end
     end
 end
 
-@testitem "draft head: a cancelled request leaves the state at its latest snapshot (real GGUF)" setup = [DraftServer] begin
+@testitem "draft head: a cancelled request leaves the state at its latest snapshot (real GGUF)" tags = [:real_model] setup = [DraftServer] begin
     using AnviLLMServer, AnviLLM, AMDGPU
     const S = AnviLLMServer
     # What `progress!` needs of a worker.
@@ -443,7 +443,7 @@ end
     end
 end
 
-@testitem "router: contexts computed for the service models stay within the measured peaks (model files)" begin
+@testitem "router: contexts computed for the service models stay within the measured peaks (model files)" tags = [:real_model] begin
     using AnviLLMServer
     const S = AnviLLMServer
 
@@ -476,7 +476,7 @@ end
     end
 end
 
-@testitem "router: switching between two real models through the API (real GGUF)" begin
+@testitem "router: switching between two real models through the API (real GGUF)" tags = [:real_model] begin
     using AnviLLMServer, HTTP, JSON, AMDGPU, Sockets, TOML
     const S = AnviLLMServer
 
@@ -553,7 +553,7 @@ end
     end
 end
 
-@testitem "token counts equal the prompt tokens the generation routes prefill (real GGUF)" begin
+@testitem "token counts equal the prompt tokens the generation routes prefill (real GGUF)" tags = [:real_model] begin
     using AnviLLMServer, HTTP, JSON, AMDGPU, Sockets
 
     path = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-9B-Q4_K_M.gguf"
@@ -595,7 +595,7 @@ end
     end
 end
 
-@testitem "router: a model with offloaded experts loads, unloads and loads again, after a failed load and between models (real GGUF)" setup = [FakeRouter] skip = Threads.nthreads() < 2 begin
+@testitem "router: a model with offloaded experts loads, unloads and loads again, after a failed load and between models (real GGUF)" tags = [:real_model] setup = [FakeRouter] skip = Threads.nthreads() < 2 begin
     using AnviLLMServer, AnviLLM, GGUFForge, AMDGPU
     const S = AnviLLMServer
     using .FakeRouter: entry
@@ -705,7 +705,7 @@ end
     end
 end
 
-@testitem "server: offloaded experts give the device's reply and are unmapped on close (real GGUF)" setup = [OffloadServing] skip = Threads.nthreads() < 2 begin
+@testitem "server: offloaded experts give the device's reply and are unmapped on close (real GGUF)" tags = [:real_model] setup = [OffloadServing] skip = Threads.nthreads() < 2 begin
     using AnviLLMServer, AnviLLM, HTTP, JSON
     const S = AnviLLMServer
     using .OffloadServing: ORNITH, GEMMA, CACHE_MIB, free_port, body, reference, mappings, baseline
@@ -739,7 +739,7 @@ end
     end
 end
 
-@testitem "router: one offloaded file under two names, A to B to A, a failed load and a reload (real GGUF)" setup = [OffloadServing] skip = Threads.nthreads() < 2 begin
+@testitem "router: one offloaded file under two names, A to B to A, a failed load and a reload (real GGUF)" tags = [:real_model] setup = [OffloadServing] skip = Threads.nthreads() < 2 begin
     using AnviLLMServer, AnviLLM, HTTP, JSON, TOML
     const S = AnviLLMServer
     using .OffloadServing: ORNITH, CACHE_MIB, free_port, body, reference, mappings, baseline
@@ -789,7 +789,7 @@ end
     end
 end
 
-@testitem "request fields: logit_bias, ignore_eos, max_tokens = 0 and repeat_last_n change the reply (real GGUF)" begin
+@testitem "request fields: logit_bias, ignore_eos, max_tokens = 0 and repeat_last_n change the reply (real GGUF)" tags = [:real_model] begin
     using AnviLLMServer, AnviLLM, JSON
 
     path = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-9B-Q4_K_M.gguf"
@@ -837,7 +837,7 @@ end
     end
 end
 
-@testitem "request samplers: DRY, typical-p, top-n-sigma, XTC, dynamic temperature, Mirostat and the sampler order (real GGUF)" begin
+@testitem "request samplers: DRY, typical-p, top-n-sigma, XTC, dynamic temperature, Mirostat and the sampler order (real GGUF)" tags = [:real_model] begin
     using AnviLLMServer, AnviLLM, JSON
 
     path = "/home/el_oso/Documents/claude/ornith15/models/Ornith-1.5-9B-Q4_K_M.gguf"
@@ -882,7 +882,7 @@ end
     end
 end
 
-@testitem "draft head: requests the rejection rule cannot reproduce are decoded without it (real GGUF)" setup = [DraftServer] begin
+@testitem "draft head: requests the rejection rule cannot reproduce are decoded without it (real GGUF)" tags = [:real_model] setup = [DraftServer] begin
     using AnviLLMServer, AnviLLM, AMDGPU
     const S = AnviLLMServer
 
@@ -928,7 +928,7 @@ end
     end
 end
 
-@testitem "tool_choice, parallel_tool_calls and grammar-constrained tool calls on a real model (real GGUF)" begin
+@testitem "tool_choice, parallel_tool_calls and grammar-constrained tool calls on a real model (real GGUF)" tags = [:real_model] begin
     using AnviLLMServer, HTTP, JSON, AMDGPU, Sockets
     const S = AnviLLMServer
 
@@ -1109,7 +1109,7 @@ end
     @test near(counts, p)
 end
 
-@testitem "draft head under a constraint: sampled replies follow the grammar and the head still drafts (real GGUF)" setup = [DraftServer] begin
+@testitem "draft head under a constraint: sampled replies follow the grammar and the head still drafts (real GGUF)" tags = [:real_model] setup = [DraftServer] begin
     using AnviLLMServer, AnviLLM, AMDGPU, JSON
     const S = AnviLLMServer
 

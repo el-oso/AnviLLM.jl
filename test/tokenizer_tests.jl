@@ -1,4 +1,4 @@
-@testitem "gemma4 tokenizer matches llama.cpp (gemma-4-31B, real GGUF)" begin
+@testitem "gemma4 tokenizer matches llama.cpp (gemma-4-31B, real GGUF)" tags = [:real_model] begin
     using AnviLLM, GGUFForge
 
     const GEMMA = "/home/el_oso/Documents/claude/ornith15/models/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"
@@ -47,7 +47,7 @@
     @test tokenize(tok, big) == serial
 end
 
-@testitem "AbstractTokenizer contract: interface + StrictMode (gemma-4-31B, real GGUF)" begin
+@testitem "AbstractTokenizer contract: interface + StrictMode (gemma-4-31B, real GGUF)" tags = [:real_model] begin
     using AnviLLM, GGUFForge, StrictMode
 
     const GEMMA = "/home/el_oso/Documents/claude/ornith15/models/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"
@@ -85,7 +85,7 @@ end
     @test String(copy(buf)) == detokenize(tok, ids)
 end
 
-@testitem "gemma4 tokenizer memory bound and release! (gemma-4-31B, real GGUF)" begin
+@testitem "gemma4 tokenizer memory bound and release! (gemma-4-31B, real GGUF)" tags = [:real_model] begin
     using AnviLLM, GGUFForge
 
     const GEMMA = "/home/el_oso/Documents/claude/ornith15/models/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"
@@ -117,7 +117,7 @@ end
     end
 end
 
-@testitem "qwen35 tokenizer matches llama.cpp (Qwen3.8-27B, real GGUF)" begin
+@testitem "qwen35 tokenizer matches llama.cpp (Qwen3.8-27B, real GGUF)" tags = [:real_model] begin
     using AnviLLM, GGUFForge
 
     const QWEN = "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"
@@ -185,7 +185,7 @@ end
     @test_throws "AnviLLM has no tokenizer for tokenizer.ggml.model = \"t5\"" GGUFTokenizer(md)
 end
 
-@testitem "AbstractTokenizer contract: StrictMode, byte-level BPE (Qwen3.8-27B, real GGUF)" begin
+@testitem "AbstractTokenizer contract: StrictMode, byte-level BPE (Qwen3.8-27B, real GGUF)" tags = [:real_model] begin
     using AnviLLM, GGUFForge, StrictMode
 
     const QWEN = "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"
@@ -219,7 +219,7 @@ end
     @test String(copy(buf)) == detokenize(tok, ids)
 end
 
-@testitem "byte-level word splitter: block masks agree with the scalar splitter" begin
+@testitem "byte-level word splitter: block masks agree with the scalar splitter" tags = [:real_model] begin
     using AnviLLM, GGUFForge, Random
 
     const QWEN = "/home/el_oso/Documents/claude/ornith15/models/Qwen3.8-27B-pi-Q4_K_M.gguf"
@@ -273,7 +273,7 @@ end
     @test check_random(4000) > 2000
 end
 
-@testitem "llama4 tokenizer matches llama.cpp (Muse-Glimmer-30B, real GGUF)" begin
+@testitem "llama4 tokenizer matches llama.cpp (Muse-Glimmer-30B, real GGUF)" tags = [:real_model] begin
     using AnviLLM, GGUFForge
 
     const MUSE = "/home/el_oso/Documents/claude/ornith15/models/muse/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
@@ -326,7 +326,7 @@ end
     end
 end
 
-@testitem "tokenizer parallel workers: the busy flag is cleared when taking them throws" begin
+@testitem "tokenizer parallel workers: the busy flag is cleared when taking them throws" tags = [:real_model] begin
     using AnviLLM, GGUFForge
 
     tok = GGUFTokenizer(read_gguf("/home/el_oso/Documents/claude/ornith15/models/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"))
@@ -342,7 +342,7 @@ end
     @test !tok.workers_busy[]
 end
 
-@testitem "add_special = false leaves out BOS (gemma-4-31B, real GGUF)" begin
+@testitem "add_special = false leaves out BOS (gemma-4-31B, real GGUF)" tags = [:real_model] begin
     using AnviLLM, GGUFForge
 
     tok = GGUFTokenizer(read_gguf("/home/el_oso/Documents/claude/ornith15/models/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"))
@@ -357,7 +357,7 @@ end
     @test tokenize(tok, "<bos>hi"; parse_special = true, add_special = false)[1] == tok.bos
 end
 
-@testitem "qwen4 tokenizer matches llama.cpp (Qwen4-35B-A3B shard 1)" begin
+@testitem "qwen4 tokenizer matches llama.cpp (Qwen4-35B-A3B shard 1)" tags = [:real_model] begin
     using AnviLLM, GGUFForge
 
     const SHARD1 = "/home/el_oso/Documents/claude/ornith15/models/qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"

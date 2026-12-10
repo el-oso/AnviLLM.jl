@@ -1,4 +1,4 @@
-@testitem "qwen4exp's greedy tokens and log probabilities follow llama.cpp's (Qwen4-35B-A3B Q4_K_M, real GGUF)" begin
+@testitem "qwen4exp's greedy tokens and log probabilities follow llama.cpp's (Qwen4-35B-A3B Q4_K_M, real GGUF)" tags = [:real_model] begin
     using AnviLLM, AnviLLMServer, GGUFForge, AMDGPU, JSON
 
     path = "/home/el_oso/Documents/claude/ornith15/models/qwen4/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
@@ -65,7 +65,7 @@
     release!(m)
 end
 
-@testitem "qwen4exp's Unsloth file runs with the draft head it holds, and its greedy tokens follow llama.cpp's" begin
+@testitem "qwen4exp's Unsloth file runs with the draft head it holds, and its greedy tokens follow llama.cpp's" tags = [:real_model] begin
     using AnviLLM, AnviLLMServer, GGUFForge, AMDGPU, JSON
 
     path = "/home/el_oso/Documents/claude/ornith15/models/qwen4-unsloth/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"

@@ -56,7 +56,7 @@
     end
 end
 
-@testitem "token routes answer as llama.cpp does (tokenizer, template; real GGUFs)" setup = [TokenServer] begin
+@testitem "token routes answer as llama.cpp does (tokenizer, template; real GGUFs)" tags = [:real_model] setup = [TokenServer] begin
     using JSON
     using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
 
@@ -102,7 +102,7 @@ end
     n_models[] > 0 && @test n_compared[] > 100
 end
 
-@testitem "token routes hand message content to a template as its probe decides (real tokenizer)" setup = [TokenServer] begin
+@testitem "token routes hand message content to a template as its probe decides (real tokenizer)" tags = [:real_model] setup = [TokenServer] begin
     using JSON
     using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
 
@@ -127,7 +127,7 @@ end
     end
 end
 
-@testitem "token routes: invalid UTF-8 pieces are byte arrays, emoji pieces strings (real GGUF)" setup = [TokenServer] begin
+@testitem "token routes: invalid UTF-8 pieces are byte arrays, emoji pieces strings (real GGUF)" tags = [:real_model] setup = [TokenServer] begin
     using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
 
     gguf = last(first(GGUFS))
@@ -145,7 +145,7 @@ end
     end
 end
 
-@testitem "token routes: model selection in router mode" setup = [TokenServer, FakeRouter] begin
+@testitem "token routes: model selection in router mode" tags = [:real_model] setup = [TokenServer, FakeRouter] begin
     using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
     using AnviLLMServer, AnviLLM
     using .FakeRouter: entry
@@ -210,7 +210,7 @@ end
     @test_throws "Cannot determine type of 'item'" S.responses_to_openai(Dict{String, Any}("input" => [Dict("foo" => 1)]))
 end
 
-@testitem "token routes: a router answers for its loaded model while a generation holds it" setup = [TokenServer, FakeRouter] begin
+@testitem "token routes: a router answers for its loaded model while a generation holds it" tags = [:real_model] setup = [TokenServer, FakeRouter] begin
     using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
     using AnviLLMServer, AnviLLM
     using .FakeRouter: entry
@@ -242,7 +242,7 @@ end
     end
 end
 
-@testitem "token routes: a single model answers while a job runs on the worker" setup = [TokenServer] begin
+@testitem "token routes: a single model answers while a job runs on the worker" tags = [:real_model] setup = [TokenServer] begin
     using AnviLLMServer, AnviLLM
     using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
     const S = AnviLLMServer
@@ -268,7 +268,7 @@ end
     end
 end
 
-@testitem "token routes: malformed system blocks count as empty text" setup = [TokenServer] begin
+@testitem "token routes: malformed system blocks count as empty text" tags = [:real_model] setup = [TokenServer] begin
     using AnviLLMServer, AnviLLM
     using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
     const S = AnviLLMServer
@@ -288,7 +288,7 @@ end
     end
 end
 
-@testitem "token routes: a vocabulary that adds EOS gets the template's trailing EOS once" setup = [TokenServer] begin
+@testitem "token routes: a vocabulary that adds EOS gets the template's trailing EOS once" tags = [:real_model] setup = [TokenServer] begin
     using AnviLLMServer, AnviLLM
     using .TokenServer: GGUFS, MODELS, tokenizer_engine, with_server
     const S = AnviLLMServer
@@ -308,7 +308,7 @@ end
     end
 end
 
-@testitem "the server's chat_template_kwargs sit under the request's own (real GGUF)" setup = [TokenServer] begin
+@testitem "the server's chat_template_kwargs sit under the request's own (real GGUF)" tags = [:real_model] setup = [TokenServer] begin
     using JSON
     using .TokenServer: MODELS, tokenizer_engine, with_server
     const S = AnviLLMServer
@@ -344,7 +344,7 @@ end
     end
 end
 
-@testitem "a continued assistant message makes the prompt llama.cpp makes (real GGUF)" setup = [TokenServer] begin
+@testitem "a continued assistant message makes the prompt llama.cpp makes (real GGUF)" tags = [:real_model] setup = [TokenServer] begin
     using JSON
     using .TokenServer: MODELS, tokenizer_engine, with_server
 

@@ -36,5 +36,7 @@ const ONLY = get(ENV, "ANVILLM_TEST_ONLY", "")
 # .claude/ hold other checkouts of this package, whose test items are not this one's (the
 # path is taken relative to this directory, so that a checkout that is itself such a
 # worktree keeps its own items).
+# ANVILLM_TEST_REAL=1 also runs the items tagged :real_model, which load model files from
+# ANVILLM_TEST_MODELS.
 # ANVILLM_TEST_VERBOSE=1 prints each test item's own summary line with its wall time.
-@run_package_tests verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" filter = ti -> !occursin("/AnviLLMServer/", ti.filename) && !occursin("/.claude/", relpath(ti.filename, @__DIR__)) && occursin(Regex(ONLY), ti.name)
+@run_package_tests verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" filter = ti -> (get(ENV, "ANVILLM_TEST_REAL", "") == "1" || :real_model ∉ ti.tags) && !occursin("/AnviLLMServer/", ti.filename) && !occursin("/.claude/", relpath(ti.filename, @__DIR__)) && occursin(Regex(ONLY), ti.name)

@@ -1,4 +1,4 @@
-@testitem "constrained output on a real model: grammar, json_schema, response_format (real GGUF)" begin
+@testitem "constrained output on a real model: grammar, json_schema, response_format (real GGUF)" tags = [:real_model] begin
     using AnviLLMServer, HTTP, JSON, AMDGPU, Sockets
     const S = AnviLLMServer
 
@@ -171,7 +171,7 @@
     end
 end
 
-@testitem "a constrained request on an engine with a draft head is decoded without it (real GGUF)" setup = [DraftServer] begin
+@testitem "a constrained request on an engine with a draft head is decoded without it (real GGUF)" tags = [:real_model] setup = [DraftServer] begin
     using AnviLLMServer
     const S = AnviLLMServer
     if !DraftServer.available()

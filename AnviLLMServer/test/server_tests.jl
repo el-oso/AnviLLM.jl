@@ -1109,7 +1109,7 @@ end
     @test occursin("--expert-cache-mib N", S.USAGE)
 end
 
-@testitem "requests: logit_bias, ignore_eos, token limits and the penalty window (real vocabulary)" begin
+@testitem "requests: logit_bias, ignore_eos, token limits and the penalty window (real vocabulary)" tags = [:real_model] begin
     using AnviLLMServer, AnviLLM, GGUFForge, JSON
     const S = AnviLLMServer
 
@@ -1179,7 +1179,7 @@ end
     end
 end
 
-@testitem "requests: sampler fields, their order and DRY's breakers (real vocabulary)" begin
+@testitem "requests: sampler fields, their order and DRY's breakers (real vocabulary)" tags = [:real_model] begin
     using AnviLLMServer, AnviLLM, GGUFForge, JSON
     const S = AnviLLMServer
 
@@ -1348,7 +1348,7 @@ end
     @test S.fit_context(32 << 30, l; margin = 1 << 30, trained = 1 << 20, loaded = true) <= 1 << 20
 end
 
-@testitem "Qwen4's compact thinking is parsed, continued and closed as llama.cpp does" begin
+@testitem "Qwen4's compact thinking is parsed, continued and closed as llama.cpp does" tags = [:real_model] begin
     using AnviLLMServer, GGUFForge, JSON
     const S = AnviLLMServer
     none = Dict{String, Any}()
