@@ -25,6 +25,7 @@ AnviLLMAMDGPUExt = "AMDGPU"
 AnviLLMMetalExt = "Metal"
 
 [compat]
+AMDGPU = "2.13"
 GGUFForge = "0.1"
 KernelAbstractions = "0.10.1"
 Libdl = "1"
