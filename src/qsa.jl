@@ -109,6 +109,7 @@ function qsa_buffers(a::Attention, i::QSAIndexer, nctx, T)
     return (
         idx_k = i.dim * T, idx_q = i.nh * i.dim * T, idx_qn = i.nh * i.dim * T, idx_pool = i.dim * (cld(T, i.kpool) + 1),
         idx_sc = qsa_pools(i, nctx) * T, idx_sel = (Int32, i.top * T),
+        idx_ph = (Int32, 4 * min(T, QSA_MULTI_T) * QSA_MULTI_G * 256), idx_st = (Int32, 8 * min(T, QSA_MULTI_T)), idx_cnt = (Int32, 2 * min(T, QSA_MULTI_T) * QSA_MULTI_G),
         qsa_m = s.nh * qsa_parts(T), qsa_l = s.nh * qsa_parts(T), qsa_acc = s.nh * qsa_parts(T) * s.hd,
     )
 end
@@ -205,9 +206,276 @@ end
     end
 end
 
+# --- Block selection ---------------------------------------------------------------------
+#
+# The `TOP`-th largest score of a token is found by a radix select over the score bit patterns (scores
+# are not negative, so the bit patterns order like the values): four passes of 8 bits from the top, each a
+# histogram of the digit among the blocks that share the digits fixed so far. A bin `li` of a histogram
+# holds the digit `256 - li`, so a prefix sum over the bins runs from the largest digit down.
+
+# Scores each thread of the histogram passes loads at once.
+const QSA_SELECT_UNROLL = 8
+
+# The most tokens `qsa_select_multi!` serves, and the most workgroups it gives each.
+const QSA_MULTI_T = 8
+const QSA_MULTI_G = 16
+
+# The fewest blocks (a bound on `nv`) from which `qsa_select_multi!`'s launches cost less than the one
+# workgroup per token of `qsa_select_kernel!`; twice as many take `QSA_MULTI_G` workgroups, fewer half.
+const QSA_MULTI_NJ = 8192
+
+# The bit patterns of the scores of blocks `j0 + (u - 1) * WG` for `u` in `1:U`; all ones from `je` on.
+@inline qsa_load_scores(scores, base, j0, je, ::Val{WG}, ::Val{U}) where {WG, U} =
+    ntuple(u -> (j = j0 + (u - 1) * WG; j < je ? reinterpret(UInt32, scores[base + j + 1]) : UInt32(0xffffffff)), Val(U))
+
+# Adds to `hist` the digit at `shift` of the scores of blocks `js:(je - 1)` whose higher digits are those of `lo`.
+@inline function qsa_hist_pass!(hist, scores, base, js, je, lo, shift, li, ::Val{WG}) where {WG}
+    for j0 in (js + li - 1):(WG * QSA_SELECT_UNROLL):(je - 1)
+        bs = qsa_load_scores(scores, base, j0, je, Val(WG), Val(QSA_SELECT_UNROLL))
+        for u in 1:QSA_SELECT_UNROLL
+            b = bs[u]
+            if j0 + (u - 1) * WG < je && (b >> (shift + 8)) == (lo >> (shift + 8))
+                KernelAbstractions.@atomic hist[256 - Int((b >> shift) & 0xff)] += Int32(1)
+            end
+        end
+    end
+    return
+end
+
+# The digit among the 256 bins of `hist` (all of the workgroup's threads' bins written) that holds the
+# `need`-th largest score, and the number of scores in the larger digits.
+@inline function qsa_pick_digit!(hist, pg, need, li)
+    o = 1
+    while o < 256
+        x = li > o ? hist[li - o] : Int32(0)
+        @synchronize
+        hist[li] += x
+        @synchronize
+        o *= 2
+    end
+    above = li > 1 ? hist[li - 1] : Int32(0)
+    if above < need && hist[li] >= need
+        pg[1] = Int32(256 - li)
+        pg[2] = above
+    end
+    @synchronize
+    d = pg[1]
+    ab = pg[2]
+    @synchronize
+    return d, ab
+end
+
+# Writes the blocks `js:(je - 1)` of token `t` that score above `lo`, and the first of those that score
+# equal that the quota leaves room for, to `sel` in the order of the blocks. `gt0` and `eq0` count the
+# blocks before `js` that score above and equal `lo`; `total_gt` counts all of the token's that score
+# above, or is `nothing` when `je` is the token's last block (`gt0` plus those of `js:(je - 1)`).
+@inline function qsa_emit!(sel, scores, t, base, lo, js, je, gt0, eq0, total_gt, pg, pe, li, ::Val{TOP}, ::Val{WG}) where {TOP, WG}
+    csz = cld(je - js, WG)
+    j0 = js + (li - 1) * csz
+    j1 = min(j0 + csz, je)
+    ngt = Int32(0)
+    neq = Int32(0)
+    for j in j0:(j1 - 1)
+        b = reinterpret(UInt32, scores[base + j + 1])
+        ngt += b > lo
+        neq += b == lo
+    end
+    pg[li] = ngt
+    pe[li] = neq
+    @synchronize
+    if li == 1
+        a = gt0
+        e = eq0
+        for l in 1:WG
+            x = pg[l]
+            y = pe[l]
+            pg[l] = a
+            pe[l] = e
+            a += x
+            e += y
+        end
+        pg[WG + 1] = a
+    end
+    @synchronize
+    total = isnothing(total_gt) ? pg[WG + 1] : total_gt
+    quota = Int32(TOP) - total
+    ig = pg[li]
+    ie = pe[li]
+    for j in j0:(j1 - 1)
+        b = reinterpret(UInt32, scores[base + j + 1])
+        if b > lo
+            sel[t * TOP + ig + 1] = Int32(j)
+            ig += Int32(1)
+        elseif b == lo
+            if ie < quota
+                sel[t * TOP + total + ie + 1] = Int32(j)
+            end
+            ie += Int32(1)
+        end
+    end
+    return nothing
+end
+
 # sel[t * TOP .+ (1:min(nv, TOP))] = the blocks token t attends to among the `nv` complete ones: all of
-# them, or the `TOP` best by score, the lower block number first among equal scores.
+# them, or the `TOP` best by score, the lower block number first among equal scores. `WG` is 256: one
+# thread per bin of the digit histograms.
 @kernel function qsa_select_kernel!(sel, scores, positions, LD, ::Val{KP}, ::Val{TOP}, ::Val{WG}, ::Val{W}, backend) where {KP, TOP, WG, W}
+    li = @index(Local, Linear)
+    t = @index(Group, Linear) - 1
+    hist = @localmem Int32 (256,)
+    pg = @localmem Int32 (WG + 1,)
+    pe = @localmem Int32 (WG + 1,)
+    nv = (Int(positions[t + 1]) + 1) ÷ KP
+    base = t * LD
+    if nv <= TOP
+        for j in (li - 1):WG:(nv - 1)
+            sel[t * TOP + j + 1] = Int32(j)
+        end
+    else
+        lo = UInt32(0)
+        need = Int32(TOP)
+        for shift in (24, 16, 8, 0)
+            hist[li] = 0
+            @synchronize
+            qsa_hist_pass!(hist, scores, base, 0, nv, lo, shift, li, Val(WG))
+            @synchronize
+            d, ab = qsa_pick_digit!(hist, pg, need, li)
+            lo |= UInt32(d) << shift
+            need -= ab
+        end
+        qsa_emit!(sel, scores, t, base, lo, 0, nv, Int32(0), Int32(0), nothing, pg, pe, li, Val(TOP), Val(WG))
+    end
+end
+
+# The same selection with `G` workgroups per token, for few tokens: kernels run one after another, each
+# workgroup `g` of token `t` taking the blocks `g * cld(nv, G):((g + 1) * cld(nv, G) - 1)`. Pass `p` of the
+# radix select writes each workgroup's histogram to `ph` (slab `p`); the next kernel sums them over the
+# workgroups, picks the digit, and keeps the state after the pass (`lo`, `need`) in `st`. The last passes
+# count per workgroup the blocks above and equal to the threshold in `cnt`, and write the selection.
+#   ph: 4 * T * G * 256 Int32, st: 2 * 4 * T Int32, cnt: 2 * T * G Int32.
+
+# The threshold digits and `need` after the `q` passes whose histograms are in `ph`; workgroup 0 of the
+# token also stores them in `st`.
+@inline function qsa_merge_passes!(hist, pg, ph, st, t, T, G, g, q, li, ::Val{TOP}) where {TOP}
+    lo = UInt32(0)
+    need = Int32(TOP)
+    if q > 1
+        lo = reinterpret(UInt32, st[((q - 2) * T + t) * 2 + 1])
+        need = st[((q - 2) * T + t) * 2 + 2]
+    end
+    hb = ((q - 1) * T + t) * G * 256
+    c = Int32(0)
+    for h in 0:(G - 1)
+        c += ph[hb + h * 256 + li]
+    end
+    hist[li] = c
+    @synchronize
+    d, ab = qsa_pick_digit!(hist, pg, need, li)
+    lo |= UInt32(d) << (32 - 8q)
+    need -= ab
+    if iszero(g) && li == 1
+        st[((q - 1) * T + t) * 2 + 1] = reinterpret(Int32, lo)
+        st[((q - 1) * T + t) * 2 + 2] = need
+    end
+    return lo, need
+end
+
+@inline qsa_slice(nv, g, G) = (js = g * cld(nv, G); (js, min(js + cld(nv, G), nv)))
+
+# Histogram pass `p` (1 to 4) of the radix select: first merges pass `p - 1`.
+@kernel function qsa_select_hist_kernel!(sel, ph, st, scores, positions, LD, T, G, p, ::Val{KP}, ::Val{TOP}, ::Val{WG}) where {KP, TOP, WG}
+    li = @index(Local, Linear)
+    gi = @index(Group, Linear) - 1
+    t, g = divrem(gi, G)
+    hist = @localmem Int32 (256,)
+    pg = @localmem Int32 (WG + 1,)
+    nv = (Int(positions[t + 1]) + 1) ÷ KP
+    if nv <= TOP
+        if p == 1 && iszero(g)
+            for j in (li - 1):WG:(nv - 1)
+                sel[t * TOP + j + 1] = Int32(j)
+            end
+        end
+    else
+        lo = UInt32(0)
+        if p > 1
+            lo, _ = qsa_merge_passes!(hist, pg, ph, st, t, T, G, g, p - 1, li, Val(TOP))
+        end
+        hist[li] = 0
+        @synchronize
+        js, je = qsa_slice(nv, g, G)
+        qsa_hist_pass!(hist, scores, t * LD, js, je, lo, 32 - 8p, li, Val(WG))
+        @synchronize
+        ph[((p - 1) * T * G + gi) * 256 + li] = hist[li]
+    end
+end
+
+# Merges pass 4 and counts the blocks of each slice above and equal to the threshold.
+@kernel function qsa_select_count_kernel!(cnt, ph, st, scores, positions, LD, T, G, ::Val{KP}, ::Val{TOP}, ::Val{WG}, ::Val{W}, backend) where {KP, TOP, WG, W}
+    li = @index(Local, Linear)
+    gi = @index(Group, Linear) - 1
+    t, g = divrem(gi, G)
+    hist = @localmem Int32 (256,)
+    pg = @localmem Int32 (WG + 1,)
+    buf = @localmem Float32 (WG,)
+    part = @localmem Float32 (32,)
+    nv = (Int(positions[t + 1]) + 1) ÷ KP
+    if nv > TOP
+        lo, _ = qsa_merge_passes!(hist, pg, ph, st, t, T, G, g, 4, li, Val(TOP))
+        js, je = qsa_slice(nv, g, G)
+        ngt = 0.0f0
+        neq = 0.0f0
+        for j in (js + li - 1):WG:(je - 1)
+            b = reinterpret(UInt32, scores[t * LD + j + 1])
+            ngt += b > lo
+            neq += b == lo
+        end
+        ngt = group_sum!(buf, part, li, ngt, Val(WG), Val(W), backend)
+        neq = group_sum!(buf, part, li, neq, Val(WG), Val(W), backend)
+        if li == 1
+            cnt[gi * 2 + 1] = Int32(ngt)
+            cnt[gi * 2 + 2] = Int32(neq)
+        end
+    end
+end
+
+# Writes the selection of each slice.
+@kernel function qsa_select_write_kernel!(sel, cnt, st, scores, positions, LD, T, G, ::Val{KP}, ::Val{TOP}, ::Val{WG}) where {KP, TOP, WG}
+    li = @index(Local, Linear)
+    gi = @index(Group, Linear) - 1
+    t, g = divrem(gi, G)
+    pg = @localmem Int32 (WG + 1,)
+    pe = @localmem Int32 (WG + 1,)
+    nv = (Int(positions[t + 1]) + 1) ÷ KP
+    if nv > TOP
+        lo = reinterpret(UInt32, st[(3 * T + t) * 2 + 1])
+        gt0 = Int32(0)
+        eq0 = Int32(0)
+        total = Int32(0)
+        for h in 0:(G - 1)
+            gt = cnt[(t * G + h) * 2 + 1]
+            h < g && (gt0 += gt; eq0 += cnt[(t * G + h) * 2 + 2])
+            total += gt
+        end
+        js, je = qsa_slice(nv, g, G)
+        qsa_emit!(sel, scores, t, t * LD, lo, js, je, gt0, eq0, total, pg, pe, li, Val(TOP), Val(WG))
+    end
+end
+
+# Selects the blocks of the `T <= QSA_MULTI_T` tokens at `positions` with `G <= QSA_MULTI_G` workgroups each.
+function qsa_select_multi!(sel, scores, positions, LD, T, G, ph, st, cnt, ::Val{KP}, ::Val{TOP}, ::Val{W}) where {KP, TOP, W}
+    backend = get_backend(sel)
+    for p in 1:4
+        qsa_select_hist_kernel!(backend, 256)(sel, ph, st, scores, positions, LD, T, G, p, Val(KP), Val(TOP), Val(256); ndrange = 256 * T * G)
+    end
+    qsa_select_count_kernel!(backend, 256)(cnt, ph, st, scores, positions, LD, T, G, Val(KP), Val(TOP), Val(256), Val(W), backend; ndrange = 256 * T * G)
+    qsa_select_write_kernel!(backend, 256)(sel, cnt, st, scores, positions, LD, T, G, Val(KP), Val(TOP), Val(256); ndrange = 256 * T * G)
+    return nothing
+end
+
+# The selection of `qsa_select_kernel!` by a bisection over the score bit patterns, one workgroup
+# reduction per bit: the reference the radix kernel is tested and timed against.
+@kernel function qsa_select_bisect_kernel!(sel, scores, positions, LD, ::Val{KP}, ::Val{TOP}, ::Val{WG}, ::Val{W}, backend) where {KP, TOP, WG, W}
     li = @index(Local, Linear)
     t = @index(Group, Linear) - 1
     buf = @localmem Float32 (WG,)
@@ -402,7 +670,12 @@ function qsa_choose!(s::QSAState, i::QSAIndexer, b, qraw, positions, T, njmax, e
     LD = cache_length(s.pk) ÷ D
     nj = min(njmax, LD)
     qsa_score_kernel!(backend, 128)(b.idx_sc, b.idx_qn, cache_data(s.pk), cache_block_format(s.pk), positions, 1.0f0 / sqrt(Float32(D)), LD, nj, Val(NH), Val(D), Val(i.kpool), Val(128); ndrange = 128 * T * cld(nj, 128))
-    qsa_select_kernel!(backend, 256)(b.idx_sel, b.idx_sc, positions, LD, Val(i.kpool), Val(i.top), Val(256), Val(W), backend; ndrange = 256 * T)
+    if T <= QSA_MULTI_T && nj >= QSA_MULTI_NJ
+        G = nj >= 2 * QSA_MULTI_NJ ? QSA_MULTI_G : QSA_MULTI_G ÷ 2
+        qsa_select_multi!(b.idx_sel, b.idx_sc, positions, LD, T, G, b.idx_ph, b.idx_st, b.idx_cnt, Val(i.kpool), Val(i.top), Val(W))
+    else
+        qsa_select_kernel!(backend, 256)(b.idx_sel, b.idx_sc, positions, LD, Val(i.kpool), Val(i.top), Val(256), Val(W), backend; ndrange = 256 * T)
+    end
     return nothing
 end
 

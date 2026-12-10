@@ -478,6 +478,64 @@ end
     end
 end
 
+@testitem "QSA radix selection equals the bisection reference for every score pattern, token count and kernel split" setup = [Dev] begin
+    using AnviLLM, Random
+
+    rng = Xoshiro(11)
+    KP = 4
+    backend = AnviLLM.KernelAbstractions.get_backend(DevArray(zeros(Float32, 1)))
+    W = AnviLLM.default_reduction_width(backend)
+    # Scores of `nv * T` blocks: distinct, drawn from a few levels, or all equal.
+    patterns = (
+        "random" => n -> rand(rng, Float32, n),
+        "few levels" => n -> Float32.(rand(rng, 0:4, n)) ./ 4,
+        "many ties" => n -> Float32.(rand(rng, 0:60, n)) .* 0.5f0,
+        "zeros" => n -> zeros(Float32, n),
+        "all equal" => n -> fill(0.3f0, n),
+        "wide range" => n -> exp.(20 .* randn(rng, Float32, n)),
+    )
+    bisect(sel, sc, pos, LD, T, ::Val{TOP}) where {TOP} =
+        AnviLLM.qsa_select_bisect_kernel!(backend, 256)(sel, sc, pos, LD, Val(KP), Val(TOP), Val(256), Val(W), backend; ndrange = 256 * T)
+    radix(sel, sc, pos, LD, T, ::Val{TOP}) where {TOP} =
+        AnviLLM.qsa_select_kernel!(backend, 256)(sel, sc, pos, LD, Val(KP), Val(TOP), Val(256), Val(W), backend; ndrange = 256 * T)
+    multi(G) = function (sel, sc, pos, LD, T, ::Val{TOP}) where {TOP}
+        ph = DevArray(zeros(Int32, 4 * T * G * 256))
+        st = DevArray(zeros(Int32, 8 * T))
+        cnt = DevArray(zeros(Int32, 2 * T * G))
+        return AnviLLM.qsa_select_multi!(sel, sc, pos, LD, T, G, ph, st, cnt, Val(KP), Val(TOP), Val(W))
+    end
+    function select(kernel, TOP, scores, pos, LD, T)
+        sel = DevArray(fill(Int32(-1), TOP * T))
+        kernel(sel, DevArray(scores), DevArray(pos), LD, T, Val(TOP))
+        return reshape(Array(sel), TOP, T)
+    end
+    # Token `t` has `nvs[t]` complete blocks among the `nvmax` of a row of scores; the first `min(nv, TOP)`
+    # entries of its row of the selection are defined.
+    function check(TOP, nvmax, T, nvs, kernels)
+        for (name, gen) in patterns
+            scores = gen(nvmax * T)
+            pos = Int32[nv * KP + rand(rng, 0:(KP - 2)) for nv in nvs]
+            want = select(bisect, TOP, scores, pos, nvmax, T)
+            for (kname, k) in kernels
+                got = select(k, TOP, scores, pos, nvmax, T)
+                for t in 1:T
+                    n = min(nvs[t], TOP)
+                    @test got[1:n, t] == want[1:n, t] || (@info "differs" name kname TOP nvmax T t; false)
+                end
+            end
+        end
+    end
+    for (TOP, nvmax) in ((6, 7), (6, 50), (6, 700), (512, 513), (512, 700), (512, 40000))
+        for T in (1, 4, 64)
+            same = fill(nvmax, T)
+            mixed = [min(nvmax, rand(rng, (1, TOP - 1, TOP, TOP + 1, nvmax, rand(rng, 1:nvmax)))) for _ in 1:T]
+            kernels = T <= 8 ? ["radix" => radix, "multi2" => multi(2), "multi16" => multi(16)] : ["radix" => radix]
+            check(TOP, nvmax, T, same, kernels)
+            check(TOP, nvmax, T, mixed, kernels)
+        end
+    end
+end
+
 @testitem "qwen4exp prompts of repeated tokens run in chunks shorter than 16 and match forward!" setup = [Dev] begin
     using AnviLLM, GGUFForge
 
