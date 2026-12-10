@@ -110,7 +110,7 @@ hc_rank(mix::HCMix) = mix.down.M - mix.ninject
 
 function hc_buffers(mix::HCMix)
     C = mix.streams * mix.n
-    return (hc_xn = C, hc_lo = mix.down.M, hc_act = hc_rank(mix), hc_gate = C, hc_inj = max(mix.ninject, 1))
+    return (hc_xn = C, hc_lo = mix.down.M, hc_act = hc_rank(mix), hc_gate = C, hc_inj = max(mix.ninject, 1), hc_injn = max(mix.ninject, 1), hc_gprev = mix.streams, hc_scale = mix.streams)
 end
 
 # The same for a chunk of `T` tokens.
@@ -140,7 +140,10 @@ function hc_pre_core!(x, h, b, eps, mix::HCMix, T, mm!)
     return nothing
 end
 
-hc_pre!(st, m, mix::HCMix) = hc_pre_core!(st.x, st.h, st.buf, m.eps, mix, 1, (y, w, x) -> matvec!(y, w, x, m.ids0))
+function hc_pre!(st, m, mix::HCMix)
+    HC_FUSE[] && hc_fusable(mix) && return hc_pre_fused!(st.x, st.h, st.buf, m.eps, mix)
+    return hc_pre_core!(st.x, st.h, st.buf, m.eps, mix, 1, (y, w, x) -> matvec!(y, w, x, m.ids0))
+end
 
 # The sublayer outputs `o` (`n` values per token) of `T` tokens join every stream of `x`.
 function hc_combine_core!(x, o, b, mix::HCMix, T)
@@ -148,6 +151,255 @@ function hc_combine_core!(x, o, b, mix::HCMix, T)
     return nothing
 end
 hc_combine!(st, mix::HCMix) = hc_combine_core!(st.x, st.o, st.buf, mix, 1)
+
+# --- Fused decode launches -------------------------------------------------------------------
+#
+# One token's sublayer input in two launches. The first (`hc_down_kernel!`) is the product of
+# `down` with the normalized streams: every workgroup stages the streams, normalized and scaled
+# by the stream weights, in workgroup memory (`ActivationTile`) and runs the matvec of `mv_id!`
+# on them; its epilogue turns the low-rank values into `act` and the injection logits. The
+# second (`hc_up_kernel!`) is the product of `up` with `act` for the `S` rows `s * n + i` of
+# one output position `i`, whose epilogue forms the block's input there.
+#
+# The previous sublayer's output `o` can join the streams inside these launches (`prev`): the
+# first kernel reads the streams with `o * 2 sigmoid(injp[s])` added, and leaves the streams
+# themselves unchanged, because its other workgroups are still reading them; the second adds
+# it to the position it owns. The first kernel records the join's factors and the streams'
+# norm scales in `gprev` and `scales` for the second, which also moves the new injection
+# logits from `injn` to `injp` (`b.hc_inj`), the place the next join reads them.
+
+# The widest stream tile (bytes) a workgroup stages.
+const HC_TILE_BYTES = 32768
+# Threads per workgroup of the second kernel.
+const HC_UP_WG = 64
+
+hc_fusable(mix::HCMix) = 4 * mix.streams * mix.n <= HC_TILE_BYTES
+
+# Row `r0 + q - 1` of the low-rank product, for each value `accs[q]` below `M`: `silu` of `accs[q] * inv` into `act`
+# for the first `rank` rows, `accs[q] * inv` into `injn` for the rest.
+@inline function store_low!(act, injn, accs::NTuple{R}, r0, M, rank, inv) where {R}
+    ntuple(Val(R)) do q
+        r = r0 + q - 1
+        if r < M
+            v = accs[q] * inv
+            if r < rank
+                act[r + 1] = silu(v)
+            else
+                injn[r - rank + 1] = v
+            end
+        end
+        nothing
+    end
+    return nothing
+end
+
+# The loops below have a fixed trip count (`T` values per lane) so that all of a lane's loads are issued before the first
+# is used.
+
+# Stream `s` of the streams `x` (`N` values each) with the join of `o` scaled by its factor from `injp`, into `xl`, for the
+# lanes of a `WG`-lane workgroup, `tid` the 0-based lane; the sum of squares of the lane's values.
+@inline function stage_stream!(xl, x, o, injp, wn, s, tid, ::Val{N}, ::Val{WG}, ::Val{Pend}) where {N, WG, Pend}
+    T = cld(N, WG)
+    ws = ntuple(j -> (i = (j - 1) * WG + tid; i < N ? wn[s * N + i + 1] : 0.0f0), Val(T))
+    vals = ntuple(j -> (i = (j - 1) * WG + tid; i < N ? x[s * N + i + 1] : 0.0f0), Val(T))
+    outs = Pend ? ntuple(j -> (i = (j - 1) * WG + tid; i < N ? o[i + 1] : 0.0f0), Val(T)) : vals
+    g = Pend ? 2.0f0 * sigmoid(injp[s + 1]) : 0.0f0
+    joined = Pend ? ntuple(j -> vals[j] + outs[j] * g, Val(T)) : vals
+    ntuple(j -> (i = (j - 1) * WG + tid; i < N ? (xl[s * N + i + 1] = joined[j]; nothing) : nothing), Val(T))
+    acc = 0.0f0
+    for v in joined
+        acc = muladd(v, v, acc)
+    end
+    return acc, ws
+end
+
+@inline stage_streams!(xl, x, o, injp, wn, tid, ::Val{S}, ::Val{N}, ::Val{WG}, ::Val{Pend}) where {S, N, WG, Pend} =
+    ntuple(s -> stage_stream!(xl, x, o, injp, wn, s - 1, tid, Val(N), Val(WG), Val(Pend)), Val(S))
+
+# Each stream's norm scale from its sum of squares `sums[s]`, and its values in `xl` scaled by it and by `wn`; the first
+# workgroup also records the scales and the join's factors.
+@inline function scale_streams!(xl, staged::NTuple{S}, scales, gprev, injp, sums, eps, tid, first_group, ::Val{N}, ::Val{WG}, ::Val{Pend}) where {S, N, WG, Pend}
+    T = cld(N, WG)
+    ntuple(Val(S)) do s
+        scale = 1.0f0 / sqrt(sums[s] / N + eps)
+        ws = staged[s][2]
+        ntuple(Val(T)) do j
+            i = (j - 1) * WG + tid
+            k = (s - 1) * N + i + 1
+            i < N && (xl[k] = xl[k] * scale * ws[j])
+            nothing
+        end
+        if first_group && iszero(tid)
+            scales[s] = scale
+            gprev[s] = Pend ? 2.0f0 * sigmoid(injp[s]) : 0.0f0
+        end
+        nothing
+    end
+    return nothing
+end
+
+# `group_sum!` of each of the `S` values `vs` of a lane at once, in the same order; `part` holds `S * WG ÷ W` values.
+@inline function group_sums!(buf, part, li, vs::NTuple{S, Float32}, ::Val{WG}, ::Val{W}, backend) where {S, WG, W}
+    wave, lane = divrem(li - 1, W)
+    NW = WG ÷ W
+    totals = map(v -> tree_reduce!(buf, li, lane, W, v, backend), vs)
+    if iszero(lane)
+        ntuple(s -> (part[(s - 1) * NW + wave + 1] = totals[s]; nothing), Val(S))
+    end
+    @synchronize
+    sums = ntuple(Val(S)) do s
+        t = 0.0f0
+        for i in 1:NW
+            t += part[(s - 1) * NW + i]
+        end
+        t
+    end
+    @synchronize
+    return sums
+end
+
+@kernel function hc_down_kernel!(
+        act, injn, gprev, scales, x, o, injp, wn, w, fmt, eps, inv, ::Val{Pend}, ::Val{S}, ::Val{N}, ::Val{Cv}, ::Val{Mv}, ::Val{rank},
+        ::Val{Lpv}, ::Val{NRv}, ::Val{WGv}, ::Val{R}, ::Val{SK}, ::Val{PF}, ::Val{W}, backend
+    ) where {Pend, S, N, Cv, Mv, rank, Lpv, NRv, WGv, R, SK, PF, W}
+    M = Mv
+    Lphys = Lpv
+    NSB = Cv ÷ block_elems(fmt)
+    L = chunks_per_block(fmt) * NSB
+    rowgroups = WGv ÷ Lphys ÷ SK
+
+    li = @index(Local, Linear)
+    gi = @index(Group, Linear)
+    tid = li - 1
+    wv, plane = divrem(tid, Lphys)
+    rslot, seg = divrem(wv, SK)
+    r0 = ((gi - 1) * rowgroups + rslot) * R
+
+    # `@kernel` hoists `@localmem` above the body's other statements, so the sizes must be
+    # the type parameters themselves.
+    xl = @localmem Float32 (Cv,)
+    buf = @localmem Float32 (WGv,)
+    part = @localmem Float32 (WGv,)
+
+    # The streams with the join into `xl` and their sums of squares, then each stream's norm scale and the scaled values.
+    # Each lane reads back only the values it wrote, so scaling needs no barrier.
+    staged = stage_streams!(xl, x, o, injp, wn, tid, Val(S), Val(N), Val(WGv), Val(Pend))
+    sums = group_sums!(buf, part, li, map(first, staged), Val(WGv), Val(W), backend)
+    scale_streams!(xl, staged, scales, gprev, injp, sums, eps, tid, isone(gi), Val(N), Val(WGv), Val(Pend))
+    @synchronize
+
+    accs = r0 < M ? row_dots(fmt, w, ActivationTile(xl), 0, r0, Val(R), M, NSB, 0, 0, seg * Lphys + plane, Lphys * SK, L, Val(NRv), Val(PF)) : zero_tuple(Val(R))
+    accs = reduce_each(buf, li, plane, Lphys, accs, backend)
+    accs = combine_segments!(part, wv, rslot, plane, accs, Val(SK))
+    if iszero(plane) && iszero(seg)
+        store_low!(act, injn, accs, r0, M, rank, inv)
+    end
+end
+
+@kernel function hc_up_kernel!(
+        h, x, o, gprev, scales, wn, injn, injp, act, w, fmt, ::Val{Pend}, ::Val{S}, ::Val{N}, ::Val{NI}, ::Val{Kv},
+        ::Val{Lpv}, ::Val{NRv}, ::Val{WGv}, ::Val{PF}, backend
+    ) where {Pend, S, N, NI, Kv, Lpv, NRv, WGv, PF}
+    Lphys = Lpv
+    NSB = Kv ÷ block_elems(fmt)
+    L = chunks_per_block(fmt) * NSB
+
+    li = @index(Local, Linear)
+    gi = @index(Group, Linear)
+    tid = li - 1
+    rloc, plane = divrem(tid, Lphys)
+    i = (gi - 1) * (WGv ÷ Lphys) + rloc
+
+    buf = @localmem Float32 (WGv,)
+    accs = i < N ? row_dots(fmt, w, act, 0, i, Val(S), S * N, NSB, 0, 0, plane, Lphys, L, Val(NRv), Val(PF), N) : zero_tuple(Val(S))
+    accs = reduce_each(buf, li, plane, Lphys, accs, backend)
+    if iszero(plane) && i < N
+        mixed = 0.0f0
+        for s in 0:(S - 1)
+            k = s * N + i + 1
+            v = x[k]
+            if Pend
+                v += o[i + 1] * gprev[s + 1]
+                x[k] = v
+            end
+            mixed += v * scales[s + 1] * wn[k] * sigmoid(accs[s + 1])
+        end
+        h[i + 1] = mixed / S
+    end
+    if isone(gi)
+        for q in tid:WGv:(NI - 1)
+            injp[q + 1] = injn[q + 1]
+        end
+    end
+end
+
+
+# The launch geometry of the matvec `w` on one activation vector: one segment per row group, so the weights are fetched
+# ahead of the prologue that stages the activations.
+function hc_mv_geometry(w::QWeight, backend)
+    fmt, K, M = w.fmt, w.K, w.M
+    L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
+    width, _ = tiling(L, backend)
+    Lphys = min(mv_lanes(fmt, 1, backend), width)
+    WG = workgroup(fmt)
+    R = rows_per_segment(fmt, K, M, 1, backend)
+    return (; Lphys, WG, R, SK = 1, nreps = cld(L, Lphys), PF = Lphys == width, gx = padded_groups(cld(M, WG ÷ Lphys * R), WG))
+end
+
+function check_hc_fused(mix::HCMix, x, prev, backend)
+    C = mix.streams * mix.n
+    length(x) >= C || throw(DimensionMismatch(lazy"the streams hold $(length(x)) values; $(mix.streams) of $(mix.n) need $C"))
+    hc_fusable(mix) || throw(ArgumentError(lazy"$C stream values do not fit the $HC_TILE_BYTES-byte tile of the fused launches"))
+    mix.streams <= default_reduction_width(backend) ||
+        throw(ArgumentError(lazy"$(mix.streams) streams exceed the reduction width $(default_reduction_width(backend))"))
+    isnothing(prev) || (prev.streams == mix.streams && prev.n == mix.n && prev.ninject == mix.streams) ||
+        throw(ArgumentError(lazy"the previous sublayer's join needs $(mix.streams) injection logits of $(mix.n)-value streams"))
+    for w in (mix.down, mix.up)
+        check_weight_eltype(w.fmt, w.data)
+        check_matvec_args(w.K, w.M, 0, 1, length(w.data) * sizeof(eltype(w.data)), block_bytes(w.fmt), block_elems(w.fmt), w.K, w.M)
+    end
+    return nothing
+end
+
+# `b.hc_act` and the new injection logits (into `b.hc_injn`) from the streams `x`, with the join of `o` of the sublayer
+# `prev` when it is not `nothing`.
+function hc_down!(x, b, eps, mix::HCMix, prev, o)
+    S, n = mix.streams, mix.n
+    backend = get_backend(x)
+    g = hc_mv_geometry(mix.down, backend)
+    hc_down_kernel!(backend, g.WG)(
+        b.hc_act, b.hc_injn, b.hc_gprev, b.hc_scale, x, something(o, b.hc_act), b.hc_inj, mix.norm, mix.down.data, mix.down.fmt, Float32(eps), 1.0f0 / S,
+        Val(!isnothing(prev)), Val(S), Val(n), Val(S * n), Val(mix.down.M), Val(hc_rank(mix)), Val(g.Lphys), Val(g.nreps), Val(g.WG), Val(g.R), Val(g.SK), Val(g.PF),
+        Val(default_reduction_width(backend)), backend; ndrange = g.gx * g.WG,
+    )
+    return nothing
+end
+
+# The block input `h` from `b.hc_act` and what `hc_down!` recorded, and the injection logits into `b.hc_inj`.
+function hc_up!(x, h, b, mix::HCMix, prev, o)
+    S, n = mix.streams, mix.n
+    up = mix.up
+    backend = get_backend(x)
+    L = chunks_per_block(up.fmt) * (up.K ÷ block_elems(up.fmt))
+    width, _ = tiling(L, backend)
+    Lphys = min(mv_lanes(up.fmt, 1, backend), width)
+    gx = padded_groups(cld(n, HC_UP_WG ÷ Lphys), HC_UP_WG)
+    hc_up_kernel!(backend, HC_UP_WG)(
+        h, x, something(o, b.hc_act), b.hc_gprev, b.hc_scale, mix.norm, b.hc_injn, b.hc_inj, b.hc_act, up.data, up.fmt, Val(!isnothing(prev)), Val(S), Val(n), Val(mix.ninject),
+        Val(up.K), Val(Lphys), Val(cld(L, Lphys)), Val(HC_UP_WG), Val(Lphys == width), backend; ndrange = gx * HC_UP_WG,
+    )
+    return nothing
+end
+
+# Whether decode uses the fused launches; the unfused path is the reference the chunk path shares.
+const HC_FUSE = Ref(true)
+
+function hc_pre_fused!(x, h, b, eps, mix::HCMix, prev = nothing, o = nothing)
+    check_hc_fused(mix, x, prev, get_backend(x))
+    hc_down!(x, b, eps, mix, prev, o)
+    hc_up!(x, h, b, mix, prev, o)
+    return nothing
+end
 
 """
     PLEBlock(key, value, norm_key, norm_query, norm_conv, conv, streams, n, kernel, dilation)
@@ -301,6 +553,10 @@ residual!(st::ModelState, m::Model, s::Sublayer{<:HCBlock}, nxt, a::BranchSum) =
 
 function hc_residual!(st::ModelState, m::Model, s::Sublayer, nxt, a)
     a isa BranchSum && norm_add!(view(st.o, 1:(s.block.mix.n)), a.a, a.wa, a.b, a.wb, m.eps; gate = a.g)
+    mix = hc_mix_of(nxt)
+    if HC_FUSE[] && isnothing(ple_of(nxt)) && hc_fusable(mix) && hc_fusable(s.block.mix)
+        return hc_pre_fused!(st.x, st.h, st.buf, m.eps, mix, s.block.mix, st.o)
+    end
     hc_combine!(st, s.block.mix)
     return hc_input!(st, m, nxt)
 end

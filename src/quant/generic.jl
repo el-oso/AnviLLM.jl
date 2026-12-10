@@ -509,7 +509,7 @@ end
             word = group_word(fmt, words, s, wi)
             for b in 0:(epw - 1)
                 qraw = gather_byte(fmt, word, s, b)
-                xv = unsafe_load(xp, xoff0 + wi * epw + b + 1)
+                xv = xload(xp, xoff0 + wi * epw + b + 1)
                 dot = accum(rule, dot, elem_value(rule, qraw), xv)
                 xs += xv
             end
@@ -526,6 +526,23 @@ end
     sb, j = divrem(lane, chunks_per_block(fmt))
     return ((e * M + r) * NSB + sb) * block_stride(fmt), j, slot * XSTRIDE + sb * block_elems(fmt) + chunk_xoffset(fmt, j)
 end
+
+# The activations a dot product reads: a device array (through a raw pointer) or an `ActivationTile`
+# a kernel has staged in workgroup memory. `xload(xp, i)` is the 1-based `i`th value.
+@inline act_pointer(x) = reinterpret(Core.LLVMPtr{Float32, 1}, pointer(x))
+@inline xload(xp::Core.LLVMPtr{Float32, 1}, i) = unsafe_load(xp, i)
+
+"""
+    ActivationTile(buf)
+
+A matvec's activations held in the workgroup memory `buf` that the launching kernel filled, read
+by `row_dots` in place of a device vector.
+"""
+struct ActivationTile{B}
+    buf::B
+end
+@inline act_pointer(t::ActivationTile) = t
+@inline xload(t::ActivationTile, i) = t.buf[i]
 
 """
     row_dot(fmt, w, x, e, r, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps)
@@ -563,12 +580,12 @@ end
 `row_dot` of rows `r0 .+ (0:R-1)` together, each row's arithmetic exactly as `row_dot`'s:
 the rows read the same activation values at the same chunk, so each value is loaded once
 for all `R` (the loads are identical, with no store between them). Rows at or past `M`
-read row `M - 1`'s weights; their results are not meaningful.
+read row `M - 1`'s weights; their results are not meaningful. Row `i` is `r0 + (i - 1) * rstride`.
 """
-@inline function row_dots(fmt::AbstractQuantFormat, w, x, e, r0, ::Val{R}, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps) where {R}
-    xp = reinterpret(Core.LLVMPtr{Float32, 1}, pointer(x))
+@inline function row_dots(fmt::AbstractQuantFormat, w, x, e, r0, ::Val{R}, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps, rstride = 1) where {R}
+    xp = act_pointer(x)
     rule = value_rule(fmt)
-    rows = ntuple(i -> min(r0 + i - 1, M - 1), Val(R))
+    rows = ntuple(i -> min(r0 + (i - 1) * rstride, M - 1), Val(R))
     j, xbase = chunk_at(fmt, e, r0, M, NSB, XSTRIDE, slot, min(plane, L - 1))[2:3]
     cur = map(r -> chunk_fetch(fmt, w, chunk_at(fmt, e, r, M, NSB, XSTRIDE, slot, min(plane, L - 1))[1], j), rows)
     acc = ntuple(_ -> 0.0f0, Val(R))
@@ -592,23 +609,30 @@ end
 # `PF` chooses between fetching each next chunk ahead (above) and fetching a chunk only
 # when it is multiplied (`row_dots_each`).
 const FETCH_ALL_MAX = 4
-@inline function row_dots(fmt::AbstractQuantFormat, w, x, e, r0, ::Val{R}, M, NSB, XSTRIDE, slot, plane, Lphys, L, ::Val{NR}, ::Val{PF} = Val(true)) where {R, NR, PF}
-    NR > FETCH_ALL_MAX && return (PF ? row_dots : row_dots_each)(fmt, w, x, e, r0, Val(R), M, NSB, XSTRIDE, slot, plane, Lphys, L, NR)
-    xp = reinterpret(Core.LLVMPtr{Float32, 1}, pointer(x))
-    rows = ntuple(i -> min(r0 + i - 1, M - 1), Val(R))
-    chunks = ntuple(Val(NR)) do k
+@inline function row_dots(fmt::AbstractQuantFormat, w, x, e, r0, ::Val{R}, M, NSB, XSTRIDE, slot, plane, Lphys, L, ::Val{NR}, ::Val{PF} = Val(true), rstride = 1) where {R, NR, PF}
+    NR > FETCH_ALL_MAX && return (PF ? row_dots : row_dots_each)(fmt, w, x, e, r0, Val(R), M, NSB, XSTRIDE, slot, plane, Lphys, L, NR, rstride)
+    chunks = fetch_chunks(fmt, w, e, r0, Val(R), M, NSB, XSTRIDE, slot, plane, Lphys, L, Val(NR), rstride)
+    return dot_chunks(fmt, chunks, x, plane, Lphys, L, Val(R))
+end
+
+# The weights of the `NR <= FETCH_ALL_MAX` chunks of a lane for `R` rows, and `dot_chunks` of them with the
+# activations `x`: `row_dots` in two steps, so that a kernel can issue the weight loads before it has the activations.
+@inline function fetch_chunks(fmt::AbstractQuantFormat, w, e, r0, ::Val{R}, M, NSB, XSTRIDE, slot, plane, Lphys, L, ::Val{NR}, rstride = 1) where {R, NR}
+    rows = ntuple(i -> min(r0 + (i - 1) * rstride, M - 1), Val(R))
+    return ntuple(Val(NR)) do k
         lane = min(plane + (k - 1) * Lphys, L - 1)
         j, xb = chunk_at(fmt, e, r0, M, NSB, XSTRIDE, slot, lane)[2:3]
         (xb, map(r -> chunk_fetch(fmt, w, chunk_at(fmt, e, r, M, NSB, XSTRIDE, slot, lane)[1], j), rows))
     end
-    return accumulate_chunks(fmt, value_rule(fmt), ntuple(_ -> 0.0f0, Val(R)), chunks, xp, plane, Lphys, L, 0)
 end
+@inline dot_chunks(fmt::AbstractQuantFormat, chunks, x, plane, Lphys, L, ::Val{R}) where {R} =
+    accumulate_chunks(fmt, value_rule(fmt), ntuple(_ -> 0.0f0, Val(R)), chunks, act_pointer(x), plane, Lphys, L, 0)
 # `row_dots` with each chunk fetched only when it is multiplied, so a lane holds one chunk
 # per row; the results are the same.
-@inline function row_dots_each(fmt::AbstractQuantFormat, w, x, e, r0, ::Val{R}, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps) where {R}
-    xp = reinterpret(Core.LLVMPtr{Float32, 1}, pointer(x))
+@inline function row_dots_each(fmt::AbstractQuantFormat, w, x, e, r0, ::Val{R}, M, NSB, XSTRIDE, slot, plane, Lphys, L, nreps, rstride = 1) where {R}
+    xp = act_pointer(x)
     rule = value_rule(fmt)
-    rows = ntuple(i -> min(r0 + i - 1, M - 1), Val(R))
+    rows = ntuple(i -> min(r0 + (i - 1) * rstride, M - 1), Val(R))
     acc = ntuple(_ -> 0.0f0, Val(R))
     for rep in 0:(nreps - 1)
         lane = plane + rep * Lphys

@@ -630,3 +630,95 @@ end
     @test sp.drafted > 0
     foreach(release!, (sp, st, ds, head, m))
 end
+
+@testitem "fused hyper-connection decode launches equal the unfused ones: streams, logits and greedy tokens" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random
+
+    # The synthetic file's quantized tensors are zeros. Random blocks make a model whose streams and logits are not zero: a
+    # block's scales are set so that its values are centered (unsigned levels offset by their minimum) and a product of a
+    # row with a unit vector is near one, and each BF16 weight is a random Float32. Float32 tensors stay ones.
+    put16!(bytes, o, v) = (bits = reinterpret(UInt16, Float16(v)); bytes[o + 1] = bits % UInt8; bytes[o + 2] = (bits >> 8) % UInt8)
+    function fill_block!(::AnviLLM.Q4_0Format, bytes, o, rng)
+        rand!(rng, view(bytes, (o + 1):(o + 18)))
+        return put16!(bytes, o, 0.01)
+    end
+    function fill_block!(::AnviLLM.Q8_0Format, bytes, o, rng)
+        rand!(rng, view(bytes, (o + 1):(o + 34)))
+        return put16!(bytes, o, 0.0006)
+    end
+    function fill_block!(::AnviLLM.IQ4_NLFormat, bytes, o, rng)
+        rand!(rng, view(bytes, (o + 1):(o + 18)))
+        return put16!(bytes, o, 0.0007)
+    end
+    # Eight sub-blocks of scale 8 and minimum `m`, which centers the levels of `levels` values: `dmin * m = 8 d (levels - 1) / 2`.
+    function fill_block!(fmt::Union{AnviLLM.Q4KFormat, AnviLLM.Q5KFormat}, bytes, o, rng)
+        levels, m = fmt isa AnviLLM.Q4KFormat ? (16, 60) : (32, 62)
+        rand!(rng, view(bytes, (o + 1):(o + AnviLLM.block_bytes(fmt))))
+        put16!(bytes, o, 0.0013)
+        put16!(bytes, o + 2, 8 * 0.0013 * (levels - 1) / 2 / m)
+        bytes[(o + 5):(o + 8)] .= 8
+        bytes[(o + 9):(o + 12)] .= (m & 0x3f) | ((m >> 4) << 6)
+        bytes[(o + 13):(o + 16)] .= (8 & 0x0f) | ((m & 0x0f) << 4)
+        return nothing
+    end
+    function fill_block!(fmt::AnviLLM.Q6KFormat, bytes, o, rng)
+        rand!(rng, view(bytes, (o + 1):(o + 210)))
+        bytes[(o + 193):(o + 208)] .= 8
+        return put16!(bytes, o + 208, 0.0003)
+    end
+    function randomize!(f, rng)
+        for info in f.tensor_infos
+            fmt = AnviLLM.quant_format(GGUFForge.tensor_meta(f, info.name).dtype)
+            fmt isa AnviLLM.F32Format && continue
+            bytes = GGUFForge.raw_tensor_bytes(f, info.name)
+            if fmt isa AnviLLM.BF16Format
+                for i in 1:2:length(bytes)
+                    bits = UInt16(reinterpret(UInt32, 0.1f0 * randn(rng, Float32)) >> 16)
+                    bytes[i] = bits % UInt8
+                    bytes[i + 1] = (bits >> 8) % UInt8
+                end
+            else
+                bb = AnviLLM.block_bytes(fmt)
+                foreach(b -> fill_block!(fmt, bytes, b * bb, rng), 0:(length(bytes) ÷ bb - 1))
+            end
+        end
+        return f
+    end
+
+    f = randomize!(first(AnviLLM.synthetic_ggufs(Val(:qwen4exp))), Xoshiro(11))
+    m = load_model(f, DevArray; warm = false, nctx = 128)
+    mk() = ModelState(m, DevArray; nctx = 128, graphs = false, cache_k = F16Format(), cache_v = F16Format())
+    fused, plain = mk(), mk()
+    step!(st, fuse, tok, pos) = (AnviLLM.HC_FUSE[] = fuse; forward!(st, m, tok, pos); (Array(st.logits), Array(st.x)))
+    # Both states run the unfused states' greedy tokens, so each launch sequence's own argmax is compared at every step.
+    function compare!(fused, plain, steps)
+        tok = Int32(5)
+        worst_x = worst_l = 0.0
+        same = true
+        toks = Int32[]
+        try
+            for pos in 0:(steps - 1)
+                lf, xf = step!(fused, true, tok, pos)
+                lp, xp = step!(plain, false, tok, pos)
+                all(isfinite, lf) && all(isfinite, xf) || error("non-finite values at position $pos")
+                same &= argmax(lf) == argmax(lp)
+                worst_x = max(worst_x, maximum(abs.(xf .- xp)) / maximum(abs, xp))
+                worst_l = max(worst_l, maximum(abs.(lf .- lp)) / maximum(abs, lp))
+                tok = Int32(argmax(lp) - 1)
+                push!(toks, tok)
+            end
+        finally
+            AnviLLM.HC_FUSE[] = true
+        end
+        return same, worst_x, worst_l, toks
+    end
+    same, worst_x, worst_l, toks = compare!(fused, plain, 40)
+    @info "fused vs unfused decode" worst_x worst_l length(unique(toks))
+    @test length(unique(toks)) > 3
+    @test same
+    @test worst_x < 1.0e-5
+    @test worst_l < 1.0e-5
+    release!(fused)
+    release!(plain)
+    release!(m)
+end
