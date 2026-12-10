@@ -94,7 +94,7 @@ end
             (Q5_1Format(), GGUFForge.GGML_TYPE_Q5_1, :dequantize_row_q5_1),
         )
         @testset "$(typeof(fmt))" for x in rows
-            ref = AnviLLM.ggml_quantize(t, x)
+            ref = AnviLLM.ggml_quantize_chunk(t, x)
             mine = quantize_kv_row!(Vector{UInt8}(undef, kv_row_bytes(fmt, hd)), fmt, x)
             @test mine == ref
             @test dequantize_kv_row!(Vector{Float32}(undef, hd), fmt, mine) == ggml_dequant(sym, ref, hd)

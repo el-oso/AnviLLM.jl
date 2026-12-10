@@ -87,7 +87,7 @@ function quantize_q8_0_ggml(x::AbstractArray{Float32})
     K = size(x, 1)
     iszero(K % 32) || throw(ArgumentError(lazy"rows of $K values do not fill blocks of 32 for Q8_0"))
     nrows = length(x) ÷ K
-    xc = vec(x)
+    xc = vec(Array{Float32}(x))
     nblk = K ÷ 32
     rowbytes = nblk * 34
     out = Vector{UInt8}(undef, nrows * rowbytes)
@@ -99,7 +99,7 @@ end
 
 function q8_0_block!(out::Vector{UInt8}, o::Int, x::Vector{Float32}, xi::Int)
     amax = 0.0f0
-    @inbounds for j in 0:31
+    for j in 0:31
         amax = max(amax, abs(x[xi + j]))
     end
     d = amax / 127.0f0
@@ -107,7 +107,7 @@ function q8_0_block!(out::Vector{UInt8}, o::Int, x::Vector{Float32}, xi::Int)
     u = reinterpret(UInt16, Float16(d))
     out[o] = UInt8(u & 0xff)
     out[o + 1] = UInt8(u >> 8)
-    @inbounds for j in 0:31
+    for j in 0:31
         out[o + 2 + j] = reinterpret(UInt8, unsafe_trunc(Int8, round(x[xi + j] * id, RoundNearestTiesAway)))
     end
     return out

@@ -27,6 +27,9 @@
     d = maximum(abs, b) / 127
     @test reinterpret(Float16, q[1:2])[1] == Float16(d)
     @test reinterpret(Int8, q[3:34]) == round.(Int8, b .* (1 / d), RoundNearestTiesAway)
+    # ggml's own quantizer is the reference, here and for a view
+    @test q == AnviLLM.ggml_quantize_chunk(GGUFForge.GGML_TYPE_Q8_0, w)
+    @test AnviLLM.ggml_quantize(GGUFForge.GGML_TYPE_Q8_0, view(w, :, 2:3)) == q[(2 * 34 + 1):end]
     @test_throws ArgumentError AnviLLM.ggml_quantize(GGUFForge.GGML_TYPE_Q8_0, w[1:48, :])
     withenv("ANVILLM_LIBGGML_BASE" => "/nonexistent/libggml-base.so") do
         @test_throws "set ANVILLM_LIBGGML_BASE" AnviLLM.libggml_base()
