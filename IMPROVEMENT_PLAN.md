@@ -425,3 +425,67 @@ selection) — nothing to fix.
   point, and the greedy-equality check folds into D's gate work).
 - **H, E, G, I unaffected.** I's eGPU roles stand; I-1 (CUDA audit) remains the
   hardware-free start.
+
+## 2b. Measured decode baseline (2026-12-10)
+
+Qwen4-35B-A3B Q4_K_M on the R9700, AMDGPU 2.13.1, greedy, 128 tokens, median of 3
+(`bench/remeasure/qwen4_baseline.jl`); llama.cpp is `~/Documents/claude/llama.cpp-qwen4`
+(c3e91d61a, HIP, which does have qwen4exp — this corrects V2's "local checkout predates
+the model"), `llama-bench` tg128 at depth.
+
+| depth | llama.cpp q8_0/q4_0 | AnviLLM q8_0/q4_0 plain | + draft head (best nmax) | AnviLLM f16 plain | + draft head |
+|---|---|---|---|---|---|
+| 1K | 59.9 | 95.7 | 128.0 (1) | 97.5 | 128.3 (1) |
+| 4K | 58.5 | 84.7 | 116.2 (1) | 84.5 | 125.6 (2) |
+| 32K | 50.2 | 82.0 | 107.7 (2) | 76.3 | 110.1 (2) |
+| 64K | 42.6 | 66.5 | 97.7 (2) | 68.4 | 100.8 (2) |
+| 125K | 33.9 | 79.2 | 77.9 (1) | 57.3 | 84.3 (2) |
+
+Only the plain q8_0/q4_0 cells at 4K, 32K and 125K are measured after the radix QSA select
+(0b251aa), which lifted them from 81.6/73.7/55.3 tok/s; the other cells predate it, and
+the deep ones ran with the slower select and are due a rerun.
+Acceptance with the draft head is 84–92% at nmax 1 and 57–72% at nmax 2. Prompt speed is
+2500 tok/s at 4K (llama.cpp 2100–2500 at shallow depth) and 1346 at 125K (llama.cpp 1617).
+A 32768-token draft vocabulary (N2a) changed nothing at 4K/32K (116/108 tok/s).
+
+**Where a plain step goes** (`bench/remeasure/kernel_times.jl`, net device time, q8_0/q4_0,
+after the radix select):
+
+| family | 4K µs | 125K µs |
+|---|---|---|
+| matvec (routed and dense) | 7279 (51%) | 6981 (49%) |
+| hyper-connection | 1908 | 1674 |
+| QSA attend | 1307 | 1201 |
+| router | 1001 | 932 |
+| delta-net | 902 | 820 |
+| output head | 891 | 888 |
+| QSA score + select + index-key | 671 | 1467 |
+| total | 14212 | 14183 |
+
+The weights one token reads sum to 3273 MB (`bench/remeasure/step_weight_bytes.jl`,
+computed from tensor sizes with 8 of 256 experts per layer, not counted on the device).
+The output head reads 540 MB in 0.89 ms (~610 GB/s, near the card's ~640). The
+matvec family reads roughly 2.2 GB in 7.3 ms (~300 GB/s) and the hyper-connection weights
+0.52 GB in 1.9 ms (~270 GB/s): those two are the decode lever. Unexplained: the timing
+script's recorded step is 14.2 ms (70.5 tok/s) where the decode loop runs 84.7 tok/s.
+
+In an nmax 2 cycle (2.28 tokens, 22.5 ms net at 4K) the matvec family is 11.4 ms, the
+router 2.5 ms (`route_topk` alone 1.4 ms over 124 one-workgroup launches) and the output
+head 2.0 ms; at 125K QSA score grows to 2.2 ms.
+
+**Speculative output equality.** With f16 caches speculative greedy output equals plain;
+with q8_0/q4_0 it can differ. Chunk and step logits agree to ~1e-5, and such a difference
+occasionally moves a quantized cache value by one quantum, which grows through later
+layers to logit differences of 0.1–1 and flips close top-2 choices. This is the
+condition `src/speculate.jl` states (equal wherever chunk and step logits are equal), not
+a bug; exact equality would need bit-identical chunk and step kernels.
+
+### Order after the baseline
+
+1. Matvec bandwidth: routed-expert and dense matvecs at ~300 of ~640 GB/s.
+2. Speculation window: confidence stop, cost-aware length, the draft head in a graph,
+   and the router's `route_topk` in a cycle.
+3. Hyper-connection fusion (~13% of a step).
+4. Prefill at long depth (behind llama.cpp at 125K), then B.
+5. Later: A, C, E (rotation measured no gain and 4–6% slower decode — decision open),
+   G, H, I.
