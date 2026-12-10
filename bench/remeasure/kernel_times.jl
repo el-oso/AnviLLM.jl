@@ -207,15 +207,15 @@ end
 
 # Net time per kernel family, by the kernel's name.
 const FAMILIES = [
-    "output head" => r"mv_id! 2048,248320|argmax|dequant_rows",
-    "router" => r"route_|mv_id! 2048,256,|mv_id! 2048,1,",
+    "output head" => r"mv_(id|cols)! 2048,248320|argmax|dequant_rows",
+    "router" => r"route_|mv_(id|cols)! 2048,256,|mv_(id|cols)! 2048,1,",
     "hyper-connection" => r"hc_|ple_",
     "QSA index-key" => r"qsa_store_keys|qsa_pool|qsa_query",
     "QSA score" => r"qsa_score",
     "QSA select" => r"qsa_select",
     "QSA attend" => r"qsa_attn|attn_heads",
     "delta-net" => r"delta_|conv_step|l2norm|rmsnorm_kernel",
-    "matvec" => r"mv_id",
+    "matvec" => r"mv_id|mv_cols",
 ]
 function family(l)
     i = findfirst(p -> occursin(p.second, l), FAMILIES)
