@@ -260,6 +260,19 @@ quant_format(::Val{:IQ3_S}) = IQ3_SFormat()
 quant_format(::Val{:IQ1_S}) = IQ1_SFormat()
 quant_format(::Val{:IQ1_M}) = IQ1_MFormat()
 
+# A GGMLType's dtype symbol — the one quant_format is keyed on and GGUFForge's tensor_meta
+# reports: the float types carry their Julia element type's name, every other type its GGML
+# name with the `GGML_TYPE_` prefix removed.
+const GGML_FLOAT_DTYPES = Dict{GGUFForge.GGMLType, Symbol}(
+    GGUFForge.GGML_TYPE_F32 => :Float32,
+    GGUFForge.GGML_TYPE_F16 => :Float16,
+    GGUFForge.GGML_TYPE_BF16 => Symbol("Core.BFloat16"),
+)
+
+ggml_dtype(ggml_type::GGUFForge.GGMLType) = get(GGML_FLOAT_DTYPES, ggml_type) do
+    Symbol(replace(String(Symbol(ggml_type)), "GGML_TYPE_" => ""))
+end
+
 # Values per quantization block, and the block's size in bytes (ggml's `block_*` structs).
 block_elems(::SuperblockFormat) = 256
 block_elems(::Block32Format) = 32
