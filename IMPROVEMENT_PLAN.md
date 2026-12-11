@@ -476,12 +476,15 @@ In an nmax 2 cycle (2.28 tokens, 22.5 ms net at 4K) the matvec family is 11.4 ms
 router 2.5 ms (`route_topk` alone 1.4 ms over 124 one-workgroup launches) and the output
 head 2.0 ms; at 125K QSA score grows to 2.2 ms.
 
-**Speculative output equality.** With f16 caches speculative greedy output equals plain;
-with q8_0/q4_0 it can differ. Chunk and step logits agree to ~1e-5, and such a difference
-occasionally moves a quantized cache value by one quantum, which grows through later
-layers to logit differences of 0.1–1 and flips close top-2 choices. This is the
-condition `src/speculate.jl` states (equal wherever chunk and step logits are equal), not
-a bug; exact equality would need bit-identical chunk and step kernels.
+**Speculative output equality.** Speculative greedy output can differ from plain with any
+cache type. Chunk and step logits agree to ~1e-5 on identical state, but the expert router
+has near-ties: on the 46-token prose prompt (f16 cache, nmax 2) layer 20's 8th and 9th
+router logits at position 104 are 1.4e-5 apart, the rounding difference between a state
+built by chunks and one built by steps swaps one expert, and the text first differs at
+generated token 141 where the top two logits are 0.018 apart. With q8_0/q4_0 a ~1e-5
+difference can also move a cache value by one quantum. This is the condition
+`src/speculate.jl` states (equal wherever chunk and step logits are equal), not a bug;
+exact equality would need bit-identical chunk and step kernels.
 
 ### Order after the baseline
 
