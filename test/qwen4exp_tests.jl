@@ -722,3 +722,39 @@ end
     release!(plain)
     release!(m)
 end
+
+@testitem "QSA's tiled block scoring equals the per-token kernel for every pool format" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random, KernelAbstractions
+    using AnviLLM: quantize_kv_row!, kv_row_bytes, cache_data, cache_block_format
+
+    rng = Xoshiro(11)
+    NH, D, KP = 3, 64, 4
+    NP = 300
+    LD = NP + 5
+    worst = Ref(0.0f0)
+    for fmt in (nothing, Q8_0Format(), Q4_0Format()), (T, p0, NJ, TT) in ((1, 700, 175, 8), (2, 701, 175, 8), (8, 698, 175, 8), (13, 697, 175, 4), (512, 500, NP, 8), (37, 1000, 250, 16))
+        keys = randn(rng, Float32, D, NP)
+        pk = if isnothing(fmt)
+            DevArray(Float16.(vec(keys)))
+        else
+            rb = kv_row_bytes(fmt, D)
+            data = vcat((quantize_kv_row!(Vector{UInt8}(undef, rb), fmt, keys[:, j]) for j in 1:NP)...)
+            DevArray(data)
+        end
+        pkdata, pkfmt = pk, fmt
+        qn = DevArray(randn(rng, Float32, NH * D * T))
+        pos = DevArray(Int32.(p0 .+ (0:(T - 1))))
+        scale = 1.0f0 / sqrt(Float32(D))
+        backend = get_backend(qn)
+        want = DevArray(fill(-1.0f0, LD * T))
+        got = DevArray(fill(-1.0f0, LD * T))
+        AnviLLM.qsa_score_kernel!(backend, 128)(want, qn, pkdata, pkfmt, pos, scale, LD, NJ, Val(NH), Val(D), Val(KP), Val(128); ndrange = 128 * T * cld(NJ, 128))
+        AnviLLM.qsa_score_tile_kernel!(backend, 128)(got, qn, pkdata, pkfmt, pos, scale, LD, NJ, T, Val(NH), Val(D), Val(KP), Val(128), Val(TT); ndrange = 128 * cld(T, TT) * cld(NJ, 128))
+        w, g = Array(want), Array(got)
+        @test any(>(0), w) && any(==(-1.0f0), w)    # some blocks scored, some masked
+        @test (w .== -1.0f0) == (g .== -1.0f0)
+        worst[] = max(worst[], maximum(abs.(w .- g)))
+        @test all(isapprox.(g, w; rtol = 1.0f-5, atol = 1.0f-6))
+    end
+    @info "largest score difference between the tiled and per-token kernels" worst[]
+end

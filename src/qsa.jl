@@ -316,6 +316,56 @@ end
     return nothing
 end
 
+@inline fma_tile(accs::NTuple{N, Float32}, qs, d, k, ::Val{N}) where {N} = ntuple(i -> muladd(qs[(d - 1) * N + i], k, accs[i]), Val(N))
+
+# Writes the scores of the tile's tokens `t0 .+ (0:(TT - 1))` for block `j` from their per-head sums `accs`.
+@inline function qsa_store_tile!(scores, accs, positions, t0, T, j, scale, LD, NJ, ::Val{NH}, ::Val{KP}, ::Val{TT}) where {NH, KP, TT}
+    for tt in 1:TT
+        t = t0 + tt - 1
+        if t < T && j < (Int(positions[t + 1]) + 1) ÷ KP && j < NJ
+            s = 0.0f0
+            for h in 1:NH
+                s += max(accs[(tt - 1) * NH + h], 0.0f0) * scale
+            end
+            scores[t * LD + j + 1] = s
+        end
+    end
+    return nothing
+end
+
+# Tokens per workgroup of `qsa_score_tile_kernel!`, which `qsa_choose!` uses from that many tokens on: 16 beat 8
+# and 32 on a 512-token chunk (32 tokens need 128 accumulators per thread), and fewer tokens leave most of a tile idle.
+const QSA_SCORE_TILE = 16
+
+# The same scores as `qsa_score_kernel!`, for `TT` consecutive tokens per workgroup: a block's key is read and
+# dequantized once for all of them. A workgroup takes `WG` blocks of the tokens `tile * TT .+ (0:(TT - 1))`.
+@kernel function qsa_score_tile_kernel!(scores, qn, pk, pkfmt, positions, scale, LD, NJ, T, ::Val{NH}, ::Val{D}, ::Val{KP}, ::Val{WG}, ::Val{TT}) where {NH, D, KP, WG, TT}
+    li = @index(Local, Linear)
+    gi = @index(Group, Linear) - 1
+    tile, jt = divrem(gi, cld(NJ, WG))
+    t0 = tile * TT
+    qs = @localmem Float32 (TT * NH * D,)
+    # qs[(d - 1) * TT * NH + tt * NH + h + 1] = d-th value of head h of the tile's token tt.
+    for i in li:WG:(TT * NH * D)
+        d, r = divrem(i - 1, TT * NH)
+        tt, h = divrem(r, NH)
+        qs[i] = t0 + tt < T ? qn[(t0 + tt) * NH * D + h * D + d + 1] : 0.0f0
+    end
+    @synchronize
+    j = jt * WG + li - 1
+    nvmax = 0
+    for tt in 0:(TT - 1)
+        t0 + tt < T && (nvmax = max(nvmax, (Int(positions[t0 + tt + 1]) + 1) ÷ KP))
+    end
+    if j < nvmax && j < NJ
+        accs = ntuple(_ -> 0.0f0, Val(TT * NH))
+        for d in 1:D
+            accs = fma_tile(accs, qs, d, cache_value(pk, pkfmt, j * D + d), Val(TT * NH))
+        end
+        qsa_store_tile!(scores, accs, positions, t0, T, j, scale, LD, NJ, Val(NH), Val(KP), Val(TT))
+    end
+end
+
 # sel[t * TOP .+ (1:min(nv, TOP))] = the blocks token t attends to among the `nv` complete ones: all of
 # them, or the `TOP` best by score, the lower block number first among equal scores. `WG` is 256: one
 # thread per bin of the digit histograms.
@@ -669,7 +719,12 @@ function qsa_choose!(s::QSAState, i::QSAIndexer, b, qraw, positions, T, njmax, e
     qsa_query_kernel!(backend, 128)(b.idx_qn, qraw, i.q_norm, positions, i.rope_base, Float32(eps), Val(NH), Val(D), Val(i.rot), Val(128), Val(W), backend; ndrange = 128 * NH * T)
     LD = cache_length(s.pk) ÷ D
     nj = min(njmax, LD)
-    qsa_score_kernel!(backend, 128)(b.idx_sc, b.idx_qn, cache_data(s.pk), cache_block_format(s.pk), positions, 1.0f0 / sqrt(Float32(D)), LD, nj, Val(NH), Val(D), Val(i.kpool), Val(128); ndrange = 128 * T * cld(nj, 128))
+    sc = 1.0f0 / sqrt(Float32(D))
+    if T < QSA_SCORE_TILE
+        qsa_score_kernel!(backend, 128)(b.idx_sc, b.idx_qn, cache_data(s.pk), cache_block_format(s.pk), positions, sc, LD, nj, Val(NH), Val(D), Val(i.kpool), Val(128); ndrange = 128 * T * cld(nj, 128))
+    else
+        qsa_score_tile_kernel!(backend, 128)(b.idx_sc, b.idx_qn, cache_data(s.pk), cache_block_format(s.pk), positions, sc, LD, nj, T, Val(NH), Val(D), Val(i.kpool), Val(128), Val(QSA_SCORE_TILE); ndrange = 128 * cld(T, QSA_SCORE_TILE) * cld(nj, 128))
+    end
     if T <= QSA_MULTI_T && nj >= QSA_MULTI_NJ
         G = nj >= 2 * QSA_MULTI_NJ ? QSA_MULTI_G : QSA_MULTI_G ÷ 2
         qsa_select_multi!(b.idx_sel, b.idx_sc, positions, LD, T, G, b.idx_ph, b.idx_st, b.idx_cnt, Val(i.kpool), Val(i.top), Val(W))
