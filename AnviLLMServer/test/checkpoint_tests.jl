@@ -289,3 +289,16 @@ end
     @test S.checkpoint_host_bytes(l, 327680, 32, 8192, 8192) == 6 * 1200 * MiB
     @test S.checkpoint_host_bytes(l, 327680, 32, 8192) == 32 * 1200 * MiB
 end
+
+@testitem "checkpoints: a host copy of a snapshot with layers that hold nothing" begin
+    using AnviLLM
+    # A layer of full-attention caches saves as an array of `nothing`.
+    rec = AnviLLM.RecurrentState(rand(Float32, 5), rand(Float32, 7))
+    aux = AnviLLM.HCAux(rand(Float32, 6), Int32.(1:4), zeros(Float32, 3))
+    snap = AnviLLM.Snapshot((Any[[nothing, nothing], [(rec,)]], aux))
+    host = AnviLLM.host_snapshot(snap)
+    @test host.saved[1][1] == [nothing, nothing]
+    @test host.saved[1][2][1][1].s == rec.s
+    @test host.saved[2].hist == aux.hist
+    @test_throws "unexpected device array" AnviLLM.host_snapshot(AnviLLM.Snapshot((Any[rand(Float32, 3)], nothing)))
+end

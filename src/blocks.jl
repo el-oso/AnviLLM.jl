@@ -669,7 +669,7 @@ end
 rollback_to!(t::Tuple, j) = foreach(x -> rollback_to!(x, j), t)
 rollback_to!(_, j) = nothing
 
-saved_state(a::AbstractArray, nctx, dup) = isbitstype(eltype(a)) ? throw(ArgumentError("unexpected device array in a block state")) : map(s -> saved_state(s, nctx, dup), a)
+saved_state(a::AbstractArray, nctx, dup) = eltype(a) <: Number ? throw(ArgumentError("unexpected device array in a block state")) : map(s -> saved_state(s, nctx, dup), a)
 saved_state(t::Union{Tuple, NamedTuple}, nctx, dup) = map(s -> saved_state(s, nctx, dup), t)
 saved_state(r::RecurrentState, nctx, dup) = RecurrentState(dup(r.conv), dup(r.s))
 saved_state(c::KVCache, nctx, dup) = c.nslots < nctx ? KVCache(dup(c.k), dup(c.v), c.nslots) : nothing
@@ -710,7 +710,7 @@ host_prefix(c::ByteCount, a::AbstractVector, units::Integer) = (c.n[] += units *
 position_units(a, nslots) = length(cache_data(a)) ÷ nslots
 
 # `take(array, units)` returns a host copy of `array`'s first `units` elements (`host_prefix`), or counts them.
-sequence_state(a::AbstractArray, nctx, len, take) = isbitstype(eltype(a)) ? throw(ArgumentError("unexpected device array in a block state")) : map(s -> sequence_state(s, nctx, len, take), a)
+sequence_state(a::AbstractArray, nctx, len, take) = eltype(a) <: Number ? throw(ArgumentError("unexpected device array in a block state")) : map(s -> sequence_state(s, nctx, len, take), a)
 sequence_state(t::Union{Tuple, NamedTuple}, nctx, len, take) = map(s -> sequence_state(s, nctx, len, take), t)
 sequence_state(r::RecurrentState, nctx, len, take) = RecurrentState(take(r.conv, length(r.conv)), take(r.s, length(r.s)))
 sequence_state(::Nothing, nctx, len, take) = nothing
