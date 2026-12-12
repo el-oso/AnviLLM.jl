@@ -531,8 +531,11 @@ half-layer is two launches (norm+down+inject, then up+mix, with the combine fold
 next read) where AnviLLM uses six (487 launches, ~26% of a step).
 
 1. Hyper-connection fusion to Strata's two launches per half-layer (done: ee03953).
-2. Prefill at long depth (§2c): a tiled score kernel that dequantizes a key tile once for
-   several tokens, then dequantization once per tile in attend, then a faster select; then B.
+2. Prefill at long depth (§2c). The tiled score kernel (a907482, 16 tokens per workgroup) is
+   done: score 189.5 → 29.2 ms per 125K chunk, prompt tok/s q8_0/q4_0 1338 → 1714 at 125K and
+   1822 → 1940 at 32K (llama.cpp 1617 / 2290), f16 1972 → 2030 at 125K. Next: dequantization
+   once per tile in attend (q8_0/q4_0 122.5 ms against f16 73.1), then a faster select
+   (38.3 ms against llama.cpp's ~9); then B.
 3. Speculation window (§2c): confidence stop, cost-aware length, the draft head in a graph,
    and the router's `route_topk` in a cycle.
 4. Later: A, C, E (rotation measured no gain and 4–6% slower decode — decision open),
