@@ -536,7 +536,40 @@ next read) where AnviLLM uses six (487 launches, ~26% of a step).
    1822 → 1940 at 32K (llama.cpp 1617 / 2290), f16 1972 → 2030 at 125K. Next: dequantization
    once per tile in attend (q8_0/q4_0 122.5 ms against f16 73.1), then a faster select
    (38.3 ms against llama.cpp's ~9); then B.
-3. Speculation window (§2c): confidence stop, cost-aware length, the draft head in a graph,
-   and the router's `route_topk` in a cycle.
-4. Later: A, C, E (rotation measured no gain and 4–6% slower decode — decision open),
-   G, H, I.
+   Attend with 8-value cache loads (5ef0d2f): prompt tok/s q8_0/q4_0 3187 / 2777 / 2342 at
+   4K / 32K / 125K (llama.cpp 2499 / 2297 / 1617), f16 3251 / 2893 / 2521; decode q8_0/q4_0
+   94.3 at 4K, 87.5 at 125K. Left at 125K per chunk: select 38 ms, score 29, matmul 67, MoE 50.
+   Next: a faster select.
+3. Speculation window (§2c): find what Strata does on the 951-token prompt (143.4 against
+   115.8; not lookup drafting, see below), confidence stop, cost-aware length, the draft head
+   in a graph, the router's `route_topk` in a cycle, and a single-step path for lookup-only
+   cycles.
+4. Startup time: the service took ~29 s to listen and 127 s to load qwen4 before the first
+   reply. Decompose (package load, weight reading, GPU kernel compilation, tuning, warm-up)
+   before choosing precompile workloads, GPUCompiler's disk cache or loader changes.
+5. Later: A, C, E (rotation measured no gain and 4–6% slower decode — decision open),
+   G, H, I; the remaining ~1.5 GiB of device memory over llama.cpp.
+
+### Results 2026-12-12
+
+- **Device memory** (81ae841, 5ba5f6f): the dense-attention scratch of QSA layers is sized by
+  `dense_until` (645 → 4 MiB in each of the target and the draft head) and the token embedding
+  stays in host memory: 1798 MiB less at rest at ctx 327680, q8_0/q4_0, draft head; outputs
+  and speed unchanged. About 1.5 GiB over llama.cpp's estimate remains: the draft head's own
+  tensors (0.53 GiB), the QSA chunk-score scratch (0.31), recurrent copies (0.49) and ~1 GiB
+  unattributed, plus 319 MiB that appear during a 125K prefill.
+- **N-gram lookup drafting** (4bb25ce, c8b5417): all five llama.cpp types, with and without the
+  draft head. On the four Strata prompts lookup does not beat the head alone (draft-max 2:
+  142.4 / 117.1 / 115.8 / 121.0 against Strata's 145.9 / 127.4 / 143.4 / 119.7): at llama.cpp's
+  defaults it drafts nothing, and smaller n-grams are accepted ~50% against the head's 60–70%.
+  Lookup alone runs at 0.9x plain (10.86 ms per headless cycle against 9.8 ms per step). Verify
+  chunks of 16+ tokens differ from single steps by up to ~0.1 in the logits (≤ 8 tokens: 1e-4).
+- **Context checkpoints and a host prompt cache** (5fe856b–22eb3bf): `--ctx-checkpoints`,
+  `--checkpoint-min-step` and `--cache-ram` as in llama-server, with checkpoints and cache
+  bounded together by `--cache-ram`. A side request no longer discards the held conversation;
+  a 322,800-token state parks in 1.9 s and returns in 0.4 s. Checkpoints cost ~3% of prompt
+  speed; host RSS reaches 7.7 GiB with the cache full.
+- **Metal** (deferred): Float16 staging of block caches and AMDGPU as a weak dependency of the
+  server are on a parked branch, untested on AMD. On brutus, Qwen3.8-27B with q4_0 caches runs
+  prompts at 110 / 58 tok/s at depth 16K / 32K against llama.cpp's 139 / 102; Qwen4 needs
+  expert offload on Metal to fit in 32 GB.
