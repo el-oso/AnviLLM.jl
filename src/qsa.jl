@@ -118,9 +118,10 @@ buffers(q::QSAttention, s::QSAState) = merge_buffers(buffers(q.attn, s.kv), qsa_
 
 # --- Kernels -----------------------------------------------------------------------------
 
-# `accs[h] += q[h][d] * k` for each head `h` of a key/value head, and `accs[h] += p[h][i] * v`.
+# `accs[h] += q[h][d] * k` for each head `h` of a key/value head.
 @inline fma_heads(accs::NTuple{G, Float32}, qs, d, k, ::Val{HD}) where {G, HD} = ntuple(h -> muladd(qs[(h - 1) * HD + d], k, accs[h]), Val(G))
-@inline fma_probs(accs::NTuple{G, Float32}, sc, i, v, ::Val{CH}) where {G, CH} = ntuple(h -> muladd(sc[(h - 1) * CH + i + 1], v, accs[h]), Val(G))
+# `accs[h]` plus head `h`'s probability of cell `i` times the 8 values `v`.
+@inline fma_probs8(accs::NTuple{G, NTuple{8, Float32}}, sc, i, v, ::Val{CH}) where {G, CH} = ntuple(h -> muladd.(sc[(h - 1) * CH + i + 1], v, accs[h]), Val(G))
 
 # The values one thread of a store kernel writes: a block of `fmt`, or one value of a plain cache.
 store_unit(::Nothing) = 1
@@ -607,6 +608,47 @@ end
 end
 @inline qsa_valid(r, ::Val{KP}, ::Val{TOP}) where {KP, TOP} = (nv = (r + 1) ÷ KP; cnt = min(nv, TOP); (nv, cnt, KP * cnt + (r + 1) % KP))
 
+# The scores of the `G` query heads in `qs` with the key row at value offset `row` of `kc`, 8 values at a time.
+@inline function qsa_key_scores(kc, fmt, row, qs, ::Val{G}, ::Val{HD}) where {G, HD}
+    accs = ntuple(_ -> 0.0f0, Val(G))
+    for i in 0:(HD ÷ 8 - 1)
+        accs = head_dots(accs, qs, cache_load8(kc, fmt, row + 8i), 8i, Val(HD))
+    end
+    return accs
+end
+
+# The part's `pacc`: for each head, the values of its cells weighted by the probabilities in `sc`.
+# `HD ÷ 8` lanes cover a row 8 values each, and the `WG ÷ (HD ÷ 8)` lane groups take the
+# cells in turn; the groups' sums are added one group at a time in `red` (the part's queries, no longer needed).
+@inline function qsa_value_pass!(pacc, red, sc, vc, vfmt, sel, t, nv, cnt, s0, nloc, kvh, sp, li, ::Val{G}, ::Val{NKV}, ::Val{HD}, ::Val{NS}, ::Val{CH}, ::Val{SPLIT}, ::Val{KP}, ::Val{TOP}, ::Val{WG}) where {G, NKV, HD, NS, CH, SPLIT, KP, TOP, WG}
+    NH = G * NKV
+    NL = HD ÷ 8
+    NG = WG ÷ NL
+    d8, grp = (li - 1) % NL, (li - 1) ÷ NL
+    accs = ntuple(_ -> zero8(), Val(G))
+    i = grp
+    while i < nloc
+        pos = qsa_cell(sel, t, s0 + i, cnt, nv, Val(KP), Val(TOP))
+        v = cache_load8(vc, vfmt, ((pos % NS) * NKV + kvh) * HD + 8 * d8)
+        accs = fma_probs8(accs, sc, i, v, Val(CH))
+        i += NG
+    end
+    for r in 0:(NG - 1)
+        if grp == r
+            for h in 1:G, k in 1:8
+                o = (h - 1) * HD + 8 * d8 + k
+                red[o] = r == 0 ? accs[h][k] : red[o] + accs[h][k]
+            end
+        end
+        @synchronize
+    end
+    for o in li:WG:(G * HD)
+        h, d = divrem(o - 1, HD)
+        pacc[(((t * NH + kvh * G + h) * SPLIT + sp) * HD) + d + 1] = red[o]
+    end
+    return nothing
+end
+
 # Token `t`'s query heads of key/value head `kvh` (`G` of them) against the cells `sp * CH` on of its `nvalid`:
 # for each head the part's largest score `pm`, the sum `pl` of the exponentials of the scores less it, and
 # `pacc`, the values weighted by those exponentials. One workgroup per (token, kvh, part); a cell's key and
@@ -636,11 +678,7 @@ end
     for i in (li - 1):WG:(nloc - 1)
         pos = qsa_cell(sel, t, s0 + i, cnt, nv, Val(KP), Val(TOP))
         row = ((pos % NS) * NKV + kvh) * HD
-        accs = ntuple(_ -> 0.0f0, Val(G))
-        for d in 1:HD
-            kv = cache_value(kc, kfmt, row + d)
-            accs = fma_heads(accs, qs, d, kv, Val(HD))
-        end
+        accs = qsa_key_scores(kc, kfmt, row, qs, Val(G), Val(HD))
         for h in 1:G
             sc[(h - 1) * CH + i + 1] = accs[h]
         end
@@ -665,17 +703,7 @@ end
             pl[o] = l
         end
     end
-    for d in li:WG:HD
-        accs = ntuple(_ -> 0.0f0, Val(G))
-        for i in 0:(nloc - 1)
-            pos = qsa_cell(sel, t, s0 + i, cnt, nv, Val(KP), Val(TOP))
-            vv = cache_value(vc, vfmt, ((pos % NS) * NKV + kvh) * HD + d)
-            accs = fma_probs(accs, sc, i, vv, Val(CH))
-        end
-        for h in 1:G
-            pacc[(((t * NH + kvh * G + h - 1) * SPLIT + sp) * HD) + d] = accs[h]
-        end
-    end
+    qsa_value_pass!(pacc, qs, sc, vc, vfmt, sel, t, nv, cnt, s0, nloc, kvh, sp, li, Val(G), Val(NKV), Val(HD), Val(NS), Val(CH), Val(SPLIT), Val(KP), Val(TOP), Val(WG))
 end
 
 # out[(t * NH + h) * HD + d] = the parts of (t, h) combined.
@@ -743,6 +771,8 @@ function qsa_attend!(att, q, qstride, s::QSAState, i::QSAIndexer, sp::AttentionS
     NH, NKV, HD = sp.nh, sp.nkv, sp.hd
     SPLIT = qsa_split(T)
     CH = cld(qsa_slots(i), SPLIT)
+    (HD % 8 == 0 && 256 % (HD ÷ 8) == 0) ||
+        throw(ArgumentError(lazy"QSA attention needs a head size of 8 to 256 values with 256 divisible by its eighth, not $HD"))
     qsa_attn_part_kernel!(backend, 256)(
         b.qsa_m, b.qsa_l, b.qsa_acc, q, cache_data(c.k), cache_data(c.v), cache_block_format(c.k), cache_block_format(c.v), b.idx_sel, positions, qstride, Val(NH ÷ NKV), Val(NKV), Val(HD), Val(c.nslots), Val(CH), Val(SPLIT), Val(i.kpool), Val(i.top), Val(256), Val(W), backend;
         ndrange = 256 * T * NKV * SPLIT,

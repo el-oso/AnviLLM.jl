@@ -758,3 +758,62 @@ end
     end
     @info "largest score difference between the tiled and per-token kernels" worst[]
 end
+
+@testitem "QSA attention over every key and value cache format equals a Float64 reference for every token count and cell count" setup = [Dev] begin
+    using AnviLLM, GGUFForge, Random
+
+    rng = Xoshiro(23)
+    D, NH, KP, ROT = 32, 2, 4, 16
+    HD, AH, NKV, NS = 256, 16, 2, 700
+    dummy = AnviLLM.QWeight(DevArray(zeros(Float32, 8)), F32Format(), 8, 1)
+    nilkeys = DevArray(zeros(Float16, 8))
+    function store(fmt, x)
+        fmt isa F16Format && return DevArray(Float16.(vec(x))), Float64.(Float16.(x))
+        bytes = reduce(vcat, [AnviLLM.quantize_kv_row!(zeros(UInt8, AnviLLM.kv_row_bytes(fmt, HD)), fmt, r) for r in eachcol(reshape(x, HD, :))])
+        held = reduce(vcat, [AnviLLM.dequantize_kv_row!(zeros(Float32, HD), fmt, r) for r in eachcol(reshape(bytes, :, NKV * NS))])
+        return AnviLLM.BlockRows(fmt, DevArray(bytes)), reshape(Float64.(held), NKV * HD, NS)
+    end
+    formats = (F16Format(), Q8_0Format(), Q4_0Format())
+    held = Dict(f => [store(f, randn(rng, Float32, NKV * HD, NS)) for _ in 1:2] for f in formats)
+    worst = Ref((0.0, 0.0))
+    # (tokens, first position, blocks chosen): below, across and above the positions attended densely
+    # (`KP * (TOP + 1) - 1`), and with fewer cells than a lane group takes (`TOP = 6`) or many more.
+    for (T, p0, TOP) in ((1, 30, 6), (3, 24, 6), (16, 5, 6), (512, 150, 6), (3, 400, 130), (16, 300, 130), (512, 100, 130)), (fk, fv) in ((F16Format(), F16Format()), (Q8_0Format(), Q4_0Format()), (Q4_0Format(), Q8_0Format()), (Q8_0Format(), F16Format()), (F16Format(), Q4_0Format()), (Q8_0Format(), Q8_0Format()), (Q4_0Format(), Q4_0Format()))
+        idx = AnviLLM.QSAIndexer(dummy, dummy, DevArray(ones(Float32, D)), DevArray(ones(Float32, D)), NH, D, KP, TOP, ROT, 1.0f4)
+        kd, kc = held[fk][1]
+        vd, vc = held[fv][2]
+        pos = Int32.(p0:(p0 + T - 1))
+        sel = zeros(Int32, TOP, T)
+        for t in 1:T
+            nv = (pos[t] + 1) ÷ KP
+            sel[1:min(nv, TOP), t] = nv <= TOP ? (0:(nv - 1)) : sort(randperm(rng, nv)[1:TOP] .- 1)
+        end
+        q = randn(rng, Float32, AH * HD, T) ./ 4
+        parts = AnviLLM.qsa_split(T) * T * AH
+        z(n) = DevArray(zeros(Float32, n))
+        b = (idx_sel = DevArray(vec(sel)), qsa_m = z(parts), qsa_l = z(parts), qsa_acc = z(parts * HD))
+        att = z(AH * HD * T)
+        sq = AnviLLM.QSAState(AnviLLM.KVCache(kd, vd, NS), nilkeys, nilkeys)
+        AnviLLM.qsa_attend!(att, DevArray(vec(q)), AH * HD, sq, idx, AnviLLM.AttentionSpec(HD, AH, NKV, 0, false, 1.0f4), b, DevArray(pos), T)
+        got = reshape(Array(att), AH * HD, T)
+        for t in 1:T
+            r = pos[t]
+            nv = (r + 1) ÷ KP
+            blocks = Int.(sel[1:min(nv, TOP), t])
+            cells = vcat([collect((j * KP):(j * KP + KP - 1)) for j in blocks]..., collect((nv * KP):r))
+            for h in 1:AH
+                kvh = (h - 1) ÷ (AH ÷ NKV)
+                K = kc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1]
+                V = vc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1]
+                sc = K' * Float64.(q[((h - 1) * HD + 1):(h * HD), t])
+                pr = exp.(sc .- maximum(sc))
+                pr ./= sum(pr)
+                want = V * pr
+                err = maximum(abs.(got[((h - 1) * HD + 1):(h * HD), t] .- want))
+                worst[] = max.(worst[], (err, err / maximum(abs, want)))
+                @test err < 2.0e-5 * maximum(abs, want) + 1.0e-6
+            end
+        end
+    end
+    @info "largest difference from the Float64 reference (absolute, relative to the row's largest value)" worst[]
+end
