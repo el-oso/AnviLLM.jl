@@ -11,7 +11,7 @@
 # prefix puts the state after that prefix back ([`rollback!`](@ref)).
 
 """
-    Speculator(m, head, st, ds; nmax = 2, sampling = nothing, seed = 0)
+    Speculator(m, head, st, ds; nmax = 2, mtp_max = nmax, lookup = nothing, sampling = nothing, seed = 0)
 
 Speculative decoding for target model `m` and its [`DraftHead`](@ref) `head`, with the
 target's state `st` (made with `chunk >= nmax + 1`) and the head's `ds` (a
@@ -21,6 +21,11 @@ the tokens are draws from `sample!`'s distribution for the target, by the rule o
 [`verify!`](@ref), reproducible from `seed`. The constructor runs every chunk size a cycle
 takes once, so that decoding does not wait for their kernels' compilation; this clears
 `st`'s recurrent state and overwrites `nmax + 2` positions of both caches.
+
+A cycle proposes at most `nmax` tokens. With a [`Lookup`](@ref) as `lookup`, a cycle takes
+the draft the lookup makes from the token history when it has one, as llama.cpp's n-gram
+types come before its model drafts, and otherwise the head's chain of at most `mtp_max`
+tokens. A lookup draft may be longer than the chain: `nmax` is the longer of the two.
 """
 mutable struct Speculator{M <: Model, H <: DraftHead, S <: ModelState, D <: DraftState, V, I}
     m::M
@@ -41,10 +46,16 @@ mutable struct Speculator{M <: Model, H <: DraftHead, S <: ModelState, D <: Draf
     rejection::Union{Nothing, Rejection}   # `nothing` for greedy decoding
     history::Vector{Int}   # the prompt and the tokens chosen so far, for the penalties
     bias::Union{Nothing, Sampler}   # adds the logit bias to the logits greedy decoding takes the largest of
+    lookup::Union{Nothing, Lookup}   # drafts from the token history, tried before the head
+    mtp_max::Int     # the longest chain the head proposes
+    lookup_cycles::Int   # cycles that checked a lookup draft
+    lookup_drafted::Int
+    lookup_accepted::Int
 end
 
-function Speculator(m::Model, head::DraftHead, st::ModelState, ds::DraftState; nmax::Integer = 2, sampling::Union{Nothing, SamplingParams} = nothing, seed::Integer = 0)
+function Speculator(m::Model, head::DraftHead, st::ModelState, ds::DraftState; nmax::Integer = 2, mtp_max::Integer = nmax, lookup::Union{Nothing, Lookup} = nothing, sampling::Union{Nothing, SamplingParams} = nothing, seed::Integer = 0)
     nmax >= 0 || throw(ArgumentError(lazy"nmax = $nmax must not be negative"))
+    0 <= mtp_max <= nmax || throw(ArgumentError(lazy"mtp_max = $mtp_max must be between 0 and nmax = $nmax"))
     nmax < st.pre.chunk || throw(ArgumentError(lazy"nmax = $nmax drafts and the last token do not fit the state's chunk of $(st.pre.chunk)"))
     ds.chunk >= st.pre.chunk || throw(ArgumentError(lazy"the draft state's chunk ($(ds.chunk)) is smaller than the target's ($(st.pre.chunk))"))
     hidden_width(m) == hidden_width(head.model) || throw(DimensionMismatch("the draft head and the target have different hidden sizes"))
@@ -54,7 +65,7 @@ function Speculator(m::Model, head::DraftHead, st::ModelState, ds::DraftState; n
     hw = hidden_width(m)
     sp = Speculator(
         m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, hw * (nmax + 1)), z(Float32, hw),
-        z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[], nothing,
+        z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(mtp_max), 0, 0, 0,
     )
     return configure!(warm_chunks!(sp), sampling, seed)
 end
@@ -191,7 +202,8 @@ function first_token!(sp::Speculator, prompt::AbstractVector{<:Integer}; constra
     sp.n = length(prompt)
     sp.rows = [first_token]
     copyto!(view(ds.hs, 1:hidden_width(m)), sp.pending)
-    sp.cycles = sp.drafted = sp.accepted = 0
+    sp.cycles = sp.drafted = sp.accepted = sp.lookup_cycles = sp.lookup_drafted = sp.lookup_accepted = 0
+    isnothing(sp.lookup) || lookup_begin!(sp.lookup, Int.(prompt))
     return first_token
 end
 
@@ -233,9 +245,19 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax, constraint = nothing)
     drafts = Int[]
     proposed = Int[]
     draft_rows!(ds, head, sp.rows, ds.hs, sp.n + 1 - length(sp.rows))
-    if nmax > 0
+    # A draft copied from the token history comes first; the head's chain only when there is none.
+    lookup_draft = isnothing(sp.lookup) ? Int[] : lookup_draft!(sp.lookup, sp.history, nmax)
+    if !isempty(lookup_draft)
+        drafts = copy(lookup_draft)
+        if !isnothing(sp.rejection)
+            for (i, t) in enumerate(drafts)
+                propose_point!(sp.rejection, i, t)
+            end
+        end
+    elseif nmax > 0 && sp.mtp_max > 0
+        nchain = min(nmax, sp.mtp_max)
         h = last_hidden(ds, head, length(sp.rows))
-        for i in 1:nmax
+        for i in 1:nchain
             i > 1 && draft_step!(ds, head, h, sp.n + i - 1)
             if isnothing(sp.rejection)
                 add_bias!(sp, ds.logits)
@@ -247,7 +269,7 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax, constraint = nothing)
             copyto!(view(sp.drafts, i:i), ds.st.row)
             i > 1 && (h = step_hidden(ds.st, head.model))
         end
-        drafts = isnothing(sp.rejection) ? Int.(Array(sp.drafts)[1:nmax]) : proposed
+        drafts = isnothing(sp.rejection) ? Int.(Array(sp.drafts)[1:nchain]) : proposed
     end
     k = length(drafts)
     # Check: the target on the last token and the proposals.
@@ -296,6 +318,12 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax, constraint = nothing)
     sp.cycles += 1
     sp.drafted += k
     sp.accepted += a
+    if !isempty(lookup_draft)
+        sp.lookup_cycles += 1
+        sp.lookup_drafted += k
+        sp.lookup_accepted += a
+        lookup_accept!(sp.lookup, a)
+    end
     # The head will see the tokens kept and the new one, each with the target's output before it.
     nrows = a + 2
     hs = view(ds.hs, 1:(n * nrows))
@@ -316,7 +344,8 @@ penalty_history(sp::Speculator, proposed) = has_penalties(sp.rejection.target.pa
     generate!(sp::Speculator, prompt, ntokens; eog = Returns(false)) -> Vector{Int}
 
 Decoding of `ntokens` tokens (fewer after a token `eog` accepts, which is included)
-after `prompt`. Statistics of the run are `sp.cycles`, `sp.drafted` and `sp.accepted`.
+after `prompt`. Statistics of the run are `sp.cycles`, `sp.drafted` and `sp.accepted`, and, of the
+cycles that took a lookup draft, `sp.lookup_cycles`, `sp.lookup_drafted` and `sp.lookup_accepted`.
 """
 function generate!(sp::Speculator, prompt::AbstractVector{<:Integer}, ntokens::Integer; eog = Returns(false))
     out = [start!(sp, prompt)]

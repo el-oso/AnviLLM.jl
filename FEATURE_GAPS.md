@@ -118,8 +118,8 @@ The default sampler order (penalties, top-k, top-p, min-p, temperature) runs on 
 | Separate draft model | `-md`, `--spec-type draft-simple` | Missing | `src/draft.jl:32` | The draft must be a next-token-prediction block of the same model; a small independent model is not supported. |
 | EAGLE3 | `--eagle3`, `draft-eagle3` | Missing | n/a | |
 | DFlash / DSpark | `--dflash`, `draft-dflash`, `draft-dspark` | Missing | `INFERENCE_PLAN.md:228` | Muse's DFlash noted as unsupported. |
-| n-gram variants | `--spec-type ngram-simple/map-k/map-k4v/mod/cache` | Missing | n/a | No draft-free lookup decoding. |
-| Lookup cache files | `-lcs`, `-lcd` | Missing | n/a | |
+| n-gram variants | `--spec-type ngram-simple/map-k/map-k4v/mod/cache` | Partial | `src/ngram.jl`, `speculate.jl` (`cycle!`), `server.jl` (`spec_lookup`) | The five types with llama.cpp's parameters (`--spec-ngram-*`) and defaults; a cycle takes the lookup draft when one exists, else the head's chain (llama.cpp's order). Needs `--draft` (the speculator runs on the head); drafts are cut to `--spec-ngram-max` (default 16) because the recurrent-state trail holds that many copies; not in `--models-dir` mode. Sampled replies check a lookup draft as a point-mass proposal. |
+| Lookup cache files | `-lcs`, `-lcd` | Has | `src/ngram.jl` (`NgramCache`) | llama.cpp's file format, read and written; the dynamic file is saved when the engine closes. Used by `ngram-cache`. |
 | Draft min / p-min / p-split | `--draft-min`, `--spec-draft-p-min`, `--spec-draft-p-split` | Missing | `engine.jl:368` | Fixed proposal count per cycle; no confidence threshold or tree. |
 | Draft max | `--draft-max` | Has | `server.jl:449`, `router.jl:291` | |
 | Disable drafting per model | n/a | Has | `router.jl:323` | `draft = false` in the override file. |
@@ -201,7 +201,7 @@ The default sampler order (penalties, top-k, top-p, min-p, temperature) runs on 
 9. Sampler gaps: closed except `n` (several completions), adaptive-p, `infill`.
 10. (Done) RoPE scaling (YaRN, linear), the `--rope-*` and `--yarn-*` options and the context cap at the training context: context capacity. What is left is the unexplained differences on gemma-4 listed in the Positional encoding table.
 11. `/metrics`, `/slots`, `timings` in responses, `POST /props`: operations. Needed for monitoring and for UI features (timing display, slot status).
-12. Separate draft model, n-gram and lookup speculative decoding, draft thresholds: speed. Only the model's own MTP head is used; models without one (gemma4, muse) cannot be accelerated, and repetitive agent output gets no draft-free speedup.
+12. Separate draft model, draft thresholds: speed. N-gram and lookup drafts exist (see the table) but run on the model's MTP head; models without one (gemma4, muse) cannot be accelerated.
 13. `--reasoning-budget`, `--reasoning-format none/deepseek-legacy`, server-level `--chat-template`, `--chat-template-kwargs`: accuracy and API compatibility. Runaway thinking cannot be capped, and a bad GGUF template cannot be replaced.
 14. Command-line sampling defaults (`--temp`, `--top-k`, ...) and `--cors-*`, `--api-prefix`: API compatibility. Defaults can only be set per model in a TOML file, and browser clients on another origin need CORS headers.
 15. Embeddings, rerank, `/completion`, `/v1/completions`, `/infill`, `/v1/responses`: API compatibility. Editors that use FIM or OpenAI completions, and RAG pipelines, cannot use the server.

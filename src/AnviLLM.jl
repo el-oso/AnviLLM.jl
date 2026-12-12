@@ -31,6 +31,7 @@ include("sampling_params.jl")
 include("sampler_chain.jl")
 include("sampling.jl")
 include("draft.jl")
+include("ngram.jl")
 include("rejection.jl")
 include("speculate.jl")
 include("junction.jl")
@@ -48,7 +49,8 @@ export load_expert_weights, load_fused_weights
 export clear_tuning!
 export RopeScaling, rope_layer, rope_trained_ctx
 export dequant_rows!, rmsnorm!, rope_neox!, attention!, attention_scratch_length, residual_norm!, attn_heads!, greedy!
-export Speculator, generate!, Rejection, propose!, verify!, sample_probs!, DraftHead, DraftState, load_draft_head, read_draft_vocab, draft_rows!, draft_step!
+export Lookup, NgramSimple, NgramMap, NgramMod, NgramCache, lookup_begin!, lookup_draft!, lookup_accept!, lookup_close!, spec_types_from_names
+export Speculator, generate!, Rejection, propose!, propose_point!, verify!, sample_probs!, DraftHead, DraftState, load_draft_head, read_draft_vocab, draft_rows!, draft_step!
 export QWeight, forward!, prefill!, shift_context!, shift_refusal, reset!, Snapshot, snapshot, snapshot!, restore!, SamplingParams, Sampler, sample!, resample!, apply_token_mask!
 export load_hf, load_model, Model, ModelState, Sublayer, OutputHead, NoNorm, AttentionSpec, Attention, GLU, MoE, Parallel, DeltaNetSpec, GatedDeltaNet
 export AbstractQuantFormat, Q4KFormat, Q5KFormat, Q6KFormat, Q4_0Format, Q8_0Format, F32Format, BF16Format, quant_format

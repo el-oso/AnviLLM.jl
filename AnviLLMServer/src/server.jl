@@ -390,10 +390,34 @@ end
 
 Base.wait(s::ModelServer) = wait(s.http)
 
+# llama.cpp's integer n-gram options, which `AnviLLM.Lookup` takes as keywords of the same names.
+const LOOKUP_INT_FLAGS = (
+    "--spec-ngram-simple-size-n", "--spec-ngram-simple-size-m", "--spec-ngram-simple-min-hits",
+    "--spec-ngram-map-k-size-n", "--spec-ngram-map-k-size-m", "--spec-ngram-map-k-min-hits",
+    "--spec-ngram-map-k4v-size-n", "--spec-ngram-map-k4v-size-m", "--spec-ngram-map-k4v-min-hits",
+    "--spec-ngram-mod-n-match", "--spec-ngram-mod-n-min", "--spec-ngram-mod-n-max",
+)
+
+# The lookup drafters `spec_type` names (llama.cpp's `--spec-type`), `nothing` when it names none. `draft-mtp` and `draft`
+# go together; without `spec_type` the lookup options are not given.
+function spec_lookup(spec_type, draft, options)
+    if isnothing(spec_type)
+        isempty(options) || throw(ArgumentError("the n-gram options and lookup caches need spec_type"))
+        return nothing
+    end
+    types, mtp = AnviLLM.spec_types_from_names(spec_type)
+    mtp && isnothing(draft) && throw(ArgumentError("--spec-type draft-mtp needs --draft"))
+    !mtp && !isnothing(draft) && throw(ArgumentError("--draft is the draft-mtp type: add it to --spec-type"))
+    isempty(types) && return nothing
+    isnothing(draft) && throw(ArgumentError("n-gram speculation runs on the draft head for now: give --draft and draft-mtp"))
+    return AnviLLM.Lookup(types; options...)
+end
+
+
 """
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
-          ssl_key = nothing, draft = nothing, draft_max = 2, ui = nothing, watchdog = WATCHDOG,
+          ssl_key = nothing, draft = nothing, draft_max = 2, spec_type = nothing, spec_ngram_max = 16, lookup_options = (;), ui = nothing, watchdog = WATCHDOG,
           cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0, expert_cache_mib = nothing,
           rope = RopeScaling()) -> ModelServer
 
@@ -408,6 +432,9 @@ dropped) and excludes `api_key`. With `ssl_cert` and `ssl_key`, the paths of a P
 chain and its private key, the server speaks HTTPS; give both or neither. With `draft`, the path of
 the model's next-token-prediction block, replies are
 decoded speculatively with up to `draft_max` proposals per step (see [`Engine`](@ref)).
+With `spec_type`, llama.cpp's comma-separated `--spec-type` names, the n-gram types (`ngram-simple`, `ngram-map-k`,
+`ngram-map-k4v`, `ngram-mod`, `ngram-cache`) also draft from the token history, up to `spec_ngram_max` tokens a step; `draft-mtp`
+names the draft head and goes with `draft`. `lookup_options` holds their parameters (see [`AnviLLM.Lookup`](@ref)).
 With `ui`, the path of a llama.cpp web UI build (its `dist` directory), the UI is served at `/`
 without an API key and the endpoints it reads at startup (`GET /props`) are answered.
 `cache_type_k` and `cache_type_v` name the key and value cache types ([`cache_format`](@ref)).
@@ -425,7 +452,7 @@ With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.c
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
         chunk::Integer = 512, alias = nothing, api_key = nothing, api_key_file = nothing,
-        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2, ui = nothing, watchdog::Real = WATCHDOG,
+        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2, spec_type::Union{Nothing, AbstractString} = nothing, spec_ngram_max::Integer = 16, lookup_options::NamedTuple = (;), ui = nothing, watchdog::Real = WATCHDOG,
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16",
         context_shift::Bool = false, keep::Integer = 0,
         expert_cache_mib::Union{Nothing, Integer} = nothing,
@@ -438,7 +465,8 @@ function serve(
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
     defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
     prefill_assistant || (defaults["prefill_assistant"] = false)
-    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, defaults, rope)
+    lookup = spec_lookup(spec_type, draft, lookup_options)
+    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, lookup, spec_ngram_max, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, defaults, rope)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -511,6 +539,17 @@ options:
   --ssl-key FILE   the certificate's PEM private key (needs --ssl-cert)
   --draft FILE     GGUF file with the model's next-token-prediction block: decode with it
   --draft-max N    tokens proposed per step with --draft (default 2)
+  --spec-type T    comma-separated speculative types as llama.cpp: draft-mtp (the --draft head), ngram-simple,
+                   ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache (drafts copied from the token history;
+                   they need --draft for now, and are tried before the head). Without it --draft means draft-mtp
+  --spec-ngram-max N  most tokens a step takes from a lookup draft (default 16; llama.cpp's m-gram sizes of 48 and 64
+                   would need a recurrent-state trail that long)
+  --spec-ngram-simple-size-n N, --spec-ngram-simple-size-m N, --spec-ngram-simple-min-hits N,
+  --spec-ngram-map-k-size-n/-size-m/-min-hits N, --spec-ngram-map-k4v-size-n/-size-m/-min-hits N
+                   lookup n-gram, draft m-gram and minimum hits (defaults 12, 48, 1)
+  --spec-ngram-mod-n-match N, --spec-ngram-mod-n-min N, --spec-ngram-mod-n-max N  (defaults 24, 48, 64)
+  -lcs, --lookup-cache-static FILE   llama.cpp lookup cache of a text corpus for ngram-cache (read only)
+  -lcd, --lookup-cache-dynamic FILE  lookup cache ngram-cache loads and saves when the server stops
   --cache-type-k T key cache type: any of llama.cpp's but bf16, such as f16, q8_0, f8_e4m3 or q4_0
                    (default f16; with --models-dir, for every model whose .anvillm.toml does
                    not set cache_type_k)
@@ -639,13 +678,23 @@ function parse_serve_args(args)
     path = nothing
     rope_args = Dict{Symbol, Any}()
     flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--chat-template-kwargs" => :chat_template_kwargs, ROPE_FLAGS...)
-    numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib)
+    numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib, :spec_ngram_max)
+    lookup_args = Dict{Symbol, Any}()
+    # llama.cpp's n-gram flags: the keyword of `AnviLLM.Lookup` is the flag's name with underscores; the sizes are checked there.
+    for n in LOOKUP_INT_FLAGS
+        flags[n] = Symbol(replace(n[3:end], '-' => '_'))
+    end
+    flags["--spec-type"] = :spec_type
+    flags["--spec-ngram-max"] = :spec_ngram_max
+    for (short, long) in (("-lcs", "--lookup-cache-static"), ("-lcd", "--lookup-cache-dynamic"))
+        flags[short] = flags[long] = Symbol(replace(long[3:end], '-' => '_'))
+    end
     i = firstindex(args)
     while i <= lastindex(args)
         arg = args[i]
         first(split(arg, '=')) in ("-cmoe", "-ncmoe", "--cpu-moe", "--n-cpu-moe") &&
             throw(ArgumentError("$arg is not supported: it places whole layers' experts on the CPU, while the server offloads every layer's experts behind a device cache of a given size; use --expert-cache-mib N"))
-        if startswith(arg, "--") || arg == "-j" || arg == "-jf" || startswith(arg, "-j=") || startswith(arg, "-jf=")
+        if startswith(arg, "--") || arg in ("-j", "-jf", "-lcs", "-lcd") || startswith(arg, "-j=") || startswith(arg, "-jf=") || startswith(arg, "-lcs=") || startswith(arg, "-lcd=")
             parts = split(arg, '='; limit = 2)
             name = parts[1]
             if name in ("--prefill-assistant", "--no-prefill-assistant")
@@ -675,6 +724,12 @@ function parse_serve_args(args)
                 n = tryparse(Int, value)
                 (isnothing(n) || n < -1) && throw(ArgumentError("$name needs an integer of at least -1, got \"$value\""))
                 options[key] = n
+            elseif name in LOOKUP_INT_FLAGS
+                n = tryparse(Int, value)
+                isnothing(n) && throw(ArgumentError("$name needs an integer, got \"$value\""))
+                lookup_args[key] = n
+            elseif key in (:lookup_cache_static, :lookup_cache_dynamic)
+                lookup_args[key] = String(value)
             elseif key in numeric
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 1) && throw(ArgumentError("$name needs a positive integer, got \"$value\""))
@@ -700,13 +755,18 @@ function parse_serve_args(args)
         isnothing(path) || throw(ArgumentError("give a model file or --models-dir, not both"))
         # The default, as llama.cpp accepts it for any server.
         get(options, :context_shift, true) || delete!(options, :context_shift)
-        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"))
+        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:spec_type, "--spec-type"), (:spec_ngram_max, "--spec-ngram-max"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"))
             haskey(options, key) && throw(ArgumentError("$flag applies to one model; with --models-dir, set it in the model's .anvillm.toml file"))
         end
     else
         isnothing(path) && throw(ArgumentError("serve needs a model file or --models-dir"))
     end
     isempty(rope_args) || (options[:rope] = AnviLLM.RopeScaling(; rope_args...))
+    if !isempty(lookup_args)
+        haskey(options, :models_dir) && throw(ArgumentError("the n-gram options and lookup caches apply to one model; --models-dir does not take them"))
+        haskey(options, :spec_type) || throw(ArgumentError("the n-gram options and lookup caches need --spec-type"))
+        options[:lookup_options] = (; lookup_args...)
+    end
     haskey(options, :api_key) && haskey(options, :api_key_file) && throw(ArgumentError("--api-key and --api-key-file exclude each other"))
     haskey(options, :ssl_cert) == haskey(options, :ssl_key) || throw(ArgumentError("--ssl-cert and --ssl-key go together"))
     return path, options

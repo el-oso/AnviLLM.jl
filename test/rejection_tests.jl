@@ -122,3 +122,51 @@
     @test_throws "temperature above zero" Rejection(SamplingParams(temperature = 0), x, 2; seed = 1)
     @test_throws "proposals but" verify!(devzeros(Int32, 1), Rejection(SamplingParams(), x, 1; seed = 1), x, [1, 2], Int[])
 end
+
+@testitem "speculative sampling: a proposal without a distribution is kept with the target's probability, and the tokens are draws from it" setup = [Dev] begin
+    using AnviLLM, Random
+
+    rng = MersenneTwister(4)
+    V = 40
+    target = [randn(rng, Float32, V) .* 1.5f0 for _ in 1:3]
+    params = SamplingParams(temperature = 1, top_k = 0, top_p = 1, min_p = 0)
+    softmax(x) = (e = exp.(Float64.(x) .- maximum(x)); e ./ sum(e))
+    p = softmax.(target)
+    tl = vcat(target...)
+    r = Rejection(params, DevArray(target[1]), 2; seed = 9)
+    out = devzeros(Int32, 1)
+    tdev = DevArray(tl)
+    # Position 1 gets the likeliest token as its proposal, position 2 a fixed unlikely one.
+    proposals = [argmax(p[1]) - 1, argmin(p[2]) - 1]
+    for (i, t) in enumerate(proposals)
+        propose_point!(r, i, t)
+    end
+    q = Array(AnviLLM.row(r, r.q, 1))
+    @test count(!iszero, q) == 1 && q[proposals[1] + 1] == 1
+    n = 40_000
+    first_token, second_token = zeros(Int, V), zeros(Int, V)
+    c = [0, 0]   # kept first proposals, draws of a second token
+    for _ in 1:n
+        kept, token = verify!(out, r, copy(tdev), proposals, Int[])
+        tokens = [proposals[1:kept]; token]
+        first_token[tokens[1] + 1] += 1
+        c[1] += kept >= 1
+        if length(tokens) >= 2
+            second_token[tokens[2] + 1] += 1
+            c[2] += 1
+        end
+    end
+    # Pearson's statistic against the distribution, within five standard deviations of its mean.
+    function agrees(pr, counts)
+        e = pr .* sum(counts)
+        used = e .> 5
+        rest = sum(counts[.!used])
+        df = count(used) - 1 + (iszero(rest) ? 0 : 1)
+        stat = sum((counts[used] .- e[used]) .^ 2 ./ e[used]) + (iszero(rest) ? 0.0 : (rest - sum(e[.!used]))^2 / sum(e[.!used]))
+        return stat < df + 5 * sqrt(2df)
+    end
+    @test agrees(p[1], first_token)
+    @test agrees(p[2], second_token)
+    pk = p[1][proposals[1] + 1]
+    @test abs(c[1] / n - pk) < 5 * sqrt(pk * (1 - pk) / n)
+end

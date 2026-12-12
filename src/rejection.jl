@@ -58,6 +58,20 @@ function propose!(out, r::Rejection, i::Integer, logits, history = ())
     return draw_from_probs!(out, q, r.scratch, r.draft)
 end
 
+"""
+    propose_point!(r::Rejection, i, token)
+
+Records `token` as proposal `i` of a drafter that has no distribution of its own (a lookup in
+the token history): its distribution is the point mass at `token`, so [`verify!`](@ref) keeps
+it with probability `p(token)` and otherwise draws from the target's distribution without it.
+"""
+function propose_point!(r::Rejection, i::Integer, token::Integer)
+    q = row(r, r.q, i)
+    fill!(q, 0.0f0)
+    fill!(view(q, (token + 1):(token + 1)), 1.0f0)
+    return nothing
+end
+
 # A uniform number in [0, 1) from the stream of `s` (one per call).
 function uniform!(s::Sampler)
     s.step += 1

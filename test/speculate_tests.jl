@@ -355,3 +355,39 @@ end
     @test !isempty(small)
     DevArray === Array || @test all(isfreed, small)
 end
+
+@testitem "qwen35 speculative decoding with lookup drafts equals decoding without drafts (real GGUF)" tags = [:real_model] setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    models = MODELS
+    fm = read_gguf(joinpath(models, "Qwen3.8-27B-pi-Q4_K_M.gguf"))
+    m = load_model(fm, DevArray; nctx = 2048)
+    head = load_draft_head(read_gguf(joinpath(models, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")), DevArray, m)
+    tok = GGUFTokenizer(fm)
+    chat(u) = "<|im_start|>user\n$u<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    # A reply that quotes the prompt, so that the lookup has drafts to make.
+    text = "Repeat this sentence three times, exactly: the quick brown fox jumps over the lazy dog near the river bank."
+    prompt = tokenize(tok, chat(text); parse_special = true)
+    st = ModelState(m, DevArray; nctx = 2048, chunk = 64)
+    ds = DraftState(head, DevArray; nctx = 2048, chunk = 64)
+    ref_st = ModelState(m, DevArray; nctx = 2048, chunk = 64)
+
+    prefill!(ref_st, m, prompt, 0)
+    greedy!(ref_st)
+    expected = [Int(only(Array(ref_st.row)))]
+    while length(expected) < 80
+        forward!(ref_st, m, length(prompt) + length(expected) - 1)
+        greedy!(ref_st)
+        push!(expected, Int(only(Array(ref_st.row))))
+    end
+    for types in (["ngram-simple"], ["ngram-map-k"], ["ngram-map-k4v"], ["ngram-mod"], ["ngram-cache"], ["ngram-simple", "ngram-mod"])
+        lookup = Lookup(types; spec_ngram_simple_size_n = 3, spec_ngram_simple_size_m = 6, spec_ngram_map_k_size_n = 3, spec_ngram_map_k_size_m = 6, spec_ngram_map_k4v_size_n = 3, spec_ngram_map_k4v_size_m = 6, spec_ngram_mod_n_match = 3, spec_ngram_mod_n_min = 2, spec_ngram_mod_n_max = 6)
+        sp = Speculator(m, head, st, ds; nmax = 6, mtp_max = 2, lookup)
+        @test generate!(sp, prompt, 80) == expected
+        @test sp.lookup_drafted > 0
+        release!(sp)
+    end
+    foreach(release!, (st, ds, ref_st))
+    release!(head)
+    release!(m)
+end
