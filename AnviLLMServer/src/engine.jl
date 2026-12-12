@@ -194,7 +194,9 @@ at most `ctx_checkpoints` of them (0: none). A full list drops the checkpoints c
 request that shares a prefix with the held tokens continues from the latest checkpoint or snapshot
 within it, so a client that changes an early part of a long prompt reprocesses the tokens after the
 checkpoint before the change, not all of them; a request cancelled during its prompt leaves the
-checkpoints it took, from which its retry continues. A checkpoint takes as much host memory as a snapshot.
+checkpoints it took, from which its retry continues. A checkpoint takes as much host memory as a snapshot, and the checkpoints and the prompt cache share the
+`cache_ram_mib` budget (llama-server bounds checkpoints by their count alone; here a model with large snapshots keeps within the host memory):
+the engine keeps no more checkpoints than fit in it ([`checkpoint_count`](@ref)) and the cache gets what remains.
 
 The prompt cache (`cache_ram_mib`, llama-server's `--cache-ram`: -1 for no limit, 0 for none) keeps other
 prompts in host memory. A request that shares less than a tenth of its tokens or half of the held prompt's
@@ -326,6 +328,13 @@ function Engine(
         reason = context_shift ? AnviLLM.shift_refusal(state, model) : nothing
         isnothing(reason) || throw(ArgumentError("context shift is not supported: " * reason))
         snapshot_bytes = AnviLLM.snapshot_nbytes(state)
+        max_checkpoints = checkpoint_count(snapshot_bytes, ctx, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
+        cache_bytes_limit = cache_limit(snapshot_bytes, max_checkpoints, cache_ram_mib)
+        iszero(snapshot_bytes) || log_request(
+            "ctx checkpoints: ", max_checkpoints, " of ", ctx_checkpoints, ", ", round(snapshot_bytes / 2^20; digits = 1), " MiB each, ",
+            cache_ram_mib < 0 ? "no cache-ram limit" : "within cache-ram $cache_ram_mib MiB", "; prompt cache: ",
+            cache_bytes_limit < 0 ? "none" : iszero(cache_bytes_limit) ? "unlimited" : "$(cache_bytes_limit >> 20) MiB",
+        )
         drafting = nothing
         if !isnothing(head)
             ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
@@ -339,8 +348,8 @@ function Engine(
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
             Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, sampling_defaults, non_thinking_sampling(md, defaults), context_shift, Int(keep),
             constraint, ConstraintRuntime(), offloaded, gguf_suppress_tokens(md), BreakerCache(),
-            Checkpoint[], Snapshot[], iszero(snapshot_bytes) ? 0 : Int(ctx_checkpoints), Int(checkpoint_min_step), snapshot_bytes, 0,
-            iszero(cache_ram_mib) ? nothing : PromptCache(max(Int(cache_ram_mib), 0) << 20, ctx), (:none, 0),
+            Checkpoint[], Snapshot[], max_checkpoints, Int(checkpoint_min_step), snapshot_bytes, 0,
+            cache_bytes_limit < 0 ? nothing : PromptCache(cache_bytes_limit, ctx), (:none, 0),
         )
     catch
         # Freed now: the next model loaded does not fit beside them.

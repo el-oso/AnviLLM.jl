@@ -258,3 +258,34 @@ end
     @test length(sink.lines) == 2
     @test S.SSE_PING_INTERVAL == 30
 end
+
+@testitem "checkpoints and the prompt cache share the cache-ram budget" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+
+    MiB = 2^20
+    # qwen4exp: 63 MiB each, 32 wanted, 8192 MiB: all fit, the rest is the cache's.
+    @test S.checkpoint_count(63 * MiB, 327680, 32, 8192, 8192) == 32
+    @test S.cache_limit(63 * MiB, 32, 8192) == (8192 - 32 * 63) * MiB
+    # gemma-4-31B: 1200 MiB each; 6 fit in 8192 MiB, and they leave 992 MiB for the cache.
+    @test S.checkpoint_count(1200 * MiB, 327680, 32, 8192, 8192) == 6
+    @test S.cache_limit(1200 * MiB, 6, 8192) == (8192 - 6 * 1200) * MiB
+    # A snapshot larger than the budget gets no checkpoint; a budget the checkpoints use up leaves no cache.
+    @test iszero(S.checkpoint_count(9000 * MiB, 327680, 32, 8192, 8192))
+    @test S.cache_limit(1024 * MiB, 8, 8192) == -1
+    # The context bounds the count too.
+    @test S.checkpoint_count(63 * MiB, 100_000, 32, 8192, 8192) == 12
+    @test S.checkpoint_count(63 * MiB, 100_000, 32, 0, 8192) == 32
+    # A model that rolls back takes none; its cache gets the whole budget.
+    @test iszero(S.checkpoint_count(0, 327680, 32, 8192, 8192))
+    @test S.cache_limit(0, 0, 8192) == 8192 * MiB
+    # No limit: the count alone bounds the checkpoints and the cache is unlimited.
+    @test S.checkpoint_count(1200 * MiB, 327680, 32, 8192, -1) == 32
+    @test iszero(S.cache_limit(1200 * MiB, 32, -1))
+    # No budget: no checkpoints and no cache.
+    @test iszero(S.checkpoint_count(63 * MiB, 327680, 32, 8192, 0))
+    @test S.cache_limit(63 * MiB, 0, 0) == -1
+    l = S.MemoryLayout(1, 2, 3, 1200 * MiB)
+    @test S.checkpoint_host_bytes(l, 327680, 32, 8192, 8192) == 6 * 1200 * MiB
+    @test S.checkpoint_host_bytes(l, 327680, 32, 8192) == 32 * 1200 * MiB
+end

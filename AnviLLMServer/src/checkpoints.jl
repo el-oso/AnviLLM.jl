@@ -199,3 +199,30 @@ restore_pending!(draft, point) = isnothing(draft) ? nothing : copyto!(draft.spec
 
 # The draft head's state, `nothing` without a head (a lookup alone drafts without one).
 draft_state(e) = isnothing(e.draft) ? nothing : e.draft.state
+
+"""
+    checkpoint_count(snapshot_bytes, ctx, ctx_checkpoints, min_step, cache_ram_mib) -> Int
+
+How many context checkpoints of `snapshot_bytes` an engine with a context of `ctx` keeps: at most `ctx_checkpoints`,
+at most `ctx ÷ min_step` fit in the context (any number without a minimum), and, unless `cache_ram_mib` is negative
+(no limit), they fit in the `cache_ram_mib` MiB of host memory that the checkpoints and the prompt cache share.
+llama-server bounds the checkpoints by their count alone; here the shared budget keeps a model with large snapshots
+(gemma-4-31B takes 1.2 GiB for each) from using more host memory than the machine has.
+"""
+function checkpoint_count(snapshot_bytes::Integer, ctx::Integer, ctx_checkpoints::Integer, min_step::Integer, cache_ram_mib::Integer)
+    iszero(snapshot_bytes) && return 0
+    n = iszero(min_step) ? ctx_checkpoints : min(ctx_checkpoints, ctx ÷ min_step)
+    return cache_ram_mib < 0 ? n : min(n, (cache_ram_mib << 20) ÷ snapshot_bytes)
+end
+
+"""
+    cache_limit(snapshot_bytes, checkpoints, cache_ram_mib) -> Int
+
+The bytes the prompt cache may take: what remains of the `cache_ram_mib` budget after `checkpoints` checkpoints
+(`0` for no limit, with a negative budget; a budget that the checkpoints use up leaves `-1`, no cache).
+"""
+function cache_limit(snapshot_bytes::Integer, checkpoints::Integer, cache_ram_mib::Integer)
+    cache_ram_mib < 0 && return 0
+    left = (cache_ram_mib << 20) - checkpoints * snapshot_bytes
+    return left > 0 ? left : -1
+end

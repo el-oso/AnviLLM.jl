@@ -23,16 +23,13 @@ MemoryLayout(weights, per_position, fixed) = MemoryLayout(weights, per_position,
 state_bytes(l::MemoryLayout, ctx::Integer) = l.fixed + l.per_position * ctx
 
 """
-    checkpoint_host_bytes(l, ctx, ctx_checkpoints, checkpoint_min_step) -> Int
+    checkpoint_host_bytes(l, ctx, ctx_checkpoints, checkpoint_min_step, cache_ram_mib = -1) -> Int
 
-The most host memory the context checkpoints of an engine with a context of `ctx` take. Checkpoints
-are more than `checkpoint_min_step` positions apart, so at most `ctx ÷ checkpoint_min_step` fit in the
-context (any number without a minimum), and the engine keeps at most `ctx_checkpoints`.
+The most host memory the context checkpoints of an engine with a context of `ctx` take ([`checkpoint_count`](@ref) of them);
+with `cache_ram_mib`, the budget they share with the prompt cache, they stay within it.
 """
-function checkpoint_host_bytes(l::MemoryLayout, ctx::Integer, ctx_checkpoints::Integer, checkpoint_min_step::Integer)
-    n = iszero(checkpoint_min_step) ? ctx_checkpoints : min(ctx_checkpoints, ctx ÷ checkpoint_min_step)
-    return l.snapshot * n
-end
+checkpoint_host_bytes(l::MemoryLayout, ctx::Integer, ctx_checkpoints::Integer, checkpoint_min_step::Integer, cache_ram_mib::Integer = -1) =
+    l.snapshot * checkpoint_count(l.snapshot, ctx, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
 
 # Cache types by llama.cpp's `--cache-type-k`/`--cache-type-v` names.
 const CACHE_TYPES = Dict(
