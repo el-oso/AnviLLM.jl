@@ -360,3 +360,55 @@ end
     # The candidates are those of the latest draw; a chain that has not drawn has none.
     @test isempty(AL.chain_candidates(AL.SamplerChain(SamplingParams(), 6; seed = 1, probs = true)))
 end
+
+@testitem "host sampler chain: type-stable stages, and no allocation once warm" begin
+    using AnviLLM, StrictMode, Random
+    const AL = AnviLLM
+
+    # With checks disabled every guarantee expands to the bare call and passes.
+    @test StrictMode.assert_enabled()
+
+    C = AL.Candidates
+    stages = [
+        (AL.chain_sample!, (AL.SamplerChain, Vector{Float32}, Vector{Int32})),
+        (AL.partial_sort!, (C, Int)), (AL.softmax!, (C, Bool)), (AL.apply_temp!, (C, Float32)),
+        (AL.top_k!, (C, Int)), (AL.top_p!, (C, Float32, Int)), (AL.min_p!, (C, Float32, Int)),
+        (AL.typical!, (C, Float32, Int)), (AL.top_n_sigma!, (C, Float32)),
+        (AL.xtc!, (C, AL.MT19937, Float32, Float32, Int)), (AL.temp_ext!, (C, Float32, Float32, Float32)),
+        (AL.dist!, (C, AL.MT19937)), (AL.greedy!, (C,)),
+        (AL.mirostat!, (C, AL.SamplerChain)), (AL.mirostat_v2!, (C, AL.SamplerChain)),
+        (AL.apply_chain_penalties!, (C, AL.SamplerChain, Vector{Int32})),
+        (AL.apply_chain_dry!, (C, AL.SamplerChain, Vector{Int32})),
+        (AL.next_u32!, (AL.MT19937,)), (AL.uniform_double!, (AL.MT19937,)),
+    ]
+    for (f, types) in stages
+        fs = findings(f, types; guarantees = (:typestable,))
+        @test all(x -> x.status === :pass, fs) && !isempty(fs)
+    end
+
+    # Allocation is measured, not inferred: the static scan reports every `resize!` as a
+    # possible allocation, though these only shrink the buffer or regrow it within capacity.
+    # Typical sampling and DRY allocate per draw and are not held to this.
+    V = 3000
+    x = randn(MersenneTwister(21), Float32, V) .* 2.5f0
+    history = Int32[5, 17, 5, 5, 900, 17]
+    draw(ch, x, history) = AL.chain_sample!(ch, x, history)
+    for p in (
+            SamplingParams(),
+            SamplingParams(temperature = 1.3, top_k = 25, top_p = 0.9, min_p = 0.0),
+            SamplingParams(temperature = 0.7, top_k = 0, top_p = 0.85, min_p = 0.03, repeat_penalty = 1.4, frequency_penalty = 0.3, presence_penalty = 0.2),
+            SamplingParams(samplers = [:top_k, :min_p, :temperature], top_k = 100, min_p = 0.05),
+            SamplingParams(temperature = 0),
+            SamplingParams(dynatemp_range = 0.5),
+            SamplingParams(xtc_probability = 0.5, xtc_threshold = 0.1),
+            SamplingParams(top_n_sigma = 2.0),
+            SamplingParams(logit_bias = [Int32(5) => 1.0f0]),
+            SamplingParams(temperature = 0.8, mirostat = 1),
+            SamplingParams(temperature = 0.8, mirostat = 2),
+        )
+        for fresh_task in (false, true)
+            ch = AL.SamplerChain(p, V; seed = 3)
+            @test iszero(steady_state_report(draw, ch, x, history; warmups = 5, repeats = 3, fresh_task).bytes)
+        end
+    end
+end

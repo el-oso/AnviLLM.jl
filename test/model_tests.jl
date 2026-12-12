@@ -2239,3 +2239,20 @@ end
     write_gguf(shard(2, 3), Pair{String, Any}["split.no" => UInt16(1), "split.count" => UInt16(3)], Pair{String, AbstractArray}["a" => a])
     @test_throws "tensor a is in more than one shard" read_split_gguf(shard(1, 3))
 end
+
+@testitem "weight upload infers the array type it returns" begin
+    using AnviLLM, StrictMode
+
+    @test StrictMode.assert_enabled()
+    l = AnviLLM.WeightLoader(Array)
+    @test l isa AnviLLM.WeightLoader{Type{Array}}
+    bytes = collect(UInt8, 1:64)
+    pieces = [view(bytes, 1:32), view(bytes, 33:64)]
+    for T in (UInt8, UInt32, Float32)
+        types = (typeof(l), Type{T}, typeof(pieces))
+        @test Base.return_types(AnviLLM.upload, types) == [Vector{T}]
+        fs = findings(AnviLLM.upload, types; guarantees = (:typestable,))
+        @test !isempty(fs) && all(f -> f.status === :pass, fs)
+    end
+    @test reinterpret(UInt8, AnviLLM.upload(l, UInt32, pieces)) == bytes
+end

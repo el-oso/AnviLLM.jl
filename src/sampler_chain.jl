@@ -143,7 +143,10 @@ end
 # Keeps the `n` largest candidates, sorted (`llama_token_data_array_partial_sort_inplace`).
 function partial_sort!(c::Candidates, n::Int)
     n = min(n, length(c.data))
-    partialsort!(c.data, 1:n; lt = before)
+    # `before` is a total order (ids are unique), so the result does not depend on the
+    # algorithm. `partialsort!` with a range and `lt` allocates scratch on every call;
+    # `PartialQuickSort` sorts in place.
+    sort!(c.data; alg = Base.Sort.PartialQuickSort(1:n), lt = before)
     resize!(c.data, n)
     c.sorted = true
     c.identity = false
@@ -217,7 +220,7 @@ function top_p!(c::Candidates, p::Float32, min_keep::Int)
     n = length(c.data)
     # Unsorted candidates are sorted in two steps, the 256 largest first when there are many.
     k = c.sorted ? n : (n > 1024 ? min(256, n) : n)
-    c.sorted || partialsort!(c.data, 1:k; lt = before)
+    c.sorted || sort!(c.data; alg = Base.Sort.PartialQuickSort(1:k), lt = before)
     cum = 0.0f0
     last_idx = n
     for i in 1:n
@@ -227,7 +230,7 @@ function top_p!(c::Candidates, p::Float32, min_keep::Int)
             break
         end
         if !c.sorted && i == k
-            sort!(view(c.data, (k + 1):n); lt = before)
+            sort!(view(c.data, (k + 1):n); alg = QuickSort, lt = before)
             k = n
         end
     end
@@ -246,23 +249,25 @@ function min_p!(c::Candidates, p::Float32, min_keep::Int)
             max_logit = max_logit < x.logit ? x.logit : max_logit
         end
         min_logit = max_logit + log(p)
-        filtered = Candidate[]
-        for x in c.data
-            x.logit >= min_logit && push!(filtered, x)
-        end
-        if !isempty(filtered) && length(filtered) >= min_keep
-            c.data = filtered
+        kept = count(x -> x.logit >= min_logit, c.data)
+        if kept > 0 && kept >= min_keep
+            # Compact in place, keeping the candidates' order.
+            j = 0
+            for x in c.data
+                x.logit >= min_logit && (j += 1; c.data[j] = x)
+            end
+            resize!(c.data, kept)
             c.identity = false
             applied = true
         end
     end
     if !applied
         c.sorted || partial_sort!(c, length(c.data))
-        min_logit = c.data[1].logit + log(p)
+        cutoff = c.data[1].logit + log(p)
         i = 1
         n = length(c.data)
         while i < n
-            c.data[i + 1].logit < min_logit && i >= min_keep && break
+            c.data[i + 1].logit < cutoff && i >= min_keep && break
             i += 1
         end
         resize!(c.data, i)
@@ -475,6 +480,7 @@ mutable struct SamplerChain
     buffer::Vector{Candidate}
     history::Vector{Int32} # the history of the latest `chain_sample!`
     last::Candidates # the candidates the latest `chain_sample!` ended with
+    counts::Dict{Int32, Int32} # the penalties' token counts, reused by every call
 end
 
 # The stages of the chain `common_sampler_init` builds: the samplers in order and the draw (the
@@ -503,7 +509,7 @@ function SamplerChain(params::SamplingParams, nvocab::Integer; seed::Integer, pr
     s = UInt32(seed % UInt64(2)^32)
     return SamplerChain(
         params, chain_stages(params; probs), Int(nvocab), ids, vals, breakers, MT19937(s), MT19937(s), MT19937(s),
-        2.0f0 * params.mirostat_tau, Candidate[], Int32[], Candidates(Candidate[], false, false, 0),
+        2.0f0 * params.mirostat_tau, Candidate[], Int32[], Candidates(Candidate[], false, false, 0), Dict{Int32, Int32}(),
     )
 end
 
@@ -518,7 +524,7 @@ function apply_chain_penalties!(c::Candidates, ch::SamplerChain, history)
     p = ch.params
     n = p.penalty_last_n
     (n <= 0 || !has_penalties(p) || isempty(history)) && return c
-    counts = Dict{Int32, Int32}()
+    counts = empty!(ch.counts)
     for t in Iterators.drop(history, max(length(history) - n, 0))
         0 <= t < ch.nvocab || throw(ArgumentError(lazy"history token $t outside the vocabulary 0:$(ch.nvocab - 1)"))
         counts[t] = get(counts, t, Int32(0)) + Int32(1)
@@ -681,7 +687,11 @@ function chain_sample!(ch::SamplerChain, logits::AbstractVector{Float32}, histor
     for (i, l) in enumerate(logits)
         buf[i] = Candidate((i - 1) % Int32, l, 0.0f0)
     end
-    c = Candidates(buf, false, true, 0)
+    c = ch.last
+    c.data = buf
+    c.sorted = false
+    c.identity = true
+    c.selected = 0
     for (t, b) in zip(ch.bias_ids, ch.bias_vals)
         x = buf[t + 1]
         buf[t + 1] = Candidate(x.id, x.logit + b, x.p)
@@ -720,7 +730,6 @@ function chain_sample!(ch::SamplerChain, logits::AbstractVector{Float32}, histor
         end
     end
     iszero(c.selected) && throw(ErrorException("no candidate was selected: check the sampler configuration"))
-    ch.last = c
     return c.data[c.selected].id
 end
 
@@ -736,3 +745,9 @@ function chain_candidates(ch::SamplerChain)
     c = ch.last
     return c.sorted ? c.data : sort(c.data; by = x -> x.p, rev = true, alg = MergeSort)
 end
+
+# `logits` is any host vector, so the policy at the end of the module cannot check the method;
+# these are the instantiations a draw runs with.
+@strict_function guarantees = (:typestable,) signatures = [
+    (SamplerChain, Vector{Float32}, Vector{Int32}),
+] chain_sample!

@@ -120,8 +120,12 @@ struct WeightLoader{D}
     rope::RopeScaling
     rope_md::Any
 end
-WeightLoader(to_device; deferred::Bool = false, staging::Integer = STAGING_BYTES, offload = nothing, rope::RopeScaling = NO_ROPE_SCALING, rope_md = nothing) =
-    WeightLoader(to_device, (Vector{UInt8}(undef, staging), Vector{UInt8}(undef, staging)), Any[], Any[], deferred, offload, rope, rope_md)
+# A device array type is a value of `UnionAll`; the loader's parameter is `Type{T}` so that
+# `to_device(...)` infers to the array type.
+WeightLoader(to_device; kwargs...) = WeightLoader{typeof(to_device)}(to_device; kwargs...)
+WeightLoader(to_device::Type{T}; kwargs...) where {T} = WeightLoader{Type{T}}(to_device; kwargs...)
+WeightLoader{D}(to_device; deferred::Bool = false, staging::Integer = STAGING_BYTES, offload = nothing, rope::RopeScaling = NO_ROPE_SCALING, rope_md = nothing) where {D} =
+    WeightLoader{D}(to_device, (Vector{UInt8}(undef, staging), Vector{UInt8}(undef, staging)), Any[], Any[], deferred, offload, rope, rope_md)
 
 # The offload a loader (or other `to_device`) carries, as `(offload, plan)`, or `nothing`.
 offload_of(l::WeightLoader) = l.offload

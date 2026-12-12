@@ -389,3 +389,61 @@ end
     @test ids == Int32[248045, 846, 198, 12675, 248046]
     @test is_eog(tok, Int32(248046))
 end
+
+@testitem "AbstractTokenizer contract: StrictMode, synthetic vocabulary" begin
+    using AnviLLM, StrictMode
+
+    # A small gemma4-scheme vocabulary: the specials, the 256 byte tokens, some characters and
+    # the merges that build "▁hello", "▁world" and "▁the".
+    tokens = ["<pad>", "<eos>", "<bos>", "<unk>", "<mask>", "<|turn>", "<turn|>"]
+    types = Int32[3, 3, 3, 3, 3, 3, 3]
+    for b in 0x00:0xff
+        push!(tokens, "<0x" * uppercase(string(b; base = 16, pad = 2)) * ">")
+        push!(types, 6)
+    end
+    for c in [collect('a':'z'); collect('0':'9'); ['.', ',', '\n', '▁', 'é', '日', '本']]
+        push!(tokens, string(c))
+        push!(types, 1)
+    end
+    merges = String[]
+    for w in ("▁" .* ["hello", "world", "the"])
+        cs = collect(w)
+        left = string(cs[1])
+        for c in cs[2:end]
+            push!(merges, left * " " * string(c))
+            left *= string(c)
+            left in tokens || (push!(tokens, left); push!(types, 1))
+        end
+    end
+    tok = GGUFTokenizer(
+        Dict{String, Any}(
+            "tokenizer.ggml.model" => "gemma4", "tokenizer.ggml.tokens" => tokens, "tokenizer.ggml.token_type" => types,
+            "tokenizer.ggml.merges" => merges, "tokenizer.ggml.bos_token_id" => UInt32(2), "tokenizer.ggml.eos_token_id" => UInt32(1),
+        )
+    )
+    text = "hello world, the 日本 <|turn>user\nthe hello"
+    ids = tokenize(tok, text; parse_special = true)
+    out = sizehint!(Int32[], 2 * length(ids))
+    buf = sizehint!(UInt8[], 2 * ncodeunits(text))
+    # Warm: the caches hold the text's pieces and the buffers have room.
+    tokenize!(empty!(out), tok, text; parse_special = true)
+    detokenize!(empty!(buf), tok, ids)
+
+    @test StrictMode.assert_enabled()
+    # `:noalloc` is exempted for both calls in src, which allocate when a buffer or a cache
+    # must grow; the steady-state measurements below gate the warm calls, on a fresh task as
+    # well because each server request runs on its own task.
+    @verify_strict GGUFTokenizer begin
+        tokenize!(empty!(out), tok, text; parse_special = true)
+        detokenize!(empty!(buf), tok, ids)
+        is_eog(tok, Int32(1))
+    end
+    tk(out, tok, text) = tokenize!(empty!(out), tok, text; parse_special = true)
+    dt(buf, tok, ids) = detokenize!(empty!(buf), tok, ids)
+    for fresh_task in (false, true)
+        @test iszero(steady_state_report(tk, out, tok, text; fresh_task, repeats = 3).bytes)
+        @test iszero(steady_state_report(dt, buf, tok, ids; fresh_task, repeats = 3).bytes)
+    end
+    @test out == ids
+    @test String(copy(buf)) == detokenize(tok, ids)
+end
