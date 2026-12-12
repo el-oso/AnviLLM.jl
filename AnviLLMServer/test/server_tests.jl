@@ -1409,3 +1409,24 @@ end
     end
     @test per_position(q4, q4) < per_position(q8, q8) < per_position(f16, f16)
 end
+
+@testitem "a QSA model's memory layout bounds its dense-attention scratch" begin
+    using AnviLLMServer, AnviLLM, GGUFForge
+    const S = AnviLLMServer
+
+    f = AnviLLM.qwen4exp_synthetic(16; embedding = :Q8_0)
+    f.metadata["tokenizer.ggml.tokens"] = fill("t", 512)
+    md = f.metadata
+    # top_k 16 and compress ratio 4: positions below 16 + 4 - 1 attend densely.
+    @test S.dense_reach(md) == 19
+    attention, recurrent = S.layer_shapes(md)
+    scores = S.scores_bytes(attention[1], 19)
+    # The scratch is the same at every context: it is in the fixed part, not per position.
+    pp, fixed = S.state_layout(attention, recurrent, 512, 1; reach = 19)
+    pp0, fixed0 = S.state_layout(attention, recurrent, 512, 1)
+    @test pp0 - pp == cld(S.scores_bytes(attention[1], 128) - S.scores_bytes(attention[1], 64), 64)
+    @test fixed == fixed0 - (S.scores_bytes(attention[1], 128) - S.scores_bytes(attention[1], 64)) + scores
+    @test S.memory_layout(f; chunk = 512).per_position == pp + S.indexer_bytes(md, 512)
+    # Only a model without an indexer, or with a full-attention layer that has none, is unbounded.
+    @test isnothing(S.dense_reach(Dict{String, Any}("general.architecture" => "qwen35")))
+end

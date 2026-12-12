@@ -816,4 +816,31 @@ end
         end
     end
     @info "largest difference from the Float64 reference (absolute, relative to the row's largest value)" worst[]
+
+end
+@testitem "a QSA layer's dense-attention scratch covers its dense span, not the context" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.qwen4exp_synthetic(16)
+    m = load_model(f, DevArray; warm = false, nctx = 4096)
+    st = ModelState(m, DevArray; nctx = 4096, chunk = 8)
+    q = first(filter(!isnothing, [AnviLLM.qsa_of(s) for layers in m.kinds for layer in layers for s in layer]))
+    reach = AnviLLM.dense_until(q.idx)
+    @test reach == 4 * (4 + 1) - 1
+    full = AnviLLM.attention_scratch_length(4096, AnviLLM.spec(q).nh, AnviLLM.spec(q).hd; tokens = AnviLLM.COLS_MAX)
+    @test length(st.buf.scores) == AnviLLM.attention_scratch_length(reach, AnviLLM.spec(q).nh, AnviLLM.spec(q).hd; tokens = AnviLLM.COLS_MAX) < full
+    # Positions past the dense span run the sparse path, and a prompt across it matches forward!.
+    toks = Int32.(mod.(7 .* (1:70) .+ 3, 500))
+    ref = ModelState(m, DevArray; nctx = 4096)
+    for (p, t) in enumerate(toks)
+        forward!(ref, m, t, p - 1)
+    end
+    @test Array(prefill!(st, m, toks)) == Array(ref.logits)
+    @test_throws "scratch needs" AnviLLM.attention!(
+        DevArray(zeros(Float32, 128)), DevArray(zeros(Float32, 128)), DevArray(zeros(Float32, 128 * 1024)), DevArray(zeros(Float32, 128 * 1024)),
+        DevArray(zeros(Float32, 8)), 0, 700, 128, 1, 1, 1024,
+    )
+    release!(st)
+    release!(ref)
+    release!(m)
 end

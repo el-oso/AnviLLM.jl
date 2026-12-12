@@ -98,14 +98,19 @@ end
 # the largest windowed one. The recurrent states and rings are held `copies` times (the
 # state, its snapshots, a speculator's trail). Keys are stored in format `cache_k` and values
 # in `cache_v`, both `Float16` by default as the engine's `ModelState` holds them.
-function state_layout(attention, recurrent, chunk, copies; cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format())
+#
+# With `reach`, the full-attention layers attend densely over at most that many positions (a
+# QSA model's `dense_until`), so their scores scratch does not grow with the context.
+function state_layout(attention, recurrent, chunk, copies; cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(), reach = nothing)
     full = filter(a -> iszero(a.window), attention)
     ring = filter(a -> !iszero(a.window), attention)
     kv(a) = a.nkv * (AnviLLM.kv_row_bytes(cache_k, a.hd) + AnviLLM.kv_row_bytes(cache_v, a.hd))
     per_position = sum(kv, full; init = 0)
     rings = sum(a -> kv(a) * (a.window + chunk - 1), ring; init = 0)
     fixed = copies * (sum(recurrent; init = 0) + rings)
-    if !isempty(full)
+    if !isempty(full) && !isnothing(reach)
+        fixed += maximum(a -> scores_bytes(a, reach), full)
+    elseif !isempty(full)
         a = full[argmax([a.nh * (a.hd + 2) for a in full])]
         # attention_scratch_length is linear in cld(ns, ATTN_CHUNK); per position its slope.
         slope = scores_bytes(a, 2AnviLLM.ATTN_CHUNK) - scores_bytes(a, AnviLLM.ATTN_CHUNK)
@@ -115,6 +120,18 @@ function state_layout(attention, recurrent, chunk, copies; cache_k = AnviLLM.F16
     fixed += maximum(a -> scores_bytes(a, a.window + chunk - 1), ring; init = 0)
     fixed += staging_bytes(attention, chunk, cache_k, cache_v)
     return per_position, fixed
+end
+
+# The most positions a QSA model's attention layers attend densely (`dense_until`), or `nothing`
+# when the model has no indexer or a full-attention layer without one.
+function dense_reach(md::AbstractDict)
+    arch = String(md["general.architecture"])
+    haskey(md, "$arch.attention.indexer.top_k") || return nothing
+    ratios = Int.(md["$arch.attention.compress_ratios"])
+    rec = AnviLLM.qwen35_recurrent(md)
+    layers = [r for (r, recurrent) in zip(ratios, rec) if !recurrent]
+    (isempty(layers) || any(iszero, layers)) && return nothing
+    return Int(md["$arch.attention.indexer.top_k"]) + maximum(layers) - 1
 end
 
 # The bytes per position of the indexers of a QSA model's attention layers (their raw and block keys
@@ -179,14 +196,14 @@ function memory_layout(
     md = f.metadata
     attention, recurrent = layer_shapes(md)
     drafting = draft_max > 0
-    per_position, fixed = state_layout(attention, recurrent, chunk, 1 + snapshots + (drafting ? draft_max + 1 : 0); cache_k, cache_v)
+    per_position, fixed = state_layout(attention, recurrent, chunk, 1 + snapshots + (drafting ? draft_max + 1 : 0); cache_k, cache_v, reach = dense_reach(md))
     per_position += indexer_bytes(md, chunk; cache_k)
     fixed += scratch_bytes(md, chunk, drafting ? draft_max : 0)
     weights = tensor_bytes(f)
     isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f))
     if drafting
         # The head is one full-attention layer of the target's shape (qwen35's nextn block).
-        hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v)
+        hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v, reach = dense_reach(md))
         per_position += hp + indexer_bytes(md, chunk; head = true, cache_k)
         fixed += hf + scratch_bytes(md, chunk, 0)
         isnothing(draft) || (weights += tensor_bytes(draft))

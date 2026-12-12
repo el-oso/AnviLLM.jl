@@ -129,8 +129,9 @@ function state_for(a::Attention, nctx::Int, cache, to_device, chunk::Int = 1)
     return c
 end
 
-buffers(a::Attention, c::KVCache) =
-    (y = projection_rows(spec(a)), att = spec(a).hd * spec(a).nh, scores = attention_scratch_length(c.nslots, spec(a).nh, spec(a).hd; tokens = COLS_MAX))
+# `reach` bounds the span the dense path attends (the whole cache by default).
+buffers(a::Attention, c::KVCache; reach::Int = c.nslots) =
+    (y = projection_rows(spec(a)), att = spec(a).hd * spec(a).nh, scores = attention_scratch_length(min(c.nslots, reach), spec(a).nh, spec(a).hd; tokens = COLS_MAX))
 
 # Attention's grids follow its number of position chunks.
 struct AttentionWindow

@@ -114,7 +114,8 @@ function qsa_buffers(a::Attention, i::QSAIndexer, nctx, T)
     )
 end
 
-buffers(q::QSAttention, s::QSAState) = merge_buffers(buffers(q.attn, s.kv), qsa_buffers(q.attn, q.idx, s.kv.nslots, 1))
+# The dense path serves only positions below `dense_until`; the sparse path needs no `scores`.
+buffers(q::QSAttention, s::QSAState) = merge_buffers(buffers(q.attn, s.kv; reach = dense_until(q.idx)), qsa_buffers(q.attn, q.idx, s.kv.nslots, 1))
 
 # --- Kernels -----------------------------------------------------------------------------
 

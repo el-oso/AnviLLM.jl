@@ -2262,12 +2262,12 @@ function position_args(last_from::AbstractVector, first, last, window)
 end
 
 """
-    attention_scratch_length(ns, nh, hd; tokens = 1) -> Int
+    attention_scratch_length(span, nh, hd; tokens = 1) -> Int
 
-The scratch `attention!` needs for caches of `ns` slots and `nh` query heads of `hd`, for
-up to `tokens` queries in one call.
+The scratch `attention!` needs to attend `span` positions with `nh` query heads of `hd`, for
+up to `tokens` queries in one call. A cache of `ns` slots never has a longer span.
 """
-attention_scratch_length(ns::Integer, nh::Integer, hd::Integer; tokens::Integer = 1) = max(tokens * cld(ns, ATTN_CHUNK) * nh * (hd + 2), nh * ATTN_CHUNK)
+attention_scratch_length(span::Integer, nh::Integer, hd::Integer; tokens::Integer = 1) = max(tokens * cld(span, ATTN_CHUNK) * nh * (hd + 2), nh * ATTN_CHUNK)
 
 """
     attention!(out, q, kcache, vcache, scratch, first, last, hd, nh, nkv, ns; last_from = nothing, window = 0) -> out
@@ -2278,7 +2278,7 @@ of any float type, read as `Float32`, or [`BlockRows`](@ref), read as the values
 `dequantize_kv_row!` gives; position `p` is in slot `p % ns`, so the span may
 be at most `ns` positions), query head `h` reading key/value head
 `h ÷ (nh ÷ nkv)`. Writes the `nh` heads of
-`hd` to `out`. `scratch` needs `attention_scratch_length(ns, nh, hd)` values. `hd` must be
+`hd` to `out`. `scratch` needs `attention_scratch_length(last - first + 1, nh, hd)` values (`ns` always suffices). `hd` must be
 a multiple of the device's reduction width (32 on AMD RDNA).
 
 With `last_from`, a device array, the kernels read the last position from its first entry
@@ -2297,7 +2297,7 @@ device array of the tokens' last positions, and `first:last` the span of the fin
 the mma path the tokens share one launch, and a workgroup takes the query heads of up to 32
 of them (`mma_tokens`) as the rows of its tile multiplies, so it reads each cache chunk once
 for all of them; unless `groups` is given, the launch takes `tune_attention!`'s count for
-that many tokens per workgroup, else as many workgroups as can be resident at once. `scratch` needs `attention_scratch_length(ns, nh, hd; tokens)` values.
+that many tokens per workgroup, else as many workgroups as can be resident at once. `scratch` needs `attention_scratch_length(last - first + 1, nh, hd; tokens)` values.
 Otherwise the tokens are attended one after another, or on a backend with
 `batched_attention` together, several tokens to a workgroup. More than `COLS_MAX` tokens on a
 backend with `direct_attention` go to its `attention_direct!`, which needs no `scratch`.
@@ -2315,8 +2315,9 @@ function attention!(
         throw(DimensionMismatch(lazy"out needs hd * nh * tokens = $(hd * nh * tokens) values and q $((tokens - 1) * qstride + hd * nh)"))
     cache_length(kcache) == cache_length(vcache) == hd * nkv * ns || throw(DimensionMismatch(lazy"caches need hd * nkv * ns = $(hd * nkv * ns) values"))
     direct = tokens > COLS_MAX && direct_attention(get_backend(q), kcache, window, hd, nh, nkv)
-    direct || length(scratch) >= attention_scratch_length(ns, nh, hd; tokens) ||
-        throw(DimensionMismatch(lazy"scratch needs attention_scratch_length(ns, nh, hd; tokens) = $(attention_scratch_length(ns, nh, hd; tokens)) values"))
+    need = attention_scratch_length(last - first + 1, nh, hd; tokens)
+    direct || length(scratch) >= need ||
+        throw(DimensionMismatch(lazy"scratch needs attention_scratch_length(last - first + 1, nh, hd; tokens) = $need values"))
     backend = get_backend(q)
     W = default_reduction_width(backend)
     iszero(hd % W) || throw(ArgumentError(lazy"head size $hd is not a multiple of the reduction width $W"))
