@@ -1260,6 +1260,24 @@ end
     GC.gc(true)
 end
 
+@testitem "release_pages! drops the file pages of a mapped range and keeps its bytes" begin
+    using AnviLLM
+
+    bytes = rand(UInt8, 10 * 4096 + 100)
+    path, io = mktemp()
+    write(io, bytes)
+    close(io)
+    data = AnviLLM.Mmap.mmap(path)
+    want = copy(data)
+    # Whole pages inside the range go, a range inside one page and an empty range are left alone.
+    for r in (1:length(data), 100:(3 * 4096 + 50), 5:20, 1:0)
+        @test AnviLLM.release_pages!(view(data, r)) === nothing
+    end
+    @test data == want == bytes
+    finalize(data)
+    rm(path)
+end
+
 @testitem "weights uploaded in chunks, load_model with and without its warm step, release!" setup = [Dev] begin
     using AnviLLM, GGUFForge
 

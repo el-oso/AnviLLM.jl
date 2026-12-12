@@ -63,6 +63,25 @@ function row_pieces(raw, M, rows)
     return pieces
 end
 
+# Drops the whole pages of `bytes` (a view of the mapped file) that a weight copy has finished
+# reading from the page cache, which a job-wide memory limit charges to it; a page is read again
+# from the file if touched later. Pages the range shares with a neighboring tensor stay, and so do
+# pages another mapping holds. A kernel without `MADV_PAGEOUT` (before Linux 5.4) keeps them.
+function release_pages!(bytes::AbstractVector{UInt8})
+    page = 4096
+    p = UInt(pointer(bytes))
+    lo = cld(p, page) * page
+    hi = (p + length(bytes)) ÷ page * page
+    hi > lo || return nothing
+    r = ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), Ptr{Cvoid}(lo), hi - lo, 21)
+    if r != 0
+        # EINVAL: the kernel has no MADV_PAGEOUT, a hint only; any other error is a real failure.
+        Libc.errno() == Libc.EINVAL || throw(SystemError("madvise(MADV_PAGEOUT) of a weight tensor", Libc.errno()))
+        @warn "madvise(MADV_PAGEOUT) is not supported; weight file pages stay in the page cache" maxlog = 1
+    end
+    return nothing
+end
+
 # `pieces` end to end in a host vector of `T`.
 function host_weights(::Type{T}, pieces) where {T}
     nbytes = sum(length, pieces)
@@ -72,6 +91,7 @@ function host_weights(::Type{T}, pieces) where {T}
     for p in pieces
         GC.@preserve w p unsafe_copyto!(Ptr{UInt8}(pointer(w)) + off, pointer(p), length(p))
         off += length(p)
+        release_pages!(p)
     end
     return w
 end
@@ -148,6 +168,7 @@ function copy_pieces!(l::WeightLoader, dst::AbstractVector{T}, pieces) where {T}
         nb = min(chunk, length(p) - off)
         buf = l.staging[k % 2 + 1]
         GC.@preserve buf p unsafe_copyto!(pointer(buf), pointer(p) + off, nb)
+        release_pages!(view(p, (off + 1):(off + nb)))
         KernelAbstractions.synchronize(backend)
         n = nb ÷ sizeof(T)
         copyto!(dst, pos, unsafe_wrap(Array, Ptr{T}(pointer(buf)), n), 1, n)
