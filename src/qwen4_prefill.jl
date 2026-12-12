@@ -35,11 +35,13 @@ end
     x[j] = o[t * n + r % n + 1]
 end
 
+chunk_embedding(st, m::Model{<:Any, <:Any, <:OutputHead{<:Any, <:HCMix}}, T) = view(st.pre.o, 1:(m.nembd * T))
+
 function chunk_embed!(st, m::Model{<:Any, <:Any, <:OutputHead{<:Any, <:HCMix}}, T)
     pre = st.pre
     n = m.nembd
     o = view(pre.o, 1:(n * T))
-    launch_dequant_rows!(m.embed.fmt, o, m.embed.data, view(pre.rows, 1:T), n)
+    embed_launch!(m.embed, o, view(pre.rows, 1:T), n)
     m.embed_norm && rmsnorm!(o, o, nothing, m.eps, n)
     o .*= m.embed_scale
     S = m.streams

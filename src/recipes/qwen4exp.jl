@@ -9,7 +9,8 @@
 # - the delta net's output gate is `sigmoid`, not `silu`, and its projections are the files'
 #   `attn_qkv_gate` (queries, keys, values, then z) and `ssm_beta_alpha`;
 # - the layers listed in `ple.layers` first add the per-layer token embedding (`PLEBlock`),
-#   whose table `per_layer_token_embd` stays in host memory (`HCHost`);
+#   whose table `per_layer_token_embd` stays in host memory (`HCHost`); so does `token_embd`
+#   (`HostRows`) when the file has its own `output.weight` and the format has a host decoder;
 # - full-attention layers pick the cells they attend with a quantized sparse attention (QSA,
 #   src/qsa.jl): an indexer scores blocks of `compress_ratio` cells, and a position attends to the
 #   `indexer.top_k / compress_ratio` best blocks and to the cells of its own incomplete block.
@@ -108,13 +109,21 @@ function qwen4exp_parts(f::GGUFForge.GGUFFile, to_device)
     return (; key, v32, q, S, n, nl, host, layer, eps = Float32(key("attention.layer_norm_rms_epsilon")))
 end
 
+# Whether `recipe` keeps `token_embd.weight` in host memory: a lookup of one row per token, for which
+# the file needs an `output.weight` of its own (a tied one is read by the output head on the device).
+qwen4exp_host_embedding(f::GGUFForge.GGUFFile) =
+    haskey(f.index, "output.weight") && host_decodable(quant_format(GGUFForge.tensor_meta(f, "token_embd.weight").dtype))
+
+# Whether loading `f` as a main model leaves its `token_embd.weight` out of device memory.
+keeps_embedding_on_host(f) = String(f.metadata["general.architecture"]) == "qwen4exp" && qwen4exp_host_embedding(f)
+
 function recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device)
     (; v32, q, S, n, nl, host, layer, eps) = qwen4exp_parts(f, to_device)
     layers = map(layer, 0:(nl - 1))
     offload = offload_of(to_device)
     # No layer predicts the next layer's experts (`link_layers!`): the streams' mix is a poor stand-in for the next
     # router's input, and uploading on demand alone decodes faster.
-    embd = q("token_embd.weight")
+    embd = qwen4exp_host_embedding(f) ? host_qweight(f, "token_embd.weight") : q("token_embd.weight")
     out = haskey(f.index, "output.weight") ? q("output.weight") : embd
     head = HCMix(v32("output_hc_norm.weight"), q("output_hc_down.weight"), q("output_hc_up.weight"), S, n, 0)
     return Model(
@@ -141,7 +150,7 @@ function draft_recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device, target
         w = from_target(target, :output).w
         isnothing(vocab) ? w : output_rows(w, vocab, to_device)
     end
-    embd = !shared && haskey(f.index, "token_embd.weight") ? q("token_embd.weight") : from_target(target, :embed)
+    embd = !shared && haskey(f.index, "token_embd.weight") ? q("token_embd.weight") : on_device(from_target(target, :embed), to_device)
     mix = HCMix(v32(p * "hc_head_norm.weight"), q(p * "hc_head_down.weight"), q(p * "hc_head_up.weight"), S, n, 0)
     head = Model([layer(L)]; embed = embd, embed_scale = 1, output = OutputHead(out, mix, 0.0f0), eps, ids0 = to_device(Int32[0]), streams = S)
     ids = isnothing(vocab) ? nothing : to_device(vocab)
@@ -154,8 +163,8 @@ end
 synthetic_ggufs(::Val{:qwen4exp}) = [qwen4exp_synthetic()]
 
 # With `mtp`, the file also holds a next-token-prediction block after the layers. `ple_conv` is the type of the per-layer
-# embedding convolution weight.
-function qwen4exp_synthetic(top_k = 4096; mtp::Bool = false, ple_conv::Symbol = BF16_DTYPE)
+# embedding convolution weight and `embedding` the type of `token_embd.weight`.
+function qwen4exp_synthetic(top_k = 4096; mtp::Bool = false, ple_conv::Symbol = BF16_DTYPE, embedding::Symbol = :Q4_K)
     arch = "qwen4exp"
     ne, eff = 8, 256
     n, nh, nkv, hd, ff, nvocab = 256, 2, 1, 128, 512, 512
@@ -243,7 +252,7 @@ function qwen4exp_synthetic(top_k = 4096; mtp::Bool = false, ple_conv::Symbol = 
     t("output_hc_down.weight", BF16_DTYPE, S * n, rank)
     t("output_hc_up.weight", BF16_DTYPE, rank, S * n)
     t("per_layer_token_embd.weight", :IQ4_NL, pdim, 440)
-    t("token_embd.weight", :Q4_K, n, nvocab)
+    t("token_embd.weight", embedding, n, nvocab)
     t("output.weight", :Q6_K, n, nvocab)
     return synthetic_gguf(md, ts)
 end

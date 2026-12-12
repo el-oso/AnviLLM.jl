@@ -818,6 +818,40 @@ end
     @info "largest difference from the Float64 reference (absolute, relative to the row's largest value)" worst[]
 
 end
+@testitem "qwen4exp's token embedding table stays on the host and gives the logits, chunks and speculation of the device table" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.qwen4exp_synthetic(16; mtp = true, embedding = :Q8_0)
+    @test AnviLLM.keeps_embedding_on_host(f)
+    @test !AnviLLM.keeps_embedding_on_host(AnviLLM.qwen4exp_synthetic(16; mtp = true))
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    @test m.embed.data isa AnviLLM.HostRows
+    # The same model with the table uploaded.
+    d = AnviLLM.Model(m.kinds, m.order, AnviLLM.on_device(m.embed, DevArray), m.embed_scale, m.embed_norm, m.output, m.nembd, m.eps, m.ids0, m.offload, m.streams, m.host)
+    @test !(d.embed.data isa AnviLLM.HostRows)
+
+    toks = Int32.(mod.(7 .* (1:40) .+ 3, 500))
+    sh = ModelState(m, DevArray; nctx = 256, chunk = 8)
+    sd = ModelState(d, DevArray; nctx = 256, chunk = 8)
+    @test Array(prefill!(sh, m, toks)) == Array(prefill!(sd, d, toks))
+    for (i, t) in enumerate((Int32(5), Int32(499), Int32(0)))
+        @test Array(forward!(sh, m, t, length(toks) + i - 1)) == Array(forward!(sd, d, t, length(toks) + i - 1))
+    end
+    # A token the device chose (`greedy!`) is read back from `st.row`.
+    greedy!(sh)
+    greedy!(sd)
+    @test Array(forward!(sh, m, length(toks) + 3)) == Array(forward!(sd, d, length(toks) + 3))
+    @test_throws "outside the vocabulary" forward!(sh, m, Int32(m.embed.M), 0)
+
+    head = load_draft_head(f, DevArray, m; shared = true)
+    @test !(head.model.embed.data isa AnviLLM.HostRows)
+    prompt = Int.(mod.(11 .* (1:30) .+ 5, 500))
+    want = generate!(Speculator(d, load_draft_head(f, DevArray, d; shared = true), ModelState(d, DevArray; nctx = 256, chunk = 8), DraftState(head, DevArray; nctx = 256, chunk = 8); nmax = 3), prompt, 30)
+    sp = Speculator(m, head, ModelState(m, DevArray; nctx = 256, chunk = 8), DraftState(head, DevArray; nctx = 256, chunk = 8); nmax = 3)
+    @test generate!(sp, prompt, 30) == want
+    release!(m)
+end
+
 @testitem "a QSA layer's dense-attention scratch covers its dense span, not the context" setup = [Dev] begin
     using AnviLLM, GGUFForge
 
@@ -843,4 +877,28 @@ end
     release!(st)
     release!(ref)
     release!(m)
+end
+
+@testitem "a host token embedding table decodes Q8_0 rows exactly and its lookups allocate nothing once warm" begin
+    using AnviLLM, StrictMode, Random
+    nb, M = 3, 16
+    bytes = zeros(UInt8, M * nb * 34)
+    rng = MersenneTwister(5)
+    for b in 0:(M * nb - 1)
+        bytes[b * 34 .+ (1:2)] .= reinterpret(UInt8, [Float16(0.01 + 0.001 * (b % 7))])
+        bytes[b * 34 .+ (3:34)] .= rand(rng, UInt8, 32)
+    end
+    K = 32nb
+    w = AnviLLM.QWeight(AnviLLM.HostRows(bytes), AnviLLM.Q8_0Format(), K, M)
+    want(r) = [Float32(reinterpret(Float16, bytes[(r * nb + b) * 34 .+ (1:2)])[1]) * Float32(reinterpret(Int8, bytes[(r * nb + b) * 34 + 2 + j])) for b in 0:(nb - 1) for j in 1:32]
+    dest = zeros(Float32, K * 8)
+    tokens = Int32[3, 0, 15, 7, 7, 1, 2, 9]
+    AnviLLM.host_embed!(w, dest, tokens)
+    @test dest == reduce(vcat, want.(tokens))
+    one = Int32[11]
+    for fresh_task in (false, true)
+        @test iszero(steady_state_report(AnviLLM.host_embed!, w, dest, tokens; warmups = 3, repeats = 3, fresh_task).bytes)
+        @test iszero(steady_state_report(AnviLLM.host_embed!, w, dest, one; warmups = 3, repeats = 3, fresh_task).bytes)
+    end
+    @test !AnviLLM.host_decodable(AnviLLM.Q4_0Format())
 end

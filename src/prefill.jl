@@ -394,6 +394,7 @@ function prefill_chunk!(st::ModelState, m::Model, tokens, p::Integer; logits = n
     # With a few positions' logits wanted, the product with every position's output gives the last one too.
     head = isnothing(logits) || T > COLS_MAX
     before_chunk!(m.host, st, m, tokens, p)
+    host_embed!(m.embed, chunk_embedding(st, m, T), tokens)
     stepping(() -> launch_chunk!(st.graphs, st, m, p, T, head), m.offload)
     isnothing(logits) || all_logits!(logits, st, m, T, head)
     return nothing
@@ -426,12 +427,15 @@ function chunk_launches!(st::ModelState, m::Model, p, T, head)
     return chunk_layers!(st, m, p, T, head)
 end
 
+# Where `chunk_embed!` first writes the chunk's embeddings.
+chunk_embedding(st, m, T) = view(st.pre.x, 1:(m.nembd * T))
+
 # The chunk's embeddings into the residual `pre.x`.
 function chunk_embed!(st, m, T)
     pre = st.pre
     n = m.nembd
     x = view(pre.x, 1:(n * T))
-    launch_dequant_rows!(m.embed.fmt, x, m.embed.data, view(pre.rows, 1:T), n)
+    embed_launch!(m.embed, x, view(pre.rows, 1:T), n)
     m.embed_norm && rmsnorm!(x, x, nothing, m.eps, n)
     x .*= m.embed_scale
     return nothing

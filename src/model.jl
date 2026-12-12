@@ -21,6 +21,71 @@ function QWeight(f::GGUFForge.GGUFFile, name::AbstractString, to_device)
     return QWeight(upload(to_device, weight_eltype(fmt), (raw,)), fmt, K, M)
 end
 
+"""
+    HostRows(bytes)
+
+The rows of an embedding table that stay in host memory, as the file's mapped bytes. A
+[`QWeight`](@ref) whose `data` is one is read by the host: each token's row is decoded there
+and copied into the step's or chunk's input (`host_embed!`), so the table takes no device memory.
+`scratch` holds the decoded rows of the latest call, grown to the largest call and reused, so
+the steps of one model must not run concurrently.
+"""
+struct HostRows{B}
+    bytes::B
+    scratch::Vector{Float32}
+end
+HostRows(bytes) = HostRows(bytes, Float32[])
+
+# Whether `host_row!` decodes format `fmt`.
+host_decodable(::AbstractQuantFormat) = false
+host_decodable(::Q8_0Format) = true
+
+# Row `row` (0-based) of `K` values of a table of `fmt` into `out[o + 1:o + K]`, as `dequantize_row_*` of ggml does.
+function host_row!(out, o, ::Q8_0Format, bytes, row, K)
+    nb = K ÷ 32
+    base = row * nb * 34
+    for b in 0:(nb - 1)
+        p = base + b * 34
+        d = Float32(reinterpret(Float16, UInt16(bytes[p + 1]) | (UInt16(bytes[p + 2]) << 8)))
+        for j in 1:32
+            out[o + b * 32 + j] = d * Float32(reinterpret(Int8, bytes[p + 2 + j]))
+        end
+    end
+    return out
+end
+
+# The launches that embed the tokens `rows` (device ids) into `out`: none for a table on the host,
+# whose rows `host_embed!` has already put there.
+embed_launch!(w::QWeight, out, rows, n) = launch_dequant_rows!(w.fmt, out, w.data, rows, n)
+embed_launch!(::QWeight{<:HostRows}, out, rows, n) = nothing
+
+# The embeddings of `tokens` (0-based ids) of a table on the host into the first values of the
+# device array `dest`; nothing for a table on the device.
+host_embed!(::QWeight, dest, tokens) = nothing
+function host_embed!(w::QWeight{<:HostRows}, dest, tokens)
+    h = w.data
+    n = w.K * length(tokens)
+    length(h.scratch) < n && resize!(h.scratch, n)
+    for (t, tok) in enumerate(tokens)
+        host_row!(h.scratch, (t - 1) * w.K, w.fmt, h.bytes, Int(tok), w.K)
+    end
+    copyto!(dest, 1, h.scratch, 1, n)
+    return nothing
+end
+
+# `w` with its table in device memory: itself, or an upload of a table on the host.
+on_device(w::QWeight, to_device) = w
+on_device(w::QWeight{<:HostRows}, to_device) = QWeight(upload(to_device, weight_eltype(w.fmt), (w.data.bytes,)), w.fmt, w.K, w.M)
+
+# Tensor `name` of `f` as a table that stays in the file's mapped pages (`HostRows`). Rows are read
+# one at a time and scattered, so the kernel is told not to read ahead.
+function host_qweight(f::GGUFForge.GGUFFile, name::AbstractString)
+    raw, _, fmt, K, M = tensor_layout(f, name)
+    host_decodable(fmt) || throw(ArgumentError(lazy"no host decoder for $(typeof(fmt)) (tensor $name)"))
+    advise_random!(raw)
+    return QWeight(HostRows(raw), fmt, K, M)
+end
+
 # Tensors `names` stacked into one weight (`load_fused_weights`): one matvec computes their
 # outputs one after another.
 function QWeight(f::GGUFForge.GGUFFile, names::AbstractVector{<:AbstractString}, to_device)
@@ -470,6 +535,10 @@ end
 
 no_observe(name, layer, x) = nothing
 
+# The step's embedding for a table on the host: the token's row into `st.x`, which the recorded step reads.
+host_embed_step!(::QWeight, st, token) = nothing
+host_embed_step!(w::QWeight{<:HostRows}, st, token) = host_embed!(w, st.x, (isnothing(token) ? only(Array(st.row)) : token,))
+
 forward!(st::ModelState, m::Model, pos::Integer; observe = no_observe) = forward_step!(st, m, pos, observe, nothing)
 
 # `token` is the token in `st.row` when the caller knows it, else `nothing`.
@@ -478,6 +547,7 @@ function forward_step!(st::ModelState, m::Model, pos::Integer, observe, token)
     check_sync!(st.sync)
     fill!(st.pos, pos)
     before_step!(m.host, st, m, pos, token)
+    host_embed_step!(m.embed, st, token)
     stepping(() -> launch_step!(st.graphs, observe, st, m, pos), m.offload)
     return st.logits
 end
@@ -519,7 +589,7 @@ end
 function launch_step!(st::ModelState, m::Model, pos::Integer, observe)
     n = m.nembd
     # st.row is in range: checked by the token method, or chosen by greedy! among the rows.
-    launch_dequant_rows!(m.embed.fmt, st.x, m.embed.data, st.row, n)
+    embed_launch!(m.embed, st.x, st.row, n)
     m.embed_norm && rmsnorm!(st.x, st.x, nothing, m.eps, n)
     st.x .*= m.embed_scale
     spread_streams!(st.x, n, m.streams)
@@ -700,7 +770,7 @@ finalizes them; `m`, and anything sharing its weights (a draft head loaded with 
 target), must not be used afterwards.
 """
 function release!(m::Model)
-    backend = get_backend(m.embed.data)
+    backend = get_backend(m.ids0)
     free_reachable!(m, IdSet{Any}())
     settle_frees!(backend)
     return nothing

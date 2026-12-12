@@ -1410,7 +1410,7 @@ end
     @test per_position(q4, q4) < per_position(q8, q8) < per_position(f16, f16)
 end
 
-@testitem "a QSA model's memory layout bounds its dense-attention scratch" begin
+@testitem "a QSA model's memory layout bounds its dense-attention scratch and leaves a host-side token embedding out of the weights" begin
     using AnviLLMServer, AnviLLM, GGUFForge
     const S = AnviLLMServer
 
@@ -1429,4 +1429,8 @@ end
     @test S.memory_layout(f; chunk = 512).per_position == pp + S.indexer_bytes(md, 512)
     # Only a model without an indexer, or with a full-attention layer that has none, is unbounded.
     @test isnothing(S.dense_reach(Dict{String, Any}("general.architecture" => "qwen35")))
+
+    # The token embedding of a file with its own output matrix stays on the host.
+    @test AnviLLM.keeps_embedding_on_host(f)
+    @test S.memory_layout(f; chunk = 512).weights == S.tensor_bytes(f) - length(GGUFForge.raw_tensor_bytes(f, "token_embd.weight"))
 end

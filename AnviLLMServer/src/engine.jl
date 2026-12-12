@@ -574,7 +574,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                         shift!(e, n, something(spec.n_keep, e.keep), spec.n_discard)
                         pos = length(e.held)
                     end
-                    forward!(st, m, pos)
+                    forward!(st, m, token, pos)
                     push!(e.held, token)
                     pos += 1
                 end

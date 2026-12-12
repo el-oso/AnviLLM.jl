@@ -200,6 +200,8 @@ function memory_layout(
     per_position += indexer_bytes(md, chunk; cache_k)
     fixed += scratch_bytes(md, chunk, drafting ? draft_max : 0)
     weights = tensor_bytes(f)
+    # The main model's `token_embd` stays in host memory when its recipe says so.
+    AnviLLM.keeps_embedding_on_host(f) && (weights -= length(GGUFForge.raw_tensor_bytes(f, "token_embd.weight")))
     isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f))
     if drafting
         # The head is one full-attention layer of the target's shape (qwen35's nextn block).
