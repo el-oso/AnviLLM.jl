@@ -69,7 +69,7 @@ end
 free_arrays!(s::QSAState) = (free_arrays!(s.kv); free_arrays!(s.ik); free_arrays!(s.pk))
 # Like a cache that holds every position, the state is not part of a snapshot: rerunning the
 # sequence from the snapshot's position rewrites it.
-saved_state(::QSAState, nctx) = nothing
+saved_state(::QSAState, nctx, dup) = nothing
 transfer_state!(::QSAState, ::Nothing) = nothing
 transfer_state!(::Nothing, ::QSAState) = nothing
 
@@ -858,3 +858,18 @@ end
 
 # Token ids for warm-up runs: varied ones, so that the indexer scores differ.
 warm_tokens(n::Integer) = mod.(7 .* (1:n) .+ 3, 100)
+
+# The indexer keys of the first `len` positions and every block key (a few values per block).
+sequence_state(s::QSAState, nctx, len, take) =
+    QSAState(
+    sequence_state(s.kv, nctx, len, take), rewrap(s.ik, take(cache_data(s.ik), len * position_units(s.ik, nctx))),
+    rewrap(s.pk, take(cache_data(s.pk), length(cache_data(s.pk)))),
+)
+function restore_sequence!(dst::QSAState, src::QSAState)
+    restore_sequence!(dst.kv, src.kv)
+    for (d, s) in ((dst.ik, src.ik), (dst.pk, src.pk))
+        copyto!(cache_data(d), 1, cache_data(s), 1, length(cache_data(s)))
+    end
+    return nothing
+end
+tree_nbytes(s::QSAState) = tree_nbytes(s.kv) + tree_nbytes(cache_data(s.ik)) + tree_nbytes(cache_data(s.pk))

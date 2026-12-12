@@ -3,20 +3,36 @@
 # --- device memory of a model's state -------------------------------------------------------
 
 """
-    MemoryLayout(weights, per_position, fixed)
+    MemoryLayout(weights, per_position, fixed, snapshot = 0)
 
 The device memory, in bytes, that serving a model takes: `weights` for the tensors (of the
 model's file and of a separate draft file; the files' sizes, an upper bound), and for the
 sequence states (the model's and the draft head's) `per_position` for each position of
-context plus `fixed` for the rest.
+context plus `fixed` for the rest. `snapshot` is the bytes of one copy of the state's
+non-rollbackable parts (`AnviLLM.Snapshot`); the engine's context checkpoints keep copies in host
+memory ([`checkpoint_host_bytes`](@ref)), which `fixed` does not count.
 """
 struct MemoryLayout
     weights::Int
     per_position::Int
     fixed::Int
+    snapshot::Int
 end
+MemoryLayout(weights, per_position, fixed) = MemoryLayout(weights, per_position, fixed, 0)
 
 state_bytes(l::MemoryLayout, ctx::Integer) = l.fixed + l.per_position * ctx
+
+"""
+    checkpoint_host_bytes(l, ctx, ctx_checkpoints, checkpoint_min_step) -> Int
+
+The most host memory the context checkpoints of an engine with a context of `ctx` take. Checkpoints
+are more than `checkpoint_min_step` positions apart, so at most `ctx ÷ checkpoint_min_step` fit in the
+context (any number without a minimum), and the engine keeps at most `ctx_checkpoints`.
+"""
+function checkpoint_host_bytes(l::MemoryLayout, ctx::Integer, ctx_checkpoints::Integer, checkpoint_min_step::Integer)
+    n = iszero(checkpoint_min_step) ? ctx_checkpoints : min(ctx_checkpoints, ctx ÷ checkpoint_min_step)
+    return l.snapshot * n
+end
 
 # Cache types by llama.cpp's `--cache-type-k`/`--cache-type-v` names.
 const CACHE_TYPES = Dict(
@@ -90,6 +106,13 @@ function staging_bytes(attention, chunk, cache_k, cache_v)
         4 * maximum(a -> AnviLLM.chunk_acc_length(chunk, a.nh, a.hd), attention)
 end
 
+# The bytes of one copy of the state's non-rollbackable parts: the recurrent states and the
+# sliding-window rings of `window + chunk - 1` positions, keys in `cache_k` and values in `cache_v`.
+function snapshot_bytes(attention, recurrent, chunk; cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format())
+    kv(a) = a.nkv * (AnviLLM.kv_row_bytes(cache_k, a.hd) + AnviLLM.kv_row_bytes(cache_v, a.hd))
+    return sum(recurrent; init = 0) + sum(a -> kv(a) * (a.window + chunk - 1), filter(a -> !iszero(a.window), attention); init = 0)
+end
+
 # Per-position and fixed bytes of one `ModelState` over `attention` and `recurrent` layers
 # with prompt chunks of `chunk` positions, for any context of at least the longest window
 # plus `chunk`: full-attention caches grow with the context, sliding-window rings hold
@@ -106,8 +129,7 @@ function state_layout(attention, recurrent, chunk, copies; cache_k = AnviLLM.F16
     ring = filter(a -> !iszero(a.window), attention)
     kv(a) = a.nkv * (AnviLLM.kv_row_bytes(cache_k, a.hd) + AnviLLM.kv_row_bytes(cache_v, a.hd))
     per_position = sum(kv, full; init = 0)
-    rings = sum(a -> kv(a) * (a.window + chunk - 1), ring; init = 0)
-    fixed = copies * (sum(recurrent; init = 0) + rings)
+    fixed = copies * snapshot_bytes(attention, recurrent, chunk; cache_k, cache_v)
     if !isempty(full) && !isnothing(reach)
         fixed += maximum(a -> scores_bytes(a, reach), full)
     elseif !isempty(full)
@@ -210,7 +232,7 @@ function memory_layout(
         fixed += hf + scratch_bytes(md, chunk, 0)
         isnothing(draft) || (weights += tensor_bytes(draft))
     end
-    return MemoryLayout(weights, per_position, fixed)
+    return MemoryLayout(weights, per_position, fixed, snapshot_bytes(attention, recurrent, chunk; cache_k, cache_v))
 end
 
 # Context lengths are multiples of this: fewer distinct cache sizes to tune attention for.
@@ -285,8 +307,8 @@ A model the router serves: its `id` in the API, other `aliases` that select it, 
 largest that fits), its trained context, the [`MemoryLayout`](@ref), the sampling defaults
 of its override file, `error`, a problem with its override file reported when the model
 is requested, the key and value cache formats, `draft_vocab`, the token id list the draft
-head is limited to (`nothing`: the whole vocabulary), the `context_shift`, `keep` and `expert_cache_mib` settings
-of [`Engine`](@ref).
+head is limited to (`nothing`: the whole vocabulary), the `context_shift`, `keep`, `expert_cache_mib`, `ctx_checkpoints`,
+`checkpoint_min_step` and `cache_ram_mib` settings of [`Engine`](@ref).
 """
 struct ModelEntry
     id::String
@@ -309,9 +331,13 @@ struct ModelEntry
     rope::AnviLLM.RopeScaling
     spec_type::Union{Nothing, String}   # llama.cpp's `--spec-type` list, as the override file gives it
     lookup_options::NamedTuple          # keywords of `AnviLLM.Lookup`
+    ctx_checkpoints::Int
+    checkpoint_min_step::Int
+    cache_ram_mib::Int
 end
 ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING, nothing, (;))
 ModelEntry(args::Vararg{Any, 18}) = ModelEntry(args..., nothing, (;))
+ModelEntry(args::Vararg{Any, 20}) = ModelEntry(args..., DEFAULT_CTX_CHECKPOINTS, DEFAULT_CHECKPOINT_MIN_STEP, DEFAULT_CACHE_RAM_MIB)
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
@@ -401,7 +427,7 @@ end
 # The n-gram options of `AnviLLM.Lookup` by their llama.cpp flag names with underscores (`spec_ngram_mod_n_match`), and its cache files.
 const LOOKUP_INT_KEYS = Tuple(replace(n[3:end], '-' => '_') for n in LOOKUP_INT_FLAGS)
 const LOOKUP_FILE_KEYS = ("lookup_cache_static", "lookup_cache_dynamic")
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", ROPE_OVERRIDE_KEYS...)
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", ROPE_OVERRIDE_KEYS...)
 # The request fields an override file's `sampling` table sets, and those of them that are counts.
 const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty_last_n", "min_keep")
 const SAMPLING_KEYS = (
@@ -421,8 +447,10 @@ directory), a `sampling` table of request defaults, `cache_type_k`/`cache_type_v
 [`cache_format`](@ref) takes them), and `context_shift` (a boolean) and `keep` (an integer of at
 least -1) as [`Engine`](@ref) takes them, and `expert_cache_mib` (a positive integer: the MiB of device slots for experts kept in
 host memory, as `--expert-cache-mib`), `spec_type` (llama.cpp's `--spec-type` list; without `draft-mtp` the model runs without its
-draft head), the n-gram options named as the flags with underscores (`spec_ngram_mod_n_match`, `spec_ngram_simple_size_m`, ...; integers) and
-`lookup_cache_static` / `lookup_cache_dynamic` (files, relative to the override file's directory; the static one must exist). Throws `ArgumentError` for other keys, values of the
+draft head), the n-gram options named as the flags with underscores (`spec_ngram_mod_n_match`, `spec_ngram_simple_size_m`, ...; integers),
+`lookup_cache_static` / `lookup_cache_dynamic` (files, relative to the override file's directory; the static one must exist), and
+`ctx_checkpoints`, `checkpoint_min_step` (integers of at least 0) and `cache_ram_mib` (an integer of at least -1), as `--ctx-checkpoints`,
+`--checkpoint-min-step` and `--cache-ram`. Throws `ArgumentError` for other keys, values of the
 wrong type, unknown cache types, and a `draft` or `draft_vocab` file that does not exist.
 """
 function read_override(path::AbstractString)
@@ -466,6 +494,10 @@ function read_override(path::AbstractString)
     haskey(t, "rope_scale") && haskey(t, "rope_freq_scale") && bad("rope_scale and rope_freq_scale set the same value; give one")
     haskey(t, "context_shift") && !(t["context_shift"] isa Bool) && bad("context_shift must be true or false")
     haskey(t, "keep") && !(t["keep"] isa Integer && t["keep"] >= -1) && bad("keep must be an integer of at least -1")
+    for k in ("ctx_checkpoints", "checkpoint_min_step")
+        haskey(t, k) && !(t[k] isa Integer && t[k] >= 0) && bad("$k must be a non-negative integer")
+    end
+    haskey(t, "cache_ram_mib") && !(t["cache_ram_mib"] isa Integer && t["cache_ram_mib"] >= -1) && bad("cache_ram_mib must be an integer of at least -1")
     for k in ("cache_type_k", "cache_type_v")
         haskey(t, k) || continue
         t[k] isa String || bad("$k must be a string")
@@ -550,6 +582,7 @@ function discover_models!(
         files, dir::AbstractString; chunk::Integer = 512, snapshots::Integer = 4,
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16", log::IO = devnull,
         rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
+        ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
     )
     read_mapped(p) = (f = AnviLLM.read_split_gguf(p); push!(files, f); f)
     isdir(dir) || throw(ArgumentError("no such directory: $dir"))
@@ -653,6 +686,7 @@ function discover_models!(
                 alias, alias == id ? String[] : [id], p, arch, draft, draft_max, get(o, "ctx", nothing),
                 trained, layout, Dict{String, Any}(get(o, "sampling", Dict())), err,
                 cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib, entry_rp, spec_type, lookup_options,
+                Int(get(o, "ctx_checkpoints", ctx_checkpoints)), Int(get(o, "checkpoint_min_step", checkpoint_min_step)), Int(get(o, "cache_ram_mib", cache_ram_mib)),
             )
         )
         println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
@@ -905,6 +939,7 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
     return Engine(
         e.path; ctx, chunk, alias = e.id, lookup, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
         e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.rope,
+        e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib,
     )
 end
 
@@ -914,18 +949,19 @@ end
 
 Serve the models under `dir` ([`discover_models`](@ref)) through a [`Router`](@ref), each
 loaded with [`load_engine`](@ref) when a request names it. The cache types apply to every
-model whose override file does not set its own. `rope` (an `AnviLLM.RopeScaling`) applies likewise, option by option. With `constraint`, every model's replies to requests
+model whose override file does not set its own. `rope` (an `AnviLLM.RopeScaling`) applies likewise, option by option, as do `ctx_checkpoints`, `checkpoint_min_step` and `cache_ram_mib`. With `constraint`, every model's replies to requests
 that name no constraint are constrained by it, and with `chat_template_kwargs`, every model's chat template gets those variables, and without `prefill_assistant`, no model continues a trailing assistant message. The other options are [`serve`](@ref)'s.
 """
 function serve_models(
         dir::AbstractString; chunk::Integer = 512, cache_type_k = "f16", cache_type_v = "f16",
         api_key = nothing, api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing,
         constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing, prefill_assistant::Bool = true,
-        rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING, kw...,
+        rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
+        ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB, kw...,
     )
     serve_credentials(api_key, api_key_file, ssl_cert, ssl_key) # fail before reading the models
     ui_root(ui)
-    entries = discover_models(dir; chunk, cache_type_k, cache_type_v, rope, log = stderr)
+    entries = discover_models(dir; chunk, cache_type_k, cache_type_v, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib, log = stderr)
     isempty(entries) && throw(ArgumentError("no models to serve in $dir"))
     function load(e)
         engine = load_engine(e; chunk)

@@ -574,13 +574,26 @@ struct Snapshot{S}
 end
 
 """
-    snapshot(st::ModelState) -> Snapshot
+    snapshot(st::ModelState; host = false) -> Snapshot
 
 Copies the state's non-rollbackable parts (see [`Snapshot`](@ref)) as they are now, which
 is the state after the tokens run so far. Allocates device memory for the copy, as much as
-the recurrent states and sliding-window rings together; `release!` frees it.
+the recurrent states and sliding-window rings together; `release!` frees it. With `host`,
+the copy is in host memory instead; [`snapshot!`](@ref) and [`restore!`](@ref) move it
+to and from the device.
 """
-snapshot(st::ModelState) = Snapshot(saved_state((st.states, st.aux), st.nctx))
+snapshot(st::ModelState; host::Bool = false) = Snapshot(saved_state((st.states, st.aux), st.nctx, host ? Array : copy))
+
+"""
+    snapshot_nbytes(st::ModelState) -> Int
+
+The bytes of one [`Snapshot`](@ref) of `st`; zero when every part of its state rolls back by position.
+"""
+function snapshot_nbytes(st::ModelState)
+    n = 0
+    saved_state((st.states, st.aux), st.nctx, a -> (n += sizeof(a); a))
+    return n
+end
 
 """
     snapshot!(snap::Snapshot, st::ModelState) -> snap
@@ -656,12 +669,12 @@ end
 rollback_to!(t::Tuple, j) = foreach(x -> rollback_to!(x, j), t)
 rollback_to!(_, j) = nothing
 
-saved_state(a::AbstractArray, nctx) = isbitstype(eltype(a)) ? throw(ArgumentError("unexpected device array in a block state")) : map(s -> saved_state(s, nctx), a)
-saved_state(t::Union{Tuple, NamedTuple}, nctx) = map(s -> saved_state(s, nctx), t)
-saved_state(r::RecurrentState, nctx) = RecurrentState(copy(r.conv), copy(r.s))
-saved_state(c::KVCache, nctx) = c.nslots < nctx ? KVCache(copy(c.k), copy(c.v), c.nslots) : nothing
-saved_state(::Nothing, nctx) = nothing
-saved_state(s, nctx) = throw(ArgumentError(lazy"no snapshot rule for a block state of type $(typeof(s))"))
+saved_state(a::AbstractArray, nctx, dup) = isbitstype(eltype(a)) ? throw(ArgumentError("unexpected device array in a block state")) : map(s -> saved_state(s, nctx, dup), a)
+saved_state(t::Union{Tuple, NamedTuple}, nctx, dup) = map(s -> saved_state(s, nctx, dup), t)
+saved_state(r::RecurrentState, nctx, dup) = RecurrentState(dup(r.conv), dup(r.s))
+saved_state(c::KVCache, nctx, dup) = c.nslots < nctx ? KVCache(dup(c.k), dup(c.v), c.nslots) : nothing
+saved_state(::Nothing, nctx, dup) = nothing
+saved_state(s, nctx, dup) = throw(ArgumentError(lazy"no snapshot rule for a block state of type $(typeof(s))"))
 
 transfer_state!(dst::AbstractArray, src::AbstractArray) = (foreach(transfer_state!, dst, src); nothing)
 transfer_state!(dst::Union{Tuple, NamedTuple}, src::Union{Tuple, NamedTuple}) = (foreach(transfer_state!, dst, src); nothing)
@@ -671,3 +684,98 @@ transfer_state!(dst::KVCache, src::KVCache) = (copyto!(dst.k, src.k); copyto!(ds
 transfer_state!(::KVCache, ::Nothing) = nothing
 transfer_state!(::Nothing, ::KVCache) = nothing
 transfer_state!(::Nothing, ::Nothing) = nothing
+
+"""
+    SequenceSave
+
+The whole sequence state of a [`ModelState`](@ref) after its first `len` positions, copied to host
+memory: what [`save_sequence`](@ref) returns and [`load_sequence!`](@ref) puts back. Unlike a [`Snapshot`](@ref),
+it holds the caches that hold every position (their first `len` positions), so a state that
+has since run other sequences can return to this one.
+"""
+struct SequenceSave{S}
+    saved::S
+    len::Int
+end
+
+# The host copy of the first `units` elements of `a`.
+host_prefix(a::AbstractVector, units::Integer) = copyto!(Vector{eltype(a)}(undef, units), 1, a, 1, units)
+# Counting copies: the elements are tallied and `a` returned.
+struct ByteCount
+    n::Base.RefValue{Int}
+end
+host_prefix(c::ByteCount, a::AbstractVector, units::Integer) = (c.n[] += units * sizeof(eltype(a)); a)
+
+# Units of `cache_data(a)` per position of a cache of `nslots` positions.
+position_units(a, nslots) = length(cache_data(a)) ÷ nslots
+
+# `take(array, units)` returns a host copy of `array`'s first `units` elements (`host_prefix`), or counts them.
+sequence_state(a::AbstractArray, nctx, len, take) = isbitstype(eltype(a)) ? throw(ArgumentError("unexpected device array in a block state")) : map(s -> sequence_state(s, nctx, len, take), a)
+sequence_state(t::Union{Tuple, NamedTuple}, nctx, len, take) = map(s -> sequence_state(s, nctx, len, take), t)
+sequence_state(r::RecurrentState, nctx, len, take) = RecurrentState(take(r.conv, length(r.conv)), take(r.s, length(r.s)))
+sequence_state(::Nothing, nctx, len, take) = nothing
+sequence_state(s, nctx, len, take) = throw(ArgumentError(lazy"no sequence save rule for a block state of type $(typeof(s))"))
+# A cache that holds every position saves the first `len`; a ring saves all its slots.
+function sequence_state(c::KVCache, nctx, len, take)
+    n = c.nslots < nctx ? c.nslots : len
+    return KVCache(rewrap(c.k, take(cache_data(c.k), n * position_units(c.k, c.nslots))), rewrap(c.v, take(cache_data(c.v), n * position_units(c.v, c.nslots))), c.nslots)
+end
+rewrap(::AbstractVector, data) = data
+rewrap(c::BlockRows, data) = BlockRows(c.fmt, data)
+
+restore_sequence!(dst::AbstractArray, src::AbstractArray) = (foreach(restore_sequence!, dst, src); nothing)
+restore_sequence!(dst::Union{Tuple, NamedTuple}, src::Union{Tuple, NamedTuple}) = (foreach(restore_sequence!, dst, src); nothing)
+restore_sequence!(dst::RecurrentState, src::RecurrentState) = (copyto!(dst.conv, src.conv); copyto!(dst.s, src.s); nothing)
+restore_sequence!(::Nothing, ::Nothing) = nothing
+function restore_sequence!(dst::KVCache, src::KVCache)
+    for (d, s) in ((dst.k, src.k), (dst.v, src.v))
+        copyto!(cache_data(d), 1, cache_data(s), 1, length(cache_data(s)))
+    end
+    return nothing
+end
+
+"""
+    save_sequence(st::ModelState, len) -> SequenceSave
+
+Copies `st`'s sequence state after its first `len` positions to host memory. `st` must hold exactly
+the sequence of those `len` tokens, as after running them.
+"""
+save_sequence(st::ModelState, len::Integer) = SequenceSave(sequence_state((st.states, st.aux), st.nctx, len, host_prefix), Int(len))
+
+"""
+    load_sequence!(st::ModelState, save::SequenceSave) -> st
+
+Puts `st` back as it was when `save` was made, so that it can continue from position `save.len`.
+`st` must come from the same model, `nctx` and cache formats.
+"""
+load_sequence!(st::ModelState, save::SequenceSave) = (restore_sequence!((st.states, st.aux), save.saved); st)
+
+"""
+    sequence_nbytes(st::ModelState, len) -> Int
+
+The host bytes `save_sequence(st, len)` takes.
+"""
+function sequence_nbytes(st::ModelState, len::Integer)
+    c = ByteCount(Ref(0))
+    sequence_state((st.states, st.aux), st.nctx, len, (a, n) -> host_prefix(c, a, n))
+    return c.n[]
+end
+
+"""
+    host_snapshot(snap::Snapshot) -> Snapshot
+
+A copy of `snap` in host memory.
+"""
+host_snapshot(snap::Snapshot) = Snapshot(saved_state(snap.saved, typemax(Int), Array))
+
+"""
+    save_nbytes(save) -> Int
+
+The bytes of host memory a [`SequenceSave`](@ref) or a [`Snapshot`](@ref) takes.
+"""
+save_nbytes(s::Union{SequenceSave, Snapshot}) = tree_nbytes(s.saved)
+tree_nbytes(a::AbstractArray) = isbitstype(eltype(a)) ? sizeof(a) : sum(tree_nbytes, a; init = 0)
+tree_nbytes(t::Union{Tuple, NamedTuple}) = sum(tree_nbytes, t; init = 0)
+tree_nbytes(r::RecurrentState) = tree_nbytes(r.conv) + tree_nbytes(r.s)
+tree_nbytes(c::KVCache) = tree_nbytes(cache_data(c.k)) + tree_nbytes(cache_data(c.v))
+tree_nbytes(::Nothing) = 0

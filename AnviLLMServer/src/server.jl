@@ -418,7 +418,7 @@ end
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
           ssl_key = nothing, draft = nothing, draft_max = 2, spec_type = nothing, lookup_options = (;), ui = nothing, watchdog = WATCHDOG,
           cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0, expert_cache_mib = nothing,
-          rope = RopeScaling()) -> ModelServer
+          rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192) -> ModelServer
 
 Load the GGUF model at `model_path` and serve it on `host:port`: `GET /health`,
 `GET /v1/models`, `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic),
@@ -447,6 +447,7 @@ that many MiB of expert slots (see [`Engine`](@ref)).
 With `chat_template_kwargs`, an object, its entries are the chat template's variables for every request, under the entries of the request's own `chat_template_kwargs`.
 Without `prefill_assistant`, a request whose last message is the assistant's keeps it as a whole message instead of continuing it.
 With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.cpp's `--rope-scaling` and `--yarn-*` options do (see [`Engine`](@ref)).
+`ctx_checkpoints`, `checkpoint_min_step` and `cache_ram_mib` are llama.cpp's `--ctx-checkpoints`, `--checkpoint-min-step` and `--cache-ram` (see [`Engine`](@ref)).
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
@@ -457,6 +458,7 @@ function serve(
         expert_cache_mib::Union{Nothing, Integer} = nothing,
         constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing,
         prefill_assistant::Bool = true, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
+        ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
     )
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
@@ -465,7 +467,7 @@ function serve(
     defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
     prefill_assistant || (defaults["prefill_assistant"] = false)
     lookup = spec_lookup(spec_type, draft, lookup_options)
-    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, defaults, rope)
+    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -572,6 +574,15 @@ options:
   --yarn-attn-factor N YaRN: attention magnitude factor (the default 1 applies; with a nonzero extrapolation mix the scale sets it, as in llama.cpp)
   --yarn-beta-slow N   YaRN: high correction dimension (default 1)
   --yarn-beta-fast N   YaRN: low correction dimension (default 32)
+  --ctx-checkpoints N, -ctxcp N, --swa-checkpoints N
+                   context checkpoints kept per model while prompts run (default 32, 0: none), for models whose
+                   state cannot roll back by position (recurrent layers, sliding windows): a prompt that
+                   changes an early part of a long one continues from the checkpoint before the change
+  --checkpoint-min-step N, -cms N
+                   tokens between context checkpoints taken during a prompt (default 8192, 0: no minimum)
+  --cache-ram N, -cram N
+                   MiB of host memory for prompts the model is not holding, which a request that shares
+                   little with the held prompt saves and later requests restore (default 8192, -1: no limit, 0: none)
   --keep N         tokens kept from the start of the prompt by a context shift (default 0, -1: all of
                    it, the BOS token not counted; a request's n_keep and n_discard override)
   --chat-template-kwargs J  JSON object whose entries are variables of the chat template for every request
@@ -674,7 +685,7 @@ function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
     rope_args = Dict{Symbol, Any}()
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--chat-template-kwargs" => :chat_template_kwargs, ROPE_FLAGS...)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--chat-template-kwargs" => :chat_template_kwargs, ROPE_FLAGS...)
     numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib)
     lookup_args = Dict{Symbol, Any}()
     # llama.cpp's n-gram flags: the keyword of `AnviLLM.Lookup` is the flag's name with underscores; the sizes are checked there.
@@ -690,7 +701,7 @@ function parse_serve_args(args)
         arg = args[i]
         first(split(arg, '=')) in ("-cmoe", "-ncmoe", "--cpu-moe", "--n-cpu-moe") &&
             throw(ArgumentError("$arg is not supported: it places whole layers' experts on the CPU, while the server offloads every layer's experts behind a device cache of a given size; use --expert-cache-mib N"))
-        if startswith(arg, "--") || arg in ("-j", "-jf", "-lcs", "-lcd") || startswith(arg, "-j=") || startswith(arg, "-jf=") || startswith(arg, "-lcs=") || startswith(arg, "-lcd=")
+        if startswith(arg, "--") || first(split(arg, '=')) in ("-j", "-jf", "-lcs", "-lcd", "-ctxcp", "-cms", "-cram")
             parts = split(arg, '='; limit = 2)
             name = parts[1]
             if name in ("--prefill-assistant", "--no-prefill-assistant")
@@ -716,7 +727,7 @@ function parse_serve_args(args)
             key = flags[name]
             if name in keys(ROPE_FLAGS)
                 rope_option!(rope_args, name, value)
-            elseif key === :keep
+            elseif key === :keep || key === :cache_ram_mib
                 n = tryparse(Int, value)
                 (isnothing(n) || n < -1) && throw(ArgumentError("$name needs an integer of at least -1, got \"$value\""))
                 options[key] = n
@@ -726,6 +737,10 @@ function parse_serve_args(args)
                 lookup_args[key] = n
             elseif key in (:lookup_cache_static, :lookup_cache_dynamic)
                 lookup_args[key] = String(value)
+            elseif key in (:ctx_checkpoints, :checkpoint_min_step)
+                n = tryparse(Int, value)
+                (isnothing(n) || n < 0) && throw(ArgumentError("$name needs a non-negative integer, got \"$value\""))
+                options[key] = n
             elseif key in numeric
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 1) && throw(ArgumentError("$name needs a positive integer, got \"$value\""))

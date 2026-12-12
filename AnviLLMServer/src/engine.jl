@@ -131,7 +131,8 @@ end
 """
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2, lookup = nothing,
            draft_vocab = nothing, defaults = Dict(), constraint = nothing, fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
-           context_shift = false, keep = 0, expert_cache_mib = nothing, rope = RopeScaling())
+           context_shift = false, keep = 0, expert_cache_mib = nothing, rope = RopeScaling(),
+           ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192)
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
@@ -185,6 +186,22 @@ before the end of each prompt and at the end of each answer. They take `snapshot
 device memory of one copy (150 MiB for Qwen3.8-27B, 300 MiB for gemma-4-26B-A4B, 1.2 GiB
 for gemma-4-31B). When all are in use the least recently used is overwritten.
 
+A model whose state does not roll back by position also takes context checkpoints while a prompt
+runs, as llama-server does (`-ctxcp`, `-cms`): copies of that state in host memory, one at the first chunk
+boundary more than `checkpoint_min_step` tokens past the latest checkpoint (the prompt's start for the first), and
+at most `ctx_checkpoints` of them (0: none). A full list drops the checkpoints closer than
+`checkpoint_min_step` to the one before them (those of the running request excepted), then the oldest. A
+request that shares a prefix with the held tokens continues from the latest checkpoint or snapshot
+within it, so a client that changes an early part of a long prompt reprocesses the tokens after the
+checkpoint before the change, not all of them; a request cancelled during its prompt leaves the
+checkpoints it took, from which its retry continues. A checkpoint takes as much host memory as a snapshot.
+
+The prompt cache (`cache_ram_mib`, llama-server's `--cache-ram`: -1 for no limit, 0 for none) keeps other
+prompts in host memory. A request that shares less than a tenth of its tokens or half of the held prompt's
+saves the held tokens, state and checkpoints to the cache (the sequence state of the whole prompt, caches
+included) and takes a cached prompt that shares more with the request, if there is one, in place of
+them; a short request in the middle of a long session no longer discards the session.
+
 A request can constrain its reply with a `grammar`, a `json_schema` or a `response_format` (see
 [`request_constraint`](@ref)); `constraint`, a [`Constraint`](@ref), constrains the replies to
 requests that name none. With a draft head, the reply of a constrained request is decoded without it,
@@ -223,6 +240,17 @@ mutable struct Engine
     offloaded::Vector{GGUFForge.GGUFFile}
     suppress::Vector{Int32} # tokens the model never samples (`tokenizer.ggml.suppress_tokens`)
     breakers::BreakerCache # DRY's sequence breakers as tokens, by their texts
+    # Context checkpoints: host copies of the non-rollbackable state taken while a prompt runs, at
+    # increasing positions of `held`. `max_checkpoints` is zero when every part of the state rolls back
+    # by position (`snapshot_bytes` is zero) or checkpoints are off.
+    checkpoints::Vector{Checkpoint}
+    checkpoint_spare::Vector{Snapshot}
+    max_checkpoints::Int
+    checkpoint_min_step::Int
+    snapshot_bytes::Int # the bytes of one checkpoint
+    task::Int # the number of the request being run, which its own checkpoints carry
+    prompt_cache::Union{Nothing, PromptCache} # prompts the state does not hold
+    resumed::Tuple{Symbol, Int} # how the latest `resume!` found its start: `:state`, `:snapshot`, `:checkpoint` or `:none`, and where
 end
 
 # The memory object whose finalizer unmaps the file `f` was read from (`Mmap.mmap` attaches it
@@ -239,8 +267,12 @@ function Engine(
         fit_ctx = nothing, cache_k::AnviLLM.KVFormat = AnviLLM.F16Format(),
         cache_v::AnviLLM.KVFormat = AnviLLM.F16Format(), context_shift::Bool = false, keep::Integer = 0,
         expert_cache_mib::Union{Nothing, Integer} = nothing, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
+        ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
     )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
+    ctx_checkpoints >= 0 || throw(ArgumentError(lazy"ctx_checkpoints = $ctx_checkpoints must not be negative"))
+    checkpoint_min_step >= 0 || throw(ArgumentError(lazy"checkpoint_min_step = $checkpoint_min_step must not be negative"))
+    cache_ram_mib >= -1 || throw(ArgumentError(lazy"cache_ram_mib = $cache_ram_mib must be at least -1 (-1: no limit, 0: no prompt cache)"))
     draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))
     # The most tokens a step proposes: the head's chain, or the longest lookup draft that fits.
     nspec = isnothing(lookup) ? draft_max : max(isnothing(draft) ? 0 : draft_max, AnviLLM.lookup_limit(lookup))
@@ -293,6 +325,7 @@ function Engine(
         progress!(false)
         reason = context_shift ? AnviLLM.shift_refusal(state, model) : nothing
         isnothing(reason) || throw(ArgumentError("context shift is not supported: " * reason))
+        snapshot_bytes = AnviLLM.snapshot_nbytes(state)
         drafting = nothing
         if !isnothing(head)
             ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
@@ -306,6 +339,8 @@ function Engine(
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
             Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, sampling_defaults, non_thinking_sampling(md, defaults), context_shift, Int(keep),
             constraint, ConstraintRuntime(), offloaded, gguf_suppress_tokens(md), BreakerCache(),
+            Checkpoint[], Snapshot[], iszero(snapshot_bytes) ? 0 : Int(ctx_checkpoints), Int(checkpoint_min_step), snapshot_bytes, 0,
+            iszero(cache_ram_mib) ? nothing : PromptCache(max(Int(cache_ram_mib), 0) << 20, ctx), (:none, 0),
         )
     catch
         # Freed now: the next model loaded does not fit beside them.
@@ -323,17 +358,31 @@ function invalidate!(e::Engine)
         push!(e.spare, s.snap)
     end
     empty!(e.saved)
+    drop_checkpoints!(e, c -> true)
     return nothing
 end
 
-# Puts the state back to its latest snapshot after a request was cancelled. The snapshots stay
+# Drops the checkpoints `drop` selects, keeping their memory for later ones.
+function drop_checkpoints!(e::Engine, drop)
+    filter!(e.checkpoints) do c
+        drop(c) || return true
+        c.parked || push!(e.checkpoint_spare, c.snap)
+        return false
+    end
+    return nothing
+end
+
+# Puts the state back to its latest snapshot or checkpoint after a request was cancelled. They stay
 # valid: each is of a prefix of `e.held`, and a request writes only positions after them.
 function fall_back!(e::Engine)
-    isempty(e.saved) && return invalidate!(e)
-    s = argmax(s -> s.pos, e.saved)
+    s = nothing
+    for c in Iterators.flatten((e.saved, e.checkpoints))
+        (isnothing(s) || c.pos > s.pos) && (s = c)
+    end
+    isnothing(s) && return invalidate!(e)
     restore!(e.state, s.snap)
-    s.stamp = (e.tick += 1)
-    isnothing(e.draft) || copyto!(e.draft.speculator.pending, s.pending)
+    s isa SavedState && (s.stamp = (e.tick += 1))
+    restore_pending!(e.draft, s)
     resize!(e.held, s.pos)
     return nothing
 end
@@ -343,6 +392,8 @@ function Base.close(e::Engine)
         invalidate!(e)
         foreach(release!, e.spare)
         empty!(e.spare)
+        empty!(e.checkpoint_spare)
+        e.prompt_cache = nothing
         if !isnothing(e.draft)
             isnothing(e.draft.speculator.lookup) || AnviLLM.lookup_close!(e.draft.speculator.lookup)
             release!(e.draft.speculator)
@@ -518,8 +569,11 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
         on_start(n)
         on_prefill(constrained_reply(spec, parse_reply(e.format, genprompt, "", spec.tools, true), true))
         t0 = time()
+        e.task += 1
+        swap_prompt!(e, tokens)
+        shared, held = shared_prefix(e.held, tokens), length(e.held)
         start = resume!(e, tokens)
-        log_request("request: ", n, " prompt tokens, ", start, " of them already in the state")
+        log_request("request: ", n, " prompt tokens, ", start, " of them already in the state; ", resume_summary(e, tokens, shared, held))
         try
             run_prompt!(e, tokens, start)
             t1 = time()
@@ -623,40 +677,143 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
 end
 
 # Makes the state hold the longest usable prefix of `tokens` and returns its length `start`:
-# the state continues from the tokens it holds, or from the latest snapshot of a prefix, and
-# the later positions are overwritten by what runs next. At least one token is left to run,
-# for the logits after the prompt.
+# the state continues from the tokens it holds, or from the latest snapshot or checkpoint of a
+# prefix, and the later positions are overwritten by what runs next. At least one token is left
+# to run, for the logits after the prompt. `e.resumed` says which of them it was.
 function resume!(e::Engine, tokens)
     st = e.state
     n = length(tokens)
-    shared = 0
-    while shared < min(n, length(e.held)) && e.held[shared + 1] == tokens[shared + 1]
-        shared += 1
-    end
+    shared = shared_prefix(e.held, tokens)
     limit = min(shared, n - 1)
     # The state itself, when what it holds is all a prefix of the request.
     start = shared == length(e.held) && length(e.held) <= n - 1 ? length(e.held) : 0
+    kind = start > 0 ? :state : :none
     best = nothing
     for s in e.saved
         if start < s.pos <= limit
             start = s.pos
             best = s
+            kind = :snapshot
         end
     end
     if !isnothing(best)
         restore!(st, best.snap)
         best.stamp = (e.tick += 1)
-        isnothing(e.draft) || copyto!(e.draft.speculator.pending, best.pending)
-    elseif iszero(start)
+        restore_pending!(e.draft, best)
+    end
+    cp = best_checkpoint(e.checkpoints, start, limit)
+    if !isnothing(cp)
+        restore!(st, cp.snap)
+        restore_pending!(e.draft, cp)
+        start = cp.pos
+        kind = :checkpoint
+    elseif isnothing(best) && iszero(start)
         reset!(st)
         isnothing(e.draft) || fill!(e.draft.speculator.pending, 0)
     end
-    # Snapshots after `start` describe positions that are about to be overwritten.
+    # Snapshots and checkpoints after `start` describe positions that are about to be overwritten.
     filter!(e.saved) do s
         s.pos <= start || (push!(e.spare, s.snap); false)
     end
+    drop_checkpoints!(e, c -> c.pos > start)
     resize!(e.held, start)
+    e.resumed = (kind, start)
     return start
+end
+
+# What `resume!` did, for the request's log line: how many of the `held` tokens the request shares
+# (`shared`), the tokens where the two differ, and what the state was put back to.
+function resume_summary(e::Engine, tokens, shared, held)
+    how = e.resumed[1] === :state ? "continued from the state" :
+        e.resumed[1] === :none ? "state reset" :
+        "restored the $(e.resumed[1] === :snapshot ? "snapshot" : "checkpoint") at $(e.resumed[2])"
+    where = shared == held || shared == length(tokens) ? "" : "; they differ at token $shared, held " * token_context(e, e.held, shared) * ", request " * token_context(e, tokens, shared)
+    return "shares $shared of the $held held tokens$where; $how"
+end
+
+# The text of the tokens of `ids` around index `at` (0-based), quoted.
+function token_context(e::Engine, ids, at)
+    range = (max(0, at - 3) + 1):min(length(ids), at + 4)
+    bytes = detokenize!(UInt8[], e.tokenizer, view(ids, range); special = true)
+    return repr(String(bytes))
+end
+
+# Before a request: parks the held prompt in the prompt cache when the request does not extend it, and
+# swaps in a cached prompt that serves the request better, as llama-server does (a request that shares
+# more than a tenth of its tokens and half of the held prompt's keeps the held prompt).
+function swap_prompt!(e::Engine, tokens)
+    cache = e.prompt_cache
+    (isnothing(cache) || isempty(e.held)) && return nothing
+    shared, held = shared_prefix(e.held, tokens), length(e.held)
+    keeps_held(shared, held, length(tokens)) && return nothing
+    park!(e, cache)
+    best = best_cached(cache, tokens, shared, held)
+    isnothing(best) || unpark!(e, cache, best)
+    return nothing
+end
+
+# Copies the held prompt, its state and its snapshots and checkpoints to the prompt cache.
+function park!(e::Engine, cache::PromptCache)
+    t0 = time()
+    len = length(e.held)
+    saved_bytes = length(e.saved) * e.snapshot_bytes
+    bytes = AnviLLM.sequence_nbytes(e.state, len) + saved_bytes + length(e.checkpoints) * e.snapshot_bytes
+    isnothing(e.draft) || (bytes += AnviLLM.sequence_nbytes(e.draft.state.st, len))
+    reason = admit!(cache, e.held, bytes)
+    if !isnothing(reason)
+        log_request("prompt cache: not saving the held prompt of ", len, " tokens: ", reason)
+        return nothing
+    end
+    checkpoints = copy(e.checkpoints)
+    for s in e.saved
+        push!(checkpoints, Checkpoint(AnviLLM.host_snapshot(s.snap), s.pos, 0, s.pending))
+    end
+    foreach(c -> c.parked = true, checkpoints)
+    sort!(checkpoints; by = c -> c.pos)
+    push!(
+        cache.entries, CachedPrompt(
+            copy(e.held), AnviLLM.save_sequence(e.state, len), isnothing(e.draft) ? nothing : AnviLLM.save_sequence(e.draft.state.st, len),
+            checkpoints, isnothing(e.draft) ? Float32[] : Array(e.draft.speculator.pending), bytes,
+        )
+    )
+    trim!(cache)
+    log_request(
+        "prompt cache: saved the held prompt of ", len, " tokens, ", length(checkpoints), " checkpoints, ", round(bytes / 2^20; digits = 1), " MiB in ",
+        seconds(time() - t0), " s; ", length(cache.entries), " prompts, ", round(cache_bytes(cache) / 2^20; digits = 1), " MiB",
+    )
+    return nothing
+end
+
+# Replaces the held prompt and the state with the cached `entry`, which leaves the cache.
+function unpark!(e::Engine, cache::PromptCache, entry::CachedPrompt)
+    t0 = time()
+    invalidate!(e)
+    AnviLLM.load_sequence!(e.state, entry.sequence)
+    isnothing(e.draft) || (AnviLLM.load_sequence!(e.draft.state.st, entry.draft); copyto!(e.draft.speculator.pending, entry.pending))
+    append!(e.held, entry.tokens)
+    append!(e.checkpoints, entry.checkpoints)
+    filter!(x -> x !== entry, cache.entries)
+    log_request(
+        "prompt cache: restored a prompt of ", length(entry.tokens), " tokens, ", length(entry.checkpoints), " checkpoints, ",
+        round(entry.bytes / 2^20; digits = 1), " MiB in ", seconds(time() - t0), " s",
+    )
+    return nothing
+end
+
+# A checkpoint after the first `pos` tokens of `e.held`, which the state holds.
+function make_checkpoint!(e::Engine, pos::Integer)
+    t0 = time()
+    for c in make_room!(e.checkpoints, e.max_checkpoints, e.checkpoint_min_step, e.task, pos)
+        log_request("erasing context checkpoint at ", c.pos, " (", round(e.snapshot_bytes / 2^20; digits = 1), " MiB)")
+        c.parked || push!(e.checkpoint_spare, c.snap)
+    end
+    snap = isempty(e.checkpoint_spare) ? snapshot(e.state; host = true) : snapshot!(pop!(e.checkpoint_spare), e.state)
+    push!(e.checkpoints, Checkpoint(snap, pos, e.task, isnothing(e.draft) ? Float32[] : Array(e.draft.speculator.pending)))
+    log_request(
+        "created context checkpoint ", length(e.checkpoints), " of ", e.max_checkpoints, " at ", pos, " tokens (",
+        round(e.snapshot_bytes / 2^20; digits = 1), " MiB, ", round(1000 * (time() - t0); digits = 1), " ms)",
+    )
+    return nothing
 end
 
 # Keeps the state after the first `pos` tokens of `e.held` as a snapshot.
@@ -710,6 +867,12 @@ function run_prompt!(e::Engine, tokens, start)
     # After each chunk, ending before position `reached`: `progress!`, and a log line every
     # `PROMPT_LOG_INTERVAL` seconds.
     function chunk_done(reached)
+        # The state holds the first `reached` tokens, the last of the prompt excepted (`keep!` takes that snapshot):
+        # `e.held` follows it, so that a cancelled request falls back to the latest checkpoint.
+        if reached < n - 1
+            append!(e.held, view(tokens, (length(e.held) + 1):reached))
+            e.max_checkpoints > 0 && checkpoint_due(e.checkpoints, reached, start, e.checkpoint_min_step) && make_checkpoint!(e, reached)
+        end
         progress!()
         now = time()
         if now - shown >= PROMPT_LOG_INTERVAL

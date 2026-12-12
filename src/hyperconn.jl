@@ -581,7 +581,7 @@ HCAux(hist, tokens, emb) = HCAux(hist, tokens, emb, similar(hist, 0))
 
 free_arrays!(a::HCAux) = (free_arrays!(a.hist); free_arrays!(a.hist_trail))
 clear_recurrent!(a::HCAux) = (fill!(a.hist, 0); fill!(a.tokens, -1); nothing)
-saved_state(a::HCAux, nctx) = HCAux(copy(a.hist), a.tokens, a.emb)
+saved_state(a::HCAux, nctx, dup) = HCAux(dup(a.hist), a.tokens, a.emb)
 trail_slots(a::HCAux) = length(a.hist_trail) ÷ length(a.hist)
 
 function grow_trail(a::HCAux, n)
@@ -739,3 +739,7 @@ function before_chunk!(h::HCHost, st, m, tokens, p)
     copyto!(view(st.pre.buf.ple_emb, eachindex(emb)), emb)
     return nothing
 end
+
+sequence_state(a::HCAux, nctx, len, take) = HCAux(take(a.hist, length(a.hist)), take(a.tokens, len), a.emb)
+restore_sequence!(dst::HCAux, src::HCAux) = (copyto!(dst.hist, src.hist); copyto!(dst.tokens, 1, src.tokens, 1, length(src.tokens)); nothing)
+tree_nbytes(a::HCAux) = tree_nbytes(a.hist) + sizeof(a.tokens)
