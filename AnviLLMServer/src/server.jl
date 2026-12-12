@@ -30,6 +30,22 @@ function sse!(r::Responder, text::AbstractString)
     return nothing
 end
 
+"Seconds of silence on an open event stream after which the server sends a comment, llama-server's `--sse-ping-interval`."
+const SSE_PING_INTERVAL = 30
+
+# A function of the prompt position, called after each prompt chunk, that sends an SSE comment (`:`) when nothing
+# has gone to the client for `SSE_PING_INTERVAL` seconds, so that a client with an idle timeout keeps waiting
+# through a long prompt, as llama-server's ping does.
+function keepalive(r, interval = SSE_PING_INTERVAL)
+    sent = Ref(time())
+    return function (_)
+        t = time()
+        t - sent[] >= interval || return nothing
+        sent[] = t
+        return sse!(r, ":\n\n")
+    end
+end
+
 # The request body with the engine's defaults for the fields it leaves out; a request that turns thinking off gets the
 # architecture's settings for that (`Engine.non_thinking`) over the model's.
 function with_defaults(e, body)
@@ -85,7 +101,7 @@ function chat_completions(e, r, body)
     begin_stream(_) = (start_sse!(r); wants ? nothing : send_role(nothing))
     on_token(t) = (settle(); ntokens += 1; latest[] = t)
     options = wants ? (; on_token) : (;)
-    c = complete(e, body, spec; on_start = begin_stream, on_prefill = reply -> advance!(differ, reply), on_reply = emit, options...)
+    c = complete(e, body, spec; on_start = begin_stream, on_prefill = reply -> advance!(differ, reply), on_reply = emit, on_chunk = keepalive(r), options...)
     # Text the stop filter held back is sent with the end-of-generation token and with no other.
     ended_by_eog_token = c.finish === :stop && isnothing(c.stop_string)
     last_token = latest[]
@@ -116,7 +132,7 @@ function messages(e, r, anthropic_body)
         start_sse!(r)
         return sse!(r, message_start(stream, prompt_tokens))
     end
-    c = complete(e, body, spec; on_start = begin_stream, on_prefill = reply -> advance!(differ, reply), on_reply = emit)
+    c = complete(e, body, spec; on_start = begin_stream, on_prefill = reply -> advance!(differ, reply), on_reply = emit, on_chunk = keepalive(r))
     emit(c.reply)
     return sse!(r, message_stop(stream, stop_reason(c), c.stop_string, c.completion_tokens))
 end

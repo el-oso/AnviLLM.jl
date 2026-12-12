@@ -235,3 +235,26 @@ end
     @test iszero(S.checkpoint_host_bytes(l, 100_000, 0, 8192))
     @test iszero(S.MemoryLayout(1, 2, 3).snapshot)
 end
+
+@testitem "streams: a comment goes out during a long prompt" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+
+    struct Sink
+        lines::Vector{String}
+    end
+    S.sse!(r::Sink, text::AbstractString) = push!(r.lines, text)
+
+    sink = Sink(String[])
+    ping = S.keepalive(sink, 0.2)
+    ping(512)
+    @test isempty(sink.lines)
+    sleep(0.3)
+    ping(1024)
+    ping(1536)
+    @test sink.lines == [":\n\n"]
+    sleep(0.3)
+    ping(2048)
+    @test length(sink.lines) == 2
+    @test S.SSE_PING_INTERVAL == 30
+end

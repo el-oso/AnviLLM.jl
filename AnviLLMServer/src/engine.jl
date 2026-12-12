@@ -536,19 +536,20 @@ seconds(t) = round(t; digits = 1)
 const PROMPT_LOG_INTERVAL = 30
 
 """
-    complete(engine, body, spec; on_start, on_reply, on_token) -> Completion
+    complete(engine, body, spec; on_start, on_prefill, on_reply, on_token, on_chunk) -> Completion
 
 Generate the reply to the OpenAI-style request `body` with the settings in `spec`. Waits
 for earlier requests. `on_start(prompt_tokens)` is called once the prompt is ready, and
 `on_prefill(reply)` with the reply the prompt already holds (what a continued message wrote, nothing for other requests), and
-`on_reply(reply)` with the partly parsed reply whenever its text has grown. When `spec` asks for
+`on_reply(reply)` with the partly parsed reply whenever its text has grown, and `on_chunk(reached)` after each prompt chunk with the number of
+prompt tokens run. When `spec` asks for
 token probabilities (`spec.n_probs`), `on_token(probs)` is called with each token's
 [`TokenProbs`](@ref) before the `on_reply` its text causes (a token that ends inside a character has
 none), and the request is decoded without a draft head, which does not compute them. In a
 [`Worker`](@ref)'s job, it calls [`progress!`](@ref) after each prompt chunk and for each
 token, and so ends with [`Cancelled`](@ref) once the job is cancelled.
 """
-function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = identity, on_prefill = identity, on_reply = identity, on_token = identity)
+function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = identity, on_prefill = identity, on_reply = identity, on_token = identity, on_chunk = identity)
     tokens, genprompt = prompt_ids(e, body)
     n = length(tokens)
     # A prompt that fills the context is refused whether or not the context shifts, as in llama.cpp.
@@ -575,7 +576,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
         start = resume!(e, tokens)
         log_request("request: ", n, " prompt tokens, ", start, " of them already in the state; ", resume_summary(e, tokens, shared, held))
         try
-            run_prompt!(e, tokens, start)
+            run_prompt!(e, tokens, start; on_chunk)
             t1 = time()
             log_request("prompt: ", n - start, " tokens in ", seconds(t1 - t0), " s")
             tt, bytes = TokenText(spec.stops), UInt8[]
@@ -758,7 +759,7 @@ function park!(e::Engine, cache::PromptCache)
     len = length(e.held)
     saved_bytes = length(e.saved) * e.snapshot_bytes
     bytes = AnviLLM.sequence_nbytes(e.state, len) + saved_bytes + length(e.checkpoints) * e.snapshot_bytes
-    isnothing(e.draft) || (bytes += AnviLLM.sequence_nbytes(e.draft.state.st, len))
+    isnothing(draft_state(e)) || (bytes += AnviLLM.sequence_nbytes(draft_state(e).st, len))
     reason = admit!(cache, e.held, bytes)
     if !isnothing(reason)
         log_request("prompt cache: not saving the held prompt of ", len, " tokens: ", reason)
@@ -772,7 +773,7 @@ function park!(e::Engine, cache::PromptCache)
     sort!(checkpoints; by = c -> c.pos)
     push!(
         cache.entries, CachedPrompt(
-            copy(e.held), AnviLLM.save_sequence(e.state, len), isnothing(e.draft) ? nothing : AnviLLM.save_sequence(e.draft.state.st, len),
+            copy(e.held), AnviLLM.save_sequence(e.state, len), isnothing(draft_state(e)) ? nothing : AnviLLM.save_sequence(draft_state(e).st, len),
             checkpoints, isnothing(e.draft) ? Float32[] : Array(e.draft.speculator.pending), bytes,
         )
     )
@@ -789,7 +790,8 @@ function unpark!(e::Engine, cache::PromptCache, entry::CachedPrompt)
     t0 = time()
     invalidate!(e)
     AnviLLM.load_sequence!(e.state, entry.sequence)
-    isnothing(e.draft) || (AnviLLM.load_sequence!(e.draft.state.st, entry.draft); copyto!(e.draft.speculator.pending, entry.pending))
+    isnothing(draft_state(e)) || AnviLLM.load_sequence!(draft_state(e).st, entry.draft)
+    isnothing(e.draft) || copyto!(e.draft.speculator.pending, entry.pending)
     append!(e.held, entry.tokens)
     append!(e.checkpoints, entry.checkpoints)
     filter!(x -> x !== entry, cache.entries)
@@ -860,7 +862,7 @@ end
 
 # Runs `tokens` after the first `start`, with a snapshot of the state one token before the
 # end: a later prompt that extends this one, or repeats it, continues from there.
-function run_prompt!(e::Engine, tokens, start)
+function run_prompt!(e::Engine, tokens, start; on_chunk = identity)
     st, m = e.state, e.model
     n = length(tokens)
     t0 = shown = time()
@@ -874,6 +876,7 @@ function run_prompt!(e::Engine, tokens, start)
             e.max_checkpoints > 0 && checkpoint_due(e.checkpoints, reached, start, e.checkpoint_min_step) && make_checkpoint!(e, reached)
         end
         progress!()
+        on_chunk(reached)
         now = time()
         if now - shown >= PROMPT_LOG_INTERVAL
             shown = now

@@ -196,3 +196,6 @@ Gives the draft head's speculator (`draft`, `nothing` without a head) the target
 `point`, a snapshot or checkpoint, holds: the head continues from it after the state is restored.
 """
 restore_pending!(draft, point) = isnothing(draft) ? nothing : copyto!(draft.speculator.pending, point.pending)
+
+# The draft head's state, `nothing` without a head (a lookup alone drafts without one).
+draft_state(e) = isnothing(e.draft) ? nothing : e.draft.state

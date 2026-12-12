@@ -37,7 +37,9 @@ This inventory compares the serving features of the llama.cpp checkout in `llama
 | Parallel slots | `-np/--parallel` | Missing | `engine.jl:1`, `worker.jl:1`, `INFERENCE_PLAN.md:206` | One engine, one worker task, one request at a time; `/props` reports `total_slots: 1` (`server.jl:137`). Listed in the backlog as "Several sequences". |
 | Continuous batching | `-cb` | Missing | same | Requests queue on the worker. |
 | Prefix reuse (prompt cache) | `--cache-prompt`, `cache_prompt` | Has (always on) | `engine.jl:286-316` | `resume!` continues from the longest shared prefix of the held tokens, or from a snapshot. No request field to turn it off. |
-| Snapshots for recurrent and SWA state | `-ctxcp`, `--checkpoint-min-step` | Has | `engine.jl:320`, `src/blocks.jl:485-502` | Up to 4 snapshots (`snapshots` keyword, not exposed on the command line). |
+| Snapshots for recurrent and SWA state | `-ctxcp`, `--checkpoint-min-step` | Has | `AnviLLMServer/src/checkpoints.jl`, `AnviLLMServer/src/engine.jl` | Up to 4 device snapshots at prompt and reply ends, plus host-memory context checkpoints taken during prompts (`--ctx-checkpoints`, `--checkpoint-min-step`, llama.cpp's eviction). Checkpoints are not restricted to user-message starts. |
+| Prompt cache | `--cache-ram` | Has | `AnviLLMServer/src/checkpoints.jl` | Host-memory cache of other prompts (default 8192 MiB), llama.cpp's admission, lookup and eviction. One slot. |
+| SSE ping | `--sse-ping-interval` | Has | `AnviLLMServer/src/server.jl` | Comment every 30 s of silence during a prompt; fixed interval. `return_progress` is missing. |
 | Cache reuse by KV shifting | `--cache-reuse N` | Missing | `engine.jl:286` | Only exact prefix matches; a changed token in the middle recomputes everything after it. |
 | Host-RAM prompt cache | `-cram/--cache-ram` | Missing | n/a | Snapshots live on the device. |
 | Slot similarity / slot choice | `-sps`, `id_slot` | Missing | n/a | Single slot. |
