@@ -6,10 +6,9 @@
         [
             "m.gguf", "--draft", "d.gguf", "--spec-type", "ngram-mod,draft-mtp", "--spec-ngram-mod-n-match=8",
             "--spec-ngram-mod-n-min", "4", "--spec-ngram-simple-size-m", "20", "-lcs", "s.bin", "--lookup-cache-dynamic=d.bin",
-            "--spec-ngram-max", "12",
         ]
     )
-    @test path == "m.gguf" && o[:spec_type] == "ngram-mod,draft-mtp" && o[:spec_ngram_max] == 12
+    @test path == "m.gguf" && o[:spec_type] == "ngram-mod,draft-mtp"
     @test Dict(pairs(o[:lookup_options])) == Dict(pairs((; spec_ngram_mod_n_match = 8, spec_ngram_mod_n_min = 4, spec_ngram_simple_size_m = 20, lookup_cache_static = "s.bin", lookup_cache_dynamic = "d.bin")))
 
     _, o = S.parse_serve_args(["m.gguf"])
@@ -19,14 +18,39 @@
     @test_throws "needs an integer" S.parse_serve_args(["m.gguf", "--spec-type", "ngram-mod", "--spec-ngram-mod-n-max", "many"])
     @test_throws "applies to one model" S.parse_serve_args(["--models-dir", "d", "--spec-type", "ngram-mod"])
 
-    # The types: draft-mtp goes with --draft, and the lookup types need it for now.
+    # The types: draft-mtp goes with --draft; the n-gram types also run without it.
     @test isnothing(S.spec_lookup(nothing, "d.gguf", (;)))
     @test isnothing(S.spec_lookup("draft-mtp", "d.gguf", (;)))
     l = S.spec_lookup("ngram-simple,draft-mtp", "d.gguf", (; spec_ngram_simple_size_n = 3))
     @test only(l.drafters).n == 3
+    @test only(S.spec_lookup("ngram-simple", nothing, (;)).drafters) isa S.AnviLLM.NgramSimple
     @test_throws "needs --draft" S.spec_lookup("draft-mtp", nothing, (;))
     @test_throws "add it to --spec-type" S.spec_lookup("ngram-simple", "d.gguf", (;))
-    @test_throws "give --draft" S.spec_lookup("ngram-simple", nothing, (;))
     @test_throws "not supported" S.spec_lookup("draft-simple", "d.gguf", (;))
     @test_throws "must be between 1 and 1024" S.spec_lookup("ngram-simple,draft-mtp", "d.gguf", (; spec_ngram_simple_size_n = 0))
+end
+
+@testitem "override files: spec_type, the n-gram options and the lookup caches" begin
+    using AnviLLMServer
+    import TOML
+    const S = AnviLLMServer
+
+    mktempdir() do dir
+        file = joinpath(dir, "m.anvillm.toml")
+        static = joinpath(dir, "static.bin")
+        touch(static)
+        put(d) = open(io -> TOML.print(io, d), file, "w")
+        put(Dict("spec_type" => "ngram-mod", "spec_ngram_mod_n_match" => 8, "lookup_cache_static" => "static.bin", "lookup_cache_dynamic" => "dyn.bin"))
+        o = S.read_override(file)
+        @test o["spec_type"] == "ngram-mod" && o["spec_ngram_mod_n_match"] == 8
+        @test o["lookup_cache_static"] == static && o["lookup_cache_dynamic"] == joinpath(dir, "dyn.bin")
+        put(Dict("spec_ngram_mod_n_match" => 8))
+        @test_throws "needs spec_type" S.read_override(file)
+        put(Dict("spec_type" => "ngram-mod", "spec_ngram_mod_n_max" => "many"))
+        @test_throws "must be an integer" S.read_override(file)
+        put(Dict("spec_type" => "ngram-bogus"))
+        @test_throws "unknown speculative type" S.read_override(file)
+        put(Dict("spec_type" => "ngram-cache", "lookup_cache_static" => "missing.bin"))
+        @test_throws "does not exist" S.read_override(file)
+    end
 end

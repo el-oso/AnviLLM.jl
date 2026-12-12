@@ -177,19 +177,19 @@ function expert_bytes(f)
 end
 
 """
-    memory_layout(f; chunk = 512, snapshots = 4, draft = nothing, draft_max = 0,
+    memory_layout(f; chunk = 512, snapshots = 4, draft = nothing, draft_max = 0, head = draft_max > 0,
                   cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(), expert_cache_mib = nothing) -> MemoryLayout
 
 What serving the model in GGUF file `f` takes, with prompt chunks of `chunk` positions, the
 engine's `snapshots` and key and value caches stored in formats `cache_k` and `cache_v`.
-With `draft_max > 0`, decoding is speculative with the draft head of `draft` (a GGUF file,
-or `nothing` for `f`'s own): its weights (if a separate file), its one attention layer's
-cache and its chunk buffers, and a trail of `draft_max + 1` copies of the recurrent states.
+With `draft_max > 0`, decoding is speculative: the state keeps a trail of `draft_max + 1` copies of the recurrent states.
+With `head` (default: when `draft_max > 0`), the draft head of `draft` (a GGUF file, or `nothing` for `f`'s own) adds its weights
+(if a separate file), its one attention layer's cache and its chunk buffers; without it the drafts come from n-gram lookups alone.
 With `expert_cache_mib`, the experts of the model's own layers stay in host memory: the weights count
 the cache's `expert_cache_mib` MiB of device slots in place of them.
 """
 function memory_layout(
-        f; chunk::Integer = 512, snapshots::Integer = 4, draft = nothing, draft_max::Integer = 0,
+        f; chunk::Integer = 512, snapshots::Integer = 4, draft = nothing, draft_max::Integer = 0, head::Bool = draft_max > 0,
         cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(),
         expert_cache_mib::Union{Nothing, Integer} = nothing,
     )
@@ -203,7 +203,7 @@ function memory_layout(
     # The main model's `token_embd` stays in host memory when its recipe says so.
     AnviLLM.keeps_embedding_on_host(f) && (weights -= length(GGUFForge.raw_tensor_bytes(f, "token_embd.weight")))
     isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f))
-    if drafting
+    if head
         # The head is one full-attention layer of the target's shape (qwen35's nextn block).
         hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v, reach = dense_reach(md))
         per_position += hp + indexer_bytes(md, chunk; head = true, cache_k)
@@ -307,8 +307,11 @@ struct ModelEntry
     keep::Int
     expert_cache_mib::Union{Nothing, Int}
     rope::AnviLLM.RopeScaling
+    spec_type::Union{Nothing, String}   # llama.cpp's `--spec-type` list, as the override file gives it
+    lookup_options::NamedTuple          # keywords of `AnviLLM.Lookup`
 end
-ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING)
+ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING, nothing, (;))
+ModelEntry(args::Vararg{Any, 18}) = ModelEntry(args..., nothing, (;))
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
@@ -395,7 +398,10 @@ function entry_rope(o, base::AnviLLM.RopeScaling)
     end
     return AnviLLM.RopeScaling(; args...)
 end
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", ROPE_OVERRIDE_KEYS...)
+# The n-gram options of `AnviLLM.Lookup` by their llama.cpp flag names with underscores (`spec_ngram_mod_n_match`), and its cache files.
+const LOOKUP_INT_KEYS = Tuple(replace(n[3:end], '-' => '_') for n in LOOKUP_INT_FLAGS)
+const LOOKUP_FILE_KEYS = ("lookup_cache_static", "lookup_cache_dynamic")
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", ROPE_OVERRIDE_KEYS...)
 # The request fields an override file's `sampling` table sets, and those of them that are counts.
 const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty_last_n", "min_keep")
 const SAMPLING_KEYS = (
@@ -414,7 +420,9 @@ relative to the override file's directory, or `false` for no drafting), `draft_m
 directory), a `sampling` table of request defaults, `cache_type_k`/`cache_type_v` (names as
 [`cache_format`](@ref) takes them), and `context_shift` (a boolean) and `keep` (an integer of at
 least -1) as [`Engine`](@ref) takes them, and `expert_cache_mib` (a positive integer: the MiB of device slots for experts kept in
-host memory, as `--expert-cache-mib`). Throws `ArgumentError` for other keys, values of the
+host memory, as `--expert-cache-mib`), `spec_type` (llama.cpp's `--spec-type` list; without `draft-mtp` the model runs without its
+draft head), the n-gram options named as the flags with underscores (`spec_ngram_mod_n_match`, `spec_ngram_simple_size_m`, ...; integers) and
+`lookup_cache_static` / `lookup_cache_dynamic` (files, relative to the override file's directory; the static one must exist). Throws `ArgumentError` for other keys, values of the
 wrong type, unknown cache types, and a `draft` or `draft_vocab` file that does not exist.
 """
 function read_override(path::AbstractString)
@@ -462,6 +470,27 @@ function read_override(path::AbstractString)
         haskey(t, k) || continue
         t[k] isa String || bad("$k must be a string")
         haskey(CACHE_TYPES, t[k]) || bad("unknown $k \"$(t[k])\" (known: $(join(sort!(collect(keys(CACHE_TYPES))), ", ")))")
+    end
+    if haskey(t, "spec_type")
+        t["spec_type"] isa String || bad("spec_type must be a string such as \"ngram-mod,draft-mtp\"")
+        try
+            AnviLLM.spec_types_from_names(t["spec_type"])
+        catch e
+            e isa ArgumentError || rethrow()
+            bad("spec_type: " * e.msg)
+        end
+    end
+    for k in LOOKUP_INT_KEYS
+        haskey(t, k) || continue
+        t[k] isa Integer && !(t[k] isa Bool) || bad("$k must be an integer")
+        haskey(t, "spec_type") || bad("$k needs spec_type")
+    end
+    for k in LOOKUP_FILE_KEYS
+        haskey(t, k) || continue
+        t[k] isa String || bad("$k must be a file name")
+        haskey(t, "spec_type") || bad("$k needs spec_type")
+        t[k] = abspath(dirname(path), t[k])
+        k == "lookup_cache_static" && !isfile(t[k]) && bad("the static lookup cache $(t[k]) does not exist")
     end
     s = get(t, "sampling", Dict{String, Any}())
     s isa AbstractDict || bad("sampling must be a table")
@@ -576,6 +605,28 @@ function discover_models!(
         draft === false && (draft = nothing)
         draft_max = isnothing(draft) ? 0 : get(o, "draft_max", get(DEFAULT_DRAFT_MAX, arch, 0))
         iszero(draft_max) && (draft = nothing)
+        # `spec_type` picks the sources of drafts as `--spec-type` does: the head only with `draft-mtp`.
+        spec_type = get(o, "spec_type", nothing)
+        lookup_options = (; (Symbol(k) => o[k] for k in (LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS...) if haskey(o, k))...)
+        lookup_max = 0
+        if !isnothing(spec_type)
+            types, mtp = AnviLLM.spec_types_from_names(spec_type)
+            if !mtp
+                draft = nothing
+                draft_max = 0
+            elseif isnothing(draft)
+                err = something(err, "spec_type names draft-mtp, but $p has no draft head")
+            end
+            if !isempty(types) && isnothing(err)
+                try
+                    options = (; (k => v for (k, v) in pairs(lookup_options) if !startswith(String(k), "lookup_cache"))...)
+                    lookup_max = AnviLLM.lookup_limit(AnviLLM.Lookup(types; options...))
+                catch e
+                    e isa ArgumentError || rethrow()
+                    err = e.msg
+                end
+            end
+        end
         cache_k = cache_format(get(o, "cache_type_k", cache_type_k))
         cache_v = cache_format(get(o, "cache_type_v", cache_type_v))
         expert_cache_mib = get(o, "expert_cache_mib", nothing)
@@ -583,7 +634,7 @@ function discover_models!(
             err = "expert_cache_mib needs a model with expert tensors; $p has none"
         end
         layout = try
-            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_mapped(draft), draft_max, cache_k, cache_v, expert_cache_mib)
+            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_mapped(draft), draft_max = max(draft_max, lookup_max), head = !isnothing(draft), cache_k, cache_v, expert_cache_mib)
         catch e
             e isa ArgumentError || rethrow()
             println(log, "skipping $p: ", e.msg)
@@ -591,7 +642,7 @@ function discover_models!(
         end
         context_shift = get(o, "context_shift", false)
         if context_shift && isnothing(err)
-            err = isnothing(draft) ? shift_unsupported(md, get(o, "ctx", nothing), chunk) : "context shift cannot be used with a draft head"
+            err = isnothing(draft) && iszero(lookup_max) ? shift_unsupported(md, get(o, "ctx", nothing), chunk) : "context shift cannot be used with speculative decoding"
             # Without a `ctx` the context is fitted to the device, far above any sliding window.
             isnothing(err) && !haskey(o, "ctx") && !isnothing(shift_unsupported(md, typemax(Int), chunk)) &&
                 (err = "context_shift needs a ctx in the override file: $arch's sliding-window layers keep all positions only at a small context")
@@ -601,7 +652,7 @@ function discover_models!(
             entries, ModelEntry(
                 alias, alias == id ? String[] : [id], p, arch, draft, draft_max, get(o, "ctx", nothing),
                 trained, layout, Dict{String, Any}(get(o, "sampling", Dict())), err,
-                cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib, entry_rp,
+                cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib, entry_rp, spec_type, lookup_options,
             )
         )
         println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
@@ -785,6 +836,7 @@ function router_models_json(r::Router)
             args = Any[]
             isnothing(ctx) || append!(args, ["--ctx", string(ctx)])
             isnothing(e.draft) || append!(args, ["--draft", e.draft, "--draft-max", string(e.draft_max)])
+            isnothing(e.spec_type) || append!(args, ["--spec-type", e.spec_type])
             isnothing(e.expert_cache_mib) || append!(args, ["--expert-cache-mib", string(e.expert_cache_mib)])
             status = obj("value" => value, "args" => args)
             if haskey(r.failed, e.id)
@@ -845,8 +897,13 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
         ctx = e.ctx
         fit = () -> check_state_fits(e.layout, ctx, free(); margin)
     end
+    lookup = nothing
+    if !isnothing(e.spec_type)
+        types, _ = AnviLLM.spec_types_from_names(e.spec_type)
+        isempty(types) || (lookup = AnviLLM.Lookup(types; e.lookup_options...))
+    end
     return Engine(
-        e.path; ctx, chunk, alias = e.id, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
+        e.path; ctx, chunk, alias = e.id, lookup, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
         e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.rope,
     )
 end

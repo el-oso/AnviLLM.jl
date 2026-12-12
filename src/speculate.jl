@@ -26,8 +26,10 @@ A cycle proposes at most `nmax` tokens. With a [`Lookup`](@ref) as `lookup`, a c
 the draft the lookup makes from the token history when it has one, as llama.cpp's n-gram
 types come before its model drafts, and otherwise the head's chain of at most `mtp_max`
 tokens. A lookup draft may be longer than the chain: `nmax` is the longer of the two.
+`Speculator(m, st; nmax, lookup, ...)` has no draft head: every draft comes from `lookup`, and no
+hidden states are kept.
 """
-mutable struct Speculator{M <: Model, H <: DraftHead, S <: ModelState, D <: DraftState, V, I}
+mutable struct Speculator{M <: Model, H <: Union{Nothing, DraftHead}, S <: ModelState, D <: Union{Nothing, DraftState}, V, I}
     m::M
     head::H
     st::S
@@ -53,22 +55,28 @@ mutable struct Speculator{M <: Model, H <: DraftHead, S <: ModelState, D <: Draf
     lookup_accepted::Int
 end
 
-function Speculator(m::Model, head::DraftHead, st::ModelState, ds::DraftState; nmax::Integer = 2, mtp_max::Integer = nmax, lookup::Union{Nothing, Lookup} = nothing, sampling::Union{Nothing, SamplingParams} = nothing, seed::Integer = 0)
+function Speculator(m::Model, head::Union{Nothing, DraftHead}, st::ModelState, ds::Union{Nothing, DraftState}; nmax::Integer = 2, mtp_max::Integer = isnothing(head) ? 0 : nmax, lookup::Union{Nothing, Lookup} = nothing, sampling::Union{Nothing, SamplingParams} = nothing, seed::Integer = 0)
     nmax >= 0 || throw(ArgumentError(lazy"nmax = $nmax must not be negative"))
     0 <= mtp_max <= nmax || throw(ArgumentError(lazy"mtp_max = $mtp_max must be between 0 and nmax = $nmax"))
     nmax < st.pre.chunk || throw(ArgumentError(lazy"nmax = $nmax drafts and the last token do not fit the state's chunk of $(st.pre.chunk)"))
-    ds.chunk >= st.pre.chunk || throw(ArgumentError(lazy"the draft state's chunk ($(ds.chunk)) is smaller than the target's ($(st.pre.chunk))"))
-    hidden_width(m) == hidden_width(head.model) || throw(DimensionMismatch("the draft head and the target have different hidden sizes"))
-    length(ds.logits) == m.output.w.M || throw(DimensionMismatch(lazy"the draft head's logits have $(length(ds.logits)) values, the target's $(m.output.w.M)"))
+    isnothing(head) == isnothing(ds) || throw(ArgumentError("the draft head and its state go together"))
+    isnothing(head) && (isnothing(lookup) ? throw(ArgumentError("a speculator without a draft head needs a lookup")) : iszero(mtp_max) || throw(ArgumentError("mtp_max must be 0 without a draft head")))
+    isnothing(head) || ds.chunk >= st.pre.chunk || throw(ArgumentError(lazy"the draft state's chunk ($(ds.chunk)) is smaller than the target's ($(st.pre.chunk))"))
+    isnothing(head) || hidden_width(m) == hidden_width(head.model) || throw(DimensionMismatch("the draft head and the target have different hidden sizes"))
+    isnothing(head) || length(ds.logits) == m.output.w.M || throw(DimensionMismatch(lazy"the draft head's logits have $(length(ds.logits)) values, the target's $(m.output.w.M)"))
     z(T, len) = fill!(similar(st.x, T, len), zero(T))
     enable_trail!(st, nmax + 1)
-    hw = hidden_width(m)
+    # Without a head nothing reads the hidden states.
+    hw = isnothing(head) ? 0 : hidden_width(m)
     sp = Speculator(
         m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, hw * (nmax + 1)), z(Float32, hw),
         z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(mtp_max), 0, 0, 0,
     )
     return configure!(warm_chunks!(sp), sampling, seed)
 end
+
+# Without a draft head: the drafts come from `lookup` alone.
+Speculator(m::Model, st::ModelState; kwargs...) = Speculator(m, nothing, st, nothing; kwargs...)
 
 # Runs every chunk size a cycle can take once, so that their kernels are compiled before
 # decoding starts: the target's checks of 1 to `nmax + 1` tokens and the head's runs of 1 to
@@ -77,16 +85,17 @@ end
 # both caches and clears the target's recurrent state.
 function warm_chunks!(sp::Speculator)
     (; m, head, st, ds, nmax) = sp
-    last = min(st.nctx, ds.st.nctx) - nmax - 2
+    last = min(st.nctx, isnothing(ds) ? st.nctx : ds.st.nctx) - nmax - 2
     positions = [clamp(ATTN_CHUNK, 0, last)]
     # A model with sparse attention runs other kernels past its dense limit.
-    sparse = max(something(sparse_start(st, m), 0), something(sparse_start(ds.st, head.model), 0))
+    sparse = max(something(sparse_start(st, m), 0), isnothing(head) ? 0 : something(sparse_start(ds.st, head.model), 0))
     sparse > 0 && sparse + 8 <= last && push!(positions, sparse + 8)
     for p in positions
         sparse > 0 && warm_prefix!(sp, p)
         for T in 1:(nmax + 1)
             prefill!(st, m, warm_tokens(T), p; logits = sp.logits)
         end
+        isnothing(head) && continue
         for T in 1:min(nmax + 2, ds.chunk)
             draft_rows!(ds, head, warm_tokens(T), ds.hs, p)
         end
@@ -103,6 +112,7 @@ function warm_prefix!(sp::Speculator, p::Integer)
     reset!(st)
     tokens = warm_tokens(p)
     prefill!(st, m, tokens)
+    isnothing(head) && return nothing
     for r in Iterators.partition(1:p, ds.chunk)
         draft_rows!(ds, head, view(tokens, r), ds.hs, first(r) - 1)
     end
@@ -150,6 +160,7 @@ end
 # left as the output at the last position.
 function prefill_prompt!(sp::Speculator, tokens::AbstractVector{<:Integer}, pos::Integer)
     (; m, head, st, ds) = sp
+    isnothing(head) && return (prefill!(st, m, tokens, pos); nothing)
     n = hidden_width(m)
     prefill!(
         st, m, tokens, pos; on_chunk = function (st, c)
@@ -182,7 +193,7 @@ state and the head's cache hold all of it, `sp.pending` is the target's output a
 position); returns the first token the target chooses, among those a `constraint` allows. `cycle!` continues.
 """
 function first_token!(sp::Speculator, prompt::AbstractVector{<:Integer}; constraint = nothing)
-    (; m, st, ds) = sp
+    (; m, head, st, ds) = sp
     isnothing(sp.rejection) ? (add_bias!(sp, st.logits); greedy!(st)) : sample!(st.row, st.logits, sp.rejection.target, prompt)
     first_token = Int(only(Array(st.row)))
     if !isnothing(constraint)
@@ -201,7 +212,7 @@ function first_token!(sp::Speculator, prompt::AbstractVector{<:Integer}; constra
     sp.history = [Int.(prompt); first_token]
     sp.n = length(prompt)
     sp.rows = [first_token]
-    copyto!(view(ds.hs, 1:hidden_width(m)), sp.pending)
+    isnothing(head) || copyto!(view(ds.hs, 1:hidden_width(m)), sp.pending)
     sp.cycles = sp.drafted = sp.accepted = sp.lookup_cycles = sp.lookup_drafted = sp.lookup_accepted = 0
     isnothing(sp.lookup) || lookup_begin!(sp.lookup, Int.(prompt))
     return first_token
@@ -223,7 +234,7 @@ function settle!(sp::Speculator, len::Integer)
     first_row <= len <= sp.n || throw(ArgumentError(lazy"cannot settle at $len tokens: the last cycle ran $first_row to $(sp.n)"))
     k = len - first_row
     len < sp.n && rollback!(st, k)
-    if k > 0
+    if k > 0 && !isnothing(head)
         hs = view(ds.hs, 1:(n * k))
         copyto!(view(hs, 1:n), sp.pending)
         k > 1 && copyto!(view(hs, (n + 1):(n * k)), view(sp.hidden, 1:(n * (k - 1))))
@@ -244,7 +255,7 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax, constraint = nothing)
     # Draft: the head runs the tokens it has not seen, then its own proposals.
     drafts = Int[]
     proposed = Int[]
-    draft_rows!(ds, head, sp.rows, ds.hs, sp.n + 1 - length(sp.rows))
+    isnothing(head) || draft_rows!(ds, head, sp.rows, ds.hs, sp.n + 1 - length(sp.rows))
     # A draft copied from the token history comes first; the head's chain only when there is none.
     lookup_draft = isnothing(sp.lookup) ? Int[] : lookup_draft!(sp.lookup, sp.history, nmax)
     if !isempty(lookup_draft)
@@ -254,7 +265,7 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax, constraint = nothing)
                 propose_point!(sp.rejection, i, t)
             end
         end
-    elseif nmax > 0 && sp.mtp_max > 0
+    elseif nmax > 0 && sp.mtp_max > 0 && !isnothing(head)
         nchain = min(nmax, sp.mtp_max)
         h = last_hidden(ds, head, length(sp.rows))
         for i in 1:nchain
@@ -275,7 +286,7 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax, constraint = nothing)
     # Check: the target on the last token and the proposals.
     chunk = [last_token; drafts]
     prefill!(st, m, chunk, sp.n; logits = sp.logits)
-    copyto!(sp.hidden, 1, chunk_hidden(st, m, k + 1), 1, n * (k + 1))
+    isnothing(head) || copyto!(sp.hidden, 1, chunk_hidden(st, m, k + 1), 1, n * (k + 1))
     if isnothing(sp.rejection)
         for j in 1:(k + 1)
             row = view(sp.logits, ((j - 1) * V + 1):(j * V))
@@ -325,11 +336,13 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax, constraint = nothing)
         lookup_accept!(sp.lookup, a)
     end
     # The head will see the tokens kept and the new one, each with the target's output before it.
-    nrows = a + 2
-    hs = view(ds.hs, 1:(n * nrows))
-    copyto!(view(hs, 1:n), sp.pending)
-    copyto!(view(hs, (n + 1):(n * nrows)), view(sp.hidden, 1:(n * (a + 1))))
-    copyto!(sp.pending, view(sp.hidden, (n * a + 1):(n * (a + 1))))
+    if !isnothing(head)
+        nrows = a + 2
+        hs = view(ds.hs, 1:(n * nrows))
+        copyto!(view(hs, 1:n), sp.pending)
+        copyto!(view(hs, (n + 1):(n * nrows)), view(sp.hidden, 1:(n * (a + 1))))
+        copyto!(sp.pending, view(sp.hidden, (n * a + 1):(n * (a + 1))))
+    end
     new_tokens = [drafts[1:a]; extra]
     append!(sp.history, new_tokens)
     sp.rows = [chunk[1:(a + 1)]; extra]

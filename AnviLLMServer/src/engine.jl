@@ -15,7 +15,7 @@ end
 # requests the head has seen exactly the tokens the state holds, and `speculator.pending` is
 # the target's normalized output at the last of them.
 struct Drafting
-    state::AnviLLM.DraftState
+    state::Union{Nothing, AnviLLM.DraftState}   # `nothing` when the speculator drafts from a lookup alone
     speculator::AnviLLM.Speculator
     nmax::Int
 end
@@ -129,7 +129,7 @@ function shift_unsupported(md, ctx, chunk)
 end
 
 """
-    Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2, lookup = nothing, spec_ngram_max = 16,
+    Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2, lookup = nothing,
            draft_vocab = nothing, defaults = Dict(), constraint = nothing, fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
            context_shift = false, keep = 0, expert_cache_mib = nothing, rope = RopeScaling())
 
@@ -138,10 +138,10 @@ Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and pro
 next-token-prediction block, replies are decoded speculatively: the block proposes up to
 `draft_max` tokens after each one and the model checks them in one pass
 (`AnviLLM.Speculator`). Greedy replies are the same tokens as without it; sampled replies
-With `lookup`, an `AnviLLM.Lookup` (needs `draft`), each step takes the draft the lookup copies from the token
-history when it has one, up to `spec_ngram_max` tokens, and the block's proposals otherwise; the state then
-holds `max(draft_max, min(spec_ngram_max, AnviLLM.lookup_limit(lookup)))` positions of speculation.
-follow the same distribution but not the same random stream. With `draft_vocab`, the path of a
+follow the same distribution but not the same random stream. With `lookup`, an `AnviLLM.Lookup`, each step takes the draft the lookup
+copies from the token history when it has one (as long as the lookup's types make it, as in llama.cpp), and the block's proposals
+otherwise; without `draft` the lookup is the only source.
+With `draft_vocab`, the path of a
 token id list (`AnviLLM.read_draft_vocab`), the block scores and proposes only those tokens
 (`AnviLLM.load_draft_head`'s `vocab`); the model still checks every proposal. The chat template, tokenizer and reply format come from the
 file. [`complete`](@ref) runs requests one at a time. `close(engine)` frees the state and
@@ -234,7 +234,7 @@ unmap_data!(data::AnviLLM.ShardedBytes) = foreach(unmap_data!, data.shards)
 
 function Engine(
         path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4,
-        draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2, lookup::Union{Nothing, AnviLLM.Lookup} = nothing, spec_ngram_max::Integer = 16, draft_vocab::Union{Nothing, AbstractString} = nothing,
+        draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2, lookup::Union{Nothing, AnviLLM.Lookup} = nothing, draft_vocab::Union{Nothing, AbstractString} = nothing,
         defaults::AbstractDict = Dict{String, Any}(), constraint::Union{Nothing, Constraint} = nothing,
         fit_ctx = nothing, cache_k::AnviLLM.KVFormat = AnviLLM.F16Format(),
         cache_v::AnviLLM.KVFormat = AnviLLM.F16Format(), context_shift::Bool = false, keep::Integer = 0,
@@ -242,10 +242,8 @@ function Engine(
     )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
     draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))
-    isnothing(lookup) || !isnothing(draft) || throw(ArgumentError("lookup speculation runs on the draft head: give draft"))
-    spec_ngram_max >= 1 || throw(ArgumentError(lazy"spec_ngram_max = $spec_ngram_max must be at least 1"))
     # The most tokens a step proposes: the head's chain, or the longest lookup draft that fits.
-    nspec = isnothing(lookup) ? draft_max : max(draft_max, min(spec_ngram_max, AnviLLM.lookup_limit(lookup)))
+    nspec = isnothing(lookup) ? draft_max : max(isnothing(draft) ? 0 : draft_max, AnviLLM.lookup_limit(lookup))
     check_cache_format(cache_k)
     check_cache_format(cache_v)
     keep >= -1 || throw(ArgumentError(lazy"keep = $keep must be at least -1 (-1 keeps the whole prompt)"))
@@ -256,7 +254,7 @@ function Engine(
     msg = penalty_error(get(sampling_defaults, "repeat_penalty", 1), get(sampling_defaults, "frequency_penalty", 0), get(sampling_defaults, "presence_penalty", 0))
     isnothing(msg) || throw(ArgumentError("the sampling defaults are invalid: $msg"))
     if context_shift
-        isnothing(draft) || throw(ArgumentError("context shift cannot be used with a draft head"))
+        isnothing(draft) && isnothing(lookup) || throw(ArgumentError("context shift cannot be used with speculative decoding"))
         reason = shift_unsupported(md, isnothing(fit_ctx) ? ctx : nothing, chunk)
         isnothing(reason) || throw(ArgumentError(reason))
     end
@@ -283,7 +281,7 @@ function Engine(
             progress!(false)
         end
         if isnothing(fit_ctx)
-            layout = memory_layout(f; chunk, snapshots, draft = own || isnothing(draft) ? nothing : AnviLLM.read_split_gguf(draft), draft_max = isnothing(draft) ? 0 : nspec, cache_k, cache_v)
+            layout = memory_layout(f; chunk, snapshots, draft = own || isnothing(draft) ? nothing : AnviLLM.read_split_gguf(draft), draft_max = isnothing(draft) && isnothing(lookup) ? 0 : nspec, head = !isnothing(draft), cache_k, cache_v)
             check_state_fits(layout, ctx, device_free(); margin = MARGIN)
         else
             ctx = slot_ctx(md, Int(fit_ctx()), rope)
@@ -299,6 +297,8 @@ function Engine(
         if !isnothing(head)
             ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
             drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, mtp_max = draft_max, lookup), nspec)
+        elseif !isnothing(lookup)
+            drafting = Drafting(nothing, AnviLLM.Speculator(model, state; nmax = nspec, lookup), nspec)
         end
         return Engine(
             model, state, GGUFTokenizer(f), template, reply_format(template_source, template), ctx,
@@ -346,8 +346,8 @@ function Base.close(e::Engine)
         if !isnothing(e.draft)
             isnothing(e.draft.speculator.lookup) || AnviLLM.lookup_close!(e.draft.speculator.lookup)
             release!(e.draft.speculator)
-            release!(e.draft.state)
-            release!(e.draft.speculator.head)
+            isnothing(e.draft.state) || release!(e.draft.state)
+            isnothing(e.draft.speculator.head) || release!(e.draft.speculator.head)
         end
         release!(e.state)
         e.constrained.pool = nothing
