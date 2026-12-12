@@ -486,6 +486,43 @@ difference can also move a cache value by one quantum. This is the condition
 `src/speculate.jl` states (equal wherever chunk and step logits are equal), not a bug;
 exact equality would need bit-identical chunk and step kernels.
 
+## 2c. Speculation and long prefill against Strata and llama.cpp (2026-12-11)
+
+**Speculation.** Q4_K_M with the Q4_0 draft head, f16 cache, greedy, after the
+hyper-connection fusion (ee03953). Strata's figures are its own R9700 numbers (IQ3_S, int8 KV;
+no IQ3_S file of this model is available here). The 951- and 15968-token prompts are rebuilt
+from Strata's prompt generator; its own long prompts are not in its repository.
+
+| prompt | plain | nmax 1 | nmax 2 | nmax 3 | Strata `--spec 3` |
+|---|---|---|---|---|---|
+| code (63 tokens) | 103.1 | 137.6 | **142.7** | 125.2 | 145.9 |
+| prose (46) | 103.0 | **123.9** | 118.5 | 104.8 | 127.4 |
+| 951 | 102.5 | **122.5** | 117.5 | 101.5 | 143.4 |
+| 15968 | 91.2 | **111.4** | 106.7 | 92.3 | 119.7 |
+
+Tokens per cycle match Strata's; the cost per cycle does not. A verify chunk of T tokens costs
+10.9 / 13.0 / 15.0 / 17.2 ms for T = 1–4, and the draft head 1.06 / 1.87 / 2.68 ms for 1–3
+proposals, so each extra draft costs ~3.2 ms. A third draft is accepted 11–30% of the time
+and never pays. Strata averages 1.1–1.6 drafts per cycle through its min-p gate. The levers are
+a confidence stop (draft until the head's top probability falls below a threshold) and a cheaper
+multi-token verify.
+
+**Long prefill.** Prompt tok/s, q8_0/q4_0 cache: AnviLLM 2523 / 1821 / 1613 / 1337 at
+4K / 32K / 64K / 125K against llama.cpp 2499 / 2290 / 2007 / 1617. With an f16 cache AnviLLM
+reaches 1977 at 125K against llama.cpp's 1652, so the gap is the quantized cache. Per 512-token
+chunk at 125K, q8_0/q4_0 against f16 cache, summed over the QSA layers:
+
+| kernel | q8_0/q4_0 ms | f16 ms | llama.cpp |
+|---|---|---|---|
+| QSA score | 188.6 | 40.8 | ~21 (tile kernel, 8 tokens share a key tile) |
+| QSA attend | 122.5 | 73.1 | 205 (dense flash attention) |
+| QSA select | 38.3 | 38.3 | ~9 |
+
+The score kernel dequantizes inside its innermost loop and reads every key once per token.
+Measurement traps: inside a 20 GB memory limit the mapped GGUF's page cache crowded out the
+per-layer-embedding rows (fixed for loading by fff7dd2); llama.cpp's eval callback inflates
+its own timings by ~15%; its speed depends on the context size allocated.
+
 ### Order after the baseline
 
 Strata's own R9700 numbers (`docs/QWEN4_35B.md:407-415`, IQ3_S, int8 KV) are 85.4 tok/s plain
@@ -493,9 +530,10 @@ and 145.9 with three drafts: level with AnviLLM plain, ahead with drafts. Its hy
 half-layer is two launches (norm+down+inject, then up+mix, with the combine folded into the
 next read) where AnviLLM uses six (487 launches, ~26% of a step).
 
-1. Hyper-connection fusion to Strata's two launches per half-layer.
-2. Speculation window: confidence stop, cost-aware length, the draft head in a graph,
+1. Hyper-connection fusion to Strata's two launches per half-layer (done: ee03953).
+2. Prefill at long depth (§2c): a tiled score kernel that dequantizes a key tile once for
+   several tokens, then dequantization once per tile in attend, then a faster select; then B.
+3. Speculation window (§2c): confidence stop, cost-aware length, the draft head in a graph,
    and the router's `route_topk` in a cycle.
-3. Prefill at long depth (behind llama.cpp at 125K), then B.
 4. Later: A, C, E (rotation measured no gain and 4–6% slower decode — decision open),
    G, H, I.
