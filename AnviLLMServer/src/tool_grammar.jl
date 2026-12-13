@@ -252,7 +252,7 @@ function qwen_grammar(tools, choice::Symbol, parallel::Bool, thinking::Bool, com
     thinking && append!(preserved, ("<think>", "</think>"))
     return ToolGrammar(
         text, lazy, lazy ? Pair{Symbol, String}[:word => s for s in starts] : Pair{Symbol, String}[], preserved,
-        thinking ? "<think>" : "", thinking ? (compact ? ["</think>", "<tool_call>"] : ["\n</think>", "</think>", "<tool_call>"]) : String[],
+        thinking_tags(QwenReply(thinking, compact))...,
     )
 end
 
@@ -524,7 +524,7 @@ function gemma_grammar(tools, choice::Symbol, parallel::Bool)
     lazy = choice === :auto
     return ToolGrammar(
         gp_grammar(a, lazy), lazy, Pair{Symbol, String}[:word => "<|tool_call>"],
-        ["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|turn>"], "<|channel>thought", ["<channel|>"],
+        ["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|turn>"], thinking_tags(GemmaReply())...,
     )
 end
 

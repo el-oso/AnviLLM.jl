@@ -27,7 +27,9 @@ obj(pairs...) = JSON.Object{String, Any}(pairs...)
 What a request asks of the generation loop: sampling settings, seed, `max_tokens` (negative:
 until the end token or a stop string, or the context is full when there is no context shift), stop
 strings, the tools whose calls are parsed (name to parameter schema), the streaming options, the
-context shift's `n_keep` and `n_discard`, and the `constraint` on the reply text, if any.
+context shift's `n_keep` and `n_discard`, the `constraint` on the reply text, if any, and the reasoning budget
+(`reasoning_budget`, the tokens a reasoning block may hold, negative for no limit; `reasoning_budget_message`, text forced before the
+end tag when it is spent; see [`reasoning_budget_fields`](@ref)).
 """
 struct GenSpec
     sampling::SamplingParams
@@ -43,6 +45,8 @@ struct GenSpec
     n_probs::Int # candidate tokens reported per generated token (0: none), see `probs_fields`
     post_sampling_probs::Bool # report the probabilities after the sampler chain, not the model's
     tool_spec::ToolSpec # the request's `tools`, `tool_choice` and `parallel_tool_calls`
+    reasoning_budget::Int
+    reasoning_budget_message::String
 end
 
 # An integer-valued request field of at least `lo`.
@@ -259,6 +263,30 @@ end
 # The fields that limit the reply's tokens, in the order llama-server looks for them.
 const TOKEN_LIMIT_KEYS = ("n_predict", "max_completion_tokens", "max_tokens")
 
+# The request fields of the reasoning budget, in the order llama-server looks for them, and the fields the
+# server's own settings (`--reasoning-budget`, `--reasoning-budget-message`) arrive in with the engine's defaults.
+const REASONING_BUDGET_KEYS = ("reasoning_budget_tokens", "thinking_budget_tokens")
+const DEFAULT_REASONING_BUDGET_KEY = "default_reasoning_budget_tokens"
+const DEFAULT_REASONING_BUDGET_MESSAGE_KEY = "default_reasoning_budget_message"
+
+"""
+    reasoning_budget_fields(body) -> (tokens, message)
+
+The reasoning budget of a request, as llama-server reads it: `reasoning_budget_tokens` (or its alias
+`thinking_budget_tokens`), an integer from -1, where -1 (or absent) means the server's setting and a negative
+setting means no limit, and `reasoning_budget_message`, the text forced before the end of the reasoning when
+the budget is spent (absent: the server's, which is empty unless set).
+"""
+function reasoning_budget_fields(body)
+    key = findfirst(k -> !isnothing(get(body, k, nothing)), REASONING_BUDGET_KEYS)
+    tokens = isnothing(key) ? -1 : count_field(body, REASONING_BUDGET_KEYS[key], nothing, -1)
+    tokens == -1 && (tokens = count_field(body, DEFAULT_REASONING_BUDGET_KEY, -1, -1))
+    message = get(body, "reasoning_budget_message", nothing)
+    isnothing(message) && (message = get(body, DEFAULT_REASONING_BUDGET_MESSAGE_KEY, ""))
+    message isa AbstractString || throw(bad_request("'reasoning_budget_message' must be a string"))
+    return tokens, String(message)
+end
+
 """
     gen_spec(body; default_constraint = nothing, tokenizer = nothing, suppress = ()) -> GenSpec
 
@@ -298,7 +326,8 @@ function gen_spec(body::AbstractDict; default_constraint = nothing, tokenizer = 
     constraint = request_constraint(body, tools_active ? nothing : default_constraint)
     isnothing(constraint) || constraint.kind !== :json_schema || empty!(tools)
     n_probs, post_sampling_probs = probs_fields(body)
-    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage, n_keep, n_discard, constraint, n_probs, post_sampling_probs, tool_spec)
+    reasoning_budget, reasoning_budget_message = reasoning_budget_fields(body)
+    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage, n_keep, n_discard, constraint, n_probs, post_sampling_probs, tool_spec, reasoning_budget, reasoning_budget_message)
 end
 
 const BILLING_HEADER = "x-anthropic-billing-header:"

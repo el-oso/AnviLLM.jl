@@ -71,6 +71,13 @@ reasoning_tags(::ReplyFormat) = nothing
 reasoning_tags(::QwenReply) = ("<think>", "</think>")
 reasoning_tags(::GemmaReply) = ("<|channel>thought", "<channel|>")
 
+# The text that opens the reasoning of a reply format and the texts that close it, which a tool grammar's
+# reasoning gate and a reasoning budget watch for; the first end tag is the one a spent budget forces. Empty
+# for a format without reasoning.
+thinking_tags(::ReplyFormat) = ("", String[])
+thinking_tags(f::QwenReply) = f.thinking ? ("<think>", f.compact ? ["</think>", "<tool_call>"] : ["\n</think>", "</think>", "<tool_call>"]) : ("", String[])
+thinking_tags(::GemmaReply) = ("<|channel>thought", ["<channel|>"])
+
 # What the generation prompt did to the reasoning block: `:open` (it began one and left it
 # unfinished, so the reply continues it), `:closed` (it wrote a whole one) or `:none`.
 function reasoning_state(tags, genprompt::AbstractString)

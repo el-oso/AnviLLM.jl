@@ -424,7 +424,7 @@ end
 # The n-gram options of `AnviLLM.Lookup` by their llama.cpp flag names with underscores (`spec_ngram_mod_n_match`), and its cache files.
 const LOOKUP_INT_KEYS = Tuple(replace(n[3:end], '-' => '_') for n in LOOKUP_INT_FLAGS)
 const LOOKUP_FILE_KEYS = ("lookup_cache_static", "lookup_cache_dynamic")
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", ROPE_OVERRIDE_KEYS...)
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", ROPE_OVERRIDE_KEYS...)
 # The request fields an override file's `sampling` table sets, and those of them that are counts.
 const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty_last_n", "min_keep")
 const SAMPLING_KEYS = (
@@ -447,7 +447,8 @@ host memory, as `--expert-cache-mib`), `spec_type` (llama.cpp's `--spec-type` li
 draft head), the n-gram options named as the flags with underscores (`spec_ngram_mod_n_match`, `spec_ngram_simple_size_m`, ...; integers),
 `lookup_cache_static` / `lookup_cache_dynamic` (files, relative to the override file's directory; the static one must exist), and
 `ctx_checkpoints`, `checkpoint_min_step` (integers of at least 0) and `cache_ram_mib` (an integer of at least -1), as `--ctx-checkpoints`,
-`--checkpoint-min-step` and `--cache-ram`. Throws `ArgumentError` for other keys, values of the
+`--checkpoint-min-step` and `--cache-ram`, and `reasoning_budget` (an integer of at least -1) and `reasoning_budget_message` (a string), as
+`--reasoning-budget` and `--reasoning-budget-message`. Throws `ArgumentError` for other keys, values of the
 wrong type, unknown cache types, and a `draft` or `draft_vocab` file that does not exist.
 """
 function read_override(path::AbstractString)
@@ -495,6 +496,8 @@ function read_override(path::AbstractString)
         haskey(t, k) && !(t[k] isa Integer && t[k] >= 0) && bad("$k must be a non-negative integer")
     end
     haskey(t, "cache_ram_mib") && !(t["cache_ram_mib"] isa Integer && t["cache_ram_mib"] >= -1) && bad("cache_ram_mib must be an integer of at least -1")
+    haskey(t, "reasoning_budget") && !(t["reasoning_budget"] isa Integer && -1 <= t["reasoning_budget"] <= typemax(Int32)) && bad("reasoning_budget must be an integer of at least -1")
+    haskey(t, "reasoning_budget_message") && !(t["reasoning_budget_message"] isa String) && bad("reasoning_budget_message must be a string")
     for k in ("cache_type_k", "cache_type_v")
         haskey(t, k) || continue
         t[k] isa String || bad("$k must be a string")
@@ -677,11 +680,15 @@ function discover_models!(
             isnothing(err) && !haskey(o, "ctx") && !isnothing(shift_unsupported(md, typemax(Int), chunk)) &&
                 (err = "context_shift needs a ctx in the override file: $arch's sliding-window layers keep all positions only at a small context")
         end
-        alias = get(o, "alias", id)
-        push!(
-            entries, ModelEntry(
+alias = get(o, "alias", id)
+# The model's reasoning budget is a request default, under the request's own.
+sampling = Dict{String, Any}(get(o, "sampling", Dict()))
+haskey(o, "reasoning_budget") && (sampling[DEFAULT_REASONING_BUDGET_KEY] = Int(o["reasoning_budget"]))
+haskey(o, "reasoning_budget_message") && (sampling[DEFAULT_REASONING_BUDGET_MESSAGE_KEY] = o["reasoning_budget_message"])
+push!(
+    entries, ModelEntry(
                 alias, alias == id ? String[] : [id], p, arch, draft, draft_max, get(o, "ctx", nothing),
-                trained, layout, Dict{String, Any}(get(o, "sampling", Dict())), err,
+                trained, layout, sampling, err,
                 cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib, entry_rp, spec_type, lookup_options,
                 Int(get(o, "ctx_checkpoints", ctx_checkpoints)), Int(get(o, "checkpoint_min_step", checkpoint_min_step)), Int(get(o, "cache_ram_mib", cache_ram_mib)),
             )
@@ -946,7 +953,7 @@ end
 
 Serve the models under `dir` ([`discover_models`](@ref)) through a [`Router`](@ref), each
 loaded with [`load_engine`](@ref) when a request names it. The cache types apply to every
-model whose override file does not set its own. `rope` (an `AnviLLM.RopeScaling`) applies likewise, option by option, as do `ctx_checkpoints`, `checkpoint_min_step` and `cache_ram_mib`. With `constraint`, every model's replies to requests
+model whose override file does not set its own. `rope` (an `AnviLLM.RopeScaling`) applies likewise, option by option, as do `ctx_checkpoints`, `checkpoint_min_step` and `cache_ram_mib`; `reasoning_budget` and `reasoning_budget_message` (see [`serve`](@ref)) do too. With `constraint`, every model's replies to requests
 that name no constraint are constrained by it, and with `chat_template_kwargs`, every model's chat template gets those variables, and without `prefill_assistant`, no model continues a trailing assistant message. The other options are [`serve`](@ref)'s.
 """
 function serve_models(
@@ -954,7 +961,8 @@ function serve_models(
         api_key = nothing, api_key_file = nothing, ssl_cert = nothing, ssl_key = nothing, ui = nothing,
         constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing, prefill_assistant::Bool = true,
         rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
-        ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB, kw...,
+        ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
+        reasoning_budget::Integer = -1, reasoning_budget_message::AbstractString = "", kw...,
     )
     serve_credentials(api_key, api_key_file, ssl_cert, ssl_key) # fail before reading the models
     ui_root(ui)
@@ -965,6 +973,7 @@ function serve_models(
         engine.constraint = constraint
         isnothing(chat_template_kwargs) || (engine.defaults["chat_template_kwargs"] = chat_template_kwargs)
         prefill_assistant || (engine.defaults["prefill_assistant"] = false)
+        reasoning_budget_defaults!(engine.defaults, reasoning_budget, reasoning_budget_message)
         return engine
     end
     r = Router(entries, load; free = device_free)

@@ -434,7 +434,8 @@ end
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
           ssl_key = nothing, draft = nothing, draft_max = 2, spec_type = nothing, lookup_options = (;), ui = nothing, watchdog = WATCHDOG,
           cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0, expert_cache_mib = nothing,
-          rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192) -> ModelServer
+          rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192,
+          reasoning_budget = -1, reasoning_budget_message = "") -> ModelServer
 
 Load the GGUF model at `model_path` and serve it on `host:port`: `GET /health`,
 `GET /v1/models`, `POST /v1/chat/completions` (OpenAI) and `POST /v1/messages` (Anthropic),
@@ -464,6 +465,8 @@ With `chat_template_kwargs`, an object, its entries are the chat template's vari
 Without `prefill_assistant`, a request whose last message is the assistant's keeps it as a whole message instead of continuing it.
 With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.cpp's `--rope-scaling` and `--yarn-*` options do (see [`Engine`](@ref)).
 `ctx_checkpoints`, `checkpoint_min_step` and `cache_ram_mib` are llama.cpp's `--ctx-checkpoints`, `--checkpoint-min-step` and `--cache-ram` (see [`Engine`](@ref)).
+`reasoning_budget` and `reasoning_budget_message` are llama.cpp's `--reasoning-budget` and `--reasoning-budget-message`: the tokens a reasoning block may hold
+(-1: no limit, 0: end it at once) and the text forced before its end tag when the budget is spent; a request's `reasoning_budget_tokens` and `reasoning_budget_message` override them.
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
@@ -475,6 +478,7 @@ function serve(
         constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing,
         prefill_assistant::Bool = true, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
         ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
+        reasoning_budget::Integer = -1, reasoning_budget_message::AbstractString = "",
     )
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
@@ -482,9 +486,19 @@ function serve(
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
     defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
     prefill_assistant || (defaults["prefill_assistant"] = false)
+    reasoning_budget_defaults!(defaults, reasoning_budget, reasoning_budget_message)
     lookup = spec_lookup(spec_type, draft, lookup_options)
     engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
+end
+
+# Sets the server's reasoning budget in the request defaults, where `gen_spec` finds it: a setting the defaults
+# already hold (a model's override file) stays.
+function reasoning_budget_defaults!(defaults, tokens::Integer, message::AbstractString)
+    tokens >= -1 || throw(ArgumentError("reasoning_budget = $tokens must be at least -1"))
+    tokens >= 0 && get!(defaults, DEFAULT_REASONING_BUDGET_KEY, Int(tokens))
+    isempty(message) || get!(defaults, DEFAULT_REASONING_BUDGET_MESSAGE_KEY, String(message))
+    return defaults
 end
 
 """
@@ -596,6 +610,13 @@ options:
                    changes an early part of a long one continues from the checkpoint before the change
   --checkpoint-min-step N, -cms N
                    tokens between context checkpoints taken during a prompt (default 8192, 0: no minimum)
+  --reasoning-budget N
+                   tokens a reasoning block may hold (default -1: no limit, 0: end it at once); when the
+                   budget is spent the server forces the end of the reasoning. A request's
+                   reasoning_budget_tokens (or thinking_budget_tokens) overrides it, -1 meaning this setting
+  --reasoning-budget-message MESSAGE
+                   text forced before the end of the reasoning when the budget is spent (default none); a
+                   request's reasoning_budget_message overrides it
   --cache-ram N, -cram N
                    MiB of host memory for prompts the model is not holding, which a request that shares
                    little with the held prompt saves and later requests restore (default 8192, -1: no limit, 0: none)
@@ -701,7 +722,7 @@ function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
     rope_args = Dict{Symbol, Any}()
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--chat-template-kwargs" => :chat_template_kwargs, ROPE_FLAGS...)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--reasoning-budget" => :reasoning_budget, "--reasoning-budget-message" => :reasoning_budget_message, "--chat-template-kwargs" => :chat_template_kwargs, ROPE_FLAGS...)
     numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib)
     lookup_args = Dict{Symbol, Any}()
     # llama.cpp's n-gram flags: the keyword of `AnviLLM.Lookup` is the flag's name with underscores; the sizes are checked there.
@@ -743,7 +764,7 @@ function parse_serve_args(args)
             key = flags[name]
             if name in keys(ROPE_FLAGS)
                 rope_option!(rope_args, name, value)
-            elseif key === :keep || key === :cache_ram_mib
+            elseif key === :keep || key === :cache_ram_mib || key === :reasoning_budget
                 n = tryparse(Int, value)
                 (isnothing(n) || n < -1) && throw(ArgumentError("$name needs an integer of at least -1, got \"$value\""))
                 options[key] = n
