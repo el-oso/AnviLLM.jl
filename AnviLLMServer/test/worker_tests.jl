@@ -23,14 +23,15 @@
     S.model_info(e::SlowEngine) = (; keep = 0, alias = e.alias, path = "/m/$(e.alias).gguf", nctx = 4096, template = "", bos = "", eos = "", cache_types = ("f16", "f16"), speculative = false, sampling = S.SamplingParams())
     Base.close(e::SlowEngine) = (@atomic e.closed = true; nothing)
 
-    function S.complete(e::SlowEngine, body, spec; on_start = identity, on_prefill = identity, on_reply = identity)
+    function S.complete(e::SlowEngine, body, spec; on_start = identity, on_prefill = identity, on_reply = identity, on_chunk = identity)
         return lock(e.lock) do
             phase = :prompt
             try
                 on_start(3)
-                for _ in 1:e.chunks
+                for c in 1:e.chunks
                     sleep(e.delay)
                     S.progress!()
+                    on_chunk(c)
                 end
                 phase = :reply
                 n = spec.max_tokens > 0 ? spec.max_tokens : typemax(Int)
@@ -188,7 +189,20 @@ end
 
     for tls in (false, true)
         # Large pieces fill the connection's buffers in about a second.
-        server, url, engines, _ = start(; tls, watchdog = 2, piece = "x"^16384, delay = 0.001)
+        kw = (; piece = "x"^16384, delay = 0.001)
+        # The same requests under the default watchdog first: compiling them in a fresh process
+        # takes longer than 2 s without progress, which would end the process.
+        server, url, engines, _ = start(; tls, kw...)
+        try
+            @test post(url, chat("a"; max_tokens = 1)).status == 200
+            p = client(url, chat("a"; stream = true))
+            @test until(() -> (@atomic engines["a"].tokens) > 5)
+            kill(p, Base.SIGKILL)
+            @test until(() -> (@atomic engines["a"].cancelled) === :reply)
+        finally
+            close(server)
+        end
+        server, url, engines, _ = start(; tls, watchdog = 2, kw...)
         try
             p = client(url, chat("a"; stream = true))
             @test until(() -> haskey(engines, "a") && (@atomic engines["a"].tokens) > 5)
