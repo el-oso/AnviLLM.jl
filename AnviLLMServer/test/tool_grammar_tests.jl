@@ -93,7 +93,7 @@ end
     @test_throws "Unexpected empty grammar stack" feed!(c, ids("call"))
 
     # A reasoning block is not watched, and its closing tag is replayed afterwards.
-    gate() = S.ReasoningGate(S.TokenMatcher([[Int32(tid("<think>"))]]), S.TokenMatcher([[Int32(tid("</think>"))], [Int32(tid("<tool_call>"))]]), :idle)
+    gate() = S.ReasoningGate(S.TokenMatcher([[Int32(tid("<think>"))]]), S.TokenMatcher([[Int32(tid("</think>"))], [Int32(tid("<tool_call>"))]]))
     g = gate()
     S.gate_accept!(g, tid("<think>")) # in the generation prompt
     c = tool(; token_triggers = Int32[tid("<tool_call>")], gate = g)

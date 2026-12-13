@@ -638,8 +638,17 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                     raw = wants_probs && !post ? Array(st.logits) : nothing
                     sample!(st, sampler, view(history, max(firstindex(history), lastindex(history) - window + 1):lastindex(history)))
                     token = only(Array(st.row))
+                    gate = gate_of(active)
+                    forced = !isnothing(gate) && forcing(gate)
                     isnothing(active) || (token = constrain!(active, st, sampler, token))
-                    probs = wants_probs ? draw_probs(sampler, raw, token, spec.n_probs, e.tokenizer.nvocab, piece) : nothing
+                    # A forced token is the only one the sampler could draw: its probability after sampling is 1.
+                    probs = if !wants_probs
+                        nothing
+                    elseif forced && post
+                        (1.0f0, [TokenProb(token, piece(token), 1.0f0)])
+                    else
+                        draw_probs(sampler, raw, token, spec.n_probs, e.tokenizer.nvocab, piece)
+                    end
                     consume(token, probs) && break
                     push!(history, token)
                     if e.context_shift && length(e.held) + 1 >= e.nctx
@@ -663,7 +672,9 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
             end
             if !isnothing(active)
                 s = finish_constraint!(active)
-                log_request(
+                summary = budget_summary(active)
+                isnothing(summary) || log_request(summary)
+                active isa BudgetConstraint || log_request(
                     "constraint: ", s.rejected, " of ", s.tokens, " tokens redrawn, ", s.masks_built, " masks built, ", s.uploads,
                     " uploaded; check ", round(s.check_ns / 1.0e6; digits = 2), " ms, masks ", round(s.mask_ns / 1.0e6; digits = 2),
                     heads ? " ms (redraws are part of the head's cycles)" : " ms, redraws " * string(round(s.redraw_ns / 1.0e6; digits = 2)) * " ms",

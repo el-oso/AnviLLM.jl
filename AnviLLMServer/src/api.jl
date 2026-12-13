@@ -263,26 +263,23 @@ end
 # The fields that limit the reply's tokens, in the order llama-server looks for them.
 const TOKEN_LIMIT_KEYS = ("n_predict", "max_completion_tokens", "max_tokens")
 
-# The request fields of the reasoning budget, in the order llama-server looks for them, and the fields the
-# server's own settings (`--reasoning-budget`, `--reasoning-budget-message`) arrive in with the engine's defaults.
+# The request fields of the reasoning budget, in the order llama-server looks for them.
 const REASONING_BUDGET_KEYS = ("reasoning_budget_tokens", "thinking_budget_tokens")
-const DEFAULT_REASONING_BUDGET_KEY = "default_reasoning_budget_tokens"
-const DEFAULT_REASONING_BUDGET_MESSAGE_KEY = "default_reasoning_budget_message"
 
 """
-    reasoning_budget_fields(body) -> (tokens, message)
+    reasoning_budget_fields(body, server = (-1, "")) -> (tokens, message)
 
 The reasoning budget of a request, as llama-server reads it: `reasoning_budget_tokens` (or its alias
-`thinking_budget_tokens`), an integer from -1, where -1 (or absent) means the server's setting and a negative
-setting means no limit, and `reasoning_budget_message`, the text forced before the end of the reasoning when
+`thinking_budget_tokens`), an integer from -1, where -1 (or absent) means the `server`'s setting (a negative
+setting means no limit), and `reasoning_budget_message`, the text forced before the end of the reasoning when
 the budget is spent (absent: the server's, which is empty unless set).
 """
-function reasoning_budget_fields(body)
+function reasoning_budget_fields(body, server = (-1, ""))
     key = findfirst(k -> !isnothing(get(body, k, nothing)), REASONING_BUDGET_KEYS)
     tokens = isnothing(key) ? -1 : count_field(body, REASONING_BUDGET_KEYS[key], nothing, -1)
-    tokens == -1 && (tokens = count_field(body, DEFAULT_REASONING_BUDGET_KEY, -1, -1))
+    tokens == -1 && (tokens = server[1])
     message = get(body, "reasoning_budget_message", nothing)
-    isnothing(message) && (message = get(body, DEFAULT_REASONING_BUDGET_MESSAGE_KEY, ""))
+    isnothing(message) && (message = server[2])
     message isa AbstractString || throw(bad_request("'reasoning_budget_message' must be a string"))
     return tokens, String(message)
 end
@@ -299,7 +296,7 @@ constrain the reply ([`request_constraint`](@ref)), or `default_constraint` does
 absent (and no tool can be called); a request with tools and a `grammar` is an error, as in
 llama.cpp. A reply constrained by a schema is parsed without tools, as llama.cpp parses it.
 """
-function gen_spec(body::AbstractDict; default_constraint = nothing, tokenizer = nothing, suppress = (), breakers = nothing)
+function gen_spec(body::AbstractDict; default_constraint = nothing, tokenizer = nothing, suppress = (), breakers = nothing, reasoning_budget = (-1, ""))
     sampling = sampling_params(body; tokenizer, suppress, breakers)
     AnviLLM.dry_enabled(sampling) && isnothing(tokenizer) && throw(bad_request("DRY needs the model's vocabulary"))
     seed = number_field(body, "seed", -1)
@@ -326,8 +323,8 @@ function gen_spec(body::AbstractDict; default_constraint = nothing, tokenizer = 
     constraint = request_constraint(body, tools_active ? nothing : default_constraint)
     isnothing(constraint) || constraint.kind !== :json_schema || empty!(tools)
     n_probs, post_sampling_probs = probs_fields(body)
-    reasoning_budget, reasoning_budget_message = reasoning_budget_fields(body)
-    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage, n_keep, n_discard, constraint, n_probs, post_sampling_probs, tool_spec, reasoning_budget, reasoning_budget_message)
+    budget_tokens, budget_message = reasoning_budget_fields(body, reasoning_budget)
+    return GenSpec(sampling, seed, max_tokens, stops, tools, get(body, "stream", false) === true, include_usage, n_keep, n_discard, constraint, n_probs, post_sampling_probs, tool_spec, budget_tokens, budget_message)
 end
 
 const BILLING_HEADER = "x-anthropic-billing-header:"
@@ -372,7 +369,8 @@ The OpenAI chat-completions request equivalent to an Anthropic Messages request,
 llama.cpp maps it: `system` becomes a system message; `text` blocks become content;
 `thinking` blocks `reasoning_content`; `tool_use` blocks `tool_calls`; `tool_result` blocks
 `tool` messages after the message that held them; `tools[].input_schema` becomes
-`function.parameters`; `stop_sequences` becomes `stop`; `n_keep` and `n_discard` are copied.
+`function.parameters`; `stop_sequences` becomes `stop`; `n_keep` and `n_discard` are copied; `thinking` of type `enabled` becomes
+`thinking_budget_tokens` (its `budget_tokens`, 10000 when absent), and other types set nothing.
 """
 function anthropic_to_openai(body::AbstractDict)
     messages = Any[]
@@ -437,6 +435,10 @@ function anthropic_to_openai(body::AbstractDict)
     haskey(body, "stop_sequences") && (out["stop"] = body["stop_sequences"])
     for key in ("temperature", "top_p", "top_k", "stream", "chat_template_kwargs")
         haskey(body, key) && (out[key] = body[key])
+    end
+    thinking = get(body, "thinking", nothing)
+    if thinking isa AbstractDict && get(thinking, "type", "") == "enabled"
+        out["thinking_budget_tokens"] = something(get(thinking, "budget_tokens", nothing), 10000)
     end
     return out
 end

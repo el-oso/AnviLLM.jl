@@ -7765,7 +7765,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -7820,7 +7821,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -7875,7 +7877,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -7930,7 +7933,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -7980,7 +7984,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -8035,7 +8040,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -8092,7 +8098,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -8149,7 +8156,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -8206,7 +8214,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -8258,7 +8267,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -8315,7 +8325,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -8426,7 +8437,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -8537,7 +8549,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -8648,7 +8661,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -8754,7 +8768,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -8865,7 +8880,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -8940,7 +8956,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -9015,7 +9032,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -9090,7 +9108,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -9160,7 +9179,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -9235,7 +9255,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -9335,7 +9356,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -9435,7 +9457,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -9535,7 +9558,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -9630,7 +9654,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -9730,7 +9755,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -9839,7 +9865,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -9948,7 +9975,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -10057,7 +10085,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -10161,7 +10190,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -10270,7 +10300,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -10341,7 +10372,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -10412,7 +10444,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -10483,7 +10516,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -10549,7 +10583,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -10620,7 +10655,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -10707,7 +10743,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -10794,7 +10831,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -10881,7 +10919,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -10963,7 +11002,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11050,7 +11090,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11104,7 +11145,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11158,7 +11200,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11212,7 +11255,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11261,7 +11305,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11315,7 +11360,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11358,7 +11404,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11401,7 +11448,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11444,7 +11492,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11482,7 +11531,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11525,7 +11575,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11568,7 +11619,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11611,7 +11663,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11654,7 +11707,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11692,7 +11746,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11735,7 +11790,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11783,7 +11839,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11831,7 +11888,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11879,7 +11937,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],
@@ -11922,7 +11981,8 @@
       "generation_prompt": "<|turn>model\n",
       "thinking_start_tag": "<|channel>thought",
       "thinking_end_tags": [
-        "<channel|>"
+        "<channel|>",
+        "<|tool_call>"
       ],
       "supports_thinking": true,
       "additional_stops": [],

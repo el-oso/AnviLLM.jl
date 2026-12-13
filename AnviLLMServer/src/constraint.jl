@@ -76,7 +76,7 @@ reasoning_tags(::GemmaReply) = ("<|channel>thought", "<channel|>")
 # for a format without reasoning.
 thinking_tags(::ReplyFormat) = ("", String[])
 thinking_tags(f::QwenReply) = f.thinking ? ("<think>", f.compact ? ["</think>", "<tool_call>"] : ["\n</think>", "</think>", "<tool_call>"]) : ("", String[])
-thinking_tags(::GemmaReply) = ("<|channel>thought", ["<channel|>"])
+thinking_tags(::GemmaReply) = ("<|channel>thought", ["<channel|>", "<|tool_call>"])
 
 # What the generation prompt did to the reasoning block: `:open` (it began one and left it
 # unfinished, so the reply continues it), `:closed` (it wrote a whole one) or `:none`.

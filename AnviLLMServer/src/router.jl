@@ -680,13 +680,13 @@ function discover_models!(
             isnothing(err) && !haskey(o, "ctx") && !isnothing(shift_unsupported(md, typemax(Int), chunk)) &&
                 (err = "context_shift needs a ctx in the override file: $arch's sliding-window layers keep all positions only at a small context")
         end
-alias = get(o, "alias", id)
-# The model's reasoning budget is a request default, under the request's own.
-sampling = Dict{String, Any}(get(o, "sampling", Dict()))
-haskey(o, "reasoning_budget") && (sampling[DEFAULT_REASONING_BUDGET_KEY] = Int(o["reasoning_budget"]))
-haskey(o, "reasoning_budget_message") && (sampling[DEFAULT_REASONING_BUDGET_MESSAGE_KEY] = o["reasoning_budget_message"])
-push!(
-    entries, ModelEntry(
+        alias = get(o, "alias", id)
+        # The model's reasoning budget; a request's own fields override it.
+        sampling = Dict{String, Any}(get(o, "sampling", Dict()))
+        haskey(o, "reasoning_budget") && (sampling[SERVER_BUDGET_KEY] = Int(o["reasoning_budget"]))
+        haskey(o, "reasoning_budget_message") && (sampling[SERVER_BUDGET_MESSAGE_KEY] = o["reasoning_budget_message"])
+        push!(
+            entries, ModelEntry(
                 alias, alias == id ? String[] : [id], p, arch, draft, draft_max, get(o, "ctx", nothing),
                 trained, layout, sampling, err,
                 cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib, entry_rp, spec_type, lookup_options,

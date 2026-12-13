@@ -54,6 +54,14 @@ function with_defaults(e, body)
     return isempty(defaults) ? body : merge(defaults, body)
 end
 
+# Where an engine's request defaults keep the server's reasoning budget. `gen_spec` never reads them from a request.
+const SERVER_BUDGET_KEY = "server_reasoning_budget_tokens"
+const SERVER_BUDGET_MESSAGE_KEY = "server_reasoning_budget_message"
+
+# The server's reasoning budget (tokens, message), which a request's own fields override.
+server_reasoning_budget(e::Engine) = (get(e.defaults, SERVER_BUDGET_KEY, -1), get(e.defaults, SERVER_BUDGET_MESSAGE_KEY, ""))
+server_reasoning_budget(e) = (-1, "")
+
 # The constraint that applies to requests that name none: the server's `--grammar` or `--json-schema`.
 default_constraint(e::Engine) = e.constraint
 default_constraint(e) = nothing
@@ -66,7 +74,7 @@ vocabulary(e) = (;)
 # `e` is an `Engine`, or anything with its `alias` and `defaults` and a `complete` method;
 # `r` is the request's `Responder`, or the `Relay` of the worker job that answers it.
 function chat_completions(e, r, body)
-    spec = gen_spec(with_defaults(e, body); default_constraint = default_constraint(e), vocabulary(e)...)
+    spec = gen_spec(with_defaults(e, body); default_constraint = default_constraint(e), reasoning_budget = server_reasoning_budget(e), vocabulary(e)...)
     id = random_id("chatcmpl-")
     differ = ReplyDiffer()
     post = spec.post_sampling_probs
@@ -117,7 +125,7 @@ end
 
 function messages(e, r, anthropic_body)
     body = anthropic_to_openai(anthropic_body)
-    spec = gen_spec(with_defaults(e, body); default_constraint = default_constraint(e), vocabulary(e)...)
+    spec = gen_spec(with_defaults(e, body); default_constraint = default_constraint(e), reasoning_budget = server_reasoning_budget(e), vocabulary(e)...)
     id = random_id("msg_")
     differ = ReplyDiffer()
     stop_reason(c) = isnothing(c.stop_string) ? anthropic_stop_reason(c.finish, c.reply) : "stop_sequence"
@@ -492,12 +500,12 @@ function serve(
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
-# Sets the server's reasoning budget in the request defaults, where `gen_spec` finds it: a setting the defaults
-# already hold (a model's override file) stays.
+# Sets the server's reasoning budget in the engine's request defaults: a setting they already hold (a model's
+# override file) stays.
 function reasoning_budget_defaults!(defaults, tokens::Integer, message::AbstractString)
-    tokens >= -1 || throw(ArgumentError("reasoning_budget = $tokens must be at least -1"))
-    tokens >= 0 && get!(defaults, DEFAULT_REASONING_BUDGET_KEY, Int(tokens))
-    isempty(message) || get!(defaults, DEFAULT_REASONING_BUDGET_MESSAGE_KEY, String(message))
+    -1 <= tokens <= typemax(Int32) || throw(ArgumentError("reasoning_budget = $tokens must be between -1 and $(typemax(Int32))"))
+    tokens >= 0 && get!(defaults, SERVER_BUDGET_KEY, Int(tokens))
+    isempty(message) || get!(defaults, SERVER_BUDGET_MESSAGE_KEY, String(message))
     return defaults
 end
 
@@ -764,7 +772,11 @@ function parse_serve_args(args)
             key = flags[name]
             if name in keys(ROPE_FLAGS)
                 rope_option!(rope_args, name, value)
-            elseif key === :keep || key === :cache_ram_mib || key === :reasoning_budget
+            elseif key === :reasoning_budget
+                n = tryparse(Int, value)
+                (isnothing(n) || !(-1 <= n <= typemax(Int32))) && throw(ArgumentError("$name needs an integer from -1 to $(typemax(Int32)), got \"$value\""))
+                options[key] = n
+            elseif key === :keep || key === :cache_ram_mib
                 n = tryparse(Int, value)
                 (isnothing(n) || n < -1) && throw(ArgumentError("$name needs an integer of at least -1, got \"$value\""))
                 options[key] = n

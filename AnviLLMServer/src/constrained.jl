@@ -73,6 +73,241 @@ mutable struct ConstraintRuntime
 end
 ConstraintRuntime() = ConstraintRuntime(nothing, Dict{String, Grammar}(), String[], nothing, ConstraintStats())
 
+# --- reasoning budget -------------------------------------------------------------------------
+#
+# A reasoning block that reaches its token budget is closed by forcing the budget message and the end tag
+# (llama.cpp's reasoning budget sampler, `common_reasoning_budget`). The gate that tracks the block also keeps a
+# lazy tool grammar from watching the reasoning.
+
+# The tokens of `text`, as `common_tokenize(vocab, text, false, true)` finds them.
+plain_tokens(tok, text) = Int32.(AnviLLM.tokenize(tok, String(text); parse_special = true, add_special = false))
+
+# Finds which of a set of token sequences has just been completed: the longest one that ends at the
+# latest token, among the tokens seen since the last match.
+mutable struct TokenMatcher
+    const seqs::Vector{Vector{Int32}}
+    const seen::Vector{Int32}
+end
+
+TokenMatcher(seqs) = TokenMatcher(unique!(filter(!isempty, collect(Vector{Int32}, seqs))), Int32[])
+
+# The index in `seqs` of the sequence `token` completes, or 0.
+function match_token!(m::TokenMatcher, token)
+    push!(m.seen, token)
+    best = 0
+    for (i, s) in enumerate(m.seqs)
+        n = length(s)
+        n <= length(m.seen) && view(m.seen, (length(m.seen) - n + 1):length(m.seen)) == s || continue
+        (iszero(best) || n > length(m.seqs[best])) && (best = i)
+    end
+    if !iszero(best)
+        empty!(m.seen)
+    else
+        longest = maximum(length, m.seqs; init = 1)
+        length(m.seen) >= longest && deleteat!(m.seen, 1:(length(m.seen) - longest + 1))
+    end
+    return best
+end
+
+clear_matcher!(m::TokenMatcher) = (empty!(m.seen); m)
+
+# Whether the reply is inside a reasoning block, and what the block's token budget does to it
+# (`common_reasoning_budget`). `state` is `:idle` before a block, `:counting` inside it, `:utf8` once the budget
+# is spent but a character is unfinished, `:forcing` while the tokens in `forced` (the budget message and the end
+# tag) are the only ones the reply may take, and `:done` after the block; a later start tag opens a block with a
+# fresh budget. A lazy grammar does not watch the reply except in `:idle` and `:done`. `masks` holds the
+# one-token allowed-token mask of each forced token, which `pool` puts on the device.
+mutable struct ReasoningGate
+    const start::TokenMatcher
+    const ends::TokenMatcher
+    const budget::Int # tokens a block may hold; `typemax(Int)` for no limit
+    const forced::Vector{Int32}
+    const whole::Any # token -> whether its text ends on a character boundary
+    const pool::Union{Nothing, MaskPool}
+    const masks::Vector{MaskEntry}
+    state::Symbol
+    remaining::Int
+    force_pos::Int
+    seen::Int # tokens taken in after the generation prompt
+    forced_at::Int # `seen` when the forcing began, or -1
+end
+
+function ReasoningGate(start, ends; budget = typemax(Int), forced = Int32[], whole = _ -> true, pool = nothing, masks = MaskEntry[])
+    return ReasoningGate(start, ends, budget, forced, whole, pool, masks, :idle, budget, 0, 0, -1)
+end
+
+watching(g::ReasoningGate) = g.state === :idle || g.state === :done
+forcing(g::ReasoningGate) = g.state === :forcing
+limited(g::ReasoningGate) = g.budget != typemax(Int)
+
+# The token the reply must take next while `forcing(g)`.
+forced_token(g::ReasoningGate) = g.forced[g.force_pos + 1]
+
+function start_forcing!(g::ReasoningGate)
+    g.state = :forcing
+    g.force_pos = 0
+    g.forced_at = g.seen
+    clear_matcher!(g.ends)
+    return nothing
+end
+
+function open_block!(g::ReasoningGate)
+    g.state = :counting
+    g.remaining = g.budget
+    clear_matcher!(g.ends)
+    g.remaining <= 0 && start_forcing!(g)
+    return nothing
+end
+
+# Takes `token` into the gate; the tokens of the end tag when `token` closes the block.
+function gate_accept!(g::ReasoningGate, token)
+    g.seen += 1
+    s = g.state
+    if s === :idle
+        iszero(match_token!(g.start, token)) || open_block!(g)
+    elseif s === :counting || s === :utf8
+        i = match_token!(g.ends, token)
+        if !iszero(i)
+            g.state = :done
+            return g.ends.seqs[i]
+        end
+        whole = g.whole(token)
+        if s === :utf8
+            whole && start_forcing!(g)
+        else
+            g.remaining -= 1
+            if g.remaining <= 0
+                if whole
+                    start_forcing!(g)
+                else
+                    g.state = :utf8
+                    clear_matcher!(g.ends)
+                end
+            end
+        end
+    elseif s === :forcing
+        i = match_token!(g.ends, token)
+        g.force_pos += 1
+        # An end tag already in the prompt also ends the forcing.
+        if !iszero(i) || g.force_pos >= length(g.forced)
+            g.state = :done
+            return iszero(i) ? nothing : g.ends.seqs[i]
+        end
+    elseif !iszero(match_token!(g.start, token))
+        open_block!(g)
+    end
+    return nothing
+end
+
+# The mask of the forced token the gate waits for, as `AnviLLM.token_mask` returns it.
+function forced_mask!(g::ReasoningGate)
+    return g.pool.words, slot_for!(g.pool, g.masks[g.force_pos + 1]), 1
+end
+
+# The mask that allows `token` alone, over `nwords` words.
+function one_token_mask(token, nwords)
+    words = zeros(UInt32, nwords)
+    words[(token >> 5) + 1] = UInt32(1) << (token & 31)
+    return MaskEntry(Threads.atomic_add!(MASK_SERIAL, 1) + 1, words, 1, 0)
+end
+
+# Whether `bytes` do not end inside a UTF-8 character (`common_utf8_is_complete`).
+function utf8_complete(bytes)
+    isempty(bytes) && return true
+    for i in 1:min(4, length(bytes))
+        c = bytes[end - i + 1]
+        if (c & 0xC0) != 0x80
+            expected = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1
+            return i >= expected
+        end
+    end
+    return false
+end
+
+# The device slots the engine's masks use, made on first use for logits like `like`.
+function mask_pool!(rt::ConstraintRuntime, like)
+    n = nwords(length(like))
+    if isnothing(rt.pool) || rt.pool.nwords != n
+        rt.pool = MaskPool(like, n)
+    end
+    return rt.pool
+end
+
+# The reasoning gate of a request, or `nothing` when the reply format has no reasoning tags (`start` or `ends` is
+# empty). `prefill` is the generation prompt's tokens, which the gate takes in. When the budget is spent the gate
+# forces `spec.reasoning_budget_message` and the first end tag.
+function reasoning_gate(e, spec, start, ends, prefill)
+    (isempty(start) || isempty(ends)) && return nothing
+    tok = e.tokenizer
+    end_tokens = [plain_tokens(tok, t) for t in ends if !isempty(t)]
+    isempty(end_tokens) && return nothing
+    budget = spec.reasoning_budget >= 0 ? spec.reasoning_budget : typemax(Int)
+    forced, pool, masks = Int32[], nothing, MaskEntry[]
+    if spec.reasoning_budget >= 0
+        isempty(spec.reasoning_budget_message) || append!(forced, plain_tokens(tok, spec.reasoning_budget_message))
+        append!(forced, first(end_tokens))
+        like = e.state.logits
+        pool = mask_pool!(e.constrained, like)
+        masks = [one_token_mask(t, nwords(length(like))) for t in forced]
+    end
+    whole = t -> utf8_complete(AnviLLM.detokenize!(UInt8[], tok, (Int32(t),); special = false))
+    gate = ReasoningGate(TokenMatcher([plain_tokens(tok, start)]), TokenMatcher(end_tokens); budget, forced, whole, pool, masks)
+    foreach(t -> gate_accept!(gate, t), prefill)
+    gate.seen = 0
+    gate.forced_at = forcing(gate) ? 0 : -1
+    return gate
+end
+
+# The gate of a request with a reasoning budget, for a constraint that covers the whole reply, or `nothing`.
+function budget_gate(e, spec, genprompt)
+    spec.reasoning_budget >= 0 || return nothing
+    start, ends = thinking_tags(e.format)
+    return reasoning_gate(e, spec, start, ends, prefill_tokens(e.tokenizer, genprompt))
+end
+
+"""
+    BudgetConstraint
+
+The state of a request with a reasoning budget and no grammar: the [`ReasoningGate`](@ref) that forces the
+end of the reasoning when the budget is spent, and nothing else.
+"""
+struct BudgetConstraint
+    gate::ReasoningGate
+    tokenizer::Any
+    stats::ConstraintStats
+end
+
+# The budget constraint of a request without a grammar, or `nothing` when the request has no budget or its reply
+# format has no reasoning tags.
+function begin_budget_constraint(e, spec, genprompt)
+    gate = budget_gate(e, spec, genprompt)
+    return isnothing(gate) ? nothing : BudgetConstraint(gate, e.tokenizer, ConstraintStats())
+end
+
+function constrain!(c::BudgetConstraint, st, sampler, token)
+    forcing(c.gate) && (token = forced_token(c.gate))
+    gate_accept!(c.gate, token)
+    c.stats.tokens += 1
+    return token
+end
+
+finish_constraint!(c::BudgetConstraint) = c.stats
+
+# The reasoning gate of a constraint, or `nothing`.
+gate_of(::Nothing) = nothing
+gate_of(c::BudgetConstraint) = c.gate
+
+# What a request's reasoning budget did, for the request log, or `nothing` when the request has no budget.
+function budget_summary(c)
+    g = gate_of(c)
+    (isnothing(g) || !limited(g)) && return nothing
+    g.forced_at < 0 && return string("reasoning budget ", g.budget, ": not reached")
+    return string("reasoning budget ", g.budget, ": forced ", length(g.forced), " tokens after ", g.forced_at, " tokens")
+end
+
+# The error of a grammar that does not allow the tokens a spent reasoning budget forces.
+forced_refused() = ApiError(500, "server_error", "the grammar does not allow the end of the reasoning, which the reasoning budget forces")
+
 """
     ActiveConstraint
 
@@ -85,7 +320,10 @@ mutable struct ActiveConstraint
     const pool::MaskPool
     const stats::ConstraintStats
     state::Int32
+    gate::Union{Nothing, ReasoningGate} # the reasoning budget, which forces tokens the grammar must allow
 end
+
+ActiveConstraint(grammar, trie, pool, stats, state) = ActiveConstraint(grammar, trie, pool, stats, state, nothing)
 
 # The id of the vocabulary token whose text is `text`, or `nothing`.
 function single_token(tok, text)
@@ -142,9 +380,7 @@ function start_constraint!(rt::ConstraintRuntime, tok, like, text::String)
         empty!(rt.order)
     end
     g = compiled_grammar!(rt, tok, text)
-    if isnothing(rt.pool) || rt.pool.nwords != nwords(nlogits)
-        rt.pool = MaskPool(like, nwords(nlogits))
-    end
+    mask_pool!(rt, like)
     rt.stats = ConstraintStats()
     built0 = g.masks_built
     c = ActiveConstraint(g, rt.trie, rt.pool, rt.stats, g.initial)
@@ -172,11 +408,15 @@ end
 
 function constrain_token!(c::ActiveConstraint, st, sampler, token)
     st_stats = c.stats
+    gate = c.gate
+    forced = !isnothing(gate) && forcing(gate)
+    forced && (token = forced_token(gate))
     t0 = time_ns()
     next = accept_token(c.grammar, c.trie, c.state, token)
     st_stats.check_ns += time_ns() - t0
     st_stats.tokens += 1
     if iszero(next)
+        forced && throw(forced_refused())
         t1 = time_ns()
         entry = mask_for!(c.grammar, c.trie, c.state)
         offset = slot_for!(c.pool, entry)
@@ -191,6 +431,7 @@ function constrain_token!(c::ActiveConstraint, st, sampler, token)
         st_stats.redraw_ns += t3 - t2
     end
     c.state = next
+    isnothing(gate) || gate_accept!(gate, token)
     return token
 end
 
@@ -202,8 +443,8 @@ function finish_constraint!(c::ActiveConstraint)
 end
 
 # The constraint of a request for `e`, started, or `nothing` for a request without one.
-# Throws `ApiError` (400) when the grammar or schema cannot be used. A grammar that covers the whole reply (not a
-# lazy tool grammar) decides the reasoning itself, and a reasoning budget does not apply to it.
+# Throws `ApiError` (400) when the grammar or schema cannot be used. A grammar that covers the whole reply applies
+# throughout, as llama.cpp's does, so a reasoning budget's forced tokens must be ones it allows.
 function begin_constraint(e, spec, genprompt)
     if isnothing(spec.constraint)
         c = begin_tool_constraint(e, spec, genprompt)
@@ -215,8 +456,9 @@ function begin_constraint(e, spec, genprompt)
         err isa GrammarError && throw(bad_request(err.message))
         rethrow()
     end
-    spec.reasoning_budget >= 0 && log_request("the reasoning budget does not apply to a reply under a grammar")
-    return start_constraint!(e.constrained, e.tokenizer, e.state.logits, text)
+    c = start_constraint!(e.constrained, e.tokenizer, e.state.logits, text)
+    c.gate = budget_gate(e, spec, genprompt)
+    return c
 end
 
 # --- tool-call grammars -------------------------------------------------------------------------
@@ -228,193 +470,6 @@ end
 # While a reasoning block is open the grammar does not watch (`common_reasoning_budget`); the
 # tokens that close the block are replayed into it once the block is over, as one of them may be
 # the trigger.
-
-# The tokens of `text`, as `common_tokenize(vocab, text, false, true)` finds them.
-plain_tokens(tok, text) = Int32.(AnviLLM.tokenize(tok, String(text); parse_special = true, add_special = false))
-
-# Finds which of a set of token sequences has just been completed: the longest one that ends at the
-# latest token, among the tokens seen since the last match.
-mutable struct TokenMatcher
-    const seqs::Vector{Vector{Int32}}
-    const seen::Vector{Int32}
-end
-
-TokenMatcher(seqs) = TokenMatcher(unique!(filter(!isempty, collect(Vector{Int32}, seqs))), Int32[])
-
-# The index in `seqs` of the sequence `token` completes, or 0.
-function match_token!(m::TokenMatcher, token)
-    push!(m.seen, token)
-    best = 0
-    for (i, s) in enumerate(m.seqs)
-        n = length(s)
-        n <= length(m.seen) && view(m.seen, (length(m.seen) - n + 1):length(m.seen)) == s || continue
-        (iszero(best) || n > length(m.seqs[best])) && (best = i)
-    end
-    if !iszero(best)
-        empty!(m.seen)
-    else
-        longest = maximum(length, m.seqs; init = 1)
-        length(m.seen) >= longest && deleteat!(m.seen, 1:(length(m.seen) - longest + 1))
-    end
-    return best
-end
-
-clear_matcher!(m::TokenMatcher) = (empty!(m.seen); m)
-
-# Whether the reply is inside a reasoning block, and what the block's token budget does to it
-# (`common_reasoning_budget`). `state` is `:idle` before a block, `:counting` inside it, `:utf8` once the budget
-# is spent but a character is unfinished, `:forcing` while the tokens in `forced` (the budget message and the end
-# tag) are the only ones the reply may take, and `:done` after the block; a later start tag opens a block with a
-# fresh budget. A lazy grammar does not watch the reply except in `:idle` and `:done`.
-mutable struct ReasoningGate
-    const start::TokenMatcher
-    const ends::TokenMatcher
-    const budget::Int # tokens a block may hold; `typemax(Int)` for no limit
-    const forced::Vector{Int32}
-    const whole::Any # token -> whether its text ends on a character boundary
-    const mask::Any # device bitset for the forced token, or `nothing` without a finite budget
-    state::Symbol
-    remaining::Int
-    force_pos::Int
-end
-
-ReasoningGate(start, ends, state::Symbol) = ReasoningGate(start, ends, typemax(Int), Int32[], _ -> true, nothing, state, typemax(Int), 0)
-
-watching(g::ReasoningGate) = g.state === :idle || g.state === :done
-forcing(g::ReasoningGate) = g.state === :forcing
-
-# The token the reply must take next while `forcing(g)`.
-forced_token(g::ReasoningGate) = g.forced[g.force_pos + 1]
-
-function start_forcing!(g::ReasoningGate)
-    g.state = :forcing
-    g.force_pos = 0
-    clear_matcher!(g.ends)
-    return nothing
-end
-
-function open_block!(g::ReasoningGate)
-    g.state = :counting
-    g.remaining = g.budget
-    clear_matcher!(g.ends)
-    g.remaining <= 0 && start_forcing!(g)
-    return nothing
-end
-
-# Takes `token` into the gate; the tokens of the end tag when `token` closes the block.
-function gate_accept!(g::ReasoningGate, token)
-    s = g.state
-    if s === :idle
-        iszero(match_token!(g.start, token)) || open_block!(g)
-    elseif s === :counting || s === :utf8
-        i = match_token!(g.ends, token)
-        if !iszero(i)
-            g.state = :done
-            return g.ends.seqs[i]
-        end
-        whole = g.whole(token)
-        if s === :utf8
-            whole && start_forcing!(g)
-        else
-            g.remaining -= 1
-            if g.remaining <= 0
-                if whole
-                    start_forcing!(g)
-                else
-                    g.state = :utf8
-                    clear_matcher!(g.ends)
-                end
-            end
-        end
-    elseif s === :forcing
-        i = match_token!(g.ends, token)
-        g.force_pos += 1
-        # An end tag already in the prompt also ends the forcing.
-        if !iszero(i) || g.force_pos >= length(g.forced)
-            g.state = :done
-            return iszero(i) ? nothing : g.ends.seqs[i]
-        end
-    elseif !iszero(match_token!(g.start, token))
-        open_block!(g)
-    end
-    return nothing
-end
-
-# The one-token bitset, on the device, that the decoders mask the logits with while the gate forces a token.
-function forced_mask!(g::ReasoningGate)
-    token = forced_token(g)
-    words = zeros(UInt32, length(g.mask))
-    words[(token >> 5) + 1] = UInt32(1) << (token & 31)
-    copyto!(g.mask, words)
-    return g.mask, 0, 1
-end
-
-# Whether `bytes` do not end inside a UTF-8 character (`common_utf8_is_complete`).
-function utf8_complete(bytes)
-    isempty(bytes) && return true
-    for i in 1:min(4, length(bytes))
-        c = bytes[end - i + 1]
-        if (c & 0xC0) != 0x80
-            expected = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1
-            return i >= expected
-        end
-    end
-    return false
-end
-
-# The reasoning gate of a request, or `nothing` when the reply format has no reasoning tags (`start` or `ends` is
-# empty). `prefill` is the generation prompt's tokens, which the gate takes in. When the budget is spent the gate
-# forces `spec.reasoning_budget_message` and the first end tag.
-function reasoning_gate(e, spec, start, ends, prefill)
-    (isempty(start) || isempty(ends)) && return nothing
-    tok = e.tokenizer
-    end_tokens = [plain_tokens(tok, t) for t in ends if !isempty(t)]
-    isempty(end_tokens) && return nothing
-    limited = spec.reasoning_budget >= 0
-    forced = Int32[]
-    if limited
-        isempty(spec.reasoning_budget_message) || append!(forced, plain_tokens(tok, spec.reasoning_budget_message))
-        append!(forced, first(end_tokens))
-    end
-    whole = t -> utf8_complete(AnviLLM.detokenize!(UInt8[], tok, (Int32(t),); special = false))
-    like = e.state.logits
-    mask = limited ? similar(like, UInt32, nwords(length(like))) : nothing
-    budget = limited ? spec.reasoning_budget : typemax(Int)
-    gate = ReasoningGate(TokenMatcher([plain_tokens(tok, start)]), TokenMatcher(end_tokens), budget, forced, whole, mask, :idle, budget, 0)
-    foreach(t -> gate_accept!(gate, t), prefill)
-    return gate
-end
-
-"""
-    BudgetConstraint
-
-The state of a request with a reasoning budget and no grammar: the [`ReasoningGate`](@ref) that forces the
-end of the reasoning when the budget is spent, and nothing else.
-"""
-struct BudgetConstraint
-    gate::ReasoningGate
-    tokenizer::Any
-    stats::ConstraintStats
-end
-
-# The budget constraint of a request without a grammar, or `nothing` when the request has no budget or its reply
-# format has no reasoning tags.
-function begin_budget_constraint(e, spec, genprompt)
-    spec.reasoning_budget >= 0 || return nothing
-    start, ends = thinking_tags(e.format)
-    gate = reasoning_gate(e, spec, start, ends, prefill_tokens(e.tokenizer, genprompt))
-    isnothing(gate) && return nothing
-    return BudgetConstraint(gate, e.tokenizer, ConstraintStats())
-end
-
-function constrain!(c::BudgetConstraint, st, sampler, token)
-    forcing(c.gate) && (token = forced_token(c.gate))
-    gate_accept!(c.gate, token)
-    c.stats.tokens += 1
-    return token
-end
-
-finish_constraint!(c::BudgetConstraint) = c.stats
 
 """
     ToolConstraint
@@ -537,6 +592,8 @@ function constrain!(c::ToolConstraint, st, sampler, token)
 end
 
 finish_constraint!(c::ToolConstraint) = finish_constraint!(c.inner)
+gate_of(c::ActiveConstraint) = c.gate
+gate_of(c::ToolConstraint) = isnothing(c.gate) ? c.inner.gate : c.gate
 
 # The tokens of the generation prompt as the sampler takes them in (`common_sampler_init`): the
 # tokenization, without a first token that is whitespace the prompt does not start with.
@@ -579,6 +636,7 @@ function begin_tool_constraint(e, spec, genprompt)
             iszero(next) && throw(ApiError(500, "server_error", "Unexpected empty grammar stack after accepting the generation prompt " * repr(genprompt)))
             inner.state = next
         end
+        inner.gate = budget_gate(e, spec, genprompt)
         return ToolConstraint(inner, false, Int32[], Pair{Symbol, Any}[], nothing, UInt8[], Tuple{Int32, Int, Int}[])
     end
     preserved = Set{Int32}()
@@ -611,6 +669,7 @@ end
 AnviLLM.constrained_now(::ActiveConstraint) = true
 # Whether the grammar allows `token` now; a refusal is a redrawn token in the request's statistics.
 function AnviLLM.token_allowed(c::ActiveConstraint, token)
+    !isnothing(c.gate) && forcing(c.gate) && return token == forced_token(c.gate)
     t0 = time_ns()
     next = try
         accept_token(c.grammar, c.trie, c.state, token)
@@ -637,6 +696,7 @@ AnviLLM.token_mask(c::BudgetConstraint) = forced_mask!(c.gate)
 AnviLLM.take_token!(c::BudgetConstraint, token) = (gate_accept!(c.gate, token); AnviLLM.is_eog(c.tokenizer, token))
 
 function AnviLLM.token_mask(c::ActiveConstraint)
+    !isnothing(c.gate) && forcing(c.gate) && return forced_mask!(c.gate)
     t0 = time_ns()
     entry = try
         mask_for!(c.grammar, c.trie, c.state)
@@ -661,8 +721,12 @@ function AnviLLM.take_token!(c::ActiveConstraint, token)
         err isa GrammarError && throw(bad_request(err.message))
         rethrow()
     end
-    iszero(next) && error("the token ", token, " was not accepted by the grammar that chose it")
+    if iszero(next)
+        !isnothing(c.gate) && forcing(c.gate) && throw(forced_refused())
+        error("the token ", token, " was not accepted by the grammar that chose it")
+    end
     c.state = next
+    isnothing(c.gate) || gate_accept!(c.gate, token)
     return insorted(Int32(token), c.trie.eog_ids)
 end
 
