@@ -523,6 +523,18 @@ Measurement traps: inside a 20 GB memory limit the mapped GGUF's page cache crow
 per-layer-embedding rows (fixed for loading by fff7dd2); llama.cpp's eval callback inflates
 its own timings by ~15%; its speed depends on the context size allocated.
 
+### Where Strata is ahead (2026-12-13)
+
+- **Decode with draft tokens:** 145.9 vs 142.7 tok/s on the code prompt, and 143.4 vs 122.5
+  on the 951-token prompt. The 951-token gap is item 3 below.
+- **Very long context:** Strata pages the KV cache, so it fits a 1M-token context with
+  3.09 GiB pinned. AnviLLM has nothing like it yet (item A).
+- **Reach:**
+  - NVIDIA, Mac and a desktop app;
+  - expert streaming for models larger than RAM.
+
+  AnviLLM has expert offload, but only on AMD.
+
 ### Order after the baseline
 
 Strata's own R9700 numbers (`docs/QWEN4_35B.md:407-415`, IQ3_S, int8 KV) are 85.4 tok/s plain
