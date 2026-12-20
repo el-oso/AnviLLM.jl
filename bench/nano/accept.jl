@@ -1,0 +1,228 @@
+# Acceptance and measurement of Mistral 5 Nano on the tiered expert store. One mode per process:
+#
+#   julia -t 4 --project=AnviLLMServer bench/nano/accept.jl MODEL.gguf MODE
+#
+#   calibrate   counts the greedy experts of every prompt (512 tokens each, tallies kept at 256 and 512), writes MODEL.experts.toml
+#   bitwise     512 greedy tokens of one prompt; prints the hash of every step's logits
+#   agree       greedy tokens of every prompt against the llama.cpp transcripts in bench/nano/llamacpp
+#   speed       decode tok/s at 1K and 8K context of src/model.jl ("same") and src/offload.jl ("other"), prompt tok/s, store counters per token
+#   decode      4096 greedy tokens of one prompt, with the cgroup's memory counters every 512
+#
+# Tier sizes (MiB) come from the environment: STATIC_MIB, CACHE_MIB, HOST_MIB; CAL=1 reads the calibration file beside MODEL.
+# The memory counters are those of the cgroup the process runs in.
+# Prompts are rendered through the model's chat template (thinking on, generation prompt added) and tokenized as the server
+# does, with BOS; `agree` feeds the BOS-less sequence llama.cpp's prompts are, so both implementations see identical ids.
+using AnviLLM, AnviLLMServer, GGUFForge, AMDGPU, Printf
+
+const DIR = @__DIR__
+const PROMPTS = ["dispatch_types_03", "performance_05", "metaprogramming_02", "strings_io_dates_04", "lessons_07", "linalg_sparse_02"]
+
+cgroup_dir() = joinpath("/sys/fs/cgroup", strip(split(readline("/proc/self/cgroup"), "::")[2], '/'))
+function cg_report(tag)
+    d = cgroup_dir()
+    kv(f) = Dict(split(l)[1] => parse(Int, split(l)[2]) for l in eachline(joinpath(d, f)))
+    ev, stat = kv("memory.events"), kv("memory.stat")
+    gib(x) = round(x / 2^30; digits = 3)
+    println(
+        "MEM $tag: peak $(gib(parse(Int, readline(joinpath(d, "memory.peak"))))) GiB, current $(gib(parse(Int, readline(joinpath(d, "memory.current"))))) GiB, ",
+        "file cache $(gib(stat["file"])) GiB, anon $(gib(stat["anon"])) GiB, events low=$(ev["low"]) high=$(ev["high"]) max=$(ev["max"]) oom=$(ev["oom"]) oom_kill=$(ev["oom_kill"])",
+    )
+    return flush(stdout)
+end
+
+# The rendered prompt without the template's leading BOS text.
+function rendered_prompt(f, text)
+    md = f.metadata
+    tokens = md["tokenizer.ggml.tokens"]
+    bos = String(tokens[Int(md["tokenizer.ggml.bos_token_id"]) + 1])
+    eos = String(tokens[Int(md["tokenizer.ggml.eos_token_id"]) + 1])
+    template = AnviLLMServer.ChatTemplate(String(md["tokenizer.chat_template"]))
+    request = Dict{String, Any}("messages" => Any[Dict{String, Any}("role" => "user", "content" => text)])
+    ctx = AnviLLMServer.template_context(request; bos_token = bos, eos_token = eos, content_format = AnviLLMServer.content_format(template))
+    r = AnviLLMServer.render(template, ctx)
+    return startswith(r, bos) ? chop(r; head = ncodeunits(bos), tail = 0) : r
+end
+
+prompt_ids(f, tok, name; bos = true) =
+    Int32.(tokenize(tok, rendered_prompt(f, read(joinpath(DIR, "prompts", name * ".txt"), String)); parse_special = true, add_special = bos))
+
+function load(path)
+    cal = get(ENV, "CAL", "0") == "1" ? string(first(splitext(path)), ".experts.toml") : nothing
+    mib(k, d) = parse(Int, get(ENV, k, string(d)))
+    f = read_gguf(path)
+    println("Threads.nthreads() = ", Threads.nthreads(), "; static ", mib("STATIC_MIB", 0), " MiB, cache ", mib("CACHE_MIB", 4096), " MiB, host ", mib("HOST_MIB", 0), " MiB, calibration ", cal)
+    t0 = time()
+    m = load_model(
+        f, ROCArray; nctx = 9000, expert_cache_mib = mib("CACHE_MIB", 4096), expert_static_mib = mib("STATIC_MIB", 0),
+        expert_host_mib = mib("HOST_MIB", 0), expert_calibration = cal,
+    )
+    AMDGPU.synchronize()
+    @printf("load %.1f s\n", time() - t0)
+    cg_report("after load")
+    return f, m
+end
+
+# Greedy decoding. Returns the tokens, the hash of every step's logits (the prompt's last position's first), and the
+# gap between the two largest logits per step. `stop(gen, gap)` ends the run early; `every(i)` runs after step i.
+function greedy_run(m, ids, n; stop = (gen, gap) -> false, every = i -> nothing)
+    st = ModelState(m, ROCArray; nctx = length(ids) + n + 16, chunk = 512)
+    logits = Array(prefill!(st, m, ids, 0))
+    gen, gap, h = Int32[], Float32[], UInt(0)
+    for g in 0:(n - 1)
+        h = hash(reinterpret(UInt32, logits), h)
+        b, s = partialsortperm(logits, 1:2; rev = true)
+        push!(gen, b - 1)
+        push!(gap, logits[b] - logits[s])
+        stop(gen, gap) && break
+        forward!(st, m, Int32(b - 1), length(ids) + g)
+        logits = Array(st.logits)
+        every(g + 1)
+    end
+    release!(st)
+    return gen, gap, h
+end
+
+# Expert tallies as `record_expert_counts` keeps them, read after 256 and after 512 generated tokens of every prompt (the
+# tallies are cumulative, so one pass gives both). After every prompt the cumulative counts are printed and the calibration
+# file is rewritten from the 512-token counts, so an interrupted run keeps the finished prompts.
+function mode_calibrate(path)
+    f, m = load(path)
+    tok = GGUFTokenizer(f)
+    blocks = AnviLLM.moe_blocks(m)
+    c256 = zeros(Int, length(blocks), blocks[1].router.M)
+    c512 = zero(c256)
+    _, tensors = AnviLLM.expert_layers(f)
+    E = size(c512, 2)
+    bytes = [(length(t[1][1]) + length(t[2][1]) + length(t[3][1])) ÷ E for t in tensors]
+    for (k, p) in enumerate(PROMPTS)
+        reset_offload_stats!(m)
+        t0 = time()
+        ids = prompt_ids(f, tok, p)
+        st = ModelState(m, ROCArray; nctx = length(ids) + 513, graphs = false)
+        try
+            for (pos, t) in enumerate(ids)
+                forward!(st, m, Int32(t), pos - 1)
+            end
+            greedy!(st)
+            foreach(b -> AnviLLM.count_experts!(b, true), blocks)
+            for i in 0:511
+                forward!(st, m, Int32(only(Array(st.row))), length(ids) + i)
+                greedy!(st)
+                if i + 1 in (256, 512)
+                    dest = i + 1 == 256 ? c256 : c512
+                    for (l, b) in enumerate(blocks)
+                        dest[l, :] .+= AnviLLM.expert_counts(b)
+                    end
+                end
+            end
+        finally
+            foreach(b -> AnviLLM.count_experts!(b, false), blocks)
+            release!(st)
+        end
+        dt = time() - t0
+        s = offload_stats(m)
+        @printf("calibrate %s: %.0f s, %.2f tok/s (prompt of %d tokens included); static_hits %d demand_hits %d host_misses %d disk_reads %d\n", p, dt, 512 / dt, length(ids), s.static_hits, s.demand_hits, s.host_misses, s.disk_reads)
+        cg_report("after $p")
+        # c256 holds prompts 1..k after 256 tokens; c512 after 512 tokens, so both are cumulative over the finished prompts.
+        for (name, c) in (("COUNTS256", c256), ("COUNTS512", c512)), l in axes(c, 1)
+            println(name, " after ", k, " ", l, " ", join(c[l, :], ","))
+        end
+        for (static, host) in ((22528, 11264), (10240, 11264))
+            t256 = AnviLLM.assign_tiers(c256, bytes, static << 20, host << 20)
+            t512 = AnviLLM.assign_tiers(c512, bytes, static << 20, host << 20)
+            for (tier, name) in ((AnviLLM.TIER_STATIC, "static"), (AnviLLM.TIER_HOST, "host"))
+                a, b = t256 .== tier, t512 .== tier
+                @printf("TIERS after %d prompts, static=%d MiB host=%d MiB: %s set of the 512-token counts has %d experts, %d (%.1f%%) are in the same tier at 256 tokens\n", k, static, host, name, count(b), count(a .& b), 100 * count(a .& b) / count(b))
+            end
+            a, b = t256 .!= AnviLLM.TIER_DISK, t512 .!= AnviLLM.TIER_DISK
+            @printf("TIERS after %d prompts, static=%d MiB host=%d MiB: in-memory (static or host) set: %d experts, %d (%.1f%%) in memory at 256 tokens too\n", k, static, host, count(b), count(a .& b), 100 * count(a .& b) / count(b))
+        end
+        out = AnviLLM.write_calibration(AnviLLM.calibration_path(path), f, c512)
+        println("wrote ", out, " after ", k, " prompts; total ", sum(c512), " zero-count experts ", count(iszero, c512), " max ", maximum(c512))
+        flush(stdout)
+    end
+    return release!(m)
+end
+
+function mode_bitwise(path)
+    f, m = load(path)
+    tok = GGUFTokenizer(f)
+    gen, _, h = greedy_run(m, prompt_ids(f, tok, "dispatch_types_03"), 512)
+    println("BITWISE static=", get(ENV, "STATIC_MIB", "0"), " tokens=", length(gen), " logits_hash=", repr(h), " tokens_hash=", repr(hash(gen)))
+    println("offload_stats ", offload_stats(m))
+    cg_report("after 512 tokens")
+    return release!(m)
+end
+
+function mode_agree(path)
+    f, m = load(path)
+    tok = GGUFTokenizer(f)
+    for name in PROMPTS
+        ref = tokenize(tok, read(joinpath(DIR, "llamacpp", name * ".txt"), String); parse_special = true, add_special = false)
+        ids = prompt_ids(f, tok, name; bos = false)
+        gen, gap, _ = greedy_run(m, ids, length(ref); stop = (gen, gap) -> gen[end] != ref[length(gen)])
+        d = length(gen)
+        if gen[d] == ref[d]
+            println("AGREE $name: prompt tokens $(length(ids)); all $d reference tokens equal")
+        else
+            piece(t) = repr(detokenize(tok, [t]; special = true))
+            println("AGREE $name: prompt tokens $(length(ids)); first divergence at generated token $d (0-based $(d - 1)); anvillm $(gen[d]) $(piece(gen[d])), llama.cpp $(ref[d]) $(piece(ref[d])); top-1 minus top-2 logit gap $(gap[d]); of $(length(ref)) reference tokens")
+        end
+        flush(stdout)
+    end
+    return release!(m)
+end
+
+function mode_decode(path)
+    f, m = load(path)
+    tok = GGUFTokenizer(f)
+    reset_offload_stats!(m)
+    gen, _, _ = greedy_run(m, prompt_ids(f, tok, "lessons_07"), 4096; every = i -> iszero(i % 512) && cg_report("decode token $i"))
+    println("decoded ", length(gen), " tokens; offload_stats ", offload_stats(m))
+    return release!(m)
+end
+
+function mode_speed(path)
+    f, m = load(path)
+    tok = GGUFTokenizer(f)
+    corpus = Int32.(tokenize(tok, read(joinpath(DIR, "..", "..", "src", "model.jl"), String); add_special = false))
+    other = Int32.(tokenize(tok, read(joinpath(DIR, "..", "..", "src", "offload.jl"), String); add_special = false))
+    n = 64
+    for (label, ctx) in (("1K", 1024), ("8K", 8192))
+        for (kind, text) in (("same-prompt", corpus), ("other-prompt", other))
+            length(text) >= ctx + 1 || (println("SPEED skip $kind $label: only $(length(text)) tokens"); continue)
+            st = ModelState(m, ROCArray; nctx = ctx + 4n + 16, chunk = 512)
+            t0 = time()
+            prefill!(st, m, text[1:ctx], 0)
+            AMDGPU.synchronize()
+            @printf("SPEED prompt %s %s: %d tokens in %.2f s = %.1f tok/s\n", kind, label, ctx, time() - t0, ctx / (time() - t0))
+            greedy!(st)
+            pos = ctx
+            for rep in 1:3  # pass 1 compiles and fills the store; passes 2 and 3 are reported
+                reset_offload_stats!(m)
+                AMDGPU.synchronize()
+                t0 = time()
+                for i in 0:(n - 1)
+                    Array(st.row)
+                    forward!(st, m, pos + i)
+                    greedy!(st)
+                end
+                AMDGPU.synchronize()
+                dt = time() - t0
+                pos += n
+                s = offload_stats(m)
+                rep > 1 && @printf(
+                    "SPEED decode %s %s pass %d: %.2f tok/s (%.2f ms/token); per token: demand_misses %.1f host_misses %.1f disk_reads %.1f static_hits %.1f wait %.2f ms break %.2f ms sync %.2f ms\n",
+                    kind, label, rep, n / dt, 1000dt / n, s.demand_misses / n, s.host_misses / n, s.disk_reads / n, s.static_hits / n, s.wait_ns / n / 1.0e6, s.break_ns / n / 1.0e6, s.sync_ns / n / 1.0e6
+                )
+                flush(stdout)
+            end
+            release!(st)
+        end
+    end
+    cg_report("after speed")
+    return release!(m)
+end
+
+path, mode = ARGS[1], ARGS[2]
+Dict("calibrate" => mode_calibrate, "bitwise" => mode_bitwise, "agree" => mode_agree, "speed" => mode_speed, "decode" => mode_decode)[mode](path)
