@@ -18,7 +18,9 @@ nc_ffn!(u, f::ReluSqFFN, h, shortcut, st, m) =
     relusq_ffn!(u, f, h, view(st.buf.lm_sact, 1:(f.up.M)), (y, w, x) -> matvec!(y, w, x, m.ids0))
 function nc_ffn!(u, f::LatentMoE, h, shortcut, st, m)
     isnothing(shortcut) && throw(ArgumentError("a LatentMoE reads the layer's moe_read: the block has none"))
-    return latent_moe_column!(u, f, h, shortcut, st.buf, m.eps, m.ids0)
+    latent_moe_column!(u, f, h, shortcut, st.buf, m.eps, m.ids0)
+    tally_experts!(f, view(st.buf.lm_ids, 1:(f.k)))
+    return u
 end
 
 # --- A chunk ---------------------------------------------------------------------------------

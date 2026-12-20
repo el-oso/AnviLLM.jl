@@ -864,3 +864,41 @@ end
     release!(st)
     release!(m)
 end
+
+@testitem "expert counts of generated positions are recorded, and a calibration file round-trips and is refused for another file" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    pathA = AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16)
+    pathB = AnviLLM.nemochonk_synthetic(; seed = 31, experts = 8)
+    fA, fB = read_gguf(pathA), read_gguf(pathB)
+    m = load_model(fA, DevArray; warm = false, nctx = 64)
+    moes = AnviLLM.moe_blocks(m)
+    k = first(moes).k
+    prompts = [Int32.(mod.(7 .* (1:5) .+ 3, 500)), Int32.(mod.(13 .* (1:9) .+ 1, 500))]
+    ntok = 6
+
+    counts = AnviLLM.record_expert_counts(m, prompts; tokens = ntok)
+    @test size(counts) == (length(moes), 16)
+    # Every generated position of every prompt chooses k distinct experts in every routed layer.
+    @test all(==(length(prompts) * ntok * k), sum(counts; dims = 2))
+    @test maximum(counts) <= length(prompts) * ntok
+    @test all(b -> isnothing(b.counts[]), moes)
+    # Prompts add up, and a run is repeatable.
+    @test counts == AnviLLM.record_expert_counts(m, prompts[1:1]; tokens = ntok) + AnviLLM.record_expert_counts(m, prompts[2:2]; tokens = ntok)
+
+    dir = mktempdir()
+    cal = joinpath(dir, "a.experts.toml")
+    @test AnviLLM.calibration_path("/x/model.gguf") == "/x/model.experts.toml"
+    @test AnviLLM.write_calibration(cal, fA, counts) == cal
+    @test AnviLLM.read_calibration(cal, fA; model_path = pathA) == counts
+    err = try
+        AnviLLM.read_calibration(cal, fB; model_path = pathB)
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin(cal, err.msg) && occursin(pathB, err.msg)
+    @test_throws "the counts are 2 layers × 16 experts" AnviLLM.write_calibration(cal, fA, counts[1:2, :])
+    @test_throws "the counts are" AnviLLM.write_calibration(cal, fA, counts[:, 1:8])
+    release!(m)
+end

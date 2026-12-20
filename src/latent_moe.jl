@@ -118,6 +118,7 @@ builds it (`build_moe`). The block reads two inputs: the `shortcut` (the layer's
 weights normalized over them) each compute `down_e (relusq_clamp.(up_e latent))`; their weighted sum is
 normalized by `routed_norm` (RMS) and projected back by `latent_up`, and added to `shared h`.
 `up_exps` and `down_exps` hold every expert's matrix one after another; they may differ in format.
+[`count_experts!`](@ref) switches on a tally of the experts the decode steps choose.
 """
 struct LatentMoE{R <: QWeight, B, L <: QWeight, U <: QWeight, D <: QWeight, V, P <: QWeight, S <: ReluSqFFN}
     router::R
@@ -130,6 +131,7 @@ struct LatentMoE{R <: QWeight, B, L <: QWeight, U <: QWeight, D <: QWeight, V, P
     shared::S
     k::Int
     scale::Float32
+    counts::Base.RefValue{Any}  # the device tally of `count_experts!`, or `nothing`
     function LatentMoE(router::R, bias::B, latent_down::L, up_exps::U, down_exps::D, routed_norm::V, latent_up::P, shared::S; k::Integer = 10, scale::Real = 3.16f0) where {R <: QWeight, B, L <: QWeight, U <: QWeight, D <: QWeight, V, P <: QWeight, S <: ReluSqFFN}
         E, n = router.M, router.K
         d, F = latent_down.M, up_exps.M
@@ -145,7 +147,7 @@ struct LatentMoE{R <: QWeight, B, L <: QWeight, U <: QWeight, D <: QWeight, V, P
             ne == E || throw(DimensionMismatch(lazy"$name holds $ne experts, the router scores $E"))
         end
         1 <= k <= E || throw(ArgumentError(lazy"cannot route to $k of $E experts"))
-        return new{R, B, L, U, D, V, P, S}(router, bias, latent_down, up_exps, down_exps, routed_norm, latent_up, shared, Int(k), Float32(scale))
+        return new{R, B, L, U, D, V, P, S}(router, bias, latent_down, up_exps, down_exps, routed_norm, latent_up, shared, Int(k), Float32(scale), Ref{Any}(nothing))
     end
 end
 
@@ -184,4 +186,46 @@ function latent_moe_column!(out, moe::LatentMoE, h, shortcut, buf, eps, ids0)
     relusq_ffn!(shared, moe.shared, h, view(buf.lm_sact, 1:(moe.shared.up.M)), (y, w, x) -> matvec!(y, w, x, ids0))
     out .+= shared
     return out
+end
+
+@kernel function count_experts_kernel!(counts, ids)
+    i = @index(Global)
+    counts[ids[i] + 1] += 1
+end
+
+"""
+    count_experts!(moe::LatentMoE, on::Bool) -> moe
+
+With `on`, the block tallies the experts each decode step chooses, from a zeroed tally; without, it drops the tally. A
+step with a tally makes one more small launch, which a step graph does not record: count with `graphs = false`.
+"""
+function count_experts!(moe::LatentMoE, on::Bool)
+    if on
+        c = similar(moe.bias, Int32, moe.router.M)
+        fill!(c, 0)
+        moe.counts[] = c
+    else
+        moe.counts[] = nothing
+    end
+    return moe
+end
+
+"""
+    expert_counts(moe::LatentMoE) -> Vector{Int}
+
+The tally of [`count_experts!`](@ref) on the host: how often each expert (1-based) was chosen.
+"""
+function expert_counts(moe::LatentMoE)
+    c = moe.counts[]
+    isnothing(c) && throw(ArgumentError("the block is not counting: call count_experts!(moe, true) first"))
+    return Int.(Array(c))
+end
+
+# Adds the experts `ids` of one decode step to the tally, if there is one. The ids of one step are distinct, so the
+# launch's items write distinct counters.
+function tally_experts!(moe::LatentMoE, ids)
+    c = moe.counts[]
+    isnothing(c) && return nothing
+    count_experts_kernel!(get_backend(c), length(ids))(c, ids; ndrange = length(ids))
+    return nothing
 end
