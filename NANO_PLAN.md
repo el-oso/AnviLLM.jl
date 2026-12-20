@@ -108,7 +108,7 @@
 **Interfaces:**
 - Produces:
   - `HouseholderDeltaNet(spec::HDNSpec, wq, wk, wv, wgate, walpha, wbeta, conv, dt_bias, a, norm, wo)`, where `HDNSpec(heads = 24, dk = 128, dv = 64, r = 3, conv = 4, eps_l2 = 1f-6, eps_norm)`.
-  - `state_for(::HouseholderDeltaNet, ...)`, which gives the conv state of 3 × 16896 channels and an S state of `heads × dk × dk`.
+  - `state_for(::HouseholderDeltaNet, ...)`, which gives the conv state of 3 × 16896 channels and an S state of `heads × dk × dv` (the graph pads values to `dk`, but the padded columns stay zero and are never read).
   - Trail and snapshot support with the same interface as `GatedDeltaNet` (`src/blocks.jl:572+`).
 - The op order is `nemochonk.cpp:377-428`:
   - conv over the concatenation [q | k(r,h,d) | v(r,h,v)], then SiLU;
