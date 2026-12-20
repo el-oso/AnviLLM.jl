@@ -19,7 +19,10 @@ nc_ffn!(u, f::ReluSqFFN, h, shortcut, st, m) =
 function nc_ffn!(u, f::LatentMoE, h, shortcut, st, m)
     isnothing(shortcut) && throw(ArgumentError("a LatentMoE reads the layer's moe_read: the block has none"))
     latent_moe_column!(u, f, h, shortcut, st.buf, m.eps, m.ids0)
-    tally_experts!(f, view(st.buf.lm_ids, 1:(f.k)))
+    if !isnothing(f.counts[])
+        isnothing(st.graphs) || throw(ArgumentError("counting experts needs a state with graphs = false: a replayed step graph does not tally"))
+        tally_experts!(f, view(st.buf.lm_ids, 1:(f.k)))
+    end
     return u
 end
 

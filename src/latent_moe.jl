@@ -197,7 +197,7 @@ end
     count_experts!(moe::LatentMoE, on::Bool) -> moe
 
 With `on`, the block tallies the experts each decode step chooses, from a zeroed tally; without, it drops the tally. A
-step with a tally makes one more small launch, which a step graph does not record: count with `graphs = false`.
+step with a tally makes one more small launch; a state with step graphs refuses to step while a block counts, so count with `graphs = false`.
 """
 function count_experts!(moe::LatentMoE, on::Bool)
     if on

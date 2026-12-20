@@ -900,5 +900,31 @@ end
     @test occursin(cal, err.msg) && occursin(pathB, err.msg)
     @test_throws "the counts are 2 layers × 16 experts" AnviLLM.write_calibration(cal, fA, counts[1:2, :])
     @test_throws "the counts are" AnviLLM.write_calibration(cal, fA, counts[:, 1:8])
+
+    # Another quantization of one expert tensor: the same names and shapes, a different type.
+    infos = copy(fA.tensor_infos)
+    i = findfirst(t -> occursin("ffn_up_exps", t.name), infos)
+    t = infos[i]
+    other = t.ggml_type == GGUFForge.GGML_TYPE_Q8_0 ? GGUFForge.GGML_TYPE_Q4_0 : GGUFForge.GGML_TYPE_Q8_0
+    infos[i] = GGUFForge.GGUFTensorInfo(t.name, t.dims, other, t.offset)
+    fQ = GGUFForge.GGUFFile(fA.metadata, infos, fA.index, fA.data, fA.alignment)
+    @test AnviLLM.tensor_data_hash(fQ) != AnviLLM.tensor_data_hash(fA)
+    @test AnviLLM.tensor_data_hash(fA) == AnviLLM.tensor_data_hash(read_gguf(pathA))
+    err = try
+        AnviLLM.read_calibration(cal, fQ; model_path = "quant.gguf")
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin(cal, err.msg) && occursin("quant.gguf", err.msg)
+
+    # A state that replays step graphs refuses to step while a block counts.
+    if AnviLLM.has_graphs(AnviLLM.KernelAbstractions.get_backend(m.ids0))
+        st = ModelState(m, DevArray; nctx = 16, graphs = true)
+        AnviLLM.count_experts!(first(moes), true)
+        @test_throws "counting experts needs a state with graphs = false" forward!(st, m, Int32(3), 0)
+        AnviLLM.count_experts!(first(moes), false)
+        release!(st)
+    end
     release!(m)
 end
