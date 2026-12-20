@@ -921,8 +921,14 @@ end
     # A state that replays step graphs refuses to step while a block counts.
     if AnviLLM.has_graphs(AnviLLM.KernelAbstractions.get_backend(m.ids0))
         st = ModelState(m, DevArray; nctx = 16, graphs = true)
+        # A step recorded with counting off is not replayed once a block counts.
+        forward!(st, m, Int32(3), 0)
+        forward!(st, m, Int32(3), 0)
+        @test AnviLLM.counting(m) == false
         AnviLLM.count_experts!(first(moes), true)
+        @test AnviLLM.counting(m)
         @test_throws "counting experts needs a state with graphs = false" forward!(st, m, Int32(3), 0)
+        @test_throws "counting experts needs a state with graphs = false" forward!(st, m, Int32(3), 1)
         AnviLLM.count_experts!(first(moes), false)
         release!(st)
     end

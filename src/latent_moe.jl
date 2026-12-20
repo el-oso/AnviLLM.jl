@@ -221,6 +221,8 @@ function expert_counts(moe::LatentMoE)
     return Int.(Array(c))
 end
 
+counting_kind(v::AbstractVector{<:Tuple{Sublayer{<:NCBlock{<:Any, <:LatentMoE}}}}) = any(l -> !isnothing(only(l).block.ffn.counts[]), v)
+
 # Adds the experts `ids` of one decode step to the tally, if there is one. The ids of one step are distinct, so the
 # launch's items write distinct counters.
 function tally_experts!(moe::LatentMoE, ids)

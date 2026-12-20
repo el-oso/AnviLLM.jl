@@ -567,6 +567,14 @@ function stepping(f, off)
     end
 end
 
+# Whether a block of `m` tallies the experts its steps choose (`count_experts!`): a replayed step graph does not. The
+# generic answer is `false` by dispatch on the kinds' types, so models without such blocks pay nothing.
+const COUNTING_NEEDS_NO_GRAPHS = "counting experts needs a state with graphs = false: a replayed step graph does not tally"
+counting(m::Model) = counting_kinds(m.kinds)
+counting_kinds(::Tuple{}) = false
+counting_kinds(kinds::Tuple) = counting_kind(first(kinds)) || counting_kinds(Base.tail(kinds))
+counting_kind(::AbstractVector) = false
+
 # The step's launches: recorded and replayed (see `StepGraphs`), or made directly. A new
 # recording follows a direct step, which compiles whatever the new grids need first.
 launch_step!(::Nothing, observe, st, m, pos) = launch_step!(st, m, pos, observe)
@@ -581,6 +589,7 @@ function launch_step!(g::StepGraphs, ::typeof(no_observe), st, m, pos)
         g.exec = record_step(() -> launch_step!(st, m, pos, no_observe), backend, m.offload, g.exec)
         g.key = key
     else
+        counting(m) && throw(ArgumentError(COUNTING_NEEDS_NO_GRAPHS))
         replay_step!(g.exec, backend, m.offload, 1)
     end
     return nothing
