@@ -730,19 +730,20 @@ end
     @test all(isfinite, want) && maximum(abs, want) > 0
     recurrent_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.RecurrentState]
     indexed_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.IndexedState]
-    for chunk in (8, 16, 70)
-        st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
+    # One-part chunk products round to Float16 once more than forward!'s float32 columns do.
+    for (parts, tol) in ((1, 2.0e-2), (2, 2.0e-3)), chunk in (8, 16, 70)
+        st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = parts, cache_k = F32Format(), cache_v = F32Format())
         logits = prefill!(st, m, toks)
         got = Array(logits)
         @test all(isfinite, got)
-        @test maximum(abs, got .- want) <= 2.0e-3 * maximum(abs, want)
+        @test maximum(abs, got .- want) <= tol * maximum(abs, want)
         for (a, b) in zip(recurrent_states(st), recurrent_states(ref))
-            @test maximum(abs, Array(a.s) .- Array(b.s)) <= 2.0e-3 * maximum(abs, Array(b.s))
-            @test maximum(abs, Array(a.conv) .- Array(b.conv)) <= 2.0e-3 * maximum(abs, Array(b.conv))
+            @test maximum(abs, Array(a.s) .- Array(b.s)) <= tol * maximum(abs, Array(b.s))
+            @test maximum(abs, Array(a.conv) .- Array(b.conv)) <= tol * maximum(abs, Array(b.conv))
         end
         for (a, b) in zip(indexed_states(st), indexed_states(ref))
-            @test maximum(abs, Array(a.kv.k)[1:(70 * 128)] .- Array(b.kv.k)[1:(70 * 128)]) <= 2.0e-3 * maximum(abs, Array(b.kv.k))
-            @test maximum(abs, Array(a.ik)[1:(70 * 128)] .- Array(b.ik)[1:(70 * 128)]) <= 2.0e-3 * maximum(abs, Array(b.ik))
+            @test maximum(abs, Array(a.kv.k)[1:(70 * 128)] .- Array(b.kv.k)[1:(70 * 128)]) <= tol * maximum(abs, Array(b.kv.k))
+            @test maximum(abs, Array(a.ik)[1:(70 * 128)] .- Array(b.ik)[1:(70 * 128)]) <= tol * maximum(abs, Array(b.ik))
         end
         # The state continues as forward!'s does.
         forward!(st, m, Int32(5), length(toks))
@@ -751,7 +752,7 @@ end
             forward!(r2, m, t, p - 1)
         end
         forward!(r2, m, Int32(5), length(toks))
-        @test maximum(abs, Array(st.logits) .- Array(r2.logits)) <= 2.0e-3 * maximum(abs, Array(r2.logits))
+        @test maximum(abs, Array(st.logits) .- Array(r2.logits)) <= tol * maximum(abs, Array(r2.logits))
         release!(r2)
         release!(st)
     end
@@ -759,40 +760,76 @@ end
     release!(m)
 end
 
-@testitem "a trail rolls back nemochonk's recurrent states to any position of a chunk" setup = [Dev] begin
+@testitem "a trail rolls back nemochonk's states to a fresh chunked run's, bit for bit" setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     m = load_model(read_gguf(AnviLLM.nemochonk_synthetic(; seed = 6)), DevArray; warm = false, nctx = 128)
     toks = Int32.(mod.(7 .* (1:30) .+ 3, 500))
-    st = ModelState(m, DevArray; nctx = 128, chunk = 8, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
+    mk() = ModelState(m, DevArray; nctx = 128, chunk = 8, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
+    recurrent_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.RecurrentState]
+    indexed_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.IndexedState]
+    st = mk()
     AnviLLM.enable_trail!(st, 4)
-    prefill!(st, m, toks[1:20])
-    prefill!(st, m, toks[21:24], 20)
     for j in 0:3
-        AnviLLM.rollback!(st, j)
-        ref = ModelState(m, DevArray; nctx = 128, cache_k = F32Format(), cache_v = F32Format())
-        for (p, t) in enumerate(toks[1:(20 + j)])
-            forward!(ref, m, t, p - 1)
-        end
-        forward!(ref, m, toks[25], 20 + j)
-        forward!(st, m, toks[25], 20 + j)
-        @test maximum(abs, Array(st.logits) .- Array(ref.logits)) <= 1.0e-3 * maximum(abs, Array(ref.logits))
-        release!(ref)
         reset!(st)
         prefill!(st, m, toks[1:20])
         prefill!(st, m, toks[21:24], 20)
+        AnviLLM.rollback!(st, j)
+        # A fresh run of the same chunks, the last one cut at the rollback position.
+        ref = mk()
+        prefill!(ref, m, toks[1:20])
+        j > 0 && prefill!(ref, m, toks[21:(20 + j)], 20)
+        for (a, b) in zip(recurrent_states(st), recurrent_states(ref))
+            @test Array(a.s) == Array(b.s)
+            @test Array(a.conv) == Array(b.conv)
+        end
+        forward!(ref, m, toks[25], 20 + j)
+        forward!(st, m, toks[25], 20 + j)
+        @test Array(st.logits) == Array(ref.logits)
+        for (a, b) in zip(recurrent_states(st), recurrent_states(ref))
+            @test Array(a.s) == Array(b.s)
+            @test Array(a.conv) == Array(b.conv)
+        end
+        for (a, b) in zip(indexed_states(st), indexed_states(ref))
+            @test Array(a.ik)[1:((21 + j) * 128)] == Array(b.ik)[1:((21 + j) * 128)]
+        end
+        release!(ref)
     end
     @test_throws "no trail slot 4" AnviLLM.rollback!(st, 4)
     release!(st)
     release!(m)
 end
 
-@testitem "nemochonk greedy decoding of the synthetic model is deterministic across chunk sizes 1, 8 and 64" setup = [Dev] begin
+@testitem "nemochonk snapshot and restore! continue as an uninterrupted run, bit for bit" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    m = load_model(read_gguf(AnviLLM.nemochonk_synthetic(; seed = 9)), DevArray; warm = false, nctx = 256)
+    toks = Int32.(mod.(13 .* (1:80) .+ 1, 500))
+    st = ModelState(m, DevArray; nctx = 256, chunk = 16, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
+    prefill!(st, m, toks[1:40], 0)
+    fresh = Array(prefill!(st, m, toks[41:70], 40))
+    forward!(st, m, toks[71], 70)
+    fresh_next = Array(st.logits)
+    reset!(st)
+    prefill!(st, m, toks[1:40], 0)
+    snap = snapshot(st)
+    # Other tokens move the recurrent states and overwrite the caches past the snapshot.
+    prefill!(st, m, toks[51:80], 40)
+    restore!(st, snap)
+    @test Array(prefill!(st, m, toks[41:70], 40)) == fresh
+    forward!(st, m, toks[71], 70)
+    @test Array(st.logits) == fresh_next
+    release!(st)
+    release!(m)
+end
+
+@testitem "nemochonk greedy decoding is deterministic across chunk sizes 1, 8 and 64 with two-part chunk products" setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     m = load_model(read_gguf(AnviLLM.nemochonk_synthetic(; seed = 7)), DevArray; warm = false, nctx = 256)
     prompt = Int32.(mod.(11 .* (1:70) .+ 5, 500))
     function generate(chunk)
+        # At the default of one part, chunks above COLS_MAX use Float16 tile parts, which differ from the single-column path.
         st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = 2)
         prefill!(st, m, prompt)
         greedy!(st)
