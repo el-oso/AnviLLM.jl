@@ -1110,3 +1110,22 @@ end
     @test AnviLLM.record_expert_counts(m, prompts; tokens = 12) == expected
     release!(m)
 end
+
+@testitem "a calibration file round-trips for expert tensors with a trailing dimension of 1" begin
+    using AnviLLM, GGUFForge
+
+    path = AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16)
+    f = read_gguf(path)
+    layers, experts = AnviLLM.calibration_shape(f)
+    # The real file stores its expert tensors as [rows, columns, experts, 1].
+    infos = map(f.tensor_infos) do t
+        occursin("_exps.", t.name) ? GGUFForge.GGUFTensorInfo(t.name, vcat(collect(t.dims), 1), t.ggml_type, t.offset) : t
+    end
+    f4 = GGUFForge.GGUFFile(f.metadata, infos, f.index, f.data, f.alignment)
+    @test AnviLLM.calibration_shape(f4) == (layers, experts)
+
+    counts = reshape(collect(1:(layers * experts)), layers, experts)
+    cal = joinpath(mktempdir(), "four.experts.toml")
+    @test AnviLLM.write_calibration(cal, f4, counts) == cal
+    @test AnviLLM.read_calibration(cal, f4; model_path = path) == counts
+end

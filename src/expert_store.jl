@@ -20,7 +20,7 @@ function calibration_shape(f::GGUFForge.GGUFFile)
     nl = Int(qwen35_key(md, "block_count")) - Int(qwen35_key(md, "nextn_predict_layers", 0))
     ups = [t for t in f.tensor_infos if (mt = match(r"^blk\.(\d+)\.ffn_up_exps\.weight$", t.name); !isnothing(mt) && parse(Int, mt[1]) < nl)]
     isempty(ups) && throw(ArgumentError("the file has no ffn_up_exps.weight tensor in its first $nl blocks"))
-    experts = unique(last(t.dims) for t in ups)
+    experts = unique(t.dims[3] for t in ups)  # [rows, columns, experts] with any trailing 1s
     length(experts) == 1 || throw(ArgumentError(lazy"the layers' expert counts differ: $experts"))
     return (length(ups), only(experts))
 end
