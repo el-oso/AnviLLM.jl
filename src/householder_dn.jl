@@ -1,5 +1,5 @@
 # The gated delta net of nemochonk's recurrent layers: per token, `r` Householder-style
-# updates of a `dk × dk` state per head (llama.cpp's `build_gdp` and its gated delta net op).
+# updates of a `dk × dv` state per head (llama.cpp's `build_gdp` and its gated delta net op).
 
 """
     HDNSpec(; heads = 24, dk = 128, dv = 64, r = 3, conv = 4, eps_l2 = 1f-6, eps_norm, decay_min = 0f0)
@@ -44,8 +44,8 @@ are `QWeight`s (the first six read the layer's `n` normalized inputs; `wo` reads
 
 [`householder_mix!`](@ref) runs it. Its state is a [`RecurrentState`](@ref) from `state_for`: the
 convolution's `conv - 1` previous inputs of each channel, and per head the state `S` of
-`dk × dk` values, `S[i, j]` at `(i - 1) * dk + j` (key-major, as `GatedDeltaNet` keeps its
-state); the columns past `dv` are the padding of the values and stay zero. Trails and snapshots
+`dk × dv` values, `S[i, j]` at `(i - 1) * dv + j` (key-major, as `GatedDeltaNet` keeps its
+state); llama.cpp pads the values to `dk` columns, which stay zero and are not stored. Trails and snapshots
 (`enable_trail!`, `rollback!`, `snapshot`) treat it as they treat `GatedDeltaNet`'s.
 """
 struct HouseholderDeltaNet{Q <: QWeight, W <: QWeight, V}
@@ -85,7 +85,7 @@ spec(d::HouseholderDeltaNet) = d.spec
 
 state_for(d::HouseholderDeltaNet, nctx::Int, cache, to_device, chunk::Int = 1) =
 let S = spec(d)
-    RecurrentState(to_device(zeros(Float32, (S.conv - 1) * hdn_channels(S))), to_device(zeros(Float32, S.heads * S.dk * S.dk)))
+    RecurrentState(to_device(zeros(Float32, (S.conv - 1) * hdn_channels(S))), to_device(zeros(Float32, S.heads * S.dk * S.dv)))
 end
 
 # `x / sqrt(sum(x²) + eps)` per group of `N` values (ggml's `rms_norm(eps / n) / sqrt(n)`).
@@ -143,10 +143,10 @@ end
     h, jb = divrem(g, DV ÷ JB)
     jl, lane = divrem(li - 1, IC)
     j = jb * JB + jl + 1
-    sb = h * DK * DK + j + lane * DK
-    s = rows_strided(state, sb, Val(IC * DK), Val(DK ÷ IC))
+    sb = h * DK * DV + j + lane * DV
+    s = rows_strided(state, sb, Val(IC * DV), Val(DK ÷ IC))
     for t in 0:(T - 1)
-        TR && t < nsave && store_strided!(trail, sb + t * H * DK * DK, s, Val(IC * DK))
+        TR && t < nsave && store_strided!(trail, sb + t * H * DK * DV, s, Val(IC * DV))
         qo = t * H * DK * (1 + R) + h * DK + lane + 1
         s = scale_state(s, gates[t * H + h + 1])
         for u in 0:(R - 1)
@@ -161,12 +161,14 @@ end
             o[t * H * DV + h * DV + j] = acc / sqrt(Float32(DK)) * silu(y[t * ldy + goff + h * DV + j])
         end
     end
-    store_strided!(state, sb, s, Val(IC * DK))
+    store_strided!(state, sb, s, Val(IC * DV))
 end
 
 # `y[(t - 1) * ldy + yoff + r] = (W x_t)[r]` for the `T` columns of `x`, `COLS_MAX` columns per
-# launch: a column's products do not depend on how many columns a chunk has, so a chunk's state
-# after `j` tokens equals the state of a chunk of `j` tokens bit for bit.
+# launch. A column's sum order depends on the launch's column count only through `cols_rows`
+# (rows per lane, which sets the row segments); for the formats whose `cols_rows` is constant
+# (Q4_K, Q5_K, Q8_0) a column's products, and so a chunk's state after `j` tokens, equal those of
+# a chunk of `j` tokens bit for bit. For other formats they may differ in the last bits.
 function hdn_project!(y, w::QWeight, x, T; ldy, yoff)
     for t0 in 0:COLS_MAX:(T - 1)
         nc = min(COLS_MAX, T - t0)
@@ -192,7 +194,7 @@ function householder_mix!(y::DenseVector{Float32}, d::HouseholderDeltaNet, r::Re
     n = d.wq.K
     length(x) == n * T || throw(DimensionMismatch(lazy"x has $(length(x)) values; $T columns of $n need $(n * T)"))
     length(y) == d.wo.M * T || throw(DimensionMismatch(lazy"y has $(length(y)) values; $T columns of $(d.wo.M) need $(d.wo.M * T)"))
-    length(r.conv) == (S.conv - 1) * hdn_channels(S) && length(r.s) == H * DK * DK || throw(DimensionMismatch("the state does not belong to a $H-head, dk = $DK delta net"))
+    length(r.conv) == (S.conv - 1) * hdn_channels(S) && length(r.s) == H * DK * DV || throw(DimensionMismatch("the state does not belong to a $H-head, dk = $DK, dv = $DV delta net"))
     T >= 1 || throw(ArgumentError(lazy"T = $T must be positive"))
     off = hdn_offsets(S)
     ldy = off.rows

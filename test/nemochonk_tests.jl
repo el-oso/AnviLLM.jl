@@ -143,68 +143,83 @@ end
 end
 
 @testmodule HDNRef begin
-    using AnviLLM, Random
-    export hdn_weights, hdn_reference!, RefState
+    using AnviLLM, GGUFForge, Random
+    export hdn_weights, hdn_reference!, hdn_layer, RefState
 
-    const HEADS, DK, DV, R, KW = 2, 64, 32, 3, 4
-    const NEMBD = 64
     mutable struct RefState
         conv::Matrix{Float64}
         s::Vector{Matrix{Float64}}
     end
-    const CH = HEADS * (DK + R * (DK + DV))
 
     f64(x) = Float64.(x)
     silu64(x) = x / (1 + exp(-x))
     softplus64(x) = log1p(exp(x))
 
-    # Random weights as host arrays; `dev` puts them on the device as `AnviLLM.QWeight`s of Float32.
-    function hdn_weights(rng; decay_min = 0.0f0)
-        mat(rows, cols, s = 0.4f0) = s .* randn(rng, Float32, rows, cols)
+    # Random host weights of a layer (`rows × cols` matrices, as the model's projections), with
+    # the shape in `dims`.
+    function hdn_weights(rng; heads, dk, dv, nembd, r = 3, kw = 4, decay_min = 0.0f0)
+        mat(rows, cols) = randn(rng, Float32, rows, cols) ./ sqrt(Float32(cols))
+        ch = heads * (dk + r * (dk + dv))
         return (
-            wq = mat(HEADS * DK, NEMBD), wk = mat(R * HEADS * DK, NEMBD), wv = mat(R * HEADS * DV, NEMBD),
-            wgate = mat(HEADS * DV, NEMBD), walpha = mat(HEADS, NEMBD), wbeta = mat(R * HEADS, NEMBD),
-            conv = 0.5f0 .* randn(rng, Float32, KW, CH), dt_bias = randn(rng, Float32, HEADS),
-            a = -abs.(randn(rng, Float32, HEADS)) .- 0.1f0, norm = 1 .+ 0.2f0 .* randn(rng, Float32, HEADS * DV),
-            wo = mat(NEMBD, HEADS * DV), decay_min,
+            dims = (; heads, dk, dv, nembd, r, kw, ch),
+            wq = mat(heads * dk, nembd), wk = mat(r * heads * dk, nembd), wv = mat(r * heads * dv, nembd),
+            wgate = mat(heads * dv, nembd), walpha = mat(heads, nembd), wbeta = mat(r * heads, nembd),
+            conv = 0.5f0 .* randn(rng, Float32, kw, ch), dt_bias = randn(rng, Float32, heads),
+            a = -abs.(randn(rng, Float32, heads)) .- 0.1f0, norm = 1 .+ 0.2f0 .* randn(rng, Float32, heads * dv),
+            wo = mat(nembd, heads * dv), decay_min,
         )
     end
 
-    # llama.cpp's `build_gdp` and the gated delta net op, one position at a time, in Float64. `st`
-    # holds the convolution's previous inputs (`conv`, KW - 1 columns) and the state (`s`, per head `S[i, j]`
-    # of dk × dk, the columns past dv staying zero). Returns the output for the column `x`.
+    # The layer on the device, its projections in ggml type `t`.
+    function hdn_layer(w, to_device, t = GGUFForge.GGML_TYPE_F32)
+        fmt = AnviLLM.quant_format(AnviLLM.ggml_dtype(t))
+        function qw(m)
+            bytes = AnviLLM.ggml_quantize(t, Float32.(permutedims(m)))
+            return AnviLLM.QWeight(AnviLLM.upload(to_device, AnviLLM.weight_eltype(fmt), (bytes,)), fmt, size(m, 2), size(m, 1))
+        end
+        (; heads, dk, dv, r, kw) = w.dims
+        spec = AnviLLM.HDNSpec(; heads, dk, dv, r, conv = kw, eps_norm = 1.0f-6, w.decay_min)
+        return AnviLLM.HouseholderDeltaNet(
+            spec, qw(w.wq), qw(w.wk), qw(w.wv), qw(w.wgate), qw(w.walpha), qw(w.wbeta),
+            to_device(vec(w.conv)), to_device(w.dt_bias), to_device(w.a), to_device(w.norm), qw(w.wo),
+        )
+    end
+
+    # llama.cpp's `build_gdp` and the gated delta net op for one token, in Float64. `st` holds
+    # the convolution's previous inputs (`conv`, one column per tap but the last) and per head
+    # the state `S[i, j]` of dk × dk (the columns past dv stay zero). Returns the layer's output
+    # for the column `x`.
     function hdn_reference!(st, w, x, eps_l2, eps_norm)
+        (; heads, dk, dv, r, kw, ch) = w.dims
         x = f64(x)
         qkv = vcat(f64(w.wq) * x, f64(w.wk) * x, f64(w.wv) * x)
         cw = f64(w.conv)
-        mixed = [
-            silu64(sum(cw[j, c] * (j < KW ? st.conv[c, j] : qkv[c]) for j in 1:KW)) for c in 1:CH
-        ]
+        mixed = [silu64(sum(cw[j, c] * (j < kw ? st.conv[c, j] : qkv[c]) for j in 1:kw)) for c in 1:ch]
         st.conv = hcat(st.conv[:, 2:end], qkv)
         l2(v) = v ./ sqrt(sum(abs2, v) + eps_l2)
-        q = [l2(mixed[(h - 1) * DK .+ (1:DK)]) for h in 1:HEADS]
-        kbase(u, h) = HEADS * DK + (u * HEADS + h - 1) * DK
-        vbase(u, h) = HEADS * DK * (1 + R) + (u * HEADS + h - 1) * DV
+        q = [l2(mixed[(h - 1) * dk .+ (1:dk)]) for h in 1:heads]
+        kbase(u, h) = heads * dk + (u * heads + h - 1) * dk
+        vbase(u, h) = heads * dk * (1 + r) + (u * heads + h - 1) * dv
         beta = 1 ./ (1 .+ exp.(-(f64(w.wbeta) * x)))
-        g = [softplus64(sum(f64(w.walpha)[h, :] .* x) + w.dt_bias[h]) * w.a[h] for h in 1:HEADS]
+        g = [softplus64(sum(f64(w.walpha)[h, :] .* x) + w.dt_bias[h]) * w.a[h] for h in 1:heads]
         w.decay_min < 0 && (g = clamp.(g, w.decay_min, 0.0))
-        out = zeros(HEADS * DV)
-        for h in 1:HEADS
+        out = zeros(heads * dv)
+        for h in 1:heads
             S = st.s[h]
-            for u in 0:(R - 1)
+            for u in 0:(r - 1)
                 u == 0 && (S = S .* exp(g[h]))
-                k = l2(mixed[kbase(u, h) .+ (1:DK)])
-                v = vcat(mixed[vbase(u, h) .+ (1:DV)], zeros(DK - DV))
-                d = (v .- S' * k) .* beta[u * HEADS + h]
+                k = l2(mixed[kbase(u, h) .+ (1:dk)])
+                v = vcat(mixed[vbase(u, h) .+ (1:dv)], zeros(dk - dv))
+                d = (v .- S' * k) .* beta[u * heads + h]
                 S = S .+ k * d'
             end
             st.s[h] = S
-            out[(h - 1) * DV .+ (1:DV)] = (S' * q[h])[1:DV] ./ sqrt(DK)
+            out[(h - 1) * dv .+ (1:dv)] = (S' * q[h])[1:dv] ./ sqrt(dk)
         end
         out .*= silu64.(f64(w.wgate) * x)
-        for h in 1:HEADS
-            seg = out[(h - 1) * DV .+ (1:DV)]
-            out[(h - 1) * DV .+ (1:DV)] = seg ./ sqrt(sum(abs2, seg) / DV + eps_norm)
+        for h in 1:heads
+            seg = out[(h - 1) * dv .+ (1:dv)]
+            out[(h - 1) * dv .+ (1:dv)] = seg ./ sqrt(sum(abs2, seg) / dv + eps_norm)
         end
         return f64(w.wo) * (out .* f64(w.norm))
     end
@@ -212,73 +227,75 @@ end
 
 @testitem "a Householder delta net step equals a Float64 transcription of llama.cpp's graph" setup = [Dev, HDNRef] begin
     using AnviLLM, Random
-    using AnviLLM: HDNSpec, HouseholderDeltaNet, QWeight, F32Format
 
-    qw(m) = QWeight(DevArray(vec(permutedims(m))), F32Format(), size(m, 2), size(m, 1))
-    for decay_min in (0.0f0, -0.05f0), T in (1, 5, 64)
+    # The second shape has the model's head sizes: 8 lanes per column and two column blocks per head.
+    for dims in ((heads = 2, dk = 64, dv = 32, nembd = 64), (heads = 2, dk = 128, dv = 64, nembd = 64)), decay_min in (0.0f0, -0.05f0), T in (1, 5, 64)
         rng = Xoshiro(41 + T)
-        w = hdn_weights(rng; decay_min)
-        spec = HDNSpec(; heads = HDNRef.HEADS, dk = HDNRef.DK, dv = HDNRef.DV, r = HDNRef.R, conv = HDNRef.KW, eps_l2 = 1.0f-6, eps_norm = 1.0f-6, decay_min)
-        d = HouseholderDeltaNet(
-            spec, qw(w.wq), qw(w.wk), qw(w.wv), qw(w.wgate), qw(w.walpha), qw(w.wbeta),
-            DevArray(vec(w.conv)), DevArray(w.dt_bias), DevArray(w.a), DevArray(w.norm), qw(w.wo),
-        )
+        w = hdn_weights(rng; dims..., decay_min)
+        d = hdn_layer(w, DevArray)
+        (; heads, dk, dv, ch, kw, nembd) = w.dims
         r = AnviLLM.state_for(d, 0, nothing, DevArray)
-        @test length(r.conv) == 3 * HDNRef.CH && length(r.s) == HDNRef.HEADS * HDNRef.DK^2
-        X = randn(rng, Float32, HDNRef.NEMBD, T)
-        y = DevArray(zeros(Float32, HDNRef.NEMBD * T))
+        @test length(r.conv) == (kw - 1) * ch && length(r.s) == heads * dk * dv
+        X = randn(rng, Float32, nembd, T)
+        y = DevArray(zeros(Float32, nembd * T))
         AnviLLM.householder_mix!(y, d, r, DevArray(vec(X)), T)
 
-        st = RefState(zeros(HDNRef.CH, HDNRef.KW - 1), [zeros(HDNRef.DK, HDNRef.DK) for _ in 1:HDNRef.HEADS])
+        st = RefState(zeros(ch, kw - 1), [zeros(dk, dk) for _ in 1:heads])
         want = reduce(hcat, [hdn_reference!(st, w, X[:, t], 1.0e-6, 1.0e-6) for t in 1:T])
-        got = reshape(Array(y), HDNRef.NEMBD, T)
+        got = reshape(Array(y), nembd, T)
         @test maximum(abs, got .- want) ≤ 1.0f-4 * maximum(abs, want)
-        # The state: per head S[i, j] at (i - 1) * dk + j, as the delta rule of `GatedDeltaNet` keeps it.
-        gs = reshape(Array(r.s), HDNRef.DK, HDNRef.DK, HDNRef.HEADS)
-        ws = cat((permutedims(S) for S in st.s)...; dims = 3)
+        # The state: per head S[i, j] at (i - 1) * dv + j, as the delta rule of `GatedDeltaNet` keeps it.
+        gs = reshape(Array(r.s), dv, dk, heads)
+        ws = cat((permutedims(S[:, 1:dv]) for S in st.s)...; dims = 3)
         @test maximum(abs, gs .- ws) ≤ 1.0f-4 * maximum(abs, ws)
-        gc = reshape(Array(r.conv), HDNRef.CH, HDNRef.KW - 1)
+        gc = reshape(Array(r.conv), ch, kw - 1)
         @test maximum(abs, gc .- st.conv) ≤ 1.0f-4 * maximum(abs, st.conv)
     end
 end
 
 @testitem "a trail rolls back the Householder delta net's state to any position of a chunk" setup = [Dev, HDNRef] begin
-    using AnviLLM, Random
-    using AnviLLM: HDNSpec, HouseholderDeltaNet, QWeight, F32Format
+    using AnviLLM, GGUFForge, Random
 
-    qw(m) = QWeight(DevArray(vec(permutedims(m))), F32Format(), size(m, 2), size(m, 1))
-    rng = Xoshiro(77)
-    w = hdn_weights(rng)
-    spec = HDNSpec(; heads = HDNRef.HEADS, dk = HDNRef.DK, dv = HDNRef.DV, r = HDNRef.R, conv = HDNRef.KW, eps_norm = 1.0f-6)
-    d = HouseholderDeltaNet(
-        spec, qw(w.wq), qw(w.wk), qw(w.wv), qw(w.wgate), qw(w.walpha), qw(w.wbeta),
-        DevArray(vec(w.conv)), DevArray(w.dt_bias), DevArray(w.a), DevArray(w.norm), qw(w.wo),
+    # The small shape in Float32 weights, and the model's shape with the weight formats of the Nano file (Q8_0) and a
+    # superblock format (Q4_K), whose products split rows into segments by the number of columns.
+    cases = (
+        (GGUFForge.GGML_TYPE_F32, (heads = 2, dk = 64, dv = 32, nembd = 64)),
+        (GGUFForge.GGML_TYPE_Q8_0, (heads = 24, dk = 128, dv = 64, nembd = 3072)),
+        (GGUFForge.GGML_TYPE_Q4_K, (heads = 24, dk = 128, dv = 64, nembd = 3072)),
     )
-    T = 37
-    X = DevArray(vec(randn(rng, Float32, HDNRef.NEMBD, T)))
-    run!(r, p) = AnviLLM.householder_mix!(DevArray(zeros(Float32, HDNRef.NEMBD * p)), d, r, view(X, 1:(HDNRef.NEMBD * p)), p)
+    for (t, dims) in cases
+        rng = Xoshiro(77)
+        w = hdn_weights(rng; dims...)
+        d = hdn_layer(w, DevArray, t)
+        n = w.dims.nembd
+        T = 37
+        X = DevArray(vec(randn(rng, Float32, n, T)))
+        run!(r, p) = AnviLLM.householder_mix!(DevArray(zeros(Float32, n * p)), d, r, view(X, 1:(n * p)), p)
 
-    r = AnviLLM.state_for(d, 0, nothing, DevArray)
-    r = AnviLLM.grow_trail(r, T)
-    @test AnviLLM.trail_slots(r) == T
-    run!(r, T)
-    for p in 0:(T - 1)
-        AnviLLM.rollback_to!(r, p)
-        fresh = AnviLLM.state_for(d, 0, nothing, DevArray)
-        p > 0 && run!(fresh, p)
-        @test Array(r.conv) == Array(fresh.conv)
-        @test Array(r.s) == Array(fresh.s)
-        # The slot continues as the fresh run does with the next token.
-        xn = view(X, (HDNRef.NEMBD * p + 1):(HDNRef.NEMBD * (p + 1)))
-        ya, yb = DevArray(zeros(Float32, HDNRef.NEMBD)), DevArray(zeros(Float32, HDNRef.NEMBD))
-        AnviLLM.householder_mix!(ya, d, r, xn, 1)
-        AnviLLM.householder_mix!(yb, d, fresh, xn, 1)
-        @test Array(ya) == Array(yb)
-        @test Array(r.s) == Array(fresh.s)
-        AnviLLM.clear_recurrent!(r)
-        run!(r, T)   # refill the trail for the next position
+        r = AnviLLM.grow_trail(AnviLLM.state_for(d, 0, nothing, DevArray), T)
+        @test AnviLLM.trail_slots(r) == T
+        for p in 0:(T - 1)
+            # Every slot a chunk records is written by it: unwritten memory would fail the comparisons.
+            fill!(r.conv_trail, NaN32)
+            fill!(r.s_trail, NaN32)
+            AnviLLM.clear_recurrent!(r)
+            run!(r, T)
+            @test all(isfinite, Array(r.s_trail)) && all(isfinite, Array(r.conv_trail))
+            AnviLLM.rollback_to!(r, p)
+            fresh = AnviLLM.state_for(d, 0, nothing, DevArray)
+            p > 0 && run!(fresh, p)
+            @test Array(r.conv) == Array(fresh.conv)
+            @test Array(r.s) == Array(fresh.s)
+            # The slot continues as the fresh run does with the next token.
+            xn = view(X, (n * p + 1):(n * (p + 1)))
+            ya, yb = DevArray(zeros(Float32, n)), DevArray(zeros(Float32, n))
+            AnviLLM.householder_mix!(ya, d, r, xn, 1)
+            AnviLLM.householder_mix!(yb, d, fresh, xn, 1)
+            @test Array(ya) == Array(yb)
+            @test Array(r.s) == Array(fresh.s)
+        end
+        # A snapshot copies the recurrent state.
+        snap = AnviLLM.saved_state(r, 0, copy)
+        @test Array(snap.s) == Array(r.s) && Array(snap.conv) == Array(r.conv)
     end
-    # A snapshot copies the recurrent state.
-    snap = AnviLLM.saved_state(r, 0, copy)
-    @test Array(snap.s) == Array(r.s) && Array(snap.conv) == Array(r.conv)
 end
