@@ -1,0 +1,243 @@
+# The gated delta net of nemochonk's recurrent layers: per token, `r` Householder-style
+# updates of a `dk × dk` state per head (llama.cpp's `build_gdp` and its gated delta net op).
+
+"""
+    HDNSpec(; heads = 24, dk = 128, dv = 64, r = 3, conv = 4, eps_l2 = 1f-6, eps_norm, decay_min = 0f0)
+
+The shape of a [`HouseholderDeltaNet`](@ref): `heads` heads of key size `dk` and value size
+`dv <= dk`, `r` updates per token, a convolution of `conv` taps over
+`heads * (dk + r * (dk + dv))` channels laid out as the queries `[head][dk]`, the keys
+`[update][head][dk]` and the values `[update][head][dv]`. `eps_l2` is added to the squared norm
+of a query or key (`x / sqrt(sum(x²) + eps_l2)`); `eps_norm` is the per-head RMS norm's epsilon.
+
+`ssm_a` is stored negative in the GGUF (a layer's values lie in about `-2550 .. -7e-6`), so the
+decay of the first update is `exp(softplus(alpha + dt_bias) * a)` with no further sign change.
+`decay_min` is the optional GGUF key `<arch>.ssm.decay_min`: the Nano GGUF has no such key, and
+llama.cpp then reads `0` and does not clamp. A negative `decay_min` clamps the exponent
+`softplus(alpha + dt_bias) * a` to `[decay_min, 0]`; zero or more means no clamp.
+"""
+Base.@kwdef struct HDNSpec
+    heads::Int = 24
+    dk::Int = 128
+    dv::Int = 64
+    r::Int = 3
+    conv::Int = 4
+    eps_l2::Float32 = 1.0f-6
+    eps_norm::Float32
+    decay_min::Float32 = 0.0f0
+end
+
+hdn_channels(S::HDNSpec) = S.heads * (S.dk + S.r * (S.dk + S.dv))
+# The rows of the projections of one token, in the order of `hdn_offsets`.
+hdn_offsets(S::HDNSpec) =
+let nq = S.heads * S.dk, nk = S.r * nq, nv = S.r * S.heads * S.dv, ng = S.heads * S.dv
+    (q = 0, k = nq, v = nq + nk, gate = nq + nk + nv, alpha = nq + nk + nv + ng, beta = nq + nk + nv + ng + S.heads, rows = nq + nk + nv + ng + S.heads + S.r * S.heads)
+end
+
+"""
+    HouseholderDeltaNet(spec::HDNSpec, wq, wk, wv, wgate, walpha, wbeta, conv, dt_bias, a, norm, wo)
+
+The recurrent mixer of a nemochonk layer. `wq`, `wk`, `wv`, `wgate`, `walpha`, `wbeta` and `wo`
+are `QWeight`s (the first six read the layer's `n` normalized inputs; `wo` reads
+`heads * dv` values); `conv` holds each channel's `spec.conv` taps contiguously, oldest first;
+`dt_bias` and `a` have one value per head; `norm` has `heads * dv` values.
+
+[`householder_mix!`](@ref) runs it. Its state is a [`RecurrentState`](@ref) from `state_for`: the
+convolution's `conv - 1` previous inputs of each channel, and per head the state `S` of
+`dk × dk` values, `S[i, j]` at `(i - 1) * dk + j` (key-major, as `GatedDeltaNet` keeps its
+state); the columns past `dv` are the padding of the values and stay zero. Trails and snapshots
+(`enable_trail!`, `rollback!`, `snapshot`) treat it as they treat `GatedDeltaNet`'s.
+"""
+struct HouseholderDeltaNet{Q <: QWeight, W <: QWeight, V}
+    spec::HDNSpec
+    wq::Q
+    wk::Q
+    wv::Q
+    wgate::Q
+    walpha::Q
+    wbeta::Q
+    conv::V
+    dt_bias::V
+    a::V
+    norm::V
+    wo::W
+    function HouseholderDeltaNet(spec::HDNSpec, wq::Q, wk::Q, wv::Q, wgate::Q, walpha::Q, wbeta::Q, conv::V, dt_bias::V, a::V, norm::V, wo::W) where {Q <: QWeight, W <: QWeight, V}
+        S = spec
+        S.dv <= S.dk || throw(ArgumentError(lazy"the values (dv = $(S.dv)) are padded to the keys, so dv must not exceed dk = $(S.dk)"))
+        S.conv >= 2 || throw(ArgumentError(lazy"convolution width $(S.conv) must be at least 2"))
+        n = wq.K
+        for (name, w, rows) in (
+                ("wq", wq, S.heads * S.dk), ("wk", wk, S.r * S.heads * S.dk), ("wv", wv, S.r * S.heads * S.dv),
+                ("wgate", wgate, S.heads * S.dv), ("walpha", walpha, S.heads), ("wbeta", wbeta, S.r * S.heads),
+            )
+            w.K == n || throw(DimensionMismatch(lazy"$name takes $(w.K) inputs, wq takes $n"))
+            w.M == rows || throw(DimensionMismatch(lazy"$name gives $(w.M) rows; the spec needs $rows"))
+        end
+        wo.K == S.heads * S.dv || throw(DimensionMismatch(lazy"wo takes $(wo.K) values, the heads give $(S.heads * S.dv)"))
+        length(conv) == S.conv * hdn_channels(S) || throw(DimensionMismatch(lazy"conv has $(length(conv)) taps; $(hdn_channels(S)) channels of $(S.conv) need $(S.conv * hdn_channels(S))"))
+        length(dt_bias) == length(a) == S.heads || throw(DimensionMismatch(lazy"dt_bias and a need $(S.heads) values"))
+        length(norm) == S.heads * S.dv || throw(DimensionMismatch(lazy"norm needs $(S.heads * S.dv) values, has $(length(norm))"))
+        return new{Q, W, V}(spec, wq, wk, wv, wgate, walpha, wbeta, conv, dt_bias, a, norm, wo)
+    end
+end
+
+spec(d::HouseholderDeltaNet) = d.spec
+
+state_for(d::HouseholderDeltaNet, nctx::Int, cache, to_device, chunk::Int = 1) =
+let S = spec(d)
+    RecurrentState(to_device(zeros(Float32, (S.conv - 1) * hdn_channels(S))), to_device(zeros(Float32, S.heads * S.dk * S.dk)))
+end
+
+# `x / sqrt(sum(x²) + eps)` per group of `N` values (ggml's `rms_norm(eps / n) / sqrt(n)`).
+@kernel function hdn_l2norm_kernel!(y, x, eps, ::Val{N}, ::Val{WG}, ::Val{W}, backend) where {N, WG, W}
+    li = @index(Local, Linear)
+    gi = @index(Group, Linear)
+    buf = @localmem Float32 (WG,)
+    part = @localmem Float32 (32,)
+    base = (gi - 1) * N
+    acc = 0.0f0
+    for i in li:WG:N
+        acc = muladd(x[base + i], x[base + i], acc)
+    end
+    s = 1.0f0 / sqrt(group_sum!(buf, part, li, acc, Val(WG), Val(W), backend) + eps)
+    for i in li:WG:N
+        y[base + i] = x[base + i] * s
+    end
+end
+
+function hdn_l2norm!(y, x, eps, n)
+    backend = get_backend(x)
+    W = default_reduction_width(backend)
+    wg = clamp(nextpow(2, n), W, 256)
+    hdn_l2norm_kernel!(backend, wg)(y, x, Float32(eps), Val(Int(n)), Val(wg), Val(W), backend; ndrange = wg * (length(x) ÷ n))
+    return y
+end
+
+# `gates[t * H + h + 1]` is token `t`'s decay of head `h` (applied once per token, on its first
+# update); `gates[T * H + (t * R + u) * H + h + 1]` is the `sigmoid(beta)` of its update `u`.
+@kernel function hdn_gates_kernel!(gates, y, ldy, ao, bo, dt_bias, a, decay_min, T, ::Val{H}, ::Val{R}) where {H, R}
+    g = @index(Global, Linear) - 1
+    if g < T * R * H
+        t, rest = divrem(g, R * H)
+        u, h = divrem(rest, H)
+        gates[T * H + g + 1] = sigmoid(y[t * ldy + bo + u * H + h + 1])
+        if iszero(u)
+            e = softplus(y[t * ldy + ao + h + 1] + dt_bias[h + 1]) * a[h + 1]
+            decay_min < 0.0f0 && (e = clamp(e, decay_min, 0.0f0))
+            gates[t * H + h + 1] = exp(e)
+        end
+    end
+end
+
+# A workgroup takes `JB` value columns of head `h`, `IC` adjacent lanes per column, each lane
+# holding `DK ÷ IC` of its column's rows of state in registers from the chunk's first token to
+# its last (the layout of `delta_chunk_kernel!`). Per token: the decay, then `R` updates
+# `S += k_u (β_u (v_u - Sᵀ k_u))ᵀ`, then the output `Sᵀ q / sqrt(DK)` times `silu` of the gate.
+# `qk` holds each token's queries and then its keys by update; the columns of `S` past `DV`
+# would see zero values and stay zero, so they are not computed.
+@kernel function hdn_chunk_kernel!(
+        o, state, trail, nsave, qk, v, gates, y, ldy, goff, T, ::Val{H}, ::Val{DK}, ::Val{DV}, ::Val{R}, ::Val{JB}, ::Val{IC}, ::Val{TR}, backend
+    ) where {H, DK, DV, R, JB, IC, TR}
+    li = @index(Local, Linear)
+    g = @index(Group, Linear) - 1
+    h, jb = divrem(g, DV ÷ JB)
+    jl, lane = divrem(li - 1, IC)
+    j = jb * JB + jl + 1
+    sb = h * DK * DK + j + lane * DK
+    s = rows_strided(state, sb, Val(IC * DK), Val(DK ÷ IC))
+    for t in 0:(T - 1)
+        TR && t < nsave && store_strided!(trail, sb + t * H * DK * DK, s, Val(IC * DK))
+        qo = t * H * DK * (1 + R) + h * DK + lane + 1
+        s = scale_state(s, gates[t * H + h + 1])
+        for u in 0:(R - 1)
+            k = rows_strided(qk, qo + H * DK * (1 + u), Val(IC), Val(DK ÷ IC))
+            sk = xor_sum(fma_dot(0.0f0, s, k), Val(IC), backend)
+            d = (v[(t * R + u) * H * DV + h * DV + j] - sk) * gates[T * H + (t * R + u) * H + h + 1]
+            s = update_state(s, k, d)
+        end
+        q = rows_strided(qk, qo, Val(IC), Val(DK ÷ IC))
+        acc = xor_sum(fma_dot(0.0f0, s, q), Val(IC), backend)
+        if iszero(lane)
+            o[t * H * DV + h * DV + j] = acc / sqrt(Float32(DK)) * silu(y[t * ldy + goff + h * DV + j])
+        end
+    end
+    store_strided!(state, sb, s, Val(IC * DK))
+end
+
+# `y[(t - 1) * ldy + yoff + r] = (W x_t)[r]` for the `T` columns of `x`, `COLS_MAX` columns per
+# launch: a column's products do not depend on how many columns a chunk has, so a chunk's state
+# after `j` tokens equals the state of a chunk of `j` tokens bit for bit.
+function hdn_project!(y, w::QWeight, x, T; ldy, yoff)
+    for t0 in 0:COLS_MAX:(T - 1)
+        nc = min(COLS_MAX, T - t0)
+        matvec_cols!(view(y, (t0 * ldy + 1):length(y)), w, view(x, (t0 * w.K + 1):((t0 + nc) * w.K)), nc; ldy, yoff)
+    end
+    return y
+end
+
+"""
+    householder_mix!(y, d::HouseholderDeltaNet, r::RecurrentState, x, T; trail = T > 1, work) -> y
+
+Runs `d` over `T` tokens in order: `x` holds the `T` columns of `n` normalized inputs, `y`
+receives `T` columns of `n` outputs, and `r` becomes the state after the last token. With `trail`
+(and a trail enabled on `r`), slot `j` of its trails receives the state after the first `j` tokens, as
+`conv_chunk!` and `delta_chunk!` do. The order is `nemochonk`'s `build_gdp`: the projections, the convolution and SiLU,
+the L2 norms of queries and keys, the gates, the `r` updates per token in one kernel launch,
+the output times `silu(wgate x)`, the per-head RMS norm times `norm`, and `wo`.
+`work` is the scratch of [`hdn_work`](@ref); without it each call allocates one.
+"""
+function householder_mix!(y::DenseVector{Float32}, d::HouseholderDeltaNet, r::RecurrentState, x::DenseVector{Float32}, T::Integer; trail::Bool = T > 1, work = hdn_work(d, x, T))
+    S = spec(d)
+    H, DK, DV, R = S.heads, S.dk, S.dv, S.r
+    n = d.wq.K
+    length(x) == n * T || throw(DimensionMismatch(lazy"x has $(length(x)) values; $T columns of $n need $(n * T)"))
+    length(y) == d.wo.M * T || throw(DimensionMismatch(lazy"y has $(length(y)) values; $T columns of $(d.wo.M) need $(d.wo.M * T)"))
+    length(r.conv) == (S.conv - 1) * hdn_channels(S) && length(r.s) == H * DK * DK || throw(DimensionMismatch("the state does not belong to a $H-head, dk = $DK delta net"))
+    T >= 1 || throw(ArgumentError(lazy"T = $T must be positive"))
+    off = hdn_offsets(S)
+    ldy = off.rows
+    p = view(work.proj, 1:(ldy * T))
+    for (w, o) in ((d.wq, off.q), (d.wk, off.k), (d.wv, off.v), (d.wgate, off.gate), (d.walpha, off.alpha), (d.wbeta, off.beta))
+        hdn_project!(p, w, x, T; ldy, yoff = o)
+    end
+    nqk = H * DK * (1 + R)
+    qk = view(work.qk, 1:(nqk * T))
+    v = view(work.v, 1:(R * H * DV * T))
+    conv_chunk!(qk, v, p, r.conv, d.conv, S.conv, silu, T; ldx = ldy, nqk, trail = trail ? trail_or(r.conv_trail, r.conv) : r.conv)
+    hdn_l2norm!(qk, qk, S.eps_l2, DK)
+    backend = get_backend(y)
+    gates = view(work.gates, 1:((R + 1) * H * T))
+    hdn_gates_kernel!(backend, 256)(gates, p, ldy, off.alpha, off.beta, d.dt_bias, d.a, S.decay_min, Int(T), Val(H), Val(R); ndrange = T * R * H)
+    st_trail = trail ? trail_or(r.s_trail, r.s) : r.s
+    nsave = st_trail === r.s ? 0 : min(Int(T), length(st_trail) ÷ length(r.s))
+    W = default_reduction_width(backend)
+    # Lanes per column: 16 rows of state each, as many as a wavefront holds; without lane
+    # exchanges a lane holds a whole column.
+    ic = has_lane_xor(backend) ? min(W, nextpow(2, cld(DK, 16))) : 1
+    jb = gcd(DV, 256 ÷ ic)
+    iszero(DK % ic) && (ic == 1 || iszero(jb * ic % W)) || throw(ArgumentError(lazy"dk = $DK, dv = $DV do not fit a wavefront of $W lanes"))
+    att = view(work.att, 1:(H * DV * T))
+    hdn_chunk_kernel!(backend, jb * ic)(
+        att, r.s, st_trail, nsave, qk, v, gates, p, ldy, off.gate, Int(T), Val(H), Val(DK), Val(DV), Val(R), Val(jb), Val(ic), Val(nsave > 0), backend;
+        ndrange = H * DV * ic
+    )
+    rmsnorm!(att, att, nothing, S.eps_norm, DV)
+    reshape(att, H * DV, T) .*= d.norm
+    hdn_project!(y, d.wo, att, T; ldy = d.wo.M, yoff = 0)
+    return y
+end
+
+"""
+    hdn_work(d::HouseholderDeltaNet, like, T) -> NamedTuple
+
+The device scratch `householder_mix!` needs for `T` tokens, allocated like `like`.
+"""
+function hdn_work(d::HouseholderDeltaNet, like, T::Integer)
+    S = spec(d)
+    H = S.heads
+    z(len) = similar(like, Float32, len)
+    return (
+        proj = z(hdn_offsets(S).rows * T), qk = z(H * S.dk * (1 + S.r) * T), v = z(S.r * H * S.dv * T),
+        gates = z((S.r + 1) * H * T), att = z(H * S.dv * T),
+    )
+end
