@@ -338,6 +338,25 @@ end
     @test words("foo!\n\nbar") == ["foo", "!\n\n", "bar"]
     @test words("a //b") == ["a", " //", "b"]
     @test words("a.\n/b") == ["a", ".\n/", "b"]
+    # Letters without a case split (Lt, Lm) and marks; non-ASCII letters take either case, only
+    # ASCII letters decide the split. Expected splits follow the regex; llama-tokenize on the
+    # Nano vocabulary gave the same ids for each of these strings.
+    @test words("ÉCOLE") == ["É", "COLE"]
+    @test words("éCOLE") == ["é", "COLE"]
+    @test words("ÉCOLEx") == ["ÉCOLEx"]
+    @test words("ǅabc") == ["ǅabc"]
+    @test words("abʰcd") == ["abʰcd"]
+    @test words("\u0301abc") == ["\u0301abc"]
+    @test words("a!\u0301b") == ["a", "!\u0301b"]
+    @test words("a\u0301\u0301b") == ["a\u0301\u0301b"]
+    @test words("!!\u0301") == ["!!\u0301"]
+    # U+3000 is whitespace; \p{N} includes No and Nl.
+    @test words("\u3000abc") == ["\u3000abc"]
+    @test words("a\u3000\u3000b") == ["a", "\u3000", "\u3000b"]
+    @test words("a\u3000\u3000\nb") == ["a", "\u3000\u3000\n", "b"]
+    @test words("x²³y") == ["x", "²³", "y"]
+    @test words("Ⅷ12") == ["Ⅷ12"]
+    @test words("1234Ⅷ") == ["12", "34Ⅷ"]
     @test words("a ... b") == ["a", " ...", " b"]
     @test words("a\r\n!b") == ["a", "\r\n", "!b"]
 
@@ -363,8 +382,8 @@ end
             push!(tokens, string(c))
             push!(types, 1)
         end
-        append!(tokens, ["ba", "234", "567", "qz"])
-        append!(types, Int32[1, 1, 1, 1])
+        append!(tokens, ["ba", "234", "567", "qz", "12", "345", "012"])
+        append!(types, Int32[1, 1, 1, 1, 1, 1, 1])
         return GGUFTokenizer(
                 Dict{String, Any}(
                     "tokenizer.ggml.model" => "gpt2", "tokenizer.ggml.pre" => pre,
@@ -385,6 +404,16 @@ end
     # Without `ignore_merges` (llama4), "ba" has no merge and falls to its bytes.
     other, _ = vocab("llama4")
     @test tokenize(other, "ba"; add_special = false) == [id("b"), id("a")]
+    # A word starting a split (the text, or the part after a special) counts its digit run:
+    # "12345" is "12", "345" wherever it starts.
+    @test tokenize(tok, "12345"; add_special = false) == id.(["12", "345"])
+    @test tokenize(tok, "[INST]12345"; parse_special = true, add_special = false) == id.(["[INST]", "12", "345"])
+    # A long run overflows the output buffer, and the split resumes inside the run.
+    run = "0"^150 * "12345"
+    ids = tokenize(tok, run; add_special = false)
+    @test length(ids) > ncodeunits(run) ÷ 2 + 16
+    @test ids[(end - 1):end] == id.(["012", "345"])
+    @test ids[1:2] == id.(["0", "0"])
     # Specials may start with '[' as well as '<'.
     @test tokenize(tok, "[INST]ba[/INST]</s>"; parse_special = true) == [id("<s>"), id("[INST]"), id("ba"), id("[/INST]"), id("</s>")]
     @test tokenize(tok, "<s>["; parse_special = true, add_special = false) == [id("<s>"), id("[")]

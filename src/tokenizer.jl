@@ -1701,8 +1701,9 @@ end
 # Writes the ids of the words of src[a:b] to ov[k+1:...]. Returns the new k and 0, or, when
 # the next word might not fit in `ov` (each id covers at least one byte, and up to 3 ids
 # past the word's are written), the new k and that word's start, before which every word
-# is done. The pre-tokenizer keeps no state from one word to the next, so splitting again
-# from a word's start gives the same words.
+# is done. Splitting again from a word's start gives the same words: the pre-tokenizers keep
+# no state between words but what `WordScan` rebuilds at a start (tekken-num3 counts the digits
+# left in a run there).
 #
 # As in Gigatoken, words are taken in batches: `fill_words!` splits up to WORD_BATCH of
 # them, computing the key and inline-cache slot of each word of at most 15 bytes and
@@ -1874,9 +1875,11 @@ struct TekkenNum3Words end
 end
 
 # `fill_words!` for tekken-num3's pre-tokenizer: every word end from `word_end_tekken_num3`.
-# `scan` of the `WordScan` holds the digits left in the digit run at `pos`.
+# After the first batch, `scan` of the `WordScan` holds the digits left in the digit run at
+# `pos`; a new `WordScan` (`first`) starts without that count and recounts the run.
 @noinline function fill_words!(batch, s::WordScan, src, b, icache, ::TekkenNum3Words)
-    pos, rem = s.pos, s.scan
+    pos = s.pos
+    rem = s.first ? 0 : s.scan
     tail = length(src) - 15
     n = 0
     while n < WORD_BATCH && pos <= b
@@ -1886,7 +1889,7 @@ end
         pos = e
     end
     batch[n + 1] = BatchWord(long_key(0), pos, 1)
-    return n, WordScan(pos, rem, true, false, 0, 0, 0)
+    return n, WordScan(pos, rem, false, false, 0, 0, 0)
 end
 
 # Splits up to WORD_BATCH words from `scan.pos` (up to `b`) into batch[1:n], with
