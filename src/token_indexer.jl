@@ -173,23 +173,23 @@ end
 # Scores of at most this many (token, cell) pairs are held at once.
 const TI_SCORE_BUDGET = 1 << 24
 
-# The tokens of a chunk of `T` whose scores are held at once in a cache of `nctx` cells.
-ti_group(nctx, T) = clamp(TI_SCORE_BUDGET ÷ nctx, 1, T)
+# The tokens of a chunk of `T` whose scores are held at once in a cache of `nctx` cells, at most `budget` pairs.
+ti_group(nctx, T, budget = TI_SCORE_BUDGET) = clamp(budget ÷ nctx, 1, T)
 
 # The bound on cells of the sparse grids for positions up to `last`: a multiple of `QSA_STEP`.
 ti_njmax(last) = cld(last + 1, QSA_STEP) * QSA_STEP
 
 """
-    buffers(ia::IndexedAttention, s::IndexedState; tokens = 1) -> NamedTuple
+    buffers(ia::IndexedAttention, s::IndexedState; tokens = 1, budget = TI_SCORE_BUDGET) -> NamedTuple
 
 The scratch [`indexed_attention!`](@ref) needs for up to `tokens` positions per call, by name: a length of
 `Float32`s or `(eltype, length)`, as every block's `buffers` gives them.
 """
-function buffers(ia::IndexedAttention, s::IndexedState; tokens::Int = 1)
+function buffers(ia::IndexedAttention, s::IndexedState; tokens::Int = 1, budget::Int = TI_SCORE_BUDGET)
     sp, i = spec(ia), ia.idx
     nctx = s.kv.nslots
     n = first(ia.attn.proj).K
-    G = ti_group(nctx, tokens)
+    G = ti_group(nctx, tokens, budget)
     M = min(G, QSA_MULTI_T)
     parts = qsa_parts(G)
     return (
@@ -202,15 +202,15 @@ function buffers(ia::IndexedAttention, s::IndexedState; tokens::Int = 1)
 end
 
 """
-    indexed_work(ia::IndexedAttention, s::IndexedState, like; tokens = 1) -> NamedTuple
+    indexed_work(ia::IndexedAttention, s::IndexedState, like; tokens = 1, budget = TI_SCORE_BUDGET) -> NamedTuple
 
-The scratch arrays of `buffers(ia, s; tokens)`, allocated like `like`: pass them as `work` to every call of
+The scratch arrays of `buffers(ia, s; tokens, budget)`, allocated like `like`: pass them as `work` to every call of
 [`indexed_attention!`](@ref) with up to `tokens` positions, which then allocates nothing on the device.
 """
-function indexed_work(ia::IndexedAttention, s::IndexedState, like; tokens::Int = 1)
+function indexed_work(ia::IndexedAttention, s::IndexedState, like; tokens::Int = 1, budget::Int = TI_SCORE_BUDGET)
     alloc(len::Integer) = fill!(similar(like, Float32, len), 0)
     alloc((T, len)) = fill!(similar(like, T, len), zero(T))
-    return map(alloc, buffers(ia, s; tokens))
+    return map(alloc, buffers(ia, s; tokens, budget))
 end
 
 # Chooses the cells each of the `n` tokens at `positions` (inputs `x`, `n` columns) attends to: `work.ia_sel`,
@@ -242,18 +242,18 @@ function ti_choose!(s::IndexedState, idx::TokenIndexer, work, x, positions, n, n
 end
 
 """
-    indexed_attention!(y, ia::IndexedAttention, s::IndexedState, x, positions, p0, T; work) -> y
+    indexed_attention!(y, ia::IndexedAttention, s::IndexedState, x, positions, p0, T; work, budget = TI_SCORE_BUDGET) -> y
 
 Runs `ia` over `T` consecutive positions `p0:(p0 + T - 1)`, which are also `positions` (a device vector of
 `T` positions): `x` holds the `T` columns of normalized inputs, `y` receives `T` columns of outputs, and the
 caches of `s` take the positions' keys and values. A decode step is `T = 1`. `work` is
-[`indexed_work`](@ref)`(ia, s, y; tokens)` for at least `T` tokens.
+[`indexed_work`](@ref)`(ia, s, y; tokens, budget)` for at least `T` tokens, with the same `budget`: the most (token, cell) pairs whose scores are held at once.
 
 Positions that have at most `idx.top` cells attend to all of them with the dense kernels, and the indexer
 only stores their keys. A chunk with any position past that runs the sparse path for all of its positions; a
 position that has at most `top` cells attends to every one of them there too.
 """
-function indexed_attention!(y, ia::IndexedAttention, s::IndexedState, x, positions, p0::Integer, T::Integer; work)
+function indexed_attention!(y, ia::IndexedAttention, s::IndexedState, x, positions, p0::Integer, T::Integer; work, budget::Int = TI_SCORE_BUDGET)
     a, idx = ia.attn, ia.idx
     sp = spec(ia)
     c = s.kv
@@ -295,7 +295,7 @@ function indexed_attention!(y, ia::IndexedAttention, s::IndexedState, x, positio
             )
         end
     else
-        G = ti_group(c.nslots, T)
+        G = ti_group(c.nslots, T, budget)
         for t0 in 0:G:(T - 1)
             m = min(G, T - t0)
             gpos = view(positions, (t0 + 1):(t0 + m))

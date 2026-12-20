@@ -448,6 +448,14 @@ end
         run1!(single, ys, t)
     end
     @test rel(Array(yc), Array(ys)) < 1.0e-4
+
+    # A group of 16 tokens at a time (seven groups, the last short) gives the single-group chunk's result.
+    grouped = ti_state(DevArray, K, V, IK)
+    yg = DevArray(zeros(Float32, n * T))
+    budget = 16 * cells
+    AnviLLM.indexed_attention!(yg, ia, grouped, X, pos(p0, T), p0, T; work = AnviLLM.indexed_work(ia, grouped, yg; tokens = T, budget), budget)
+    @test AnviLLM.ti_group(cells, T, budget) == 16
+    @test rel(Array(yg), Array(yc)) < 1.0e-5
     @test rel(Array(chunk.kv.k), Array(single.kv.k)) < 1.0e-5
     @test rel(Array(chunk.ik), Array(single.ik)) < 1.0e-4
     # Positions on both sides of the boundary agree, not only the total.
@@ -465,43 +473,70 @@ end
     @test isnothing(AnviLLM.saved_state(chunk, 0, copy))
 end
 
-@testitem "an indexed attention layer takes the lower cell among equal scores, for scores of either sign" setup = [Dev, TIRef] begin
+@testitem "an indexed attention layer takes the lower cell among equal scores, for scores of either sign and every selection kernel" setup = [Dev, TIRef] begin
     using AnviLLM, Random
 
     n, top, eps = 64, 2048, 1.0f-5
-    cells = 3000
-    p0 = cells - 1
-    for negative in (false, true)
-        rng = Xoshiro(negative ? 8 : 9)
+    # 3000 cells take the one-workgroup selection; 9000 and 17000 take the multi-workgroup one (8 and 16 workgroups)
+    # for up to `QSA_MULTI_T` tokens.
+    for (cells, T) in ((3000, 1), (9000, 1), (9000, 5), (17000, 1), (17000, 5)), negative in (false, true)
+        negative && T > 1 && continue
+        rng = Xoshiro(cells + T + negative)
         w = ti_weights(rng; n)
-        X = randn(rng, Float32, n, 1)
+        X = randn(rng, Float32, n, T)
         if negative
             # Every head weight is negative, so every score is at most zero.
             w = merge(w, (; proj = w.proj .* -sign.(w.proj * X)))
         end
         ia = ti_layer(w, DevArray; top, eps)
+        p0 = cells - T
         K, V = randn(rng, HD, cells), randn(rng, HD, cells)
         # 100 distinct keys repeated: the cells of a key score exactly alike, and the threshold falls inside a repetition.
         IK = randn(rng, DIM, cells)
         IK[:, 1:p0] = IK[:, mod.(0:(p0 - 1), 100) .+ 1]
         ti_stage!(w, X, p0, K, V, IK, eps)
-        s = ti_scores(w, Float64.(X[:, 1]), IK, p0, eps)
-        order = sortperm(collect(zip(-s, 1:cells)))
-        @test s[order[top]] == s[order[top + 1]]
-        distinct = sort(unique(s); rev = true)
-        gap = s[order[top]] - distinct[findfirst(<(s[order[top]]), distinct)]
-        @test gap > 1.0e-3 * maximum(abs, s)
-        want = sort(order[1:top] .- 1)
         Kd, Vd, IKd = copy(K), copy(V), copy(IK)
-        Kd[:, cells] .= 0
-        Vd[:, cells] .= 0
-        IKd[:, cells] .= 0
+        for m in (Kd, Vd, IKd)
+            m[:, (p0 + 1):end] .= 0
+        end
         st = ti_state(DevArray, Kd, Vd, IKd)
-        y = DevArray(zeros(Float32, n))
-        work = AnviLLM.indexed_work(ia, st, y)
-        AnviLLM.indexed_attention!(y, ia, st, DevArray(vec(X)), DevArray(Int32[p0]), p0, 1; work)
-        got = sort(Int.(Array(work.ia_sel)[1:top]))
-        @test got == want
-        negative && @test all(<=(0), s)
+        y = DevArray(zeros(Float32, n * T))
+        work = AnviLLM.indexed_work(ia, st, y; tokens = T)
+        AnviLLM.indexed_attention!(y, ia, st, DevArray(vec(X)), DevArray(Int32.(p0:(cells - 1))), p0, T; work)
+        sel = reshape(Array(work.ia_sel), top, :)
+        for t in 1:T
+            r = p0 + t - 1
+            s = ti_scores(w, Float64.(X[:, t]), IK, r, eps)
+            order = sortperm(collect(zip(-s, 1:(r + 1))))
+            @test s[order[top]] == s[order[top + 1]]
+            distinct = sort(unique(s); rev = true)
+            gap = s[order[top]] - distinct[findfirst(<(s[order[top]]), distinct)]
+            @test gap > 1.0e-4 * maximum(abs, s)
+            @test sort(Int.(sel[:, t])) == sort(order[1:top] .- 1)
+            negative && @test all(<=(0), s)
+        end
+    end
+end
+
+@testitem "an indexed attention layer's decode steps allocate nothing on the device, either side of 2048 cells" setup = [Dev, TIRef] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM, Random, AMDGPU
+
+    n, top, eps = 64, 2048, 1.0f-5
+    cells = 2200
+    rng = Xoshiro(3)
+    w = ti_weights(rng; n)
+    ia = ti_layer(w, DevArray; top, eps)
+    st = ti_state(DevArray, randn(rng, HD, cells), randn(rng, HD, cells), randn(rng, DIM, cells))
+    x = DevArray(randn(rng, Float32, n))
+    y = DevArray(zeros(Float32, n))
+    work = AnviLLM.indexed_work(ia, st, y)
+    pos = DevArray(Int32[0])
+    step!(p) = (AnviLLM.indexed_attention!(y, ia, st, x, pos, p, 1; work); AMDGPU.synchronize())
+    allocations(f) = (n0 = AMDGPU.alloc_stats.alloc_count; f(); AMDGPU.alloc_stats.alloc_count - n0)
+    @test allocations(() -> DevArray(zeros(Float32, 1000))) > 0
+    for p in (100, 2047, 2048, 2150)
+        copyto!(pos, Int32[p])
+        step!(p)
+        @test allocations(() -> step!(p)) == 0
     end
 end
