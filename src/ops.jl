@@ -710,22 +710,26 @@ end
     pos = Int(positions[t + 1])
     cached = pos + NS > Int(positions[end])
     if g < NH
-        norm_rope_head!(q, qo + t * S + g * HD, q, qo + t * S + g * HD, qw, true, true, qscale, mscale, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
+        norm_rope_head!(q, qo + t * S + g * HD, q, qo + t * S + g * HD, qw, !(qw isa Nothing), true, qscale, mscale, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
     elseif g < NH + NKV
         kh = g - NH
-        cached && cache_head!(kcache, kfmt, (pos % NS) * NKV + kh, k, ko + t * S + kh * HD, kw, true, true, mscale, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
+        cached && cache_head!(kcache, kfmt, (pos % NS) * NKV + kh, k, ko + t * S + kh * HD, kw, !(kw isa Nothing), true, mscale, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
     else
         vh = g - NH - NKV
         cached && cache_head!(vcache, vfmt, (pos % NS) * NKV + vh, v, vo + t * S + vh * HD, nothing, VNORM, false, mscale, factors, pos, base, eps, hv, buf, part, li, Val(HD), Val(ROT), Val(WG), Val(W), backend)
     end
 end
 
+# The norm weights of q and k heads: `hd` values each, or `nothing` for no norm.
+check_head_norms(qw, kw, hd) =
+    all(w -> isnothing(w) || length(w) == hd, (qw, kw)) || throw(DimensionMismatch(lazy"q and k norm weights need hd = $hd values or nothing"))
+
 """
     attn_heads!(q, k, v, kcache, vcache, qw, kw, factors, positions, base, eps, hd, nh, nkv;
                 rot = hd, vnorm = true, qscale = 1, mscale = 1) -> q
 
 Prepares one position's attention inputs in one launch. Each head of `q` (`nh` of `hd`) is
-RMS-normalized times `qw`, its first `rot` values rotated (NEOX pairs `i`, `i + rot/2`,
+RMS-normalized times `qw` (not normalized when `qw` is `nothing`, likewise `kw` for k), its first `rot` values rotated (NEOX pairs `i`, `i + rot/2`,
 angle `pos * base^(-2i/rot) / factors[i+1]`; the rest pass through, all of them for
 `rot = 0`), and multiplied by `qscale`, in place. The rotated values of q and k are also multiplied by `mscale`
 (ggml's attention factor, which scales the cosines and sines).
@@ -750,7 +754,7 @@ function attn_heads!(
     nc = cache_length(kcache)
     nc == cache_length(vcache) && nc >= hd * nkv && iszero(nc % (hd * nkv)) ||
         throw(DimensionMismatch(lazy"caches must be equal positive multiples of hd * nkv = $(hd * nkv)"))
-    length(qw) == length(kw) == hd || throw(DimensionMismatch(lazy"q and k norm weights need hd = $hd values"))
+    check_head_norms(qw, kw, hd)
     isnothing(factors) || length(factors) == rot ÷ 2 || throw(DimensionMismatch(lazy"factors has $(length(factors)) values, not rot/2 = $(rot ÷ 2)"))
     length(positions) == 1 || throw(DimensionMismatch(lazy"positions must hold one position, got $(length(positions))"))
     launch_attn_heads!(q, k, v, 0, 0, 0, 0, kcache, vcache, qw, kw, factors, positions, base, mscale, eps, hd, nh, nkv, rot, vnorm, qscale)
@@ -781,7 +785,7 @@ function attn_heads!(
     nc = cache_length(kcache)
     nc == cache_length(vcache) && nc >= hd * nkv && iszero(nc % (hd * nkv)) ||
         throw(DimensionMismatch(lazy"caches must be equal positive multiples of hd * nkv = $(hd * nkv)"))
-    length(qw) == length(kw) == hd || throw(DimensionMismatch(lazy"q and k norm weights need hd = $hd values"))
+    check_head_norms(qw, kw, hd)
     isnothing(factors) || length(factors) == rot ÷ 2 || throw(DimensionMismatch(lazy"factors has $(length(factors)) values, not rot/2 = $(rot ÷ 2)"))
     iszero(T) && return y
     launch_attn_heads!(y, y, y, qo, ko, vo, R, kcache, vcache, qw, kw, factors, positions, base, mscale, eps, hd, nh, nkv, rot, vnorm, qscale)

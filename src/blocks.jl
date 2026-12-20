@@ -55,7 +55,7 @@ Grouped-query attention of one position over a key/value cache, with spec `S` (a
 [`AttentionSpec`](@ref)) as a type parameter. `proj` is a weight or a tuple of weights
 whose outputs, one after another, are the queries, the gate (with `S.gated`), the keys
 and the values (unless `S.values_are_keys`); q and k are normalized per head with
-weights `q_norm`/`k_norm` and rotated, scaled by `factors` (or `nothing`).
+weights `q_norm`/`k_norm` (not at all where a weight is `nothing`) and rotated, scaled by `factors` (or `nothing`).
 """
 struct Attention{S, P <: Tuple, W <: QWeight, V, F}
     proj::P

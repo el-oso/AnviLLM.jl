@@ -765,20 +765,23 @@ end
 
 # Attention of the `T` tokens at `positions` over their chosen cells: `att[(t * nh + h) * hd .+ (1:hd)]`;
 # `q` holds each token's scaled query heads from `q[t * qstride + 1]`.
-function qsa_attend!(att, q, qstride, s::QSAState, i::QSAIndexer, sp::AttentionSpec, b, positions, T)
-    c = s.kv
+qsa_attend!(att, q, qstride, s::QSAState, i::QSAIndexer, sp::AttentionSpec, b, positions, T) =
+    qsa_attend!(att, q, qstride, s.kv, i.kpool, i.top, sp, b.idx_sel, b.qsa_m, b.qsa_l, b.qsa_acc, positions, T)
+
+# The same for a cache `c` and the selection `sel` of `top` blocks of `kpool` cells per token; `pm`, `pl` and `pacc` hold the parts.
+function qsa_attend!(att, q, qstride, c::KVCache, kpool, top, sp::AttentionSpec, sel, pm, pl, pacc, positions, T)
     backend = get_backend(att)
     W = default_reduction_width(backend)
     NH, NKV, HD = sp.nh, sp.nkv, sp.hd
     SPLIT = qsa_split(T)
-    CH = cld(qsa_slots(i), SPLIT)
+    CH = cld(kpool * top + kpool - 1, SPLIT)
     (HD % 8 == 0 && 256 % (HD ÷ 8) == 0) ||
         throw(ArgumentError(lazy"QSA attention needs a head size of 8 to 256 values with 256 divisible by its eighth, not $HD"))
     qsa_attn_part_kernel!(backend, 256)(
-        b.qsa_m, b.qsa_l, b.qsa_acc, q, cache_data(c.k), cache_data(c.v), cache_block_format(c.k), cache_block_format(c.v), b.idx_sel, positions, qstride, Val(NH ÷ NKV), Val(NKV), Val(HD), Val(c.nslots), Val(CH), Val(SPLIT), Val(i.kpool), Val(i.top), Val(256), Val(W), backend;
+        pm, pl, pacc, q, cache_data(c.k), cache_data(c.v), cache_block_format(c.k), cache_block_format(c.v), sel, positions, qstride, Val(NH ÷ NKV), Val(NKV), Val(HD), Val(c.nslots), Val(CH), Val(SPLIT), Val(kpool), Val(top), Val(256), Val(W), backend;
         ndrange = 256 * T * NKV * SPLIT,
     )
-    qsa_attn_combine_kernel!(backend, 256)(att, b.qsa_m, b.qsa_l, b.qsa_acc, Val(HD), Val(SPLIT); ndrange = T * NH * HD)
+    qsa_attn_combine_kernel!(backend, 256)(att, pm, pl, pacc, Val(HD), Val(SPLIT); ndrange = T * NH * HD)
     return att
 end
 

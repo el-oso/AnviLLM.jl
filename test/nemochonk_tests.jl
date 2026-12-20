@@ -299,3 +299,209 @@ end
         @test Array(snap.s) == Array(r.s) && Array(snap.conv) == Array(r.conv)
     end
 end
+
+@testmodule TIRef begin
+    using AnviLLM, Random
+    export HD, NHQ, DIM, HEADS, ti_weights, ti_layer, ti_state, ti_stage!, ti_scores, ti_out
+
+    const HD, NHQ, DIM, HEADS = 256, 16, 128, 4
+
+    # Random host weights (`rows × cols` matrices) of an attention layer and its indexer.
+    function ti_weights(rng; n)
+        mat(rows, cols) = randn(rng, Float32, rows, cols) ./ sqrt(Float32(cols))
+        return (;
+            n, wq = mat(NHQ * HD, n), wk = mat(HD, n), wv = mat(HD, n), wo = mat(n, NHQ * HD),
+            wki = mat(DIM, n), wqb = mat(HEADS * DIM, n), proj = mat(HEADS, n),
+            kw = 1 .+ 0.2f0 .* randn(rng, Float32, DIM), kb = 0.2f0 .* randn(rng, Float32, DIM),
+            qw = 1 .+ 0.2f0 .* randn(rng, Float32, n), qb = 0.2f0 .* randn(rng, Float32, n),
+        )
+    end
+
+    function ti_layer(w, to_device; top, eps)
+        qw(m) = AnviLLM.QWeight(to_device(vec(permutedims(Float32.(m)))), AnviLLM.F32Format(), size(m, 2), size(m, 1))
+        sp = AnviLLM.AttentionSpec(HD, NHQ, 1, 0, false, 1.0f0; rot = 0, vnorm = false, scale = 1.0f0 / sqrt(Float32(HD)))
+        attn = AnviLLM.Attention{sp}((qw(w.wq), qw(w.wk), qw(w.wv)), qw(w.wo), nothing, nothing, nothing)
+        idx = AnviLLM.TokenIndexer(qw(w.wki), to_device(w.kw), to_device(w.kb), to_device(w.qw), to_device(w.qb), qw(w.wqb), qw(w.proj); heads = HEADS, dim = DIM, top, eps)
+        return AnviLLM.IndexedAttention(attn, idx)
+    end
+
+    # A state whose caches hold the host matrices `K`, `V` (`HD × cells`) and `IK` (`DIM × cells`) in Float32.
+    ti_state(to_device, K, V, IK) = AnviLLM.IndexedState(AnviLLM.KVCache(to_device(Float32.(vec(K))), to_device(Float32.(vec(V))), size(K, 2)), to_device(Float32.(vec(IK))))
+
+    ln64(v, g, b, eps) = (c = v .- sum(v) / length(v); c ./ sqrt(sum(abs2, c) / length(c) + Float64(eps)) .* Float64.(g) .+ Float64.(b))
+
+    # The key, value and indexer key of the tokens (columns of `X`) from position `p0`, into the host caches.
+    function ti_stage!(w, X, p0, K, V, IK, eps)
+        for t in axes(X, 2)
+            x = Float64.(X[:, t])
+            K[:, p0 + t] = Float64.(w.wk) * x
+            V[:, p0 + t] = Float64.(w.wv) * x
+            IK[:, p0 + t] = ln64(Float64.(w.wki) * x, w.kw, w.kb, eps)
+        end
+        return nothing
+    end
+
+    # llama.cpp's indexer score of the cells `0:r` for the input `x`.
+    function ti_scores(w, x, IK, r, eps)
+        q = reshape(Float64.(w.wqb) * ln64(x, w.qw, w.qb, eps), DIM, HEADS)
+        wh = Float64.(w.proj) * x ./ sqrt(DIM * HEADS)
+        s = zeros(r + 1)
+        for h in 1:HEADS
+            s .+= max.(IK[:, 1:(r + 1)]' * q[:, h], 0.0) .* wh[h]
+        end
+        return s
+    end
+
+    # The layer's output for the input `x` attending to the 0-based `cells`.
+    function ti_out(w, x, K, V, cells)
+        q = reshape(Float64.(w.wq) * x, HD, NHQ) ./ sqrt(HD)
+        att = zeros(HD, NHQ)
+        for h in 1:NHQ
+            sc = K[:, cells .+ 1]' * q[:, h]
+            pr = exp.(sc .- maximum(sc))
+            att[:, h] = V[:, cells .+ 1] * (pr ./ sum(pr))
+        end
+        return Float64.(w.wo) * vec(att)
+    end
+end
+
+@testitem "nemochonk indexer selection and attention equal a Float64 transcription of llama.cpp's graph" setup = [Dev, TIRef] begin
+    using AnviLLM, Random
+
+    n, top, eps = 64, 2048, 1.0f-5
+    for cells in (100, 2048, 2049, 5000), T in (1, 7, 300)
+        T <= cells || continue
+        rng = Xoshiro(cells + T)
+        w = ti_weights(rng; n)
+        ia = ti_layer(w, DevArray; top, eps)
+        p0 = cells - T
+        K, V, IK = randn(rng, HD, cells), randn(rng, HD, cells), randn(rng, DIM, cells)
+        X = randn(rng, Float32, n, T)
+        # The device holds the earlier cells; the call writes the tokens' own.
+        Kd, Vd, IKd = copy(K), copy(V), copy(IK)
+        Kd[:, (p0 + 1):end] .= 0
+        Vd[:, (p0 + 1):end] .= 0
+        IKd[:, (p0 + 1):end] .= 0
+        ti_stage!(w, X, p0, K, V, IK, eps)
+        st = ti_state(DevArray, Kd, Vd, IKd)
+        y = DevArray(zeros(Float32, n * T))
+        work = AnviLLM.indexed_work(ia, st, y; tokens = T)
+        AnviLLM.indexed_attention!(y, ia, st, DevArray(vec(X)), DevArray(Int32.(p0:(cells - 1))), p0, T; work)
+
+        got = Float64.(Array(y))
+        sel = reshape(Array(work.ia_sel), top, :)
+        for t in 1:T
+            r = p0 + t - 1
+            x = Float64.(X[:, t])
+            if r + 1 <= top
+                chosen = collect(0:r)
+            else
+                s = ti_scores(w, x, IK, r, eps)
+                chosen = Int.(sel[:, t])
+                @test length(unique(chosen)) == top && all(<=(r), chosen)
+                # Cells whose scores differ from the threshold by less than Float32 rounding may go either way.
+                theta = partialsort(s, top; rev = true)
+                tol = 1.0e-4 * maximum(abs, s)
+                @test all(>=(theta - tol), s[chosen .+ 1])
+                rest = trues(r + 1)
+                rest[chosen .+ 1] .= false
+                @test all(<=(theta + tol), s[rest])
+                sort!(chosen)
+            end
+            want = ti_out(w, x, K, V, chosen)
+            @test maximum(abs, got[((t - 1) * n + 1):(t * n)] .- want) <= 2.0e-4 * maximum(abs, want)
+        end
+        @test maximum(abs, reshape(Float64.(Array(st.kv.k)), HD, cells) .- K) <= 1.0e-5 * maximum(abs, K)
+        @test maximum(abs, reshape(Float64.(Array(st.kv.v)), HD, cells) .- V) <= 1.0e-5 * maximum(abs, V)
+        @test maximum(abs, reshape(Float64.(Array(st.ik)), DIM, cells) .- IK) <= 1.0e-4 * maximum(abs, IK)
+    end
+end
+
+@testitem "an indexed attention layer that crosses 2048 cells inside a chunk equals the per-token result" setup = [Dev, TIRef] begin
+    using AnviLLM, Random
+
+    n, top, eps = 64, 2048, 1.0f-5
+    cells, p0, T = 2101, 2000, 101
+    rng = Xoshiro(5)
+    w = ti_weights(rng; n)
+    ia = ti_layer(w, DevArray; top, eps)
+    K, V, IK = randn(rng, HD, cells), randn(rng, HD, cells), randn(rng, DIM, cells)
+    for m in (K, V, IK)
+        m[:, (p0 + 1):end] .= 0
+    end
+    X = DevArray(vec(randn(rng, Float32, n, T)))
+    pos(p, len) = DevArray(Int32.(p:(p + len - 1)))
+    rel(a, b) = maximum(abs, Float64.(a) .- Float64.(b)) / maximum(abs, Float64.(b))
+
+    chunk = ti_state(DevArray, K, V, IK)
+    yc = DevArray(zeros(Float32, n * T))
+    AnviLLM.indexed_attention!(yc, ia, chunk, X, pos(p0, T), p0, T; work = AnviLLM.indexed_work(ia, chunk, yc; tokens = T))
+
+    single = ti_state(DevArray, K, V, IK)
+    ys = DevArray(zeros(Float32, n * T))
+    work1 = AnviLLM.indexed_work(ia, single, ys; tokens = 1)
+    function run1!(st, y, t)
+        AnviLLM.indexed_attention!(view(y, ((t - 1) * n + 1):(t * n)), ia, st, view(X, ((t - 1) * n + 1):(t * n)), pos(p0 + t - 1, 1), p0 + t - 1, 1; work = work1)
+        return nothing
+    end
+    for t in 1:T
+        run1!(single, ys, t)
+    end
+    @test rel(Array(yc), Array(ys)) < 1.0e-4
+    @test rel(Array(chunk.kv.k), Array(single.kv.k)) < 1.0e-5
+    @test rel(Array(chunk.ik), Array(single.ik)) < 1.0e-4
+    # Positions on both sides of the boundary agree, not only the total.
+    ycm, ysm = reshape(Array(yc), n, T), reshape(Array(ys), n, T)
+    for t in (1, 48, 49, 50, T)
+        @test rel(ycm[:, t], ysm[:, t]) < 1.0e-4
+    end
+
+    # Rolling back is rerunning from the position: the chunk's state after a rerun of its tail equals its own.
+    yr = DevArray(zeros(Float32, n * T))
+    for t in 50:T
+        run1!(chunk, yr, t)
+    end
+    @test rel(reshape(Array(yr), n, T)[:, 50:T], ycm[:, 50:T]) < 1.0e-4
+    @test isnothing(AnviLLM.saved_state(chunk, 0, copy))
+end
+
+@testitem "an indexed attention layer takes the lower cell among equal scores, for scores of either sign" setup = [Dev, TIRef] begin
+    using AnviLLM, Random
+
+    n, top, eps = 64, 2048, 1.0f-5
+    cells = 3000
+    p0 = cells - 1
+    for negative in (false, true)
+        rng = Xoshiro(negative ? 8 : 9)
+        w = ti_weights(rng; n)
+        X = randn(rng, Float32, n, 1)
+        if negative
+            # Every head weight is negative, so every score is at most zero.
+            w = merge(w, (; proj = w.proj .* -sign.(w.proj * X)))
+        end
+        ia = ti_layer(w, DevArray; top, eps)
+        K, V = randn(rng, HD, cells), randn(rng, HD, cells)
+        # 100 distinct keys repeated: the cells of a key score exactly alike, and the threshold falls inside a repetition.
+        IK = randn(rng, DIM, cells)
+        IK[:, 1:p0] = IK[:, mod.(0:(p0 - 1), 100) .+ 1]
+        ti_stage!(w, X, p0, K, V, IK, eps)
+        s = ti_scores(w, Float64.(X[:, 1]), IK, p0, eps)
+        order = sortperm(collect(zip(-s, 1:cells)))
+        @test s[order[top]] == s[order[top + 1]]
+        distinct = sort(unique(s); rev = true)
+        gap = s[order[top]] - distinct[findfirst(<(s[order[top]]), distinct)]
+        @test gap > 1.0e-3 * maximum(abs, s)
+        want = sort(order[1:top] .- 1)
+        Kd, Vd, IKd = copy(K), copy(V), copy(IK)
+        Kd[:, cells] .= 0
+        Vd[:, cells] .= 0
+        IKd[:, cells] .= 0
+        st = ti_state(DevArray, Kd, Vd, IKd)
+        y = DevArray(zeros(Float32, n))
+        work = AnviLLM.indexed_work(ia, st, y)
+        AnviLLM.indexed_attention!(y, ia, st, DevArray(vec(X)), DevArray(Int32[p0]), p0, 1; work)
+        got = sort(Int.(Array(work.ia_sel)[1:top]))
+        @test got == want
+        negative && @test all(<=(0), s)
+    end
+end
