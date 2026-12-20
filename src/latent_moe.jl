@@ -1,0 +1,187 @@
+# The feed-forward blocks of nemochonk: a squared ReLU with a clamp (`ReluSqFFN`) and a mixture of
+# experts that works in a latent space beside a shared block of the same kind (`LatentMoE`).
+# Every expert is on the device.
+
+"""
+    relusq_clamp(x)
+
+The activation of nemochonk's feed-forward blocks and experts: `relu(16 tanh(x / 16))²`
+(llama.cpp's `build_relu_clamp` followed by `ggml_sqr`, clamp 16).
+"""
+@inline relusq_clamp(x) = (y = max(16.0f0 * tanh(x / 16.0f0), 0.0f0); y * y)
+
+"""
+    ReluSqFFN(up, down)
+
+A feed-forward block without a gate: `down (relusq_clamp.(up h))`.
+"""
+struct ReluSqFFN{U <: QWeight, D <: QWeight}
+    up::U
+    down::D
+    function ReluSqFFN(up::U, down::D) where {U <: QWeight, D <: QWeight}
+        down.K == up.M || throw(DimensionMismatch(lazy"down takes $(down.K) values, up gives $(up.M)"))
+        return new{U, D}(up, down)
+    end
+end
+
+# `out = down (relusq_clamp.(up h))`; `act` holds the activations and `mm!(y, w, x)` the products of the columns.
+function relusq_ffn!(out, f::ReluSqFFN, h, act, mm!)
+    mm!(act, f.up, h)
+    act .= relusq_clamp.(act)
+    mm!(out, f.down, act)
+    return out
+end
+
+# The smallest sum of the selected experts' probabilities that weights are divided by (the smallest
+# normal `Float16`, as llama.cpp's `build_moe_ffn` clamps it).
+const LATENT_MOE_SUM_MIN = 6.103515625f-5
+
+# One workgroup per column `t` (logits `t * E .+ (1:E)`, selections `t * K .+ (1:K)`), one logit per
+# lane: `K` rounds of a workgroup argmax (ties to the lower expert) of `sigmoid(logit) + bias`, each
+# removing its winner; then lane 1 gives the weights `sigmoid(logit)` of the winners divided by their sum
+# (at least `LATENT_MOE_SUM_MIN`) and times `scale`.
+@kernel function route_sigmoid_kernel!(ids, rw, logits, bias, scale, ::Val{E}, ::Val{K}, ::Val{WG}) where {E, K, WG}
+    li = @index(Local, Linear)
+    t = @index(Group, Linear) - 1
+    vals = @localmem Float32 (WG,)
+    idxs = @localmem Int32 (WG,)
+    seli = @localmem Int32 (K,)
+    v = li <= E ? sigmoid(logits[t * E + li]) + bias[li] : -Inf32
+    for r in 1:K
+        vals[li] = v
+        idxs[li] = li % Int32
+        @synchronize
+        s = WG ÷ 2
+        while s >= 1
+            if li <= s
+                v2 = vals[li + s]
+                i2 = idxs[li + s]
+                if v2 > vals[li] || (v2 == vals[li] && i2 < idxs[li])
+                    vals[li] = v2
+                    idxs[li] = i2
+                end
+            end
+            @synchronize
+            s ÷= 2
+        end
+        win = idxs[1]
+        li == 1 && (seli[r] = win)
+        @synchronize
+        li == win && (v = -Inf32)
+    end
+    if li == 1
+        total = 0.0f0
+        for j in 1:K
+            total += sigmoid(logits[t * E + seli[j]])
+        end
+        total = max(total, LATENT_MOE_SUM_MIN)
+        for j in 1:K
+            e = seli[j]
+            ids[t * K + j] = e - one(Int32)
+            rw[t * K + j] = sigmoid(logits[t * E + e]) / total * scale
+        end
+    end
+end
+
+"""
+    route_sigmoid_topk!(ids, rw, logits, bias, scale; n = length(logits)) -> ids
+
+Expert routing on the device with sigmoid gating: with `p = sigmoid.(logits)`, the `k = length(ids)` experts of
+largest `p .+ bias` (0-based ids into `ids`, largest first, the lower expert among equal scores), and their weights
+`p[id] / max(Σ p[selected], 6.1035156f-5) * scale` into `rw`. The bias only chooses experts. At most 1024 experts. With
+`n < length(logits)`, `logits` holds columns of `n` experts' logits, routed each on its own, and `ids` and `rw` hold `k`
+values per column.
+"""
+function route_sigmoid_topk!(ids::DenseVector{Int32}, rw::DenseVector{Float32}, logits::DenseVector{Float32}, bias::DenseVector{Float32}, scale::Real; n::Integer = length(logits))
+    E = Int(n)
+    T, rem = divrem(length(logits), E)
+    E > 0 && iszero(rem) || throw(ArgumentError(lazy"length(logits) = $(length(logits)) is not a multiple of n = $E"))
+    k = length(ids) ÷ T
+    1 <= k <= E || throw(ArgumentError(lazy"cannot select $k of $E experts"))
+    E <= 1024 || throw(ArgumentError(lazy"$E experts; route_sigmoid_topk! takes at most 1024"))
+    length(ids) == k * T || throw(DimensionMismatch(lazy"ids has $(length(ids)) values for $T columns"))
+    length(rw) == k * T || throw(DimensionMismatch(lazy"rw has $(length(rw)) values for $k experts of $T columns"))
+    length(bias) == E || throw(DimensionMismatch(lazy"bias has $(length(bias)) values for $E experts"))
+    backend = get_backend(logits)
+    wg = max(nextpow(2, E), default_reduction_width(backend))
+    route_sigmoid_kernel!(backend, wg)(ids, rw, logits, bias, Float32(scale), Val(E), Val(k), Val(wg); ndrange = wg * T)
+    return ids
+end
+
+"""
+    LatentMoE(router, bias, latent_down, up_exps, down_exps, routed_norm, latent_up, shared::ReluSqFFN; k = 10, scale = 3.16f0)
+
+A mixture of experts on a latent projection of the input, beside a shared feed-forward block, as llama.cpp's `nemochonk`
+builds it (`build_moe`). The block reads two inputs: the `shortcut` (the layer's `moe_read`) gives the router's logits
+(`router`, one row per expert) and the latent vector `latent_down shortcut`, and the normalized stream `h` is the input of
+`shared`. The `k` experts of largest `sigmoid(logit) + bias` ([`route_sigmoid_topk!`](@ref), `scale` times the
+weights normalized over them) each compute `down_e (relusq_clamp.(up_e latent))`; their weighted sum is
+normalized by `routed_norm` (RMS) and projected back by `latent_up`, and added to `shared h`.
+`up_exps` and `down_exps` hold every expert's matrix one after another; they may differ in format.
+"""
+struct LatentMoE{R <: QWeight, B, L <: QWeight, U <: QWeight, D <: QWeight, V, P <: QWeight, S <: ReluSqFFN}
+    router::R
+    bias::B
+    latent_down::L
+    up_exps::U
+    down_exps::D
+    routed_norm::V
+    latent_up::P
+    shared::S
+    k::Int
+    scale::Float32
+    function LatentMoE(router::R, bias::B, latent_down::L, up_exps::U, down_exps::D, routed_norm::V, latent_up::P, shared::S; k::Integer = 10, scale::Real = 3.16f0) where {R <: QWeight, B, L <: QWeight, U <: QWeight, D <: QWeight, V, P <: QWeight, S <: ReluSqFFN}
+        E, n = router.M, router.K
+        d, F = latent_down.M, up_exps.M
+        latent_down.K == n || throw(DimensionMismatch(lazy"latent_down takes $(latent_down.K) values, the router $n"))
+        up_exps.K == d || throw(DimensionMismatch(lazy"up_exps takes $(up_exps.K) values, the latent vector has $d"))
+        down_exps.K == F && down_exps.M == d || throw(DimensionMismatch(lazy"down_exps is $(down_exps.M) × $(down_exps.K); $F values to $d are needed"))
+        latent_up.K == d && latent_up.M == n || throw(DimensionMismatch(lazy"latent_up is $(latent_up.M) × $(latent_up.K); $d values to $n are needed"))
+        shared.up.K == n && shared.down.M == n || throw(DimensionMismatch(lazy"the shared block maps $(shared.up.K) values to $(shared.down.M); $n to $n are needed"))
+        length(routed_norm) == d || throw(DimensionMismatch(lazy"routed_norm has $(length(routed_norm)) values for $d"))
+        length(bias) == E || throw(DimensionMismatch(lazy"bias has $(length(bias)) values for $E experts"))
+        for (name, w) in (("up_exps", up_exps), ("down_exps", down_exps))
+            ne = n_experts(w.fmt, w.data, w.K, w.M)
+            ne == E || throw(DimensionMismatch(lazy"$name holds $ne experts, the router scores $E"))
+        end
+        1 <= k <= E || throw(ArgumentError(lazy"cannot route to $k of $E experts"))
+        return new{R, B, L, U, D, V, P, S}(router, bias, latent_down, up_exps, down_exps, routed_norm, latent_up, shared, Int(k), Float32(scale))
+    end
+end
+
+latent_size(moe::LatentMoE) = moe.latent_down.M
+
+# Scratch for `tokens` positions at once: the router's logits, the experts' choice, the latent vector, the
+# experts' activations and outputs, their weighted sum, and the shared block's activations and output.
+function buffers(moe::LatentMoE, ::Nothing; tokens::Integer = 1)
+    E, n, d, F, k = moe.router.M, moe.router.K, latent_size(moe), moe.up_exps.M, moe.k
+    return (
+        lm_logits = E * tokens, lm_ids = (Int32, k * tokens), lm_rw = k * tokens, lm_latent = d * tokens, lm_act = F * k * tokens,
+        lm_stage = d * k * tokens, lm_acc = d * tokens, lm_sact = moe.shared.up.M * tokens, lm_shared = n * tokens,
+    )
+end
+
+buffers(f::ReluSqFFN, ::Nothing; tokens::Integer = 1) = (lm_sact = f.up.M * tokens,)
+
+# One position's output into `out` from the normalized stream `h` and the `shortcut`, with the scratch of `buffers`.
+function latent_moe_column!(out, moe::LatentMoE, h, shortcut, buf, eps, ids0)
+    E, d, F, k = moe.router.M, latent_size(moe), moe.up_exps.M, moe.k
+    logits = view(buf.lm_logits, 1:E)
+    ids = view(buf.lm_ids, 1:k)
+    rw = view(buf.lm_rw, 1:k)
+    matvec!(logits, moe.router, shortcut, ids0)
+    route_sigmoid_topk!(ids, rw, logits, moe.bias, moe.scale)
+    latent = view(buf.lm_latent, 1:d)
+    matvec!(latent, moe.latent_down, shortcut, ids0)
+    a = view(buf.lm_act, 1:(F * k))
+    matvec_gather!(moe.up_exps.fmt, a, moe.up_exps.data, latent, ids, d, F, 0)
+    a .= relusq_clamp.(a)
+    acc = view(buf.lm_acc, 1:d)
+    matvec_gather_routed!(moe.down_exps.fmt, view(buf.lm_stage, 1:(d * k)), acc, moe.down_exps.data, a, ids, rw, F, d, F)
+    rmsnorm!(acc, acc, moe.routed_norm, eps, d)
+    matvec!(out, moe.latent_up, acc, ids0)
+    shared = view(buf.lm_shared, eachindex(out))
+    relusq_ffn!(shared, moe.shared, h, view(buf.lm_sact, 1:(moe.shared.up.M)), (y, w, x) -> matvec!(y, w, x, ids0))
+    out .+= shared
+    return out
+end

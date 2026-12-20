@@ -38,7 +38,7 @@ end
     HouseholderDeltaNet(spec::HDNSpec, wq, wk, wv, wgate, walpha, wbeta, conv, dt_bias, a, norm, wo)
 
 The recurrent mixer of a nemochonk layer. `wq`, `wk`, `wv`, `wgate`, `walpha`, `wbeta` and `wo`
-are `QWeight`s (the first six read the layer's `n` normalized inputs; `wo` reads
+are `QWeight`s, each of its own format (the first six read the layer's `n` normalized inputs; `wo` reads
 `heads * dv` values); `conv` holds each channel's `spec.conv` taps contiguously, oldest first;
 `dt_bias` and `a` have one value per head; `norm` has `heads * dv` values.
 
@@ -48,20 +48,20 @@ convolution's `conv - 1` previous inputs of each channel, and per head the state
 state); llama.cpp pads the values to `dk` columns, which stay zero and are not stored. Trails and snapshots
 (`enable_trail!`, `rollback!`, `snapshot`) treat it as they treat `GatedDeltaNet`'s.
 """
-struct HouseholderDeltaNet{Q <: QWeight, W <: QWeight, V}
+struct HouseholderDeltaNet{Q <: QWeight, K <: QWeight, U <: QWeight, G <: QWeight, A <: QWeight, B <: QWeight, W <: QWeight, V}
     spec::HDNSpec
     wq::Q
-    wk::Q
-    wv::Q
-    wgate::Q
-    walpha::Q
-    wbeta::Q
+    wk::K
+    wv::U
+    wgate::G
+    walpha::A
+    wbeta::B
     conv::V
     dt_bias::V
     a::V
     norm::V
     wo::W
-    function HouseholderDeltaNet(spec::HDNSpec, wq::Q, wk::Q, wv::Q, wgate::Q, walpha::Q, wbeta::Q, conv::V, dt_bias::V, a::V, norm::V, wo::W) where {Q <: QWeight, W <: QWeight, V}
+    function HouseholderDeltaNet(spec::HDNSpec, wq::Q, wk::K, wv::U, wgate::G, walpha::A, wbeta::B, conv::V, dt_bias::V, a::V, norm::V, wo::W) where {Q <: QWeight, K <: QWeight, U <: QWeight, G <: QWeight, A <: QWeight, B <: QWeight, W <: QWeight, V}
         S = spec
         S.dv <= S.dk || throw(ArgumentError(lazy"the values (dv = $(S.dv)) are padded to the keys, so dv must not exceed dk = $(S.dk)"))
         S.conv >= 2 || throw(ArgumentError(lazy"convolution width $(S.conv) must be at least 2"))
@@ -77,7 +77,7 @@ struct HouseholderDeltaNet{Q <: QWeight, W <: QWeight, V}
         length(conv) == S.conv * hdn_channels(S) || throw(DimensionMismatch(lazy"conv has $(length(conv)) taps; $(hdn_channels(S)) channels of $(S.conv) need $(S.conv * hdn_channels(S))"))
         length(dt_bias) == length(a) == S.heads || throw(DimensionMismatch(lazy"dt_bias and a need $(S.heads) values"))
         length(norm) == S.heads * S.dv || throw(DimensionMismatch(lazy"norm needs $(S.heads * S.dv) values, has $(length(norm))"))
-        return new{Q, W, V}(spec, wq, wk, wv, wgate, walpha, wbeta, conv, dt_bias, a, norm, wo)
+        return new{Q, K, U, G, A, B, W, V}(spec, wq, wk, wv, wgate, walpha, wbeta, conv, dt_bias, a, norm, wo)
     end
 end
 
@@ -186,7 +186,7 @@ receives `T` columns of `n` outputs, and `r` becomes the state after the last to
 `conv_chunk!` and `delta_chunk!` do. The order is `nemochonk`'s `build_gdp`: the projections, the convolution and SiLU,
 the L2 norms of queries and keys, the gates, the `r` updates per token in one kernel launch,
 the output times `silu(wgate x)`, the per-head RMS norm times `norm`, and `wo`.
-`work` is the scratch of [`hdn_work`](@ref); without it each call allocates one.
+`work` holds the arrays of [`hdn_buffers`](@ref) (a model state's `buf` does, and [`hdn_work`](@ref) allocates them); without it each call allocates its own.
 """
 function householder_mix!(y::DenseVector{Float32}, d::HouseholderDeltaNet, r::RecurrentState, x::DenseVector{Float32}, T::Integer; trail::Bool = T > 1, work = hdn_work(d, x, T))
     S = spec(d)
@@ -198,17 +198,17 @@ function householder_mix!(y::DenseVector{Float32}, d::HouseholderDeltaNet, r::Re
     T >= 1 || throw(ArgumentError(lazy"T = $T must be positive"))
     off = hdn_offsets(S)
     ldy = off.rows
-    p = view(work.proj, 1:(ldy * T))
+    p = view(work.hdn_proj, 1:(ldy * T))
     for (w, o) in ((d.wq, off.q), (d.wk, off.k), (d.wv, off.v), (d.wgate, off.gate), (d.walpha, off.alpha), (d.wbeta, off.beta))
         hdn_project!(p, w, x, T; ldy, yoff = o)
     end
     nqk = H * DK * (1 + R)
-    qk = view(work.qk, 1:(nqk * T))
-    v = view(work.v, 1:(R * H * DV * T))
+    qk = view(work.hdn_qk, 1:(nqk * T))
+    v = view(work.hdn_v, 1:(R * H * DV * T))
     conv_chunk!(qk, v, p, r.conv, d.conv, S.conv, silu, T; ldx = ldy, nqk, trail = trail ? trail_or(r.conv_trail, r.conv) : r.conv)
     hdn_l2norm!(qk, qk, S.eps_l2, DK)
     backend = get_backend(y)
-    gates = view(work.gates, 1:((R + 1) * H * T))
+    gates = view(work.hdn_gates, 1:((R + 1) * H * T))
     hdn_gates_kernel!(backend, 256)(gates, p, ldy, off.alpha, off.beta, d.dt_bias, d.a, S.decay_min, Int(T), Val(H), Val(R); ndrange = T * R * H)
     st_trail = trail ? trail_or(r.s_trail, r.s) : r.s
     nsave = st_trail === r.s ? 0 : min(Int(T), length(st_trail) ÷ length(r.s))
@@ -218,7 +218,7 @@ function householder_mix!(y::DenseVector{Float32}, d::HouseholderDeltaNet, r::Re
     ic = has_lane_xor(backend) ? min(W, nextpow(2, cld(DK, 16))) : 1
     jb = gcd(DV, 256 ÷ ic)
     iszero(DK % ic) && (ic == 1 || iszero(jb * ic % W)) || throw(ArgumentError(lazy"dk = $DK, dv = $DV do not fit a wavefront of $W lanes"))
-    att = view(work.att, 1:(H * DV * T))
+    att = view(work.hdn_att, 1:(H * DV * T))
     hdn_chunk_kernel!(backend, jb * ic)(
         att, r.s, st_trail, nsave, qk, v, gates, p, ldy, off.gate, Int(T), Val(H), Val(DK), Val(DV), Val(R), Val(jb), Val(ic), Val(nsave > 0), backend;
         ndrange = H * DV * ic
@@ -230,16 +230,25 @@ function householder_mix!(y::DenseVector{Float32}, d::HouseholderDeltaNet, r::Re
 end
 
 """
-    hdn_work(d::HouseholderDeltaNet, like, T) -> NamedTuple
+    hdn_buffers(d::HouseholderDeltaNet; tokens = 1) -> NamedTuple
 
-The device scratch `householder_mix!` needs for `T` tokens, allocated like `like`.
+The scratch `householder_mix!` needs for up to `tokens` positions per call, by name: lengths of
+`Float32`s, as every block's `buffers` gives them.
 """
-function hdn_work(d::HouseholderDeltaNet, like, T::Integer)
+function hdn_buffers(d::HouseholderDeltaNet; tokens::Integer = 1)
     S = spec(d)
     H = S.heads
-    z(len) = similar(like, Float32, len)
     return (
-        proj = z(hdn_offsets(S).rows * T), qk = z(H * S.dk * (1 + S.r) * T), v = z(S.r * H * S.dv * T),
-        gates = z((S.r + 1) * H * T), att = z(H * S.dv * T),
+        hdn_proj = hdn_offsets(S).rows * tokens, hdn_qk = H * S.dk * (1 + S.r) * tokens, hdn_v = S.r * H * S.dv * tokens,
+        hdn_gates = (S.r + 1) * H * tokens, hdn_att = H * S.dv * tokens,
     )
 end
+
+buffers(d::HouseholderDeltaNet, ::RecurrentState; tokens::Integer = 1) = hdn_buffers(d; tokens)
+
+"""
+    hdn_work(d::HouseholderDeltaNet, like, T) -> NamedTuple
+
+The device arrays of `hdn_buffers(d; tokens = T)`, allocated like `like`.
+"""
+hdn_work(d::HouseholderDeltaNet, like, T::Integer) = map(len -> similar(like, Float32, len), hdn_buffers(d; tokens = T))

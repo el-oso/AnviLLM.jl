@@ -114,7 +114,7 @@ end
 
 function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = F16Format(), cache_v = F16Format(), nctx::Int = 0)
     blocks = [s.block for kind in m.kinds for layer in kind for s in layer]
-    ncopies = maximum(s -> length(s.pre), (s for kind in m.kinds for layer in kind for s in layer))
+    ncopies = max(1, maximum(s -> length(s.pre), (s for kind in m.kinds for layer in kind for s in layer)))
     rows = maximum(chunk_rows, blocks)
     att = maximum(chunk_att, blocks)
     packed = max(maximum(b -> chunk_packed(b, chunk, parts), blocks), head_packed(m.output.pre, chunk, parts))

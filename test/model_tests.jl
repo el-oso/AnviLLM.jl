@@ -1229,7 +1229,7 @@ end
     @test_throws "AnviLLM has no kernel for ggml type Q8_1 (tensor d)" AnviLLM.synthetic_gguf(Dict{String, Any}(), [("d", :Q8_1, [256])])
 
     archs = AnviLLM.recipe_archs()
-    @test sort(archs) == [:gemma4, Symbol("muse-glimmer"), :qwen35, :qwen35moe, :qwen4exp]
+    @test sort(archs) == [:gemma4, Symbol("muse-glimmer"), :nemochonk, :qwen35, :qwen35moe, :qwen4exp]
     for arch in archs
         files = AnviLLM.synthetic_ggufs(Val(arch))
         @test !isempty(files)
@@ -1244,7 +1244,7 @@ end
                 end
                 @test all(isfinite, Array(st.logits))
                 @test 0 <= only(Array(st.row)) < length(st.logits)
-                caches = [s isa AnviLLM.QSAState ? s.kv : s for kind in st.states for layer in kind for s in layer if s isa Union{AnviLLM.KVCache, AnviLLM.QSAState}]
+                caches = [s isa Union{AnviLLM.QSAState, AnviLLM.IndexedState} ? s.kv : s for kind in st.states for layer in kind for s in layer if s isa Union{AnviLLM.KVCache, AnviLLM.QSAState, AnviLLM.IndexedState}]
                 @test !isempty(caches)
                 for c in caches
                     @test c.k isa (cache_k isa F16Format ? DenseVector{Float16} : cache_k isa F32Format ? DenseVector{Float32} : AnviLLM.BlockRows{typeof(cache_k)})

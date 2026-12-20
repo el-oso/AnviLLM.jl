@@ -59,6 +59,8 @@ struct IndexedAttention{A <: Attention, I <: TokenIndexer}
         s = spec(attn)
         iszero(s.window) && !s.gated && !s.values_are_keys ||
             throw(ArgumentError("indexed attention reads every earlier position and has its own value projection, without a gate"))
+        isnothing(attn.q_norm) && isnothing(attn.k_norm) && !s.vnorm ||
+            throw(ArgumentError("indexed attention has no query, key or value norm: the indexer's epsilon would be applied to it"))
         first(attn.proj).K == idx.wk.K || throw(DimensionMismatch(lazy"the attention reads $(first(attn.proj).K) inputs, the indexer $(idx.wk.K)"))
         return new{A, I}(attn, idx)
     end
@@ -185,9 +187,11 @@ ti_njmax(last) = cld(last + 1, QSA_STEP) * QSA_STEP
 The scratch [`indexed_attention!`](@ref) needs for up to `tokens` positions per call, by name: a length of
 `Float32`s or `(eltype, length)`, as every block's `buffers` gives them.
 """
-function buffers(ia::IndexedAttention, s::IndexedState; tokens::Int = 1, budget::Int = TI_SCORE_BUDGET)
+buffers(ia::IndexedAttention, s::IndexedState; tokens::Int = 1, budget::Int = TI_SCORE_BUDGET) = indexed_buffers(ia, s.kv.nslots; tokens, budget)
+
+# `buffers` for a state of `nctx` positions.
+function indexed_buffers(ia::IndexedAttention, nctx::Int; tokens::Int = 1, budget::Int = TI_SCORE_BUDGET)
     sp, i = spec(ia), ia.idx
-    nctx = s.kv.nslots
     n = first(ia.attn.proj).K
     G = ti_group(nctx, tokens, budget)
     M = min(G, QSA_MULTI_T)

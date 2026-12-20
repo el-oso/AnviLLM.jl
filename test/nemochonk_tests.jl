@@ -540,3 +540,290 @@ end
         @test allocations(() -> step!(p)) == 0
     end
 end
+
+@testitem "hyper-connection reads and writes of a chunk's tokens equal the single-token calls" setup = [Dev] begin
+    using AnviLLM, Random
+
+    rng = Xoshiro(5)
+    S, n, T = 3, 48, 5
+    eps = 1.0f-6
+    r = AnviLLM.HCRead(DevArray(randn(rng, Float32, S)), DevArray(1 .+ 0.2f0 .* randn(rng, Float32, n)), eps)
+    h = AnviLLM.HCWrite(DevArray(randn(rng, Float32, S, S)), DevArray(randn(rng, Float32, S)))
+    x = randn(rng, Float32, S * n * T)
+    u = randn(rng, Float32, n * T)
+    y = DevArray(zeros(Float32, n * T))
+    read!(y, r, DevArray(x), n; tokens = T)
+    xw = DevArray(copy(x))
+    AnviLLM.write!(xw, h, DevArray(u), n; tokens = T)
+    for t in 1:T
+        ys = DevArray(zeros(Float32, n))
+        read!(ys, r, DevArray(x[((t - 1) * S * n + 1):(t * S * n)]), n)
+        @test Array(y)[((t - 1) * n + 1):(t * n)] == Array(ys)
+        xs = DevArray(x[((t - 1) * S * n + 1):(t * S * n)])
+        AnviLLM.write!(xs, h, DevArray(u[((t - 1) * n + 1):(t * n)]), n)
+        @test Array(xw)[((t - 1) * S * n + 1):(t * S * n)] == Array(xs)
+    end
+    @test_throws "5 tokens of 3 streams of 48 need 720" read!(y, r, DevArray(x[1:100]), n; tokens = T)
+end
+
+@testmodule NanoRef begin
+    using AnviLLM, Random
+    export relusq64, sigmoid64, rms64, moe_weights, moe_layer, moe_reference
+
+    relusq64(x) = (y = max(16 * tanh(x / 16), 0.0); y * y)
+    sigmoid64(x) = 1 / (1 + exp(-x))
+    rms64(v, g, eps) = v ./ sqrt(sum(abs2, v) / length(v) + eps) .* g
+
+    # Random host matrices of a latent mixture of experts: `rows × cols`, scaled so that some activations pass the clamp.
+    function moe_weights(rng; n, d, F, E)
+        mat(rows, cols, s = 1.0f0) = s .* randn(rng, Float32, rows, cols) ./ sqrt(Float32(cols))
+        return (;
+            n, d, F, E, router = mat(E, n, 2.0f0), bias = 0.05f0 .* randn(rng, Float32, E), down = mat(d, n), up = [mat(F, d, 40.0f0) for _ in 1:E],
+            dn = [mat(d, F) for _ in 1:E], rnorm = 1 .+ 0.2f0 .* randn(rng, Float32, d), lup = mat(n, d), sup = mat(F, n, 40.0f0), sdown = mat(n, F),
+        )
+    end
+
+    function moe_layer(w, to_device; k = 4, scale = 3.16f0)
+        qw(m) = AnviLLM.QWeight(to_device(vec(permutedims(m))), AnviLLM.F32Format(), size(m, 2), size(m, 1))
+        qe(ms) = AnviLLM.QWeight(to_device(reduce(vcat, [vec(permutedims(m)) for m in ms])), AnviLLM.F32Format(), size(first(ms), 2), size(first(ms), 1))
+        return AnviLLM.LatentMoE(
+            qw(w.router), to_device(w.bias), qw(w.down), qe(w.up), qe(w.dn), to_device(w.rnorm), qw(w.lup), AnviLLM.ReluSqFFN(qw(w.sup), qw(w.sdown)); k, scale,
+        )
+    end
+
+    # llama.cpp's `build_moe` for one token in Float64: the experts and their weights, then the layer's output.
+    function moe_reference(w, h, shortcut, eps; k, scale)
+        f64(x) = Float64.(x)
+        p = sigmoid64.(f64(w.router) * f64(shortcut))
+        sel = sortperm(p .+ f64(w.bias); rev = true)[1:k]
+        wts = p[sel] ./ max(sum(p[sel]), 6.103515625e-5) .* scale
+        latent = f64(w.down) * f64(shortcut)
+        r = sum(wts[j] .* (f64(w.dn[e]) * relusq64.(f64(w.up[e]) * latent)) for (j, e) in enumerate(sel))
+        r = rms64(r, f64(w.rnorm), eps)
+        shared = f64(w.sdown) * relusq64.(f64(w.sup) * f64(h))
+        return sort(sel .- 1), wts, f64(w.lup) * r .+ shared
+    end
+end
+
+@testitem "latent MoE routing and output equal a Float64 transcription of llama.cpp's graph" setup = [Dev, NanoRef] begin
+    using AnviLLM, Random
+
+    @test AnviLLM.relusq_clamp(100.0f0) ≈ relusq64(100.0) rtol = 1.0e-6
+    @test AnviLLM.relusq_clamp(-3.0f0) == 0.0f0
+    @test AnviLLM.relusq_clamp(2.0f0) ≈ relusq64(2.0) rtol = 1.0e-6
+
+    n, d, F, E, k, scale, eps = 32, 32, 64, 12, 4, 3.16f0, 1.0f-5
+    for trial in 1:6
+        rng = Xoshiro(100 + trial)
+        w = moe_weights(rng; n, d, F, E)
+        h = randn(rng, Float32, n)
+        sc = randn(rng, Float32, n)
+        near_tie = trial > 3
+        if near_tie
+            # The experts ranked k and k + 1 by probability swap places once the bias is added: the (k + 1)-th gets the
+            # k-th's probability and 2e-3 more, while no other expert's score moves.
+            p = sigmoid64.(Float64.(w.router) * Float64.(sc))
+            order = sortperm(p; rev = true)
+            a, b = order[k], order[k + 1]
+            bias = zeros(Float32, E)
+            bias[b] = Float32(p[a] - p[b] + 2.0e-3)
+            w = merge(w, (; bias))
+        end
+        moe = moe_layer(w, DevArray; k, scale)
+        buf = map(len -> len isa Tuple ? DevArray(zeros(len...)) : DevArray(zeros(Float32, len)), AnviLLM.buffers(moe, nothing))
+        out = DevArray(zeros(Float32, n))
+        AnviLLM.latent_moe_column!(out, moe, DevArray(h), DevArray(sc), buf, eps, DevArray(Int32[0]))
+        ids, wts, want = moe_reference(w, h, sc, Float64(eps); k, scale)
+        got_ids = Array(buf.lm_ids)
+        @test sort(Int.(got_ids)) == ids
+        got_w = Dict(Int(i) => x for (i, x) in zip(got_ids, Array(buf.lm_rw)))
+        p = sigmoid64.(Float64.(w.router) * Float64.(sc))
+        for (j, e) in enumerate(sortperm(p .+ Float64.(w.bias); rev = true)[1:k])
+            @test got_w[e - 1] ≈ wts[j] rtol = 1.0e-5
+        end
+        if near_tie
+            order = sortperm(p; rev = true)
+            # The swap happened, and the weights are the unbiased probabilities': normalizing the biased scores would differ.
+            @test (order[k] - 1) ∉ ids && (order[k + 1] - 1) ∈ ids
+            @test abs(got_w[order[k + 1] - 1] - p[order[k + 1]] / sum(p[sortperm(p .+ Float64.(w.bias); rev = true)[1:k]]) * scale) < 1.0e-5
+        end
+        @test maximum(abs, Float64.(Array(out)) .- want) ≤ 2.0e-4 * maximum(abs, want)
+    end
+
+    # Fewer than the sum floor: the experts' probabilities are all tiny, so the weights divide by the floor.
+    rng = Xoshiro(9)
+    w = moe_weights(rng; n, d, F, E)
+    w = merge(w, (; router = fill(-1.0f0, E, n) .* 4))
+    moe = moe_layer(w, DevArray; k, scale)
+    buf = map(len -> len isa Tuple ? DevArray(zeros(len...)) : DevArray(zeros(Float32, len)), AnviLLM.buffers(moe, nothing))
+    out = DevArray(zeros(Float32, n))
+    sc = fill(10.0f0, n)
+    AnviLLM.latent_moe_column!(out, moe, DevArray(randn(rng, Float32, n)), DevArray(sc), buf, eps, DevArray(Int32[0]))
+    p = sigmoid64.(Float64.(w.router) * Float64.(sc))
+    @test sum(sort(p; rev = true)[1:k]) < 6.1035e-5
+    @test Array(buf.lm_rw) ≈ sort(p; rev = true)[1:k] ./ 6.103515625e-5 .* scale rtol = 1.0e-4
+end
+
+@testitem "an indexed attention layer rejects a query, key or value norm" setup = [Dev, TIRef] begin
+    using AnviLLM, Random
+
+    rng = Xoshiro(2)
+    w = ti_weights(rng; n = 64)
+    ia = ti_layer(w, DevArray; top = 2048, eps = 1.0f-5)
+    qw(m) = AnviLLM.QWeight(DevArray(vec(permutedims(Float32.(m)))), AnviLLM.F32Format(), size(m, 2), size(m, 1))
+    proj = (qw(w.wq), qw(w.wk), qw(w.wv))
+    for (sp, qn, kn) in (
+            (AnviLLM.AttentionSpec(HD, NHQ, 1, 0, false, 1.0f0; rot = 0, vnorm = true), nothing, nothing),
+            (AnviLLM.AttentionSpec(HD, NHQ, 1, 0, false, 1.0f0; rot = 0, vnorm = false), DevArray(ones(Float32, HD)), DevArray(ones(Float32, HD))),
+        )
+        attn = AnviLLM.Attention{sp}(proj, qw(w.wo), qn, kn, nothing)
+        @test_throws "no query, key or value norm" AnviLLM.IndexedAttention(attn, ia.idx)
+    end
+end
+
+@testitem "the nemochonk recipe reads the synthetic file's layer pattern and names a tensor it cannot place" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    path = AnviLLM.nemochonk_synthetic(; mtp = true)
+    f = read_gguf(path)
+    @test f.metadata["general.architecture"] == "nemochonk" && f.metadata["nemochonk.block_count"] == 7
+    @test haskey(f.index, "blk.6.nextn.eh_proj.weight")
+    m = load_model(f, DevArray; warm = false, nctx = 64)
+    @test m.streams == 3 && AnviLLM.nlayers(m) == 6
+    blocks = [only(layer).block for kind in m.kinds for layer in kind]
+    @test count(b -> b.mixer isa AnviLLM.IndexedAttention, blocks) == 1
+    @test count(b -> b.mixer isa AnviLLM.HouseholderDeltaNet, blocks) == 5
+    @test count(b -> b.ffn isa AnviLLM.ReluSqFFN, blocks) == 2
+    @test count(b -> b.ffn isa AnviLLM.LatentMoE, blocks) == 3
+    @test count(b -> isnothing(b.ffn), blocks) == 1
+    @test count(b -> !isnothing(b.moe_read), blocks) == 3
+    release!(m)
+
+    # The same file without the head's block is the main model alone.
+    g = AnviLLM.nemochonk_synthetic_gguf()
+    @test load_model(g, DevArray; warm = false, nctx = 64) isa Model
+    for (bad, msg) in (
+            (f -> delete!(f.index, "blk.3.hc_moe_read.weight"), "blk.3.hc_moe_read.weight"),
+            (f -> (push!(f.tensor_infos, GGUFForge.GGUFTensorInfo("blk.2.mystery.weight", [4], GGUFForge.GGML_TYPE_F32, UInt64(0))); f.index["blk.2.mystery.weight"] = length(f.tensor_infos)), "blk.2.mystery.weight"),
+            (f -> f.metadata["nemochonk.router_bias_space"] = "logit", "only \"score\" is supported"),
+            (f -> f.metadata["nemochonk.expert_gating_func"] = UInt32(1), "gates experts with a sigmoid"),
+            (f -> f.metadata["nemochonk.expert_weights_norm"] = false, "expert_weights_norm must be true"),
+            (f -> f.metadata["nemochonk.feed_forward_length"] = Int32[512, 512, 0, 512, 0, 0], "block 3 has both"),
+        )
+        h = AnviLLM.nemochonk_synthetic_gguf()
+        bad(h)
+        @test_throws msg load_model(h, DevArray; warm = false, nctx = 64)
+    end
+end
+
+@testitem "nemochonk prompt chunks run every block kind and leave the state forward! would" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    # Random weights; the indexer keeps 16 cells, so the 70 positions run its sparse path.
+    m = load_model(read_gguf(AnviLLM.nemochonk_synthetic(; seed = 5)), DevArray; warm = false, nctx = 256)
+    toks = Int32.(mod.(7 .* (1:70) .+ 3, 500))
+    ref = ModelState(m, DevArray; nctx = 256, cache_k = F32Format(), cache_v = F32Format())
+    for (p, t) in enumerate(toks)
+        forward!(ref, m, t, p - 1)
+    end
+    want = Array(ref.logits)
+    @test all(isfinite, want) && maximum(abs, want) > 0
+    recurrent_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.RecurrentState]
+    indexed_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.IndexedState]
+    for chunk in (8, 16, 70)
+        st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
+        logits = prefill!(st, m, toks)
+        got = Array(logits)
+        @test all(isfinite, got)
+        @test maximum(abs, got .- want) <= 2.0e-3 * maximum(abs, want)
+        for (a, b) in zip(recurrent_states(st), recurrent_states(ref))
+            @test maximum(abs, Array(a.s) .- Array(b.s)) <= 2.0e-3 * maximum(abs, Array(b.s))
+            @test maximum(abs, Array(a.conv) .- Array(b.conv)) <= 2.0e-3 * maximum(abs, Array(b.conv))
+        end
+        for (a, b) in zip(indexed_states(st), indexed_states(ref))
+            @test maximum(abs, Array(a.kv.k)[1:(70 * 128)] .- Array(b.kv.k)[1:(70 * 128)]) <= 2.0e-3 * maximum(abs, Array(b.kv.k))
+            @test maximum(abs, Array(a.ik)[1:(70 * 128)] .- Array(b.ik)[1:(70 * 128)]) <= 2.0e-3 * maximum(abs, Array(b.ik))
+        end
+        # The state continues as forward!'s does.
+        forward!(st, m, Int32(5), length(toks))
+        r2 = ModelState(m, DevArray; nctx = 256, cache_k = F32Format(), cache_v = F32Format())
+        for (p, t) in enumerate(toks)
+            forward!(r2, m, t, p - 1)
+        end
+        forward!(r2, m, Int32(5), length(toks))
+        @test maximum(abs, Array(st.logits) .- Array(r2.logits)) <= 2.0e-3 * maximum(abs, Array(r2.logits))
+        release!(r2)
+        release!(st)
+    end
+    release!(ref)
+    release!(m)
+end
+
+@testitem "a trail rolls back nemochonk's recurrent states to any position of a chunk" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    m = load_model(read_gguf(AnviLLM.nemochonk_synthetic(; seed = 6)), DevArray; warm = false, nctx = 128)
+    toks = Int32.(mod.(7 .* (1:30) .+ 3, 500))
+    st = ModelState(m, DevArray; nctx = 128, chunk = 8, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
+    AnviLLM.enable_trail!(st, 4)
+    prefill!(st, m, toks[1:20])
+    prefill!(st, m, toks[21:24], 20)
+    for j in 0:3
+        AnviLLM.rollback!(st, j)
+        ref = ModelState(m, DevArray; nctx = 128, cache_k = F32Format(), cache_v = F32Format())
+        for (p, t) in enumerate(toks[1:(20 + j)])
+            forward!(ref, m, t, p - 1)
+        end
+        forward!(ref, m, toks[25], 20 + j)
+        forward!(st, m, toks[25], 20 + j)
+        @test maximum(abs, Array(st.logits) .- Array(ref.logits)) <= 1.0e-3 * maximum(abs, Array(ref.logits))
+        release!(ref)
+        reset!(st)
+        prefill!(st, m, toks[1:20])
+        prefill!(st, m, toks[21:24], 20)
+    end
+    @test_throws "no trail slot 4" AnviLLM.rollback!(st, 4)
+    release!(st)
+    release!(m)
+end
+
+@testitem "nemochonk greedy decoding of the synthetic model is deterministic across chunk sizes 1, 8 and 64" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    m = load_model(read_gguf(AnviLLM.nemochonk_synthetic(; seed = 7)), DevArray; warm = false, nctx = 256)
+    prompt = Int32.(mod.(11 .* (1:70) .+ 5, 500))
+    function generate(chunk)
+        st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = 2)
+        prefill!(st, m, prompt)
+        greedy!(st)
+        out = Int[]
+        for p in length(prompt):(length(prompt) + 19)
+            push!(out, only(Array(st.row)))
+            forward!(st, m, p)
+            greedy!(st)
+        end
+        release!(st)
+        return out
+    end
+    outs = [generate(c) for c in (1, 8, 64)]
+    @test length(unique(outs[1])) > 3
+    @test outs[1] == outs[2] == outs[3]
+    release!(m)
+end
+
+@testitem "nemochonk decode steps allocate nothing on the device, either side of the indexer's top" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM, GGUFForge, AMDGPU
+
+    m = load_model(read_gguf(AnviLLM.nemochonk_synthetic(; seed = 8)), DevArray; warm = false, nctx = 64)
+    st = ModelState(m, DevArray; nctx = 64, graphs = false)
+    allocations(f) = (n0 = AMDGPU.alloc_stats.alloc_count; f(); AMDGPU.alloc_stats.alloc_count - n0)
+    @test allocations(() -> DevArray(zeros(Float32, 1000))) > 0
+    for p in 0:30
+        forward!(st, m, Int32(3 + p), p)
+        AMDGPU.synchronize()
+        # A step that has run once at this size (the sparse path starts past 16 cells) allocates nothing the second time.
+        p in (5, 17, 30) && @test allocations(() -> (forward!(st, m, Int32(3 + p), p); AMDGPU.synchronize())) == 0
+    end
+    release!(st)
+    release!(m)
+end
