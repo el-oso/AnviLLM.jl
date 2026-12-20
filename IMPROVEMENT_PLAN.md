@@ -585,3 +585,10 @@ next read) where AnviLLM uses six (487 launches, ~26% of a step).
   server are on a parked branch, untested on AMD. On brutus, Qwen3.8-27B with q4_0 caches runs
   prompts at 110 / 58 tok/s at depth 16K / 32K against llama.cpp's 139 / 102; Qwen4 needs
   expert offload on Metal to fit in 32 GB.
+
+### Mistral 5 Nano (2026-12-20)
+
+`NANO_PLAN.md` runs before the queue above. Its measurements feed three items here: D (its MTP
+draft head uses the same speculation machinery), C (Nano's decode time is mostly routed-expert
+matvecs) and startup time (Nano reads 40 GB from a SATA SSD at load). Its server task budgets
+`--cache-ram` together with the expert host tier.
