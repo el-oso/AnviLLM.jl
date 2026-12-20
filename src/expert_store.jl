@@ -47,11 +47,9 @@ calibration_path(gguf_path::AbstractString) = string(first(splitext(gguf_path)),
 
 How often each expert of each routed layer (rows in layer order, columns the experts) is chosen over `tokens` greedily
 generated positions per prompt. `prompts` are token-id vectors, or strings that `tokenizer` (a [`GGUFTokenizer`](@ref))
-encodes. The prompt's own positions are not counted, only the steps that run a generated token. Every expert of `m` must
-be on the device.
+encodes. The prompt's own positions are not counted, only the steps that run a generated token. The experts of `m` may be offloaded: the tally reads the routed ids, wherever the weights live.
 """
 function record_expert_counts(m::Model, prompts::AbstractVector{<:AbstractVector{<:Integer}}; tokens::Integer = 4096, to_device = x -> copyto!(similar(m.ids0, eltype(x), size(x)), x))
-    isnothing(m.offload) || throw(ArgumentError("record_expert_counts needs every expert on the device"))
     blocks = moe_blocks(m)
     isempty(blocks) && throw(ArgumentError("the model has no mixture-of-experts layer"))
     tokens >= 1 || throw(ArgumentError(lazy"tokens = $tokens must be positive"))

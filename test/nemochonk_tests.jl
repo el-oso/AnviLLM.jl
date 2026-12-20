@@ -1059,3 +1059,54 @@ end
     @test off.stats.disk_reads == 1
     release!(m)
 end
+
+@testitem "a cache too small for a class's proportional share loads when it covers every class's chunk minimum" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    # Layers 3 and 5 share a pool (Q5_K up, Q4_K down: 81920 bytes per slot), layer 4 has its own (Q4_K up, Q6_K down: 90624).
+    # A third of 4 MiB gives the lone layer 15 slots, short of the 24 a chunk of 16 experts needs.
+    f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+    m = load_model(f, DevArray; warm = false, nctx = 64, expert_cache_mib = 4)
+    slots = sort([p.nslots for p in m.offload.pools])
+    @test length(slots) == 2
+    @test all(>=(24), slots)
+    @test sum(p.nslots * (p.gu_bytes + p.down_bytes) for p in m.offload.pools) <= 4 << 20
+    release!(m)
+
+    # One pool class: every slot of the cache is the pool's, as it is when the share is the whole cache.
+    f1 = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16, layers = 4))
+    m = load_model(f1, DevArray; warm = false, nctx = 64, expert_cache_mib = 8)
+    @test [p.nslots for p in m.offload.pools] == [(8 << 20) ÷ 81920]
+    release!(m)
+end
+
+@testitem "the cache-size error names the total a prompt chunk needs across classes" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+    # 24 slots of each class: 24 * (81920 + 90624) = 4141056 bytes.
+    err = try
+        load_model(f, DevArray; warm = false, nctx = 64, expert_cache_mib = 3)
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("a prompt chunk needs at least", err.msg)
+    @test occursin("4141056 bytes", err.msg)
+    @test occursin("3 MiB", err.msg)
+end
+
+@testitem "record_expert_counts on an offloaded nemochonk equals the counts on the all-on-device model" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+    prompts = [Int32.(mod.(7 .* (1:5) .+ 3, 500)), Int32.(mod.(11 .* (1:9) .+ 1, 500))]
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    expected = AnviLLM.record_expert_counts(m, prompts; tokens = 12)
+    release!(m)
+    @test sum(expected) > 0
+    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = 4)
+    @test !isnothing(m.offload)
+    @test AnviLLM.record_expert_counts(m, prompts; tokens = 12) == expected
+    release!(m)
+end

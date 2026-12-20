@@ -1543,7 +1543,7 @@ end
 The offload of the experts of GGUF file `f` (layers `blk.L.ffn_{gate,up,down}_exps.weight`, or `ffn_gate_up_exps.weight` and `ffn_down_exps.weight`,
 or `ffn_up_exps.weight` and `ffn_down_exps.weight`)
 with `cache_bytes` of device slots, shared among the layers whose experts have the same
-formats and sizes in proportion to their number. Each layer predicts the `prefetch` best experts of the next (at
+formats and sizes: each such class first gets the slots one prompt chunk needs, and the rest of the cache is split in proportion to the classes' layer counts. Each layer predicts the `prefetch` best experts of the next (at
 least the number it routes to; `0`: that number). `plan` lists each routed block and its tensors and pool,
 for `expert_layer!`.
 
@@ -1576,15 +1576,20 @@ function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, t
         push!(get!(classes, (g[3], u[3], d[3], g[4], g[5], d[4], d[5]), Int[]), i)
     end
     pools = ExpertPool[]
-    for (_, members) in sort(collect(classes); by = x -> first(x[2]))
+    ordered = sort(collect(classes); by = x -> first(x[2]))
+    slot_size(members) = (l = layers[first(members)]; (length(l[1][1]) + length(l[2][1]) + length(l[3][1])) ÷ E)
+    # Every class first gets the slots one prompt chunk needs; the rest of the cache is split by layer count.
+    needed = sum(((_, members),) -> (E + 8) * slot_size(members), ordered)
+    cache_bytes >= needed ||
+        throw(ArgumentError(lazy"a cache of $(cache_bytes >> 20) MiB is too small: a prompt chunk needs at least $(E + 8) slots in each of $(length(ordered)) pool classes, $needed bytes in total"))
+    spare = cache_bytes - needed
+    for (_, members) in ordered
         g, u, d = layers[first(members)]
         gate_len = length(g[1]) ÷ E
         up_len = length(u[1]) ÷ E
         down_len = length(d[1]) ÷ E
         slot_bytes = gate_len + up_len + down_len
-        nslots = Int(cache_bytes * length(members) ÷ length(layers) ÷ slot_bytes)
-        nslots >= E + 8 ||
-            throw(ArgumentError(lazy"a cache of $(cache_bytes >> 20) MiB gives $nslots slots to layers whose experts take $slot_bytes bytes; a prompt chunk needs at least $(E + 8)"))
+        nslots = Int(((E + 8) * slot_bytes + spare * length(members) ÷ length(layers)) ÷ slot_bytes)
         nstatic = isnothing(store) ? 0 : count(==(TIER_STATIC), view(store.tier, members, :))
         gu_T, down_T = weight_eltype(g[3]), weight_eltype(d[3])
         total = nslots + nstatic + 1
