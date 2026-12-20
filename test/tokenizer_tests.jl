@@ -291,3 +291,103 @@ end
     @test out == ids
     @test String(copy(buf)) == detokenize(tok, ids)
 end
+
+@testitem "tekken-num3 pre-tokenizer splits like llama.cpp's regex (synthetic)" begin
+    using AnviLLM
+
+    # The words of `s`, from `word_end_tekken_num3` as `fill_words!` calls it.
+    function words(s)
+        src = Vector{UInt8}(s)
+        out = String[]
+        pos = 1
+        rem = 0
+        while pos <= length(src)
+            e, rem = AnviLLM.word_end_tekken_num3(src, pos, length(src), rem)
+            @test e > pos
+            push!(out, String(src[pos:(e - 1)]))
+            pos = e
+        end
+        return out
+    end
+
+    # Digits in right-aligned groups of three.
+    @test words("1234567") == ["1", "234", "567"]
+    @test words("12345") == ["12", "345"]
+    @test words("123") == ["123"]
+    @test words("12") == ["12"]
+    @test words("x1234y") == ["x", "1", "234", "y"]
+    @test words("٣٤٥٦") == ["٣", "٤٥٦"]
+    @test words("1234567890123") == ["1", "234", "567", "890", "123"]
+
+    # Case-split words with an optional one-character prefix; no contractions.
+    @test words("HelloWorld") == ["Hello", "World"]
+    @test words("helloWorld") == ["hello", "World"]
+    @test words("HELLO") == ["HELLO"]
+    @test words("HELLOworld") == ["HELLOworld"]
+    @test words(" Hello") == [" Hello"]
+    @test words("\tHello") == ["\tHello"]
+    @test words("(foo)") == ["(foo", ")"]
+    @test words("don't") == ["don", "'t"]
+    @test words("éA") == ["é", "A"]
+    @test words("日本語") == ["日本語"]
+    @test words("éx") == ["éx"]
+    @test words("\n\nHello") == ["\n\n", "Hello"]
+    @test words("a_b") == ["a", "_b"]
+
+    # Punctuation takes one leading space and trailing newlines and slashes.
+    @test words("foo!\n\nbar") == ["foo", "!\n\n", "bar"]
+    @test words("a //b") == ["a", " //", "b"]
+    @test words("a.\n/b") == ["a", ".\n/", "b"]
+    @test words("a ... b") == ["a", " ...", " b"]
+    @test words("a\r\n!b") == ["a", "\r\n", "!b"]
+
+    # Whitespace: up to the last newline, else all but the last character before a word.
+    @test words("a   b") == ["a", "  ", " b"]
+    @test words("a  \n b") == ["a", "  \n", " b"]
+    @test words("a \n\n  b") == ["a", " \n\n", " ", " b"]
+    @test words("a   ") == ["a", "   "]
+    @test words("a  b") == ["a", " ", " b"]
+    @test words("a ") == ["a", " "]
+    @test join(words("Ünïcode 1234 　!\n"), "") == "Ünïcode 1234 　!\n"
+end
+
+@testitem "tekken-num3 tokenizer: whole words before merges, BOS (synthetic)" begin
+    using AnviLLM
+
+    # Byte-level vocabulary: every byte, the specials and the tokens "ba", "234" and "567", with
+    # no merge that builds them (the one merge makes "qz").
+    function vocab(pre)
+        tokens = ["<s>", "</s>", "[INST]", "[/INST]"]
+        types = Int32[3, 3, 3, 3]
+        for c in AnviLLM.BYTE_CHARS
+            push!(tokens, string(c))
+            push!(types, 1)
+        end
+        append!(tokens, ["ba", "234", "567", "qz"])
+        append!(types, Int32[1, 1, 1, 1])
+        return GGUFTokenizer(
+                Dict{String, Any}(
+                    "tokenizer.ggml.model" => "gpt2", "tokenizer.ggml.pre" => pre,
+                    "tokenizer.ggml.tokens" => tokens, "tokenizer.ggml.token_type" => types,
+                    "tokenizer.ggml.merges" => ["q z"], "tokenizer.ggml.bos_token_id" => UInt32(0),
+                    "tokenizer.ggml.eos_token_id" => UInt32(1),
+                )
+            ), tokens
+    end
+    tok, tokens = vocab("tekken-num3")
+    id(s) = Int32(findfirst(==(s), tokens) - 1)
+    @test tok.pre == AnviLLM.PRE_TEKKEN_NUM3
+    @test tok.add_bos
+    @test tokenize(tok, "1234567") == [id("<s>"), id("1"), id("234"), id("567")]
+    @test tokenize(tok, "ba") == [id("<s>"), id("ba")]
+    # " ba" is not a token: the word is cut into bytes, a space being 'Ġ'.
+    @test tokenize(tok, "ba ba"; add_special = false) == [id("ba"), id(string(AnviLLM.BYTE_CHARS[0x20 + 1])), id("b"), id("a")]
+    # Without `ignore_merges` (llama4), "ba" has no merge and falls to its bytes.
+    other, _ = vocab("llama4")
+    @test tokenize(other, "ba"; add_special = false) == [id("b"), id("a")]
+    # Specials may start with '[' as well as '<'.
+    @test tokenize(tok, "[INST]ba[/INST]</s>"; parse_special = true) == [id("<s>"), id("[INST]"), id("ba"), id("[/INST]"), id("</s>")]
+    @test tokenize(tok, "<s>["; parse_special = true, add_special = false) == [id("<s>"), id("[")]
+    @test tokenize(tok, "[INST"; add_special = false) == id.(["[", "I", "N", "S", "T"])
+    @test_throws "no pre-tokenizer" vocab("tekken")
+end
