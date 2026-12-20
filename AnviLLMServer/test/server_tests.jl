@@ -1136,6 +1136,9 @@ end
 
     @test isnothing(S.host_budget_error(8192, 8192, 16384))
     @test isnothing(S.host_budget_error(0, 8192, 16384))
+    @test occursin("cache_ram_mib = 20000", S.host_budget_error(0, 20000, 16384))
+    msg = S.host_budget_error(0, -1, 16384)
+    @test occursin("no limit", msg) && occursin("finite --cache-ram", msg) && occursin("host_budget_mib = 16384", msg)
     msg = S.host_budget_error(10000, 8192, 16384)
     @test occursin("expert_host_mib = 10000", msg) && occursin("cache_ram_mib = 8192", msg) && occursin("host_budget_mib = 16384", msg)
     _, o = S.parse_serve_args(["m.gguf", "--expert-static-mib", "0", "--expert-host-mib=4096", "--expert-calibration", "c.bin"])

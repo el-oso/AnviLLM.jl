@@ -14,12 +14,12 @@ const DEFAULT_HOST_BUDGET_MIB = 16384
 """
     host_budget_error(expert_host_mib, cache_ram_mib, host_budget_mib) -> Union{Nothing, String}
 
-The message that says the expert host tier and the prompt cache (`cache_ram_mib`, counted as 0 when it is
-unlimited or negative) together exceed `host_budget_mib`, or `nothing` when they fit or there is no host tier.
+The message that says the expert host tier and the prompt cache (`cache_ram_mib`) together exceed `host_budget_mib`, or that
+the cache is unlimited (`cache_ram_mib` negative), which no budget bounds; `nothing` when they fit.
 """
 function host_budget_error(expert_host_mib::Integer, cache_ram_mib::Integer, host_budget_mib::Integer)
-    iszero(expert_host_mib) && return nothing
-    total = expert_host_mib + max(cache_ram_mib, 0)
+    cache_ram_mib < 0 && return "cache_ram_mib = $cache_ram_mib sets no limit on the prompt cache, which host_budget_mib = $host_budget_mib (--host-budget-mib) cannot bound; set a finite --cache-ram (cache_ram_mib in the toml file)"
+    total = expert_host_mib + cache_ram_mib
     total <= host_budget_mib && return nothing
     return "expert_host_mib = $expert_host_mib and cache_ram_mib = $cache_ram_mib take $total MiB of host memory, over host_budget_mib = $host_budget_mib (--host-budget-mib)"
 end

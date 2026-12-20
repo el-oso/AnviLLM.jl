@@ -632,7 +632,7 @@ end
                 return OffloadEngine(load_model(f, S.DEVICE[]; nctx = 256, cache_k, expert_cache_mib = 6000), 256)
             end
             es = [entry("a"), entry("b")]
-            es = [S.ModelEntry(e.id, e.aliases, e.id == "a" ? path : link, e.arch, e.draft, e.draft_max, e.ctx, e.trained, e.layout, e.sampling, e.error, e.cache_k, e.cache_v, e.draft_vocab, e.context_shift, e.keep, e.expert_cache_mib) for e in es]
+            es = [S.ModelEntry(e.id, e.aliases, e.id == "a" ? path : link, e.arch, e.draft, e.draft_max, e.ctx, e.trained, e.layout, e.sampling, e.error, e.cache_k, e.cache_v, e.draft_vocab, e.context_shift, e.keep, e.expert_cache_mib, e.rope, e.spec_type, e.lookup_options, e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib, e.expert_static_mib, e.expert_host_mib, e.expert_calibration) for e in es]
             r = S.Router(es, load; free = S.device_free, log = devnull)
 
             # One decoded token proves the offloaded experts are readable.

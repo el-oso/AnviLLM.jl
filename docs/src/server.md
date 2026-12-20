@@ -132,7 +132,7 @@ With `--expert-cache-mib`, three more options split the experts of a model betwe
 
 The tiers need `--expert-cache-mib`, at least 2 Julia threads (`JULIA_NUM_THREADS=2`: the disk tier reads on a second one, as the upload does) and Linux; the store is not available elsewhere. With `--models-dir`, set `expert_static_mib`, `expert_host_mib` and `expert_calibration` in the model's `.anvillm.toml` file (the calibration path is relative to that file).
 
-The host tier and the prompt cache (`--cache-ram`, up to 7.7 GiB of host memory when full) share the process's host memory. `--host-budget-mib N` (default 16384) bounds `--expert-host-mib` plus `--cache-ram`, both in MiB: the server stops at start, naming both sizes and the budget, when a single model's two exceed it, and a router lists a model whose two exceed it with that message as its error and does not load it. A `--cache-ram` of -1 (no limit) counts as 0 in the sum.
+The host tier and the prompt cache (`--cache-ram`, up to 7.7 GiB of host memory when full) share the process's host memory. `--host-budget-mib N` (default 16384) bounds `--expert-host-mib` plus `--cache-ram`, both in MiB: the server stops at start, naming both sizes and the budget, when a single model's two exceed it, and a router lists a model whose two exceed it with that message as its error and does not load it. The check applies to every model, with or without a host tier. A `--cache-ram` of -1 (no limit) is refused the same way, with a message that asks for a finite `--cache-ram` (`cache_ram_mib` in the toml file).
 
 ## Constrained output
 
