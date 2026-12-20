@@ -159,3 +159,38 @@ function layer!(b::NCBlock, x, h, u, shortcut, n)
     write!(x, b.ffn_write, u, n)
     return x
 end
+
+# --- The forward pass ------------------------------------------------------------------------
+# A layer is one `Sublayer(NCBlock(...), (), nothing, 1.0f0)`: the block updates the streams
+# (`st.x`) itself in its middle, so the residual step only forms the next input, which is the
+# output head's `HCHead` read (into `st.h`) or nothing.
+
+head(::NCBlock) = nothing
+tail_weight(::NCBlock) = nothing
+middle_name(::NCBlock) = "nc_layer"
+residual_name(::NCBlock) = "l_out"
+state_for(::NCBlock, nctx::Int, cache, to_device, chunk::Int = 1) = nothing
+
+nc_width(b::NCBlock) = length(b.attn_read.norm)
+
+# `y` backs the first-operation output that a block without a first operation does not use.
+buffers(b::NCBlock, state) =
+    isnothing(b.moe_read) ? (y = 1, nc_h = nc_width(b), nc_u = nc_width(b)) :
+    (y = 1, nc_h = nc_width(b), nc_u = nc_width(b), nc_shortcut = nc_width(b))
+
+function middle!(b::NCBlock, state, st, m, pos)
+    n = nc_width(b)
+    n == m.nembd && nstreams(b.attn_read) == m.streams ||
+        throw(DimensionMismatch(lazy"the block has $(nstreams(b.attn_read)) streams of $n values; the model has $(m.streams) of $(m.nembd)"))
+    shortcut = isnothing(b.moe_read) ? nothing : view(st.buf.nc_shortcut, 1:n)
+    layer!(b, st.x, view(st.buf.nc_h, 1:n), view(st.buf.nc_u, 1:n), shortcut, n)
+    return nothing
+end
+
+first_input!(::ModelState, ::Model, ::Sublayer{<:NCBlock}) = nothing
+
+residual!(::ModelState, ::Model, ::Sublayer{<:NCBlock}, nxt::Sublayer{<:NCBlock}, a) = nothing
+function residual!(st::ModelState, m::Model, ::Sublayer{<:NCBlock}, nxt::OutputHead, a)
+    read!(view(st.h, 1:(m.nembd)), nxt.pre, st.x, m.nembd)
+    return nothing
+end

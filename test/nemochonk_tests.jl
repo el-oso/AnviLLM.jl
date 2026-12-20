@@ -72,3 +72,72 @@
     @test close(Array(x2), mid)
     @test_throws "all given or all nothing" AnviLLM.NCBlock(mixer, ffn; attn_read = blk.attn_read, attn_write = mk())
 end
+
+@testitem "a model of nemochonk blocks and an HCHead runs forward and equals a Float64 transcription" setup = [Dev] begin
+    using AnviLLM, Random, LinearAlgebra
+
+    rng = Xoshiro(23)
+    S, n, nvocab = 3, 64, 40
+    eps = 1.0f-6
+    embd = randn(rng, Float32, nvocab, n) ./ 8
+    out_norm = 1 .+ 0.2f0 .* randn(rng, Float32, n)
+    dev(x) = DevArray(Float32.(x))
+    weight(w::Matrix) = AnviLLM.QWeight(dev(vec(permutedims(w))), AnviLLM.F32Format(), size(w, 2), size(w, 1))
+    rmsnorm64(v, g) = v ./ sqrt(sum(abs2, v) / length(v) + Float64(eps)) .* Float64.(g)
+
+    # Per layer: its read, write and mix weights as plain arrays, which both the device blocks
+    # and the transcription are built from.
+    function layer_params()
+        rd() = randn(rng, Float32, S)
+        wr(; mix = Matrix{Float32}(I, S, S) .* 0.9f0 .+ 0.1f0 .* randn(rng, Float32, S, S)) = (; w = rd(), mix = Float32.(mix), norm = 1 .+ 0.2f0 .* randn(rng, Float32, n))
+        return (attn_read = wr(), moe_read = wr(), attn_write = wr(), ffn_read = wr(), ffn_write = wr())
+    end
+    ps = [layer_params() for _ in 1:3]
+    # Layer 1 has a moe read, layer 2 an FFN without one, layer 3 no FFN.
+    mixer_f(u, h) = (u .= tanh.(h) .* 0.5f0)
+    ffn_sc(u, h, sc) = (u .= h .* sc)
+    ffn_plain(u, h, sc) = (isnothing(sc) || error("no shortcut expected"); u .= h .^ 2 .* 0.3f0)
+    mixer64(h) = tanh.(h) .* 0.5
+    ffn_sc64(h, sc) = h .* sc
+    ffn_plain64(h) = h .^ 2 .* 0.3
+
+    reads(p) = AnviLLM.HCRead(dev(p.w), dev(p.norm), eps)
+    writes(p) = AnviLLM.HCWrite(dev(p.mix), dev(p.w))
+    function block(p, kind)
+        return if kind == 1
+            AnviLLM.NCBlock(mixer_f, ffn_sc; attn_read = reads(p.attn_read), moe_read = reads(p.moe_read), attn_write = writes(p.attn_write), ffn_read = reads(p.ffn_read), ffn_write = writes(p.ffn_write))
+        elseif kind == 2
+            AnviLLM.NCBlock(mixer_f, ffn_plain; attn_read = reads(p.attn_read), attn_write = writes(p.attn_write), ffn_read = reads(p.ffn_read), ffn_write = writes(p.ffn_write))
+        else
+            AnviLLM.NCBlock(mixer_f, nothing; attn_read = reads(p.attn_read), attn_write = writes(p.attn_write))
+        end
+    end
+    layers = [(AnviLLM.Sublayer(block(ps[k], k), (), nothing, 1.0f0),) for k in 1:3]
+    head_w = randn(rng, Float32, S)
+    head = AnviLLM.HCHead(AnviLLM.HCRead(dev(head_w), dev(out_norm), eps))
+    m = AnviLLM.Model(layers; embed = weight(embd), embed_scale = 1, output = AnviLLM.OutputHead(weight(embd), head, 0.0f0), eps, ids0 = DevArray(Int32[0]), streams = S)
+    st = AnviLLM.ModelState(m, DevArray; nctx = 8, graphs = false)
+
+    # The graph of nemochonk.cpp: streams as S vectors; read, write as there.
+    rd64(streams, p) = rmsnorm64(sum(Float64(p.w[k]) .* streams[k] for k in 1:S), p.norm)
+    wr64(streams, p, u) = [sum(Float64(p.mix[k, i]) .* streams[k] for k in 1:S) .+ Float64(p.w[i]) .* u for i in 1:S]
+    function transcribe(token)
+        streams = [Float64.(embd[token + 1, :]) for _ in 1:S]
+        for k in 1:3
+            p = ps[k]
+            cur = rd64(streams, p.attn_read)
+            shortcut = k == 1 ? rd64(streams, p.moe_read) : nothing
+            streams = wr64(streams, p.attn_write, mixer64(cur))
+            k == 3 && continue
+            cur = rd64(streams, p.ffn_read)
+            streams = wr64(streams, p.ffn_write, k == 1 ? ffn_sc64(cur, shortcut) : ffn_plain64(cur))
+        end
+        return Float64.(embd) * rd64(streams, (; w = head_w, norm = out_norm))
+    end
+
+    for token in (3, 17)
+        logits = Float64.(Array(AnviLLM.forward!(st, m, token, 0)))
+        expected = transcribe(token)
+        @test maximum(abs, logits .- expected) ≤ 1.0e-4 * maximum(abs, expected)
+    end
+end
