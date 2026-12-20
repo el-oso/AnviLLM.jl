@@ -248,6 +248,36 @@
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run it (pass), then commit "Expose the tiered expert store in the server".
 
+### Task 7a: Offload sizing by need, and counting offloaded experts
+
+Added 2026-12-20, approved by the user, after the first real-model run could not load or calibrate.
+
+**Files:** modify `src/offload.jl` (`build_offload`/`ExpertOffload` pool sizing, the "a prompt chunk needs at least" check), `src/expert_store.jl` (`record_expert_counts`), and the offloaded latent MoE path; test in `test/nemochonk_tests.jl` and the existing offload gates.
+
+- Pool sizing: every pool class first gets the slots one prompt chunk needs (the `E + 8` the existing check enforces), then the remaining cache is split across classes by layer count as today. The load refuses only when the whole cache cannot cover the per-class minimums, and the message names the total needed. With one pool class (qwen35moe, qwen4exp, gemma4) the slot counts must be what they are today for any cache that loads today.
+- Counting: `record_expert_counts` works on an offloaded model. The tally reads the routed ids in the offloaded latent MoE path as it does in the on-device path; the `graphs = false` guards stay.
+- [ ] **Step 1: Write the failing tests.**
+  - "a cache too small for a class's proportional share loads when it covers every class's chunk minimum": a synthetic nemochonk with two pool classes (one layer's down projection in a different quant).
+  - "the cache-size error names the total a prompt chunk needs across classes".
+  - "record_expert_counts on an offloaded nemochonk equals the counts on the all-on-device model".
+- [ ] **Step 2:** Run them; they fail.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them, the whole nemochonk file and the offload gates (qwen4exp, the synthetic qwen35moe offload item, the mailbox items); commit.
+
+### Task 7b: The tekken-num3 tokenizer and Nano's chat template
+
+Added 2026-12-20, approved by the user: AnviLLM had no pre-tokenizer for `tokenizer.ggml.pre = "tekken-num3"`.
+
+**Files:** modify `src/tokenizer.jl`; test in the tokenizer tests with a synthetic vocabulary; bench check `bench/nano/tokenize_check.jl`.
+
+- Follow llama.cpp `src/llama-vocab.cpp` (`LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3`, at commit ca6e2e460): the tekken word classes, digits in right-aligned groups of three (`\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`, then `\p{N}{1,2}`), the punctuation and whitespace alternatives as for tekken, `ignore_merges = true`, `add_bos = true`, `clean_spaces = false`.
+- The chat template stored in the GGUF renders through AnviLLM's existing template path; if it does not, add what it needs.
+- [ ] **Step 1: Write the failing tests** (synthetic vocabulary, no model file): digit grouping ("1234567" → "1", "234", "567"), letter-case word splits, punctuation with trailing newlines and slashes, whitespace runs, and whole-word lookup before merges.
+- [ ] **Step 2:** Run them; they fail.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run them and the existing tokenizer tests; commit.
+- [ ] **Step 5: Bench check on the real file.** `bench/nano/tokenize_check.jl` tokenizes the six rendered prompts and the six llama.cpp transcripts, and compares the ids with llama.cpp's `llama-tokenize` on the same text: equal everywhere. Commit the script.
+
 ### Task 8: Real-model acceptance and measurement
 
 Run on galen through `gpu_safe.sh`, one job at a time, each with a timeout. No new code except a bench script `bench/nano/accept.jl`.
