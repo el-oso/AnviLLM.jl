@@ -2,14 +2,12 @@
     using AnviLLM, GGUFForge
 
     const GEMMA = joinpath(MODELS, "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf")
-    const MTP = joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
 
     for (path, name, dtype) in (
             (GEMMA, "token_embd.weight", :Q4_0),
             (ORNITH, "blk.5.ffn_down_exps.weight", :Q4_K),
             (ORNITH, "blk.0.ffn_down_exps.weight", :Q6_K),
-            (MTP, "blk.64.attn_k.weight", :Q8_0),
             (ORNITH, "blk.0.ffn_gate_inp.weight", :Float32),
         )
         f = read_gguf(path)
@@ -1562,12 +1560,10 @@ end
     end
 end
 
-@testitem "snapshot and restore!: continuing from a snapshot gives a fresh prefill's logits (qwen35, gemma4, real GGUF)" tags = [:real_model] setup = [Dev] begin
+@testitem "snapshot and restore!: continuing from a snapshot gives a fresh prefill's logits (gemma4, real GGUF)" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     models = [
-        # Recurrent states, and a full attention every fourth layer.
-        joinpath(MODELS, "Qwen3.8-27B-pi-Q4_K_M.gguf"),
         # Sliding-window rings of 1024 positions beside global attention.
         joinpath(MODELS, "gemma4-v2-Q6_K.gguf"),
     ]

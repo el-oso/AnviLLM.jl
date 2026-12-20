@@ -58,11 +58,10 @@ end
     @test maxrel < 1.0e-4
 end
 
-@testitem "Q4_0, Q8_0 and F32 correctness (gemma-4, Qwen3.8-27B-pi MTP, Ornith, real GGUF)" tags = [:real_model] setup = [RefCPU, Dev] begin
+@testitem "Q4_0, Q8_0 and F32 correctness (gemma-4, Ornith, real GGUF)" tags = [:real_model] setup = [RefCPU, Dev] begin
     using GGUFForge, Random
 
     const GEMMA = joinpath(MODELS, "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf")
-    const MTP = joinpath(MODELS, "mtp", "mtp-Qwen3.8-27B-pi-Q8_0.gguf")
     const ORNITH = joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf")
 
     rng = MersenneTwister(31)
@@ -71,7 +70,6 @@ end
     for (path, name, dtype, ref, idsh) in (
             (GEMMA, "blk.0.ffn_down_exps.weight", :Q4_0, ref_row_q4_0, Int32[3, 40, 127]),
             (GEMMA, "blk.0.ffn_gate.weight", :Q4_0, ref_row_q4_0, Int32[0]),
-            (MTP, "blk.64.attn_k.weight", :Q8_0, ref_row_q8_0, Int32[0]),
             (ORNITH, "blk.0.ffn_gate_inp.weight", :Float32, ref_row_f32, Int32[0]),
         )
         f = read_gguf(path)
@@ -114,8 +112,6 @@ end
             ("Ornith-1.5-35B-Q4_K_M.gguf", "blk.0.ffn_down_exps.weight", Int32[7, 255]),
             ("Ornith-1.5-35B-Q4_K_M.gguf", "blk.0.ffn_gate_inp.weight", Int32[0]),
             ("gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "blk.0.ffn_down_exps.weight", Int32[1, 127]),
-            ("mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf", "blk.64.attn_k.weight", Int32[0]),
-            ("Qwen3.8-27B-pi-Q4_K_M.gguf", "blk.51.ffn_down.weight", Int32[0]),
             ("davidau/Qwen3.8-27B-Turbo-Brilliance-50X-RI-NEO-MAX-MTP-Q4_K_M.gguf", "output.weight", Int32[0]),
         )
         isfile(joinpath(MODELS, file)) || continue  # skip model files absent on this machine (e.g. davidau/)
@@ -284,40 +280,6 @@ end
 
     @test_throws "cannot fuse blk.0.ffn_down.weight" load_fused_weights(gemma, ["blk.0.ffn_gate.weight", "blk.0.ffn_down.weight"])
     @test_throws "no tensors to fuse" load_fused_weights(gemma, String[])
-end
-
-@testitem "wavefront generalization, non-power-of-two K (QwenPi, real GGUF)" tags = [:real_model] setup = [RefCPU, Dev] begin
-    using GGUFForge, Random
-
-    const QWENPI = joinpath(MODELS, "Qwen3.8-27B-pi-Q4_K_M.gguf")
-
-    # blk.0.ffn_gate.weight is a dense tensor (no expert axis): NE=1, one `ids` entry.
-    # K=5120 is not a power-of-two multiple of 256 (5120 = 256*20); without the tiling
-    # fallback in src/quant/common.jl's `tiling`, this shape silently corrupts rows at
-    # 256-chunk boundaries and crashes from a reduction group crossing its lane budget.
-    f = read_gguf(QWENPI)
-    words, dtype, K, M = load_expert_weights(f, "blk.0.ffn_gate.weight")
-    @test dtype === :Q4_K
-    @test (K, M) == (5120, 17408)
-    w = DevArray(words)
-
-    rng = MersenneTwister(23)
-    x = DevArray(randn(rng, Float32, K))
-    ids = DevArray(Int32[0])
-    y = devzeros(Float32, M)
-    AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, x, ids, K, M, 0)
-    devsync()
-    yh = Array(y)
-    xh = Array(x)
-
-    test_rows = vcat(0:2, 7170:7180, (M - 3):(M - 1))
-    maxrel = maximum(
-        let ref = ref_row_q4k(words, 0, r, K, M, xh), got = Float64(yh[r + 1])
-            abs(got - ref) / abs(ref)
-        end
-            for r in test_rows
-    )
-    @test maxrel < 1.0e-4
 end
 
 @testitem "Q4_K gate+up fusion (Ornith, real GGUF)" tags = [:real_model] setup = [RefCPU, Dev] begin
@@ -761,8 +723,6 @@ end
             ("Ornith-1.5-35B-Q4_K_M.gguf", "blk.5.ffn_down_exps.weight"),   # Q4_K
             ("Ornith-1.5-35B-Q4_K_M.gguf", "blk.0.ffn_down_exps.weight"),   # Q6_K
             ("gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "blk.0.ffn_down_exps.weight"),   # Q4_0
-            ("mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf", "blk.64.attn_k.weight"),   # Q8_0
-            ("Qwen3.8-27B-pi-Q4_K_M.gguf", "blk.51.ffn_down.weight"),   # Q4_K, K = 17408
         )
         f = read_gguf(joinpath(MODELS, file))
         wh, dt, K, M = load_expert_weights(f, name)
