@@ -23,7 +23,7 @@ file, without its trailing newline; not together with `--api-key`), and `--ssl-c
 `-j`/`--json-schema` and `-jf`/`--json-schema-file` (see [Constrained output](#constrained-output)), and `--cache-type-k`
 and `--cache-type-v` (the key and value cache types, by llama.cpp's names; `f16`, the default,
 or `f32`, the same for both), and `--context-shift` and `--keep` (see [Context shift](#context-shift)), and `--expert-cache-mib` (see
-[Expert offload](#expert-offload)), and the RoPE options (see [RoPE scaling](#rope-scaling)).
+[Expert offload](#expert-offload)), `--expert-static-mib`, `--expert-host-mib`, `--expert-calibration` and `--host-budget-mib` (see [Expert tiers](#expert-tiers)), and the RoPE options (see [RoPE scaling](#rope-scaling)).
 `~/.julia/bin` must be on `PATH`. A `--ctx` whose states, with the margin of the
 [router's contexts](#router-mode), do not fit in the device memory left after the weights
 stops the load with an error.
@@ -121,6 +121,18 @@ names `--expert-cache-mib`). llama.cpp has no option for a cache of experts on t
 A model that was loaded with offload is unmapped when it is closed (a router switching models, or the server
 stopping): the file's mapping is registered for device copies, and a second mapping of the same file cannot be
 registered while an earlier one exists.
+
+### Expert tiers
+
+With `--expert-cache-mib`, three more options split the experts of a model between memory tiers (`AnviLLM.load_model`'s `expert_static_mib`, `expert_host_mib` and `expert_calibration`):
+
+- `--expert-calibration PATH`: a file `AnviLLM.write_calibration` wrote for this model, with how often each expert was chosen. The experts that rank highest per byte fill the tiers in order.
+- `--expert-static-mib N`: `N` MiB of device slots hold the highest ranked experts for good (default 0; it needs `--expert-host-mib` or `--expert-calibration`). They count in the model's device weights, in the load check and in the [router's contexts](#router-mode), beside the `--expert-cache-mib` slots.
+- `--expert-host-mib N`: the next `N` MiB of experts live in pinned host memory, read from the file once at load (default 0). The experts that fit neither tier are read from the file when a token chooses them.
+
+The tiers need `--expert-cache-mib`, at least 2 Julia threads (`JULIA_NUM_THREADS=2`: the disk tier reads on a second one, as the upload does) and Linux; the store is not available elsewhere. With `--models-dir`, set `expert_static_mib`, `expert_host_mib` and `expert_calibration` in the model's `.anvillm.toml` file (the calibration path is relative to that file).
+
+The host tier and the prompt cache (`--cache-ram`, up to 7.7 GiB of host memory when full) share the process's host memory. `--host-budget-mib N` (default 16384) bounds `--expert-host-mib` plus `--cache-ram`, both in MiB: the server stops at start, naming both sizes and the budget, when a single model's two exceed it, and a router lists a model whose two exceed it with that message as its error and does not load it. A `--cache-ram` of -1 (no limit) counts as 0 in the sum.
 
 ## Constrained output
 
@@ -329,8 +341,8 @@ one model on the GPU at a time. `/v1/models` lists them all; a request loads the
 `model` field names, after the running request has finished and the loaded model has been
 freed (its state, draft head, weights and tokenizer). Requests run one at a time, as with
 one model. The log reports each load and unload with its time, context and the free device
-memory. `--ctx`, `--alias`, `--draft`, `--draft-max`, `--context-shift`, `--keep` and `--expert-cache-mib` apply to one model and are
-rejected with `--models-dir`; the other options are the same, and `--cache-type-k` and
+memory. `--ctx`, `--alias`, `--draft`, `--draft-max`, `--context-shift`, `--keep`, `--expert-cache-mib`, `--expert-static-mib`, `--expert-host-mib` and `--expert-calibration` apply to one model and are
+rejected with `--models-dir`; the other options (`--host-budget-mib` among them) are the same, and `--cache-type-k` and
 `--cache-type-v` apply to every model whose override file does not set its own.
 
 **Which files are models.** A GGUF file is a model when it has a chat template, an
@@ -394,7 +406,7 @@ file, relative to the override file, or `false` for no drafting), `draft_max`, `
 (a file of 0-based token ids, one per line, relative to the override file: the draft head then
 scores and proposes only those tokens; see [Speculative decoding](speculative.md)),
 `cache_type_k` and `cache_type_v` (as `--cache-type-k` and `--cache-type-v`), `context_shift` and `keep`
-(as `--context-shift` and `--keep`), `expert_cache_mib` (a positive integer, as `--expert-cache-mib`), the RoPE keys (see [RoPE scaling](#rope-scaling)), and a
+(as `--context-shift` and `--keep`), `expert_cache_mib` (a positive integer, as `--expert-cache-mib`), `expert_static_mib` and `expert_host_mib` (integers of at least 0) and `expert_calibration` (a file, relative to the override file; it must exist), as `--expert-static-mib`, `--expert-host-mib` and `--expert-calibration`, the RoPE keys (see [RoPE scaling](#rope-scaling)), and a
 `[sampling]` table of request defaults (`temperature`, `top_k`, `top_p`, `min_p`,
 `repeat_penalty`, `frequency_penalty`, `presence_penalty`, `repeat_last_n`, and the sampler fields above) that apply when a request leaves
 them out. For example, `Qwen3.8-27B-pi-Q4_K_M.anvillm.toml` holding `alias = "qwenpi-27b"`

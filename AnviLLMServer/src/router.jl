@@ -197,7 +197,8 @@ end
 
 """
     memory_layout(f; chunk = 512, snapshots = 4, draft = nothing, draft_max = 0, head = draft_max > 0,
-                  cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(), expert_cache_mib = nothing) -> MemoryLayout
+                  cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(), expert_cache_mib = nothing,
+                  expert_static_mib = 0) -> MemoryLayout
 
 What serving the model in GGUF file `f` takes, with prompt chunks of `chunk` positions, the
 engine's `snapshots` and key and value caches stored in formats `cache_k` and `cache_v`.
@@ -206,11 +207,13 @@ With `head` (default: when `draft_max > 0`), the draft head of `draft` (a GGUF f
 (if a separate file), its one attention layer's cache and its chunk buffers; without it the drafts come from n-gram lookups alone.
 With `expert_cache_mib`, the experts of the model's own layers stay in host memory: the weights count
 the cache's `expert_cache_mib` MiB of device slots in place of them.
+`expert_static_mib` MiB of further device slots hold the experts that stay on the device (`AnviLLM.load_model`).
 """
 function memory_layout(
         f; chunk::Integer = 512, snapshots::Integer = 4, draft = nothing, draft_max::Integer = 0, head::Bool = draft_max > 0,
         cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(),
         expert_cache_mib::Union{Nothing, Integer} = nothing,
+        expert_static_mib::Integer = 0,
     )
     md = f.metadata
     attention, recurrent = layer_shapes(md)
@@ -222,6 +225,7 @@ function memory_layout(
     # The main model's `token_embd` stays in host memory when its recipe says so.
     AnviLLM.keeps_embedding_on_host(f) && (weights -= length(GGUFForge.raw_tensor_bytes(f, "token_embd.weight")))
     isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f))
+    weights += Int(expert_static_mib) << 20
     if head
         # The head is one full-attention layer of the target's shape (qwen35's nextn block).
         hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v, reach = dense_reach(md))
@@ -305,7 +309,8 @@ largest that fits), its trained context, the [`MemoryLayout`](@ref), the samplin
 of its override file, `error`, a problem with its override file reported when the model
 is requested, the key and value cache formats, `draft_vocab`, the token id list the draft
 head is limited to (`nothing`: the whole vocabulary), the `context_shift`, `keep`, `expert_cache_mib`, `ctx_checkpoints`,
-`checkpoint_min_step` and `cache_ram_mib` settings of [`Engine`](@ref).
+`checkpoint_min_step` and `cache_ram_mib` settings, and the expert store options `expert_static_mib`, `expert_host_mib`
+and `expert_calibration`,  of [`Engine`](@ref).
 """
 struct ModelEntry
     id::String
@@ -331,10 +336,14 @@ struct ModelEntry
     ctx_checkpoints::Int
     checkpoint_min_step::Int
     cache_ram_mib::Int
+    expert_static_mib::Int
+    expert_host_mib::Int
+    expert_calibration::Union{Nothing, String}
 end
 ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING, nothing, (;))
 ModelEntry(args::Vararg{Any, 18}) = ModelEntry(args..., nothing, (;))
 ModelEntry(args::Vararg{Any, 20}) = ModelEntry(args..., DEFAULT_CTX_CHECKPOINTS, DEFAULT_CHECKPOINT_MIN_STEP, DEFAULT_CACHE_RAM_MIB)
+ModelEntry(args::Vararg{Any, 23}) = ModelEntry(args..., 0, 0, nothing)
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
@@ -424,7 +433,7 @@ end
 # The n-gram options of `AnviLLM.Lookup` by their llama.cpp flag names with underscores (`spec_ngram_mod_n_match`), and its cache files.
 const LOOKUP_INT_KEYS = Tuple(replace(n[3:end], '-' => '_') for n in LOOKUP_INT_FLAGS)
 const LOOKUP_FILE_KEYS = ("lookup_cache_static", "lookup_cache_dynamic")
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", ROPE_OVERRIDE_KEYS...)
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", ROPE_OVERRIDE_KEYS...)
 # The request fields an override file's `sampling` table sets, and those of them that are counts.
 const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty_last_n", "min_keep")
 const SAMPLING_KEYS = (
@@ -443,7 +452,9 @@ relative to the override file's directory, or `false` for no drafting), `draft_m
 directory), a `sampling` table of request defaults, `cache_type_k`/`cache_type_v` (names as
 [`cache_format`](@ref) takes them), and `context_shift` (a boolean) and `keep` (an integer of at
 least -1) as [`Engine`](@ref) takes them, and `expert_cache_mib` (a positive integer: the MiB of device slots for experts kept in
-host memory, as `--expert-cache-mib`), `spec_type` (llama.cpp's `--spec-type` list; without `draft-mtp` the model runs without its
+host memory, as `--expert-cache-mib`), `expert_static_mib` and `expert_host_mib` (integers of at least 0: MiB of device slots and of pinned host memory for the
+experts the calibration ranks highest, as `--expert-static-mib` and `--expert-host-mib`), `expert_calibration` (a file, relative to the override file's
+directory, that must exist; `--expert-calibration`), `spec_type` (llama.cpp's `--spec-type` list; without `draft-mtp` the model runs without its
 draft head), the n-gram options named as the flags with underscores (`spec_ngram_mod_n_match`, `spec_ngram_simple_size_m`, ...; integers),
 `lookup_cache_static` / `lookup_cache_dynamic` (files, relative to the override file's directory; the static one must exist), and
 `ctx_checkpoints`, `checkpoint_min_step` (integers of at least 0) and `cache_ram_mib` (an integer of at least -1), as `--ctx-checkpoints`,
@@ -474,6 +485,14 @@ function read_override(path::AbstractString)
         elseif d !== false
             bad("draft must be a file name or false")
         end
+    end
+    for k in ("expert_static_mib", "expert_host_mib")
+        haskey(t, k) && !(t[k] isa Integer && t[k] >= 0) && bad("$k must be a non-negative integer")
+    end
+    if haskey(t, "expert_calibration")
+        t["expert_calibration"] isa String || bad("expert_calibration must be a file name")
+        t["expert_calibration"] = d = abspath(dirname(path), t["expert_calibration"])
+        isfile(d) || bad("the expert calibration file $d does not exist")
     end
     if haskey(t, "draft_vocab")
         t["draft_vocab"] isa String || bad("draft_vocab must be a file name")
@@ -583,6 +602,7 @@ function discover_models!(
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16", log::IO = devnull,
         rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
         ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
+        host_budget_mib::Integer = DEFAULT_HOST_BUDGET_MIB,
     )
     read_mapped(p) = (f = AnviLLM.read_split_gguf(p); push!(files, f); f)
     isdir(dir) || throw(ArgumentError("no such directory: $dir"))
@@ -663,11 +683,16 @@ function discover_models!(
         cache_k = cache_format(get(o, "cache_type_k", cache_type_k))
         cache_v = cache_format(get(o, "cache_type_v", cache_type_v))
         expert_cache_mib = get(o, "expert_cache_mib", nothing)
-        if !isnothing(expert_cache_mib) && isnothing(err) && iszero(expert_bytes(f))
-            err = "expert_cache_mib needs a model with expert tensors; $p has none"
+        expert_static_mib, expert_host_mib = Int(get(o, "expert_static_mib", 0)), Int(get(o, "expert_host_mib", 0))
+        expert_calibration = get(o, "expert_calibration", nothing)
+        entry_cache_ram = Int(get(o, "cache_ram_mib", cache_ram_mib))
+        isnothing(err) && (err = host_budget_error(expert_host_mib, entry_cache_ram, host_budget_mib))
+        expert_options = !isnothing(expert_cache_mib) || expert_static_mib > 0 || expert_host_mib > 0 || !isnothing(expert_calibration)
+        if expert_options && isnothing(err) && iszero(expert_bytes(f))
+            err = "the expert options need a model with expert tensors; $p has none"
         end
         layout = try
-            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_mapped(draft), draft_max = max(draft_max, lookup_max), head = !isnothing(draft), cache_k, cache_v, expert_cache_mib)
+            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_mapped(draft), draft_max = max(draft_max, lookup_max), head = !isnothing(draft), cache_k, cache_v, expert_cache_mib, expert_static_mib)
         catch e
             e isa ArgumentError || rethrow()
             println(log, "skipping $p: ", e.msg)
@@ -690,7 +715,8 @@ function discover_models!(
                 alias, alias == id ? String[] : [id], p, arch, draft, draft_max, get(o, "ctx", nothing),
                 trained, layout, sampling, err,
                 cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib, entry_rp, spec_type, lookup_options,
-                Int(get(o, "ctx_checkpoints", ctx_checkpoints)), Int(get(o, "checkpoint_min_step", checkpoint_min_step)), Int(get(o, "cache_ram_mib", cache_ram_mib)),
+                Int(get(o, "ctx_checkpoints", ctx_checkpoints)), Int(get(o, "checkpoint_min_step", checkpoint_min_step)), entry_cache_ram,
+                expert_static_mib, expert_host_mib, expert_calibration,
             )
         )
         println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
@@ -876,6 +902,9 @@ function router_models_json(r::Router)
             isnothing(e.draft) || append!(args, ["--draft", e.draft, "--draft-max", string(e.draft_max)])
             isnothing(e.spec_type) || append!(args, ["--spec-type", e.spec_type])
             isnothing(e.expert_cache_mib) || append!(args, ["--expert-cache-mib", string(e.expert_cache_mib)])
+            e.expert_static_mib > 0 && append!(args, ["--expert-static-mib", string(e.expert_static_mib)])
+            e.expert_host_mib > 0 && append!(args, ["--expert-host-mib", string(e.expert_host_mib)])
+            isnothing(e.expert_calibration) || append!(args, ["--expert-calibration", e.expert_calibration])
             status = obj("value" => value, "args" => args)
             if haskey(r.failed, e.id)
                 status["failed"] = true
@@ -942,7 +971,7 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
     end
     return Engine(
         e.path; ctx, chunk, alias = e.id, lookup, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
-        e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.rope,
+        e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.expert_static_mib, e.expert_host_mib, e.expert_calibration, e.rope,
         e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib,
     )
 end
@@ -962,11 +991,12 @@ function serve_models(
         constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing, prefill_assistant::Bool = true,
         rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
         ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
+        host_budget_mib::Integer = DEFAULT_HOST_BUDGET_MIB,
         reasoning_budget::Integer = -1, reasoning_budget_message::AbstractString = "", kw...,
     )
     serve_credentials(api_key, api_key_file, ssl_cert, ssl_key) # fail before reading the models
     ui_root(ui)
-    entries = discover_models(dir; chunk, cache_type_k, cache_type_v, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib, log = stderr)
+    entries = discover_models(dir; chunk, cache_type_k, cache_type_v, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib, host_budget_mib, log = stderr)
     isempty(entries) && throw(ArgumentError("no models to serve in $dir"))
     function load(e)
         engine = load_engine(e; chunk)

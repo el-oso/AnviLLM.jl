@@ -793,6 +793,16 @@ end
         @test byid["M"].draft == joinpath(dir, "mtp", "mtp-A-Q8_0.gguf") && byid["M"].draft_max == 4
         @test byid["M"].draft_vocab == joinpath(dir, "mtp", "A.vocab.txt") && isnothing(b.draft_vocab)
 
+        # The expert host tier and the prompt cache share the host budget; the override file holds the tier options.
+        sfile = joinpath(dir, "split", "S.anvillm.toml")
+        write_toml(sfile, Dict("expert_host_mib" => 10000, "cache_ram_mib" => 8192))
+        s = only(e for e in S.discover_models(dir) if e.id == "S")
+        @test occursin("expert_host_mib = 10000", s.error) && occursin("host_budget_mib = 16384", s.error)
+        s = only(e for e in S.discover_models(dir; host_budget_mib = 20000) if e.id == "S")
+        @test s.expert_host_mib == 10000 && iszero(s.expert_static_mib) && isnothing(s.expert_calibration)
+        @test !occursin("host_budget_mib", something(s.error, ""))
+        rm(sfile)
+
         bad = joinpath(dir, "bad.toml")
         write_toml(bad, Dict("contxt" => 1))
         @test_throws "unknown key contxt" S.read_override(bad)
@@ -820,6 +830,17 @@ end
         @test_throws "expert_cache_mib must be a positive integer" S.read_override(bad)
         write_toml(bad, Dict("expert_cache_mib" => 2048))
         @test S.read_override(bad) == Dict("expert_cache_mib" => 2048)
+        for k in ("expert_static_mib", "expert_host_mib")
+            write_toml(bad, Dict(k => -1))
+            @test_throws "$k must be a non-negative integer" S.read_override(bad)
+            write_toml(bad, Dict(k => 1.5))
+            @test_throws "$k must be a non-negative integer" S.read_override(bad)
+        end
+        write_toml(bad, Dict("expert_calibration" => "none.bin"))
+        @test_throws "the expert calibration file $(joinpath(dir, "none.bin")) does not exist" S.read_override(bad)
+        write(joinpath(dir, "cal.bin"), "x")
+        write_toml(bad, Dict("expert_static_mib" => 0, "expert_host_mib" => 4096, "expert_calibration" => "cal.bin"))
+        @test S.read_override(bad) == Dict("expert_static_mib" => 0, "expert_host_mib" => 4096, "expert_calibration" => joinpath(dir, "cal.bin"))
         write(bad, "ctx = ")
         @test_throws ArgumentError S.read_override(bad)
 
@@ -1107,6 +1128,24 @@ end
     end
     @test_throws "use --expert-cache-mib N" S.parse_serve_args(["m.gguf", "--n-cpu-moe=8"])
     @test occursin("--expert-cache-mib N", S.USAGE)
+end
+
+@testitem "the host budget bounds the expert host tier and the prompt cache together" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+
+    @test isnothing(S.host_budget_error(8192, 8192, 16384))
+    @test isnothing(S.host_budget_error(0, 8192, 16384))
+    msg = S.host_budget_error(10000, 8192, 16384)
+    @test occursin("expert_host_mib = 10000", msg) && occursin("cache_ram_mib = 8192", msg) && occursin("host_budget_mib = 16384", msg)
+    _, o = S.parse_serve_args(["m.gguf", "--expert-static-mib", "0", "--expert-host-mib=4096", "--expert-calibration", "c.bin"])
+    @test o[:expert_static_mib] == 0 && o[:expert_host_mib] == 4096 && o[:expert_calibration] == "c.bin"
+    @test_throws "--expert-host-mib needs a non-negative integer" S.parse_serve_args(["m.gguf", "--expert-host-mib", "-1"])
+    @test_throws "--expert-calibration applies to one model" S.parse_serve_args(["--models-dir", "d", "--expert-calibration", "c.bin"])
+    @test occursin("--expert-host-mib N", S.USAGE) && occursin("--host-budget-mib N", S.USAGE)
+    @test_throws "--host-budget-mib needs a positive integer" S.parse_serve_args(["m.gguf", "--host-budget-mib", "0"])
+    _, o = S.parse_serve_args(["--models-dir", "d", "--host-budget-mib", "20000"])
+    @test o[:host_budget_mib] == 20000
 end
 
 @testitem "requests: logit_bias, ignore_eos, token limits and the penalty window (real vocabulary)" tags = [:real_model] begin

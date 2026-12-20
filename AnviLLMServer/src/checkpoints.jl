@@ -8,6 +8,22 @@ const DEFAULT_CHECKPOINT_MIN_STEP = 8192
 "Default `--cache-ram`, in MiB: host memory for prompts the engine is not holding."
 const DEFAULT_CACHE_RAM_MIB = 8192
 
+# Host memory, in MiB, that one loaded model's expert host tier and prompt cache may take together.
+const DEFAULT_HOST_BUDGET_MIB = 16384
+
+"""
+    host_budget_error(expert_host_mib, cache_ram_mib, host_budget_mib) -> Union{Nothing, String}
+
+The message that says the expert host tier and the prompt cache (`cache_ram_mib`, counted as 0 when it is
+unlimited or negative) together exceed `host_budget_mib`, or `nothing` when they fit or there is no host tier.
+"""
+function host_budget_error(expert_host_mib::Integer, cache_ram_mib::Integer, host_budget_mib::Integer)
+    iszero(expert_host_mib) && return nothing
+    total = expert_host_mib + max(cache_ram_mib, 0)
+    total <= host_budget_mib && return nothing
+    return "expert_host_mib = $expert_host_mib and cache_ram_mib = $cache_ram_mib take $total MiB of host memory, over host_budget_mib = $host_budget_mib (--host-budget-mib)"
+end
+
 # llama-server's `--slot-prompt-similarity`: the held prompt serves a request that shares this
 # fraction of the request's tokens, provided it shares half of its own.
 const SLOT_PROMPT_SIMILARITY = 0.1f0

@@ -131,8 +131,8 @@ end
 """
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2, lookup = nothing,
            draft_vocab = nothing, defaults = Dict(), constraint = nothing, fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
-           context_shift = false, keep = 0, expert_cache_mib = nothing, rope = RopeScaling(),
-           ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192)
+           context_shift = false, keep = 0, expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0,
+           expert_calibration = nothing, rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192)
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
@@ -164,6 +164,11 @@ least 2 threads); replies are the same as with every expert on the device. The f
 unmapped when the engine is closed or its load fails: a second mapping of a file cannot be
 registered for device copies while an earlier one exists, and the garbage collector unmaps a
 dropped one only when it happens to run.
+
+With `expert_host_mib` or an `expert_calibration` (the path of a file `AnviLLM.write_calibration` wrote for this model), the experts
+are held in tiers (`AnviLLM.load_model`): `expert_static_mib` MiB of device slots hold the experts the calibration ranks highest,
+the next `expert_host_mib` MiB live in pinned host memory, and the rest are read from the file. The tiers need `expert_cache_mib`,
+Linux, and 2 or more Julia threads.
 
 With `context_shift`, a reply that fills the context does not end: when the state holds `ctx - 1`
 tokens, the engine discards half of those after the first `keep` (`-1`: the whole prompt; a
@@ -268,7 +273,8 @@ function Engine(
         defaults::AbstractDict = Dict{String, Any}(), constraint::Union{Nothing, Constraint} = nothing,
         fit_ctx = nothing, cache_k::AnviLLM.KVFormat = AnviLLM.F16Format(),
         cache_v::AnviLLM.KVFormat = AnviLLM.F16Format(), context_shift::Bool = false, keep::Integer = 0,
-        expert_cache_mib::Union{Nothing, Integer} = nothing, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
+        expert_cache_mib::Union{Nothing, Integer} = nothing, expert_static_mib::Integer = 0, expert_host_mib::Integer = 0,
+        expert_calibration::Union{Nothing, AbstractString} = nothing, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
         ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
     )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
@@ -299,7 +305,7 @@ function Engine(
     template = ChatTemplate(template_source)
     offloaded = isnothing(expert_cache_mib) ? GGUFForge.GGUFFile[] : [f]
     model = try
-        load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib, rope)
+        load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, rope)
     catch
         foreach(unmap!, offloaded)
         rethrow()

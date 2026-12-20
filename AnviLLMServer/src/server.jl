@@ -442,6 +442,7 @@ end
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
           ssl_key = nothing, draft = nothing, draft_max = 2, spec_type = nothing, lookup_options = (;), ui = nothing, watchdog = WATCHDOG,
           cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0, expert_cache_mib = nothing,
+          expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing, host_budget_mib = 16384,
           rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192,
           reasoning_budget = -1, reasoning_budget_message = "") -> ModelServer
 
@@ -469,6 +470,8 @@ With `constraint`, a [`Constraint`](@ref), replies to requests that give no `gra
 `response_format` are constrained by it.
 With `expert_cache_mib`, a mixture-of-experts model's experts stay in host memory and the device holds
 that many MiB of expert slots (see [`Engine`](@ref)).
+With `expert_host_mib` or an `expert_calibration`, the experts are held in tiers: `expert_static_mib` MiB of device slots, `expert_host_mib` MiB of pinned host memory, the rest in the file (see [`Engine`](@ref)).
+The host tier and the prompt cache (`cache_ram_mib`) must fit in `host_budget_mib` MiB together, or `serve` throws `ArgumentError`.
 With `chat_template_kwargs`, an object, its entries are the chat template's variables for every request, under the entries of the request's own `chat_template_kwargs`.
 Without `prefill_assistant`, a request whose last message is the assistant's keeps it as a whole message instead of continuing it.
 With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.cpp's `--rope-scaling` and `--yarn-*` options do (see [`Engine`](@ref)).
@@ -483,6 +486,8 @@ function serve(
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16",
         context_shift::Bool = false, keep::Integer = 0,
         expert_cache_mib::Union{Nothing, Integer} = nothing,
+        expert_static_mib::Integer = 0, expert_host_mib::Integer = 0, expert_calibration::Union{Nothing, AbstractString} = nothing,
+        host_budget_mib::Integer = DEFAULT_HOST_BUDGET_MIB,
         constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing,
         prefill_assistant::Bool = true, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
         ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
@@ -491,12 +496,14 @@ function serve(
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
+    msg = host_budget_error(expert_host_mib, cache_ram_mib, host_budget_mib)
+    isnothing(msg) || throw(ArgumentError(msg))
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
     defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
     prefill_assistant || (defaults["prefill_assistant"] = false)
     reasoning_budget_defaults!(defaults, reasoning_budget, reasoning_budget_message)
     lookup = spec_lookup(spec_type, draft, lookup_options)
-    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
+    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -566,7 +573,8 @@ model under DIR, one at a time: a request loads the model its "model" field name
 
 options:
   --models-dir DIR serve the models under DIR (not with MODEL.gguf, --ctx, --alias, --draft,
-                   --draft-max, --context-shift, --keep, --expert-cache-mib; NAME.anvillm.toml beside NAME.gguf sets those per model)
+                   --draft-max, --context-shift, --keep, --expert-cache-mib, --expert-static-mib,
+                   --expert-host-mib, --expert-calibration; NAME.anvillm.toml beside NAME.gguf sets those per model)
   --host HOST      address to listen on (default 127.0.0.1)
   --port PORT      port to listen on (default 8080)
   --ctx N          context length in tokens (default 32768)
@@ -603,6 +611,14 @@ options:
                    Replies are unchanged; needs Julia with 2 or more threads (JULIA_NUM_THREADS=2). Not
                    llama.cpp's --n-cpu-moe, which counts layers; with --models-dir, set
                    expert_cache_mib in the model's .anvillm.toml file
+  --expert-static-mib N, --expert-host-mib N   with --expert-cache-mib, hold experts in tiers: N MiB of
+                   device slots for the experts --expert-calibration ranks highest (default 0), and N MiB of
+                   pinned host memory for the next ones (default 0); the rest are read from the file.
+                   Linux only; needs 2 or more Julia threads; --expert-static-mib needs one of the others
+  --expert-calibration PATH   a file AnviLLM.write_calibration wrote for this model: the experts' use counts that rank
+                   them for the tiers (with --models-dir, set it in the model's .anvillm.toml file)
+  --host-budget-mib N   host memory the expert host tier and --cache-ram may take together (default 16384);
+                   a model whose two exceed it is refused
   --rope-scaling T  RoPE frequency scaling method: none, linear or yarn (default: the model's, linear when it gives none)
   --rope-scale N   RoPE context scaling factor: frequencies are divided by N (--rope-freq-scale 1/N)
   --rope-freq-base N   RoPE base frequency (default: the model's); not for sliding-window layers
@@ -730,8 +746,8 @@ function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
     rope_args = Dict{Symbol, Any}()
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--reasoning-budget" => :reasoning_budget, "--reasoning-budget-message" => :reasoning_budget_message, "--chat-template-kwargs" => :chat_template_kwargs, ROPE_FLAGS...)
-    numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--expert-static-mib" => :expert_static_mib, "--expert-host-mib" => :expert_host_mib, "--expert-calibration" => :expert_calibration, "--host-budget-mib" => :host_budget_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--reasoning-budget" => :reasoning_budget, "--reasoning-budget-message" => :reasoning_budget_message, "--chat-template-kwargs" => :chat_template_kwargs, ROPE_FLAGS...)
+    numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib, :host_budget_mib)
     lookup_args = Dict{Symbol, Any}()
     # llama.cpp's n-gram flags: the keyword of `AnviLLM.Lookup` is the flag's name with underscores; the sizes are checked there.
     for n in LOOKUP_INT_FLAGS
@@ -786,6 +802,10 @@ function parse_serve_args(args)
                 lookup_args[key] = n
             elseif key in (:lookup_cache_static, :lookup_cache_dynamic)
                 lookup_args[key] = String(value)
+            elseif key in (:expert_static_mib, :expert_host_mib)
+                n = tryparse(Int, value)
+                (isnothing(n) || n < 0) && throw(ArgumentError("$name needs a non-negative integer, got \"$value\""))
+                options[key] = n
             elseif key in (:ctx_checkpoints, :checkpoint_min_step)
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 0) && throw(ArgumentError("$name needs a non-negative integer, got \"$value\""))
@@ -815,7 +835,7 @@ function parse_serve_args(args)
         isnothing(path) || throw(ArgumentError("give a model file or --models-dir, not both"))
         # The default, as llama.cpp accepts it for any server.
         get(options, :context_shift, true) || delete!(options, :context_shift)
-        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:spec_type, "--spec-type"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"))
+        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:spec_type, "--spec-type"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"), (:expert_static_mib, "--expert-static-mib"), (:expert_host_mib, "--expert-host-mib"), (:expert_calibration, "--expert-calibration"))
             haskey(options, key) && throw(ArgumentError("$flag applies to one model; with --models-dir, set it in the model's .anvillm.toml file"))
         end
     else
