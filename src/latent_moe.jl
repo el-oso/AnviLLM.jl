@@ -117,10 +117,11 @@ builds it (`build_moe`). The block reads two inputs: the `shortcut` (the layer's
 `shared`. The `k` experts of largest `sigmoid(logit) + bias` ([`route_sigmoid_topk!`](@ref), `scale` times the
 weights normalized over them) each compute `down_e (relusq_clamp.(up_e latent))`; their weighted sum is
 normalized by `routed_norm` (RMS) and projected back by `latent_up`, and added to `shared h`.
-`up_exps` and `down_exps` hold every expert's matrix one after another; they may differ in format.
+`up_exps` and `down_exps` hold every expert's matrix one after another; they may differ in format. With `offload` (an
+`ExpertLayer`, src/offload.jl) they are the slots of its pool, and a block routes, breaks for the experts and then computes.
 [`count_experts!`](@ref) switches on a tally of the experts the decode steps choose.
 """
-struct LatentMoE{R <: QWeight, B, L <: QWeight, U <: QWeight, D <: QWeight, V, P <: QWeight, S <: ReluSqFFN}
+struct LatentMoE{R <: QWeight, B, L <: QWeight, U <: QWeight, D <: QWeight, V, P <: QWeight, S <: ReluSqFFN, O}
     router::R
     bias::B
     latent_down::L
@@ -132,7 +133,8 @@ struct LatentMoE{R <: QWeight, B, L <: QWeight, U <: QWeight, D <: QWeight, V, P
     k::Int
     scale::Float32
     counts::Base.RefValue{Any}  # the device tally of `count_experts!`, or `nothing`
-    function LatentMoE(router::R, bias::B, latent_down::L, up_exps::U, down_exps::D, routed_norm::V, latent_up::P, shared::S; k::Integer = 10, scale::Real = 3.16f0) where {R <: QWeight, B, L <: QWeight, U <: QWeight, D <: QWeight, V, P <: QWeight, S <: ReluSqFFN}
+    offload::O                  # the block's `ExpertLayer` when its experts are offloaded, else `nothing`
+    function LatentMoE(router::R, bias::B, latent_down::L, up_exps::U, down_exps::D, routed_norm::V, latent_up::P, shared::S; k::Integer = 10, scale::Real = 3.16f0, offload = nothing) where {R <: QWeight, B, L <: QWeight, U <: QWeight, D <: QWeight, V, P <: QWeight, S <: ReluSqFFN}
         E, n = router.M, router.K
         d, F = latent_down.M, up_exps.M
         latent_down.K == n || throw(DimensionMismatch(lazy"latent_down takes $(latent_down.K) values, the router $n"))
@@ -144,10 +146,10 @@ struct LatentMoE{R <: QWeight, B, L <: QWeight, U <: QWeight, D <: QWeight, V, P
         length(bias) == E || throw(DimensionMismatch(lazy"bias has $(length(bias)) values for $E experts"))
         for (name, w) in (("up_exps", up_exps), ("down_exps", down_exps))
             ne = n_experts(w.fmt, w.data, w.K, w.M)
-            ne == E || throw(DimensionMismatch(lazy"$name holds $ne experts, the router scores $E"))
+            ne == E || !isnothing(offload) && ne >= E || throw(DimensionMismatch(lazy"$name holds $ne experts, the router scores $E"))
         end
         1 <= k <= E || throw(ArgumentError(lazy"cannot route to $k of $E experts"))
-        return new{R, B, L, U, D, V, P, S}(router, bias, latent_down, up_exps, down_exps, routed_norm, latent_up, shared, Int(k), Float32(scale), Ref{Any}(nothing))
+        return new{R, B, L, U, D, V, P, S, typeof(offload)}(router, bias, latent_down, up_exps, down_exps, routed_norm, latent_up, shared, Int(k), Float32(scale), Ref{Any}(nothing), offload)
     end
 end
 
@@ -157,10 +159,12 @@ latent_size(moe::LatentMoE) = moe.latent_down.M
 # experts' activations and outputs, their weighted sum, and the shared block's activations and output.
 function buffers(moe::LatentMoE, ::Nothing; tokens::Integer = 1)
     E, n, d, F, k = moe.router.M, moe.router.K, latent_size(moe), moe.up_exps.M, moe.k
-    return (
+    base = (
         lm_logits = E * tokens, lm_ids = (Int32, k * tokens), lm_rw = k * tokens, lm_latent = d * tokens, lm_act = F * k * tokens,
         lm_stage = d * k * tokens, lm_acc = d * tokens, lm_sact = moe.shared.up.M * tokens, lm_shared = n * tokens,
     )
+    isnothing(moe.offload) && return base
+    return merge(base, (lm_sids = (Int32, k * tokens), lm_e2s = (Int32, E)))
 end
 
 buffers(f::ReluSqFFN, ::Nothing; tokens::Integer = 1) = (lm_sact = f.up.M * tokens,)
@@ -185,6 +189,41 @@ function latent_moe_column!(out, moe::LatentMoE, h, shortcut, buf, eps, ids0)
     shared = view(buf.lm_shared, eachindex(out))
     relusq_ffn!(shared, moe.shared, h, view(buf.lm_sact, 1:(moe.shared.up.M)), (y, w, x) -> matvec!(y, w, x, ids0))
     out .+= shared
+    return out
+end
+
+# The block's output for `T` positions (at most `COLS_MAX`) with offloaded experts into `out`, each as `latent_moe_column!`
+# computes it: the routers first, then the break (src/offload.jl), which leaves the slots of the chosen experts in
+# `buf.lm_sids`, then each position's experts. What does not depend on the experts (the latent vectors and the
+# shared block) is computed between the point the break publishes the ids and the wait for the experts.
+function latent_moe_offloaded!(out, moe::LatentMoE, h, shortcut, buf, eps, ids0, T)
+    E, n, d, F, k = moe.router.M, moe.router.K, latent_size(moe), moe.up_exps.M, moe.k
+    cols(v, w, t) = view(v, ((t - 1) * w + 1):(t * w))
+    logits = view(buf.lm_logits, 1:E)
+    for t in 1:T
+        matvec!(logits, moe.router, cols(shortcut, n, t), ids0)
+        route_sigmoid_topk!(cols(buf.lm_ids, k, t), cols(buf.lm_rw, k, t), logits, moe.bias, moe.scale)
+    end
+    ob = (; ids = buf.lm_ids, sids = buf.lm_sids, pred = buf.lm_ids, e2s = buf.lm_e2s)
+    layer = moe.offload
+    offload_publish!(layer, ob, T)
+    for t in 1:T
+        matvec!(cols(buf.lm_latent, d, t), moe.latent_down, cols(shortcut, n, t), ids0)
+        relusq_ffn!(cols(buf.lm_shared, n, t), moe.shared, cols(h, n, t), view(buf.lm_sact, 1:(moe.shared.up.M)), (y, w, x) -> matvec!(y, w, x, ids0))
+    end
+    offload_break!(layer, ob, T)
+    for t in 1:T
+        a = view(buf.lm_act, 1:(F * k))
+        sids = cols(buf.lm_sids, k, t)
+        matvec_gather!(moe.up_exps.fmt, a, moe.up_exps.data, cols(buf.lm_latent, d, t), sids, d, F, 0)
+        a .= relusq_clamp.(a)
+        acc = cols(buf.lm_acc, d, t)
+        matvec_gather_routed!(moe.down_exps.fmt, view(buf.lm_stage, 1:(d * k)), acc, moe.down_exps.data, a, sids, cols(buf.lm_rw, k, t), F, d, F)
+        rmsnorm!(acc, acc, moe.routed_norm, eps, d)
+        o = cols(out, n, t)
+        matvec!(o, moe.latent_up, acc, ids0)
+        o .+= cols(buf.lm_shared, n, t)
+    end
     return out
 end
 

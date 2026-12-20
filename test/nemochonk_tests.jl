@@ -934,3 +934,128 @@ end
     end
     release!(m)
 end
+
+@testmodule TierSetup begin
+    using AnviLLM
+
+    export tiny_cache_mib, hash_run
+
+    # The smallest expert cache (MiB) a nemochonk model loads with: each pool holds just over one layer's experts, so decode
+    # evicts and a chunk's experts beyond the slots are uploaded again.
+    function tiny_cache_mib(f, DevArray; kwargs...)
+        return findfirst(1:64) do mib
+            try
+                release!(load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, kwargs...))
+                true
+            catch e
+                e isa ArgumentError && occursin("a prompt chunk needs at least", e.msg) || rethrow()
+                false
+            end
+        end
+    end
+
+    # Hashes of the logits after a chunked prompt, three short chunks, and 32 decode steps, and the tokens decoded.
+    function hash_run(m, DevArray; graphs)
+        toks = Int32.(mod.(7 .* (1:70) .+ 3, 500))
+        st = ModelState(m, DevArray; nctx = 256, chunk = 16, graphs)
+        h = UInt[]
+        logits_hash() = push!(h, hash(reinterpret(UInt32, Array(st.logits))))
+        prefill!(st, m, toks)
+        logits_hash()
+        for r in 0:2
+            prefill!(st, m, Int32.(mod.(13 .* (1:3) .+ r, 500)), 70 + 3r)
+            logits_hash()
+        end
+        greedy!(st)
+        out = Int[]
+        for p in 79:110
+            push!(out, only(Array(st.row)))
+            forward!(st, m, p)
+            logits_hash()
+            greedy!(st)
+        end
+        release!(st)
+        return h, out
+    end
+end
+
+@testitem "tiered expert store: chunks, decode steps and short verification chunks equal the all-on-device model's bit for bit" setup = [Dev, TierSetup] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    counts = AnviLLM.record_expert_counts(m, [Int32.(mod.(7 .* (1:5) .+ 3, 500))]; tokens = 12)
+    expected = hash_run(m, DevArray; graphs = true)
+    @test hash_run(m, DevArray; graphs = false) == expected
+    release!(m)
+    cal = AnviLLM.write_calibration(joinpath(mktempdir(), "tier.experts.toml"), f, counts)
+
+    # One MiB of static slots and one of host tier hold a few experts each; the rest of the 48 are on disk.
+    tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal)
+    mib = tiny_cache_mib(f, DevArray; tiers...)
+    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, tiers...)
+    tier = m.offload.store.tier
+    @test all(t -> count(==(t), tier) > 0, (AnviLLM.TIER_STATIC, AnviLLM.TIER_HOST, AnviLLM.TIER_DISK))
+    @test hash_run(m, DevArray; graphs = true) == expected
+    s = offload_stats(m)
+    @test s.static_hits > 0 && s.host_misses > 0 && s.disk_reads > 0
+    @test s.demand_misses == s.host_misses + s.disk_reads
+    reset_offload_stats!(m)
+    @test hash_run(m, DevArray; graphs = false) == expected
+    @test offload_stats(m).disk_reads > 0
+    release!(m)
+
+    # Without a calibration the experts are ranked in layer order; the host tier alone changes no result.
+    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, expert_host_mib = 1)
+    @test hash_run(m, DevArray; graphs = true) == expected
+    release!(m)
+end
+
+@testitem "a host tier that cannot be allocated fails the load with its size and frees what was allocated" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+    settle() = (GC.gc(true); AnviLLM.reclaim_device_memory!(DEV_BACKEND); AnviLLM.free_device_memory(DEV_BACKEND))
+    release!(load_model(f, DevArray; warm = false, nctx = 64, expert_cache_mib = 8, expert_host_mib = 1))
+    before = settle()
+    asked = Int[]
+    old = AnviLLM.HOST_TIER_ALLOC[]
+    AnviLLM.HOST_TIER_ALLOC[] = (backend, T, n) -> (push!(asked, n); error("injected: no pinned memory"))
+    err = try
+        load_model(f, DevArray; warm = false, nctx = 64, expert_cache_mib = 8, expert_host_mib = 1)
+    catch e
+        e
+    finally
+        AnviLLM.HOST_TIER_ALLOC[] = old
+    end
+    @test err isa ErrorException
+    @test length(asked) == 1 && asked[1] > 0
+    @test occursin("host tier of $(asked[1]) bytes", err.msg) && occursin("injected: no pinned memory", err.msg)
+    @test settle() == before
+    # The seam restored, the same load works.
+    release!(load_model(f, DevArray; warm = false, nctx = 64, expert_cache_mib = 8, expert_host_mib = 1))
+end
+
+@testitem "a short read of a disk-tier expert throws and uploads nothing" setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    path = joinpath(mktempdir(), "short.gguf")
+    cp(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16), path)
+    f = read_gguf(path)
+    # Every expert is on disk but those of the one static MiB.
+    m = load_model(f, DevArray; warm = false, nctx = 64, expert_cache_mib = 8, expert_static_mib = 1, expert_host_mib = 1)
+    off = m.offload
+    store = off.store
+    l, e = Tuple(first(findall(==(AnviLLM.TIER_DISK), store.tier)))
+    src = AnviLLM.source(store, l, e - 1)
+    @test src isa AnviLLM.DiskSrc
+    # Cuts the file in the middle of that expert's down matrix: it and everything after it are short.
+    open(io -> truncate(io, src.down + store.down_len[l] ÷ 2), path, "r+")
+    layer = off.layers[l]
+    AnviLLM.acquire!(layer, e - 1, true)
+    @test_throws "short read" AnviLLM.wait_idle!(off.uploader)
+    @test off.uploader.queued[] == 0
+    @test AnviLLM.table_get(off.mail.tab, layer.base + e - 1) == -1
+    @test off.stats.disk_reads == 1
+    release!(m)
+end

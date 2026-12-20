@@ -18,7 +18,11 @@ nc_ffn!(u, f::ReluSqFFN, h, shortcut, st, m) =
     relusq_ffn!(u, f, h, view(st.buf.lm_sact, 1:(f.up.M)), (y, w, x) -> matvec!(y, w, x, m.ids0))
 function nc_ffn!(u, f::LatentMoE, h, shortcut, st, m)
     isnothing(shortcut) && throw(ArgumentError("a LatentMoE reads the layer's moe_read: the block has none"))
-    latent_moe_column!(u, f, h, shortcut, st.buf, m.eps, m.ids0)
+    if isnothing(f.offload)
+        latent_moe_column!(u, f, h, shortcut, st.buf, m.eps, m.ids0)
+    else
+        latent_moe_offloaded!(u, f, h, shortcut, st.buf, m.eps, m.ids0, 1)
+    end
     if !isnothing(f.counts[])
         isnothing(st.graphs) || throw(ArgumentError(COUNTING_NEEDS_NO_GRAPHS))
         tally_experts!(f, view(st.buf.lm_ids, 1:(f.k)))
@@ -133,7 +137,11 @@ function chunk_latent_moe!(out, moe::LatentMoE, h, shortcut, st, m, T)
     pre = st.pre
     b = pre.buf
     E, n, d, F, k = moe.router.M, moe.router.K, latent_size(moe), moe.up_exps.M, moe.k
+    if T > COLS_MAX && !mma_products(get_backend(out)) && !isnothing(moe.offload)
+        throw(ArgumentError("prompt chunks of more than $COLS_MAX positions with offloaded experts need the tile multiplies"))
+    end
     if T <= COLS_MAX || !mma_products(get_backend(out))
+        isnothing(moe.offload) || return latent_moe_offloaded!(out, moe, h, shortcut, b, m.eps, m.ids0, T)
         for t in 0:(T - 1)
             col = (t * n + 1):((t + 1) * n)
             latent_moe_column!(view(out, col), moe, view(h, col), view(shortcut, col), b, m.eps, m.ids0)
@@ -146,7 +154,9 @@ function chunk_latent_moe!(out, moe::LatentMoE, h, shortcut, st, m, T)
     ids = view(b.lm_ids, 1:S)
     rw = view(b.lm_rw, 1:S)
     route_sigmoid_topk!(ids, rw, logits, moe.bias, moe.scale; n = E)
+    isnothing(moe.offload) || offload_break!(moe.offload, (; ids = b.lm_ids, e2s = b.lm_e2s), T)
     slots = expert_slots!(pre.slots, ids, E, k, T)
+    isnothing(moe.offload) || remap_tiles!(slots, b.lm_e2s)
     latent = view(b.lm_latent, 1:(d * T))
     chunk_matmul!(pre, latent, moe.latent_down, shortcut, T)
     act = view(b.lm_act, 1:(F * S))

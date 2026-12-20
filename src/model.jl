@@ -633,7 +633,8 @@ greedy!(st::ModelState) = greedy!(st.row, st.logits, st.bestv, st.besti)
 """
     load_model(f::GGUFForge.GGUFFile, to_device; warm = true, nctx = 4096, cache_k = F16Format(),
                cache_v = F16Format(),
-               expert_cache_mib = nothing, trace_experts = false, expert_prefetch = 0, rope = RopeScaling()) -> Model
+               expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing,
+               trace_experts = false, expert_prefetch = 0, rope = RopeScaling()) -> Model
 
 The model in GGUF file `f`, its weights moved to the device by `to_device` (e.g.
 `ROCArray`), built by the recipe registered for its `general.architecture`. Throws
@@ -658,22 +659,43 @@ expert a break demanded (`m.offload.trace`). Each layer starts uploading the
 `expert_prefetch` experts its router ranks best for the next layer (at least the number the model
 routes to; 0: that number).
 
+With `expert_host_mib` or an `expert_calibration` (the path of a file [`write_calibration`](@ref) wrote for this model), the
+experts are kept in three tiers (src/expert_store.jl) instead of the mapped file, which is then not read at all: the experts
+that the calibration's counts rank highest per byte fill `expert_static_mib` of device slots for good, the next
+`expert_host_mib` live in pinned host memory (read from the file once, at load), and the rest are read from the file when
+a miss needs them. `expert_cache_mib` still sizes the slots filled by use. Without a calibration, experts are ranked in
+layer and expert order. `expert_static_mib` needs one of the other two.
+
 With `rope`, a [`RopeScaling`](@ref), the rotary embedding of every attention layer is scaled as llama.cpp's
 `--rope-scaling` and `--yarn-*` options do, over the file's own `rope.scaling` keys; a draft head must be loaded with the same.
 """
 function load_model(
         f::GGUFForge.GGUFFile, to_device; warm::Bool = true, nctx::Integer = 4096,
         cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format(),
-        expert_cache_mib::Union{Nothing, Integer} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0,
+        expert_cache_mib::Union{Nothing, Integer} = nothing, expert_static_mib::Integer = 0, expert_host_mib::Integer = 0,
+        expert_calibration::Union{Nothing, AbstractString} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0,
         rope::RopeScaling = NO_ROPE_SCALING,
     )
     arch = get(f.metadata, "general.architecture", nothing)
     arch isa AbstractString || throw(ArgumentError(lazy"the GGUF has no general.architecture: $(repr(arch))"))
     check_formats(f)
     settle_frees!(get_backend(to_device(UInt8[])))
+    tiered = expert_host_mib > 0 || !isnothing(expert_calibration)
+    expert_static_mib > 0 && !tiered && throw(ArgumentError("expert_static_mib needs expert_host_mib or an expert_calibration"))
+    tiered && isnothing(expert_cache_mib) && throw(ArgumentError("expert_host_mib and expert_calibration need expert_cache_mib: the experts are offloaded"))
     cache_bytes = isnothing(expert_cache_mib) ? nothing : Int(expert_cache_mib) << 20
-    check_fits(f, get_backend(to_device(UInt8[])); cache_bytes)
-    offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch)
+    backend = get_backend(to_device(UInt8[]))
+    check_fits(f, backend; cache_bytes = isnothing(cache_bytes) ? nothing : cache_bytes + Int(expert_static_mib) << 20)
+    store = nothing
+    if tiered
+        counts = if isnothing(expert_calibration)
+            zeros(Int, expert_shape(f))
+        else
+            read_calibration(expert_calibration, f; model_path = first(data_file_offset(f)))
+        end
+        store = ExpertStore(f, counts; backend, vram_static_bytes = Int(expert_static_mib) << 20, host_bytes = Int(expert_host_mib) << 20)
+    end
+    offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch, store)
     loader = WeightLoader(to_device; deferred = warm, offload, rope)
     m = nothing
     try

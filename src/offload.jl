@@ -100,6 +100,10 @@ by the use counts of their experts (`rank`, least used first). The first `nscrat
 scratch ring (`ring` the last one handed out): experts the chunk does not keep are uploaded
 there, over one another. The others are resident: an expert takes the slot of the next least used
 one (`cursor` in `rank`) only when it is used more than the expert there.
+
+After the `nslots` slots of the list come `nstatic` slots that hold one expert each for good: they are filled when the
+offload is made and are in no list, so no eviction, ranking or chunk logic touches them. The slot after them is a spare
+the device never looks up (`prime_pools!`).
 """
 mutable struct ExpertPool{G, D}
     gu::G
@@ -120,9 +124,10 @@ mutable struct ExpertPool{G, D}
     cursor::Int
     ring::Int
     limbo::Vector{Tuple{Int32, Int32}}
+    nstatic::Int
 end
 
-function ExpertPool(gu, down, gu_bytes, down_bytes, nslots, nscratch)
+function ExpertPool(gu, down, gu_bytes, down_bytes, nslots, nscratch; nstatic::Integer = 0)
     nslots >= 1 || throw(ArgumentError("an expert pool needs at least one slot"))
     nscratch < nslots || throw(ArgumentError("an expert pool needs more slots than its scratch ring"))
     prev = Int32.(0:(nslots - 1))
@@ -130,7 +135,7 @@ function ExpertPool(gu, down, gu_bytes, down_bytes, nslots, nscratch)
     next[end] = 0
     return ExpertPool(
         gu, down, Int(gu_bytes), Int(down_bytes), Int(nslots), fill(Int32(-1), nslots), prev, next, Int32(1), Int32(nslots),
-        zeros(Int, nslots), zeros(Int8, nslots), fill(false, nslots), Int32.(1:nslots), Int(nscratch), nscratch + 1, 0, Tuple{Int32, Int32}[],
+        zeros(Int, nslots), zeros(Int8, nslots), fill(false, nslots), Int32.(1:nslots), Int(nscratch), nscratch + 1, 0, Tuple{Int32, Int32}[], Int(nstatic),
     )
 end
 
@@ -201,7 +206,8 @@ end
 # --- Uploads -----------------------------------------------------------------------------
 
 # One expert's upload into `slot` of `pool`: `gate`, `up` and `down` are its bytes in host memory,
-# `key` the expert's index in the slot table.
+# `key` the expert's index in the slot table. `staging` is the number of the staging buffer (`DiskReader`) the
+# bytes are in, which the copies' event releases, or 0.
 struct UploadRequest{P}
     pool::P
     slot::Int
@@ -213,7 +219,10 @@ struct UploadRequest{P}
     up_len::Int
     down_len::Int
     demand::Bool
+    staging::Int
 end
+UploadRequest(pool, slot, key, gate, up, src_down, gate_len, up_len, down_len, demand) =
+    UploadRequest(pool, slot, key, gate, up, src_down, gate_len, up_len, down_len, demand, 0)
 
 # The slot table: `tab[key + 1]` is the 0-based slot holding expert `key` once its upload has finished,
 # else -1; the device reads it in place. It lives in host memory so that the host is its only
@@ -256,6 +265,7 @@ mutable struct Uploader
     outstanding::Threads.Atomic{Int}
     task::Task
     tab::Vector{Int32}
+    reader::Any
 end
 
 take_queued!(u::Uploader, q) = (Threads.atomic_sub!(u.queued, 1); popfirst!(q))
@@ -298,8 +308,9 @@ end
 # Reports filled the slots of the oldest started uploads whose events have completed.
 function finish_done!(u::Uploader, backend, events, inflight, p::UploadProgress)
     while p.finished < p.issued && event_done(backend, events[p.finished % MAX_INFLIGHT + 1])
-        pool, s, key = popfirst!(inflight)
+        pool, s, key, stg = popfirst!(inflight)
         finish_slot!(u.tab, pool, s, key)
+        stg > 0 && release_staging!(u.reader, stg)
         Threads.atomic_sub!(u.outstanding, 1)
         p.finished += 1
         p.t = time_ns()
@@ -318,7 +329,7 @@ check_upload_progress(p::UploadProgress) =
 # failure they are left alone, since copies recorded before them may still be running.
 function upload_loop(u::Uploader, backend)
     events = [event_create(backend) for _ in 1:MAX_INFLIGHT]
-    inflight = Tuple{Any, Int, Int}[]
+    inflight = Tuple{Any, Int, Int, Int}[]
     p = UploadProgress(0, 0, time_ns())
     while true
         finish_done!(u, backend, events, inflight, p)
@@ -337,35 +348,156 @@ function upload_loop(u::Uploader, backend)
         pool = r.pool
         gu0 = (r.slot - 1) * pool.gu_bytes
         down0 = (r.slot - 1) * pool.down_bytes
-        copy_to_device_async!(pool.gu, gu0, r.gate, r.gate_len)
+        r.gate_len > 0 && copy_to_device_async!(pool.gu, gu0, r.gate, r.gate_len)
         r.up_len > 0 && copy_to_device_async!(pool.gu, gu0 + r.gate_len, r.up, r.up_len)
         copy_to_device_async!(pool.down, down0, r.src_down, r.down_len)
         event_record!(backend, events[p.issued % MAX_INFLIGHT + 1])
         p.issued == p.finished && (p.t = time_ns())
         p.issued += 1
-        push!(inflight, (pool, r.slot, r.key))
+        push!(inflight, (pool, r.slot, r.key, r.staging))
     end
     foreach(ev -> event_destroy!(backend, ev), events)
     return nothing
 end
 
-function Uploader(backend, tab::Vector{Int32})
+function Uploader(backend, tab::Vector{Int32}; store = nothing)
     Threads.nthreads() >= 2 ||
         throw(ArgumentError("expert offload uploads on a second thread: start Julia with at least 2 threads (-t 2)"))
     lck = ReentrantLock()
-    u = Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab)
+    u = Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing)
     u.task = spawn_on_device(() -> upload_loop(u, backend), backend)
+    isnothing(store) || (u.reader = DiskReader(u, store))
     return u
 end
 
 # Queues an upload; a demanded one goes ahead of those fetched ahead.
 function submit!(u::Uploader, r::UploadRequest, demand::Bool)
     Threads.atomic_add!(u.outstanding, 1)
+    enqueue!(u, r, demand)
+    return nothing
+end
+
+# Queues a request that is already counted as outstanding.
+function enqueue!(u::Uploader, r::UploadRequest, demand::Bool)
     Threads.atomic_add!(u.queued, 1)
     lock(u.lock) do
         push!(demand ? u.hi : u.lo, r)
         notify(u.cond)
     end
+    return nothing
+end
+
+# --- Reads of disk-tier experts ------------------------------------------------------------
+
+# One disk-tier expert's upload into `slot` of `pool`, its bytes still in the file (`src`, a `DiskSrc`).
+struct ReadRequest{P}
+    pool::P
+    slot::Int
+    key::Int
+    src::Any
+    gate_len::Int
+    up_len::Int
+    down_len::Int
+    demand::Bool
+end
+
+# The task that reads disk-tier experts into the store's staging buffers and hands each to the uploader
+# as an `UploadRequest`, so that the uploader never waits for the disk. `hi` and `lo` are its requests as the
+# uploader's, `free` the numbers of the staging buffers not in use: one returns when the copies that read it have
+# finished (`release_staging!`), and only then is it read into again.
+mutable struct DiskReader
+    lock::ReentrantLock
+    cond::Threads.Condition
+    hi::Vector{Any}
+    lo::Vector{Any}
+    free::Vector{Int}
+    closed::Bool
+    store::Any
+    task::Task
+end
+
+function DiskReader(u::Uploader, store)
+    lck = ReentrantLock()
+    rd = DiskReader(lck, Threads.Condition(lck), Any[], Any[], collect(1:length(store.staging)), false, store, current_task())
+    rd.task = Threads.@spawn read_loop(rd, u)
+    return rd
+end
+
+# The next request, the demanded ones first; `:closed` once none is waiting and the reader is closed.
+function next_read!(rd::DiskReader)
+    lock(rd.lock)
+    return try
+        while true
+            isempty(rd.hi) || return popfirst!(rd.hi)
+            isempty(rd.lo) || return popfirst!(rd.lo)
+            rd.closed && return :closed
+            wait(rd.cond)
+        end
+    finally
+        unlock(rd.lock)
+    end
+end
+
+# Takes a free staging buffer, waiting for one.
+function take_staging!(rd::DiskReader)
+    lock(rd.lock)
+    return try
+        while isempty(rd.free)
+            wait(rd.cond)
+        end
+        popfirst!(rd.free)
+    finally
+        unlock(rd.lock)
+    end
+end
+
+function release_staging!(rd::DiskReader, i::Integer)
+    lock(rd.lock) do
+        push!(rd.free, Int(i))
+        notify(rd.cond)
+    end
+    return nothing
+end
+
+function read_loop(rd::DiskReader, u::Uploader)
+    store = rd.store
+    while true
+        r = next_read!(rd)
+        r === :closed && break
+        i = take_staging!(rd)
+        buf = store.staging[i]
+        read_expert!(store, r.src, r.gate_len, r.up_len, r.down_len, buf)
+        p = pointer(buf)
+        enqueue!(u, UploadRequest(r.pool, r.slot, r.key, p, p + r.gate_len, p + r.gate_len + r.up_len, r.gate_len, r.up_len, r.down_len, r.demand, i), r.demand)
+    end
+    return nothing
+end
+
+# Queues the read of a disk-tier expert, counted as an outstanding upload.
+function submit_read!(u::Uploader, r::ReadRequest, demand::Bool)
+    rd = u.reader
+    Threads.atomic_add!(u.outstanding, 1)
+    lock(rd.lock) do
+        push!(demand ? rd.hi : rd.lo, r)
+        notify(rd.cond)
+    end
+    return nothing
+end
+
+# Moves the queued read into `slot` of `pool`, if one is waiting among those fetched ahead, to the demanded ones.
+function promote_read!(rd::DiskReader, pool, slot::Integer)
+    lock(rd.lock) do
+        i = findfirst(r -> r.pool === pool && r.slot == slot, rd.lo)
+        isnothing(i) || push!(rd.hi, popat!(rd.lo, i))
+    end
+    return nothing
+end
+
+# Throws the error of a failed upload or read task.
+function check_tasks(u::Uploader)
+    istaskfailed(u.task) && fetch(u.task)
+    rd = u.reader
+    !isnothing(rd) && istaskfailed(rd.task) && fetch(rd.task)
     return nothing
 end
 
@@ -376,15 +508,16 @@ function promote!(u::Uploader, pool, slot::Integer)
         i = findfirst(r -> r.pool === pool && r.slot == slot, u.lo)
         isnothing(i) || push!(u.hi, popat!(u.lo, i))
     end
+    isnothing(u.reader) || promote_read!(u.reader, pool, slot)
     return nothing
 end
 
 # Waits until `done()` holds, which the upload task must be alive to bring about; throws when the
-# task failed or `WAIT_NS` passed.
-function wait_until(done, u::Uploader, what)
+# upload or read task failed (unless `check` is false) or `WAIT_NS` passed.
+function wait_until(done, u::Uploader, what; check::Bool = true)
     t0 = time_ns()
     while !done()
-        istaskfailed(u.task) && fetch(u.task)
+        check && check_tasks(u)
         if time_ns() - t0 > WAIT_NS
             state = istaskdone(u.task) ? "ended" : "not ended"
             throw(ErrorException(lazy"timed out waiting for $what ($(u.outstanding[]) uploads outstanding, $(u.queued[]) queued, the upload task has $state)"))
@@ -397,13 +530,24 @@ end
 # Waits until every upload requested so far has finished.
 wait_idle!(u::Uploader) = wait_until(() -> u.outstanding[] <= 0, u, "the uploads of experts")
 
-# Finishes the queued uploads, the task's copies under way included, and ends the task.
+# Finishes the queued reads and uploads, the task's copies under way included, and ends the tasks.
 function close_uploader!(u::Uploader)
-    lock(u.lock) do
-        u.closed = true
-        notify(u.cond)
+    rd = u.reader
+    try
+        if !isnothing(rd)
+            lock(rd.lock) do
+                rd.closed = true
+                notify(rd.cond)
+            end
+            istaskdone(rd.task) || wait_until(() -> istaskdone(rd.task), u, "the read task to end"; check = false)
+        end
+    finally
+        lock(u.lock) do
+            u.closed = true
+            notify(u.cond)
+        end
+        istaskdone(u.task) || wait_until(() -> istaskdone(u.task), u, "the upload task to end"; check = false)
     end
-    istaskdone(u.task) || wait_until(() -> istaskdone(u.task), u, "the upload task to end")
     return nothing
 end
 
@@ -423,8 +567,11 @@ mutable struct OffloadStats
     streamed::Int
     prefetch_requested::Int
     prefetch_dropped::Int
+    static_hits::Int
+    host_misses::Int
+    disk_reads::Int
 end
-OffloadStats() = OffloadStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+OffloadStats() = OffloadStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 """
     ExpertOffload
@@ -480,6 +627,7 @@ mutable struct ExpertOffload <: OffloadHost
     marked::Bool
     owner::Any
     registered::Vector{Ptr{UInt8}}
+    store::Any
 end
 
 # Ends the upload task after its queued uploads and frees what the offload holds on the host and
@@ -499,6 +647,7 @@ function release_offload!(o::ExpertOffload, seen = IdSet{Any}())
         foreach(p -> unregister_range!(o.backend, p), o.registered)
         foreach(v -> host_free(o.backend, v), (o.hids, o.hpred, o.hsids, o.he2s, o.mail.host, o.mail.tab))
         free_arrays!(o.mail.ctr)
+        isnothing(o.store) || close_store!(o.store)
     end
     return nothing
 end
@@ -640,9 +789,14 @@ function reclaim!(off::ExpertOffload, idle::Bool)
     return nothing
 end
 
-# Marks slot `s`, which holds an expert asked for, as used by the current break; a demanded
-# one still being filled is added to the uploads a direct break waits for (`wait_slots!`).
+# Marks slot `s`, which holds an expert asked for, as used by the current break; a demanded one still being filled is
+# added to the uploads a direct break waits for (`wait_slots!`). A static slot is in no list and is never filled again:
+# it is only counted.
 function hit!(off::ExpertOffload, pool::ExpertPool, s::Integer, demand::Bool)
+    if s > pool.nslots
+        demand && (off.stats.static_hits += 1)
+        return nothing
+    end
     touch!(pool, s)
     pool.stamp[s] = off.epoch
     demand || return nothing
@@ -672,13 +826,33 @@ function fill_slot!(off::ExpertOffload, layer::ExpertLayer, e::Integer, v::Integ
     recent ? touch!(pool, v) : cool!(pool, v)
     pool.pending[v] = 1
     demand && !off.live && push!(off.waiting, (pool, Int(v)))
-    submit!(
-        off.uploader, UploadRequest(
+    submit_expert!(off, layer, e, pool, v, key, demand)
+    return v
+end
+
+# Queues the upload of expert `e` of `layer` into slot `v` of `pool` from where its bytes are: the mapped file, or
+# the store's host tier or disk tier.
+function submit_expert!(off::ExpertOffload, layer::ExpertLayer, e::Integer, pool, v::Integer, key::Integer, demand::Bool)
+    store = off.store
+    if isnothing(store)
+        r = UploadRequest(
             pool, Int(v), key, pointer(layer.gate) + Int(e) * layer.gate_len, pointer(layer.up) + Int(e) * layer.up_len,
             pointer(layer.down) + Int(e) * layer.down_len, layer.gate_len, layer.up_len, layer.down_len, demand,
-        ), demand,
-    )
-    return v
+        )
+        submit!(off.uploader, r, demand)
+        return nothing
+    end
+    src = source(store, layer.index + 1, e)
+    if src isa HostSrc
+        off.stats.host_misses += 1
+        p = src.ptr
+        r = UploadRequest(pool, Int(v), key, p, p + layer.gate_len, p + layer.gate_len + layer.up_len, layer.gate_len, layer.up_len, layer.down_len, demand)
+        submit!(off.uploader, r, demand)
+    else
+        off.stats.disk_reads += 1
+        submit_read!(off.uploader, ReadRequest(pool, Int(v), key, src, layer.gate_len, layer.up_len, layer.down_len, demand), demand)
+    end
+    return nothing
 end
 
 # Ranks the slots of every pool by the use counts of their experts, after halving the counts so
@@ -1092,7 +1266,7 @@ function process_break!(layer::ExpertLayer, T::Integer)
         e = hids[i]
         0 <= e < off.E || throw(ArgumentError(lazy"the device chose expert $e of 0:$(off.E - 1)"))
         s = off.slot_of[layer.base + e + 1]
-        s > 0 && (pool.stamp[s] = off.epoch)
+        0 < s <= pool.nslots && (pool.stamp[s] = off.epoch)
         missing_expert |= table_get(mail.tab, layer.base + e) < 0
     end
     missing_expert && !isnothing(off.fault) && off.fault(:before_ack, off.served)
@@ -1113,7 +1287,7 @@ function process_break!(layer::ExpertLayer, T::Integer)
         t_pred = time_ns()
         while host_flag(mail, MAIL_PSEQ) - off.served % Int32 < 0
             check_gave_up(mail)
-            istaskfailed(off.uploader.task) && fetch(off.uploader.task)
+            check_tasks(off.uploader)
             GC.safepoint()
             time_ns() - t_pred > 10^10 && throw(ErrorException(lazy"the device did not publish the prediction of break $(off.served) in 10 s"))
         end
@@ -1138,7 +1312,7 @@ function serve_step!(off::ExpertOffload, T::Integer)
             t0 = time_ns()
             while host_flag(mail, MAIL_SEQ) - off.served % Int32 < 0
                 check_gave_up(mail)
-                istaskfailed(off.uploader.task) && fetch(off.uploader.task)
+                check_tasks(off.uploader)
                 GC.safepoint()
                 time_ns() - t0 > 10^10 && throw(ErrorException(lazy"the device did not reach break $(off.served) in 10 s ($(off.uploader.outstanding[]) uploads outstanding; a copy into the pools waits for the device if none ran since a kernel read them: bench/remeasure/hip_first_copy_stall.jl)"))
             end
@@ -1227,7 +1401,7 @@ function prime_pools!(off::ExpertOffload)
     wait_idle!(off.uploader)
     src = Ptr{UInt8}(pointer(off.hids))
     for pool in off.pools
-        submit!(off.uploader, UploadRequest(pool, pool.nslots + 1, -1, src, src, src, 16, 0, 16, true), true)
+        submit!(off.uploader, UploadRequest(pool, pool.nslots + pool.nstatic + 1, -1, src, src, src, 16, 0, 16, true), true)
     end
     wait_idle!(off.uploader)
     off.marked = false
@@ -1321,7 +1495,8 @@ function prefault!(bytes::AbstractVector{UInt8})
 end
 
 # The (gate, up, down) tensors of layer `L` of `f` as `tensor_layout` returns them, or `nothing`. A file
-# with one fused `ffn_gate_up_exps.weight` (gate rows, then up rows, per expert) has an empty `up`.
+# with one fused `ffn_gate_up_exps.weight` (gate rows, then up rows, per expert) has an empty `up`; one with no gate
+# (`ffn_up_exps.weight` and `ffn_down_exps.weight`) an empty `gate`.
 function expert_tensors(f::GGUFForge.GGUFFile, L::Integer)
     p = "blk.$L."
     if haskey(f.index, p * "ffn_gate_up_exps.weight") && haskey(f.index, p * "ffn_down_exps.weight")
@@ -1329,34 +1504,73 @@ function expert_tensors(f::GGUFForge.GGUFFile, L::Integer)
         return (gu, (view(gu[1], 1:0), gu[2], gu[3], gu[4], 0), d)
     end
     names = (p * "ffn_gate_exps.weight", p * "ffn_up_exps.weight", p * "ffn_down_exps.weight")
-    all(n -> haskey(f.index, n), names) || return nothing
-    return map(n -> tensor_layout(f, n), names)
+    all(n -> haskey(f.index, n), names) && return map(n -> tensor_layout(f, n), names)
+    if haskey(f.index, names[2]) && haskey(f.index, names[3])
+        u, d = tensor_layout(f, names[2]), tensor_layout(f, names[3])
+        return ((view(u[1], 1:0), u[2], u[3], u[4], 0), u, d)
+    end
+    return nothing
 end
 
-"""
-    ExpertOffload(f, to_device, cache_bytes; trace = false, prefetch = 0) -> (offload, plan)
-
-The offload of the experts of GGUF file `f` (layers `blk.L.ffn_{gate,up,down}_exps.weight`, or `ffn_gate_up_exps.weight` and `ffn_down_exps.weight`)
-with `cache_bytes` of device slots, shared among the layers whose experts have the same
-formats and sizes in proportion to their number. Each layer predicts the `prefetch` best experts of the next (at
-least the number it routes to; `0`: that number). `plan` lists each layer's tensors and pool,
-for `expert_layer!`.
-"""
-function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; trace::Bool = false, prefetch::Integer = 0)
-    backend = get_backend(to_device(UInt8[]))
+# The blocks of `f` that hold experts (`blocks`, 0-based) and their `expert_tensors`. The next-token-prediction blocks
+# after the model's own layers hold experts too, which only a draft head reads.
+function expert_layers(f::GGUFForge.GGUFFile)
     arch = get(f.metadata, "general.architecture", "")
-    # The next-token-prediction blocks after the model's own layers hold experts too, which only a draft head reads.
-    nmain = Int(get(f.metadata, "$arch.block_count", typemax(Int32))) - Int(get(f.metadata, "$arch.nextn_predict_layers", 0))
+    nmain = Int(get(f.metadata, "$arch.block_count", length(f.tensor_infos))) - Int(get(f.metadata, "$arch.nextn_predict_layers", 0))
+    blocks = Int[]
     layers = Tuple[]
-    while length(layers) < nmain
-        t = expert_tensors(f, length(layers))
-        isnothing(t) && break
+    for L in 0:(nmain - 1)
+        t = expert_tensors(f, L)
+        isnothing(t) && continue
+        push!(blocks, L)
         push!(layers, t)
     end
     isempty(layers) && throw(ArgumentError("the file has no expert tensors (blk.N.ffn_gate_exps.weight, ffn_up_exps, ffn_down_exps, or ffn_gate_up_exps, ffn_down_exps) to offload"))
-    foreach(l -> foreach(t -> isempty(t[1]) || prefault!(t[1]), l), layers)
-    g1 = layers[1][1]
-    E = n_experts(g1[3], g1[1], g1[4], g1[5])
+    return blocks, layers
+end
+
+# The number of routed layers of `f` and of experts in each.
+function expert_shape(f::GGUFForge.GGUFFile)
+    _, layers = expert_layers(f)
+    g, u = layers[1][1], layers[1][2]
+    ref = isempty(g[1]) ? u : g
+    return length(layers), n_experts(ref[3], ref[1], ref[4], ref[5])
+end
+
+"""
+    ExpertOffload(f, to_device, cache_bytes; trace = false, prefetch = 0, store = nothing) -> (offload, plan)
+
+The offload of the experts of GGUF file `f` (layers `blk.L.ffn_{gate,up,down}_exps.weight`, or `ffn_gate_up_exps.weight` and `ffn_down_exps.weight`,
+or `ffn_up_exps.weight` and `ffn_down_exps.weight`)
+with `cache_bytes` of device slots, shared among the layers whose experts have the same
+formats and sizes in proportion to their number. Each layer predicts the `prefetch` best experts of the next (at
+least the number it routes to; `0`: that number). `plan` lists each routed block and its tensors and pool,
+for `expert_layer!`.
+
+With an [`ExpertStore`](@ref) `store`, whose layers are the routed ones, the experts are read from it and not
+from the mapped file: those it holds in the static tier are in slots beyond the list's, loaded now, and a miss is
+served from its host tier or read from the file. The offload owns the store and closes it with the offload or when this throws.
+"""
+function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; trace::Bool = false, prefetch::Integer = 0, store = nothing)
+    return try
+        build_offload(f, to_device, cache_bytes, trace, prefetch, store)
+    catch
+        isnothing(store) || close_store!(store)
+        rethrow()
+    end
+end
+
+function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, trace::Bool, prefetch::Integer, store)
+    backend = get_backend(to_device(UInt8[]))
+    blocks, layers = expert_layers(f)
+    isnothing(store) || size(store.tier, 1) == length(layers) ||
+        throw(DimensionMismatch(lazy"the store has $(size(store.tier, 1)) layers; the file has $(length(layers)) routed layers"))
+    isnothing(store) && foreach(l -> foreach(t -> isempty(t[1]) || prefault!(t[1]), l), layers)
+    g1, u1 = layers[1][1], layers[1][2]
+    ref = isempty(g1[1]) ? u1 : g1
+    E = n_experts(ref[3], ref[1], ref[4], ref[5])
+    isnothing(store) || size(store.tier, 2) == E ||
+        throw(DimensionMismatch(lazy"the store has $(size(store.tier, 2)) experts per layer; the file has $E"))
     classes = Dict{Any, Vector{Int}}()
     for (i, (g, u, d)) in enumerate(layers)
         push!(get!(classes, (g[3], u[3], d[3], g[4], g[5], d[4], d[5]), Int[]), i)
@@ -1371,10 +1585,12 @@ function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; t
         nslots = Int(cache_bytes * length(members) ÷ length(layers) ÷ slot_bytes)
         nslots >= E + 8 ||
             throw(ArgumentError(lazy"a cache of $(cache_bytes >> 20) MiB gives $nslots slots to layers whose experts take $slot_bytes bytes; a prompt chunk needs at least $(E + 8)"))
+        nstatic = isnothing(store) ? 0 : count(==(TIER_STATIC), view(store.tier, members, :))
         gu_T, down_T = weight_eltype(g[3]), weight_eltype(d[3])
-        gu = similar(to_device(gu_T[]), (gate_len + up_len) * (nslots + 1) ÷ sizeof(gu_T))
-        down = similar(to_device(down_T[]), down_len * (nslots + 1) ÷ sizeof(down_T))
-        pool = ExpertPool(gu, down, gate_len + up_len, down_len, nslots, E)
+        total = nslots + nstatic + 1
+        gu = similar(to_device(gu_T[]), (gate_len + up_len) * total ÷ sizeof(gu_T))
+        down = similar(to_device(down_T[]), down_len * total ÷ sizeof(down_T))
+        pool = ExpertPool(gu, down, gate_len + up_len, down_len, nslots, E; nstatic)
         push!(pools, pool)
         for i in members
             layers[i] = (layers[i]..., pool)
@@ -1383,7 +1599,7 @@ function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; t
     registered = Ptr{UInt8}[]
     try
         for l in layers, t in l[1:3]
-            isempty(t[1]) && continue
+            (isnothing(store) && !isempty(t[1])) || continue
             register_range!(backend, pointer(t[1]), length(t[1]))
             push!(registered, pointer(t[1]))
         end
@@ -1395,10 +1611,10 @@ function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; t
     mail = Mailbox(backend, to_device, length(layers) * E)
     off = try
         ExpertOffload(
-            pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, mail.tab),
+            pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, mail.tab; store),
             host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, 64), host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, E),
             -1, zeros(Int32, 64), mail, 0, false, OffloadStats(), trace ? Int32[] : nothing, Int(prefetch), Any[],
-            MAIL_SPINS, nothing, Threads.Atomic{Int}(0), false, backend, zeros(Int32, length(layers) * E), zeros(Int32, E), Int32[], false, 0, 0, true, nothing, registered,
+            MAIL_SPINS, nothing, Threads.Atomic{Int}(0), false, backend, zeros(Int32, length(layers) * E), zeros(Int32, E), Int32[], false, 0, 0, true, nothing, registered, store,
         )
     catch
         foreach(p -> unregister_range!(backend, p), registered)
@@ -1407,17 +1623,29 @@ function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; t
         host_free(backend, mail.tab)
         rethrow()
     end
-    return off, layers
+    plan = (; blocks, layers)
+    if !isnothing(store)
+        try
+            fill_tiers!(off, store, plan)
+        catch
+            release_offload!(off)
+            rethrow()
+        end
+    end
+    return off, plan
 end
 
 """
     expert_layer!(off, plan, L, router, prenorm, escale, k) -> (layer, gate_up, down)
 
-Adds layer `L` (0-based) to `off`, which routes each position to `k` experts, and returns its
-`ExpertLayer` and the `QWeight`s `gate_up` and `down` that read from its pool's slots.
+Adds layer `L` (0-based block) to `off`, which routes each position to `k` experts, and returns its
+`ExpertLayer` and the `QWeight`s `gate_up` and `down` that read from its pool's slots. Without a gate tensor,
+`gate_up` holds the up matrices alone.
 """
 function expert_layer!(off::ExpertOffload, plan, L::Integer, router, prenorm, escale, k::Integer)
-    g, u, d, pool = plan[L + 1]
+    ordinal = findfirst(==(L), plan.blocks)
+    isnothing(ordinal) && throw(ArgumentError(lazy"block $L has no experts to offload"))
+    g, u, d, pool = plan.layers[ordinal]
     gate_up = QWeight(pool.gu, g[3], g[4], g[5] + u[5])
     down = QWeight(pool.down, d[3], d[4], d[5])
     off.k in (0, k) || throw(ArgumentError(lazy"layers route to $(off.k) and $k experts"))
@@ -1426,9 +1654,10 @@ function expert_layer!(off::ExpertOffload, plan, L::Integer, router, prenorm, es
     k * COLS_MAX + npred <= MAIL_ENTRY ||
         throw(ArgumentError(lazy"routing to $k experts and predicting $npred do not fit the mailbox"))
     length(off.layers) < MAIL_ENTRIES || throw(ArgumentError(lazy"more than $MAIL_ENTRIES offloaded layers do not fit the mailbox"))
+    length(off.layers) == ordinal - 1 || throw(ArgumentError(lazy"block $L is the routed layer $ordinal; the offload has $(length(off.layers)) layers: add the layers in order"))
     length(off.prev_pred) >= npred || resize!(off.prev_pred, npred)
     layer = ExpertLayer(
-        off, L, L * off.E, pool, g[1], u[1], d[1], length(g[1]) ÷ off.E, length(u[1]) ÷ off.E, length(d[1]) ÷ off.E,
+        off, ordinal - 1, (ordinal - 1) * off.E, pool, g[1], u[1], d[1], length(g[1]) ÷ off.E, length(u[1]) ÷ off.E, length(d[1]) ÷ off.E,
         router, prenorm, escale, npred,
     )
     push!(off.layers, layer)
@@ -1498,3 +1727,7 @@ end
 @strict_exempt :typestable launch_wait! reason = "reads the mailbox, whose type depends on the backend"
 @strict_exempt :typestable offload_publish! reason = "reads the mailbox, whose type depends on the backend"
 @strict_exempt :typestable prime_pools! reason = "submits a request for each pool, of different array types"
+@strict_exempt :typestable check_tasks reason = "reads the reader task, which an offload without a store lacks"
+@strict_exempt :typestable next_read! reason = "returns a request or `:closed`"
+@strict_exempt :typestable read_loop reason = "reads the store, whose type is defined after this file"
+@strict_exempt :typestable close_uploader! reason = "reads the reader task, which an offload without a store lacks"
