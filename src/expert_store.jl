@@ -165,6 +165,7 @@ const HOST_TIER_ALLOC = Ref{Any}(host_alloc)
 # The file and the offset in it of the first byte of `f`'s tensor data, from the process's memory maps: the GGUF reader
 # keeps neither.
 function data_file_offset(f::GGUFForge.GGUFFile)
+    isfile("/proc/self/maps") || throw(ArgumentError("the tiered expert store needs Linux: it finds the model file through /proc/self/maps"))
     p = UInt(pointer(f.data))
     for line in eachline("/proc/self/maps")
         m = match(r"^([0-9a-f]+)-([0-9a-f]+) \S+ ([0-9a-f]+) \S+ (\d+) +(.*)$", line)
@@ -305,8 +306,10 @@ function pread_exact!(store::ExpertStore, ptr::Ptr{UInt8}, n::Integer, off::Inte
         r == 0 && throw(ErrorException(lazy"short read of $(store.path): $(n - done) of $n bytes at offset $off are missing; the file ends at $(off + done)"))
         done += r
     end
-    # The pages are not kept: the experts are read from the file once per miss, not served from the page cache.
-    rc = ccall(:posix_fadvise, Cint, (Cint, Int64, Int64, Cint), fd, off, n, 4)
+    # Reads are buffered, and the pages are dropped with posix_fadvise(DONTNEED) so the page cache does not grow; the
+    # range is rounded out to whole pages, since the kernel keeps a partly covered page.
+    first_page = off - off % 4096
+    rc = ccall(:posix_fadvise, Cint, (Cint, Int64, Int64, Cint), fd, first_page, cld(off + n - first_page, 4096) * 4096, 4)
     iszero(rc) || throw(SystemError(lazy"posix_fadvise(DONTNEED) of $(store.path)", rc))
     return nothing
 end
@@ -379,6 +382,8 @@ function fill_tiers!(off, store::ExpertStore, plan)
             end
         end
     finally
+        # Copies queued before a failure may still be reading the buffer.
+        stream_sync!(backend)
         host_free(backend, chunk)
     end
     for l in eachindex(layers), e in 0:(E - 1)
