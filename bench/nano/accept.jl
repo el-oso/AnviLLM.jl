@@ -193,10 +193,17 @@ function mode_speed(path)
         for (kind, text) in (("same-prompt", corpus), ("other-prompt", other))
             length(text) >= ctx + 1 || (println("SPEED skip $kind $label: only $(length(text)) tokens"); continue)
             st = ModelState(m, ROCArray; nctx = ctx + 4n + 16, chunk = 512)
+            reset_offload_stats!(m)
             t0 = time()
             prefill!(st, m, text[1:ctx], 0)
             AMDGPU.synchronize()
-            @printf("SPEED prompt %s %s: %d tokens in %.2f s = %.1f tok/s\n", kind, label, ctx, time() - t0, ctx / (time() - t0))
+            tp = time() - t0
+            sp = offload_stats(m)
+            @printf("SPEED prompt %s %s: %d tokens in %.2f s = %.1f tok/s\n", kind, label, ctx, tp, ctx / tp)
+            @printf(
+                "SPEED prefill %s %s per token: demand_misses %.3f host_misses %.3f disk_reads %.3f wait %.3f ms; prefetch requested %.3f issued %.3f predicted %.3f\n",
+                kind, label, sp.demand_misses / ctx, sp.host_misses / ctx, sp.disk_reads / ctx, sp.wait_ns / ctx / 1.0e6, sp.prefetch_requested / ctx, sp.prefetch_issued / ctx, sp.predicted / ctx
+            )
             greedy!(st)
             pos = ctx
             for rep in 1:3  # pass 1 compiles and fills the store; passes 2 and 3 are reported
@@ -213,8 +220,9 @@ function mode_speed(path)
                 pos += n
                 s = offload_stats(m)
                 rep > 1 && @printf(
-                    "SPEED decode %s %s pass %d: %.2f tok/s (%.2f ms/token); per token: demand_misses %.1f host_misses %.1f disk_reads %.1f static_hits %.1f wait %.2f ms break %.2f ms sync %.2f ms\n",
-                    kind, label, rep, n / dt, 1000dt / n, s.demand_misses / n, s.host_misses / n, s.disk_reads / n, s.static_hits / n, s.wait_ns / n / 1.0e6, s.break_ns / n / 1.0e6, s.sync_ns / n / 1.0e6
+                    "SPEED decode %s %s pass %d: %.2f tok/s (%.2f ms/token); per token: demand_misses %.1f host_misses %.1f disk_reads %.1f static_hits %.1f wait %.2f ms break %.2f ms sync %.2f ms; prefetch requested %.2f issued %.2f predicted %.2f; ms/token minus wait %.2f\n",
+                    kind, label, rep, n / dt, 1000dt / n, s.demand_misses / n, s.host_misses / n, s.disk_reads / n, s.static_hits / n, s.wait_ns / n / 1.0e6, s.break_ns / n / 1.0e6, s.sync_ns / n / 1.0e6,
+                    s.prefetch_requested / n, s.prefetch_issued / n, s.predicted / n, 1000dt / n - s.wait_ns / n / 1.0e6
                 )
                 flush(stdout)
             end
