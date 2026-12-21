@@ -1,0 +1,333 @@
+# A Float64 transcription of the DFlash2 drafter's graph and of its draft walk, in plain host
+# Julia: weights are `M × K` matrices applied as `W * x`, tokens and positions are columns.
+@testmodule DFlashRef begin
+    export rmsnorm, conv, rope_neox, inject_kv, draft_block, selector_lattice, walk_drafts, topk_ids
+
+    rmsnorm(x, w, eps) = x ./ sqrt(sum(abs2, x) / length(x) + eps) .* w
+    rmsnorm(x, eps) = rmsnorm(x, 1, eps)
+    silu(x) = x / (1 + exp(-x))
+
+    # The depthwise causal convolution of one block. `x` is `E × T`; `dyn` is `2 * K * (E ÷ g) × T`
+    # with the coefficient of group `gi`, tap `tap`, side `side` at row `gi + ng * (tap + K * side) + 1`;
+    # `base` is `E × K × 2`. Output `t` takes `x[:, t - tap]` for the taps that stay inside the block,
+    # with the weights `dyn + base` of token `t`.
+    function conv(x, dyn, base, side, g)
+        E, T = size(x)
+        K = size(base, 2)
+        ng = E ÷ g
+        out = zeros(E, T)
+        for t in 1:T, c in 1:E, tap in 0:(min(K, T) - 1)
+            t - tap >= 1 || continue
+            gi = (c - 1) ÷ g
+            w = dyn[gi + ng * (tap + K * side) + 1, t] + base[c, tap + 1, side + 1]
+            out[c, t] += w * x[c, t - tap]
+        end
+        return out
+    end
+
+    # NEOX rotation of the pairs `i`, `i + hd ÷ 2` of one head at position `pos`.
+    function rope_neox(x, pos, base)
+        hd = length(x)
+        half = hd ÷ 2
+        y = float.(x)
+        for i in 0:(half - 1)
+            θ = pos * base^(-2i / hd)
+            a, b = x[i + 1], x[i + half + 1]
+            y[i + 1] = a * cos(θ) - b * sin(θ)
+            y[i + half + 1] = a * sin(θ) + b * cos(θ)
+        end
+        return y
+    end
+
+    headnorm(X, w, hd, eps) = reduce(hcat, rmsnorm(c, w, eps) for c in eachcol(reshape(X, hd, :)))
+
+    # The injection of the target features of `P` positions (`feats`: `T * E × P`): per layer, the
+    # keys `hd × nkv × P` (normed and rotated at `pos[p]`) and values of its `attn_k` and `attn_v`
+    # applied to `rmsnorm(fc * feats) .* enc_norm`.
+    function inject_kv(feats, pos, h, eps)
+        map(h.layers) do L
+            Ks = zeros(h.hd, h.nkv, size(feats, 2))
+            Vs = zeros(h.hd, h.nkv, size(feats, 2))
+            for p in axes(feats, 2)
+                g = rmsnorm(h.fc * feats[:, p], h.enc_norm, eps)
+                k = headnorm(L.k * g, L.k_norm, h.hd, eps)
+                v = reshape(L.v * g, h.hd, h.nkv)
+                for j in 1:h.nkv
+                    Ks[:, j, p] = rope_neox(k[:, j], pos[p], h.rope_base)
+                    Vs[:, j, p] = v[:, j]
+                end
+            end
+            (; K = Ks, V = Vs, pos = collect(pos))
+        end
+    end
+
+    # The block forward: `X` (`E × n+1`, the embeddings of `[anchor; mask × n]`) at positions
+    # `pos0 .. pos0 + n`, attending to the injected cells `ctx` (from `inject_kv`) and to the whole
+    # block, a key at `p0` being hidden from a query at `p1` when `p1 - p0 >= window` (a layer's `window`
+    # of 0 hides nothing). Returns the block's final normed hidden rows `E × n+1`.
+    function draft_block(X, pos0, ctx, h, eps)
+        E, T = size(X)
+        bpos = pos0 .+ (0:(T - 1))
+        x = float.(X)
+        for (il, L) in enumerate(h.layers)
+            n = reduce(hcat, rmsnorm(c, L.attn_norm, eps) for c in eachcol(x))
+            dyn_a = L.attn_conv_proj * n
+            n = conv(n, dyn_a, L.attn_conv_base, 0, h.group)
+            Q = L.q * n
+            Kb = L.k * n
+            Vb = L.v * n
+            a = zeros(h.nh * h.hd, T)
+            for t in 1:T
+                q = headnorm(Q[:, t], L.q_norm, h.hd, eps)
+                for hh in 1:h.nh
+                    q[:, hh] = rope_neox(q[:, hh], bpos[t], h.rope_base)
+                end
+                Q[:, t] = vec(q)
+            end
+            Kn = zeros(h.hd, h.nkv, T)
+            Vn = zeros(h.hd, h.nkv, T)
+            for t in 1:T
+                k = headnorm(Kb[:, t], L.k_norm, h.hd, eps)
+                for j in 1:h.nkv
+                    Kn[:, j, t] = rope_neox(k[:, j], bpos[t], h.rope_base)
+                end
+                Vn[:, :, t] = reshape(Vb[:, t], h.hd, h.nkv)
+            end
+            kpos = vcat(ctx[il].pos, collect(bpos))
+            Kall = cat(ctx[il].K, Kn; dims = 3)
+            Vall = cat(ctx[il].V, Vn; dims = 3)
+            for t in 1:T, hh in 1:h.nh
+                j = (hh - 1) ÷ (h.nh ÷ h.nkv) + 1
+                q = Q[(hh - 1) * h.hd .+ (1:h.hd), t]
+                keep = [!(L.window > 0 && bpos[t] - kp >= L.window) && (!h.causal || kp <= bpos[t]) for kp in kpos]
+                s = [sum(q .* Kall[:, j, c]) / sqrt(h.hd) for c in eachindex(kpos)][keep]
+                w = exp.(s .- maximum(s))
+                w ./= sum(w)
+                a[(hh - 1) * h.hd .+ (1:h.hd), t] = sum(w[i] * Vall[:, j, c] for (i, c) in enumerate(findall(keep)))
+            end
+            a = L.o * a
+            a = conv(a, dyn_a, L.attn_conv_base, 1, h.group)
+            hres = a + x
+            m = reduce(hcat, rmsnorm(c, L.ffn_norm, eps) for c in eachcol(hres))
+            dyn_f = L.ffn_conv_proj * m
+            m = conv(m, dyn_f, L.ffn_conv_base, 0, h.group)
+            m = L.down * (silu.(L.gate * m) .* (L.up * m))
+            m = conv(m, dyn_f, L.ffn_conv_base, 1, h.group)
+            x = m + hres
+        end
+        return reduce(hcat, rmsnorm(c, h.out_norm, eps) for c in eachcol(x))
+    end
+
+    # The `k` best token ids (0-based) of a logits column, best first, ties by the lower id.
+    topk_ids(l, k) = sortperm(l; rev = true, alg = MergeSort)[1:k] .- 1
+
+    # The selector's candidates and scores of block rows `1 .. n` (row 0 is the anchor): `cand[i]` the
+    # `k` ids of row `i`, `score[i][j, k]` the score of successor `k` after predecessor `j` (an index into
+    # `cand[i - 1]`; row 1 has the anchor as its only predecessor, repeated `k` times).
+    # `logits` and `res` have a column per block row; the tables are `r × V`, and `Wh` is `r × E`.
+    function selector_lattice(logits, res, anchor, Wh, pred, succ, k)
+        n = size(logits, 2) - 1
+        cand = Vector{Vector{Int}}(undef, n)
+        score = Vector{Matrix{Float64}}(undef, n)
+        for i in 1:n
+            cand[i] = topk_ids(logits[:, i + 1], k)
+            unary = logits[cand[i] .+ 1, i + 1]
+            gate = Wh * res[:, i + 1]
+            preds = i == 1 ? fill(anchor, k) : cand[i - 1]
+            score[i] = [sum(succ[:, cand[i][c] + 1] .* (pred[:, preds[j] + 1] .* gate)) + unary[c] for j in 1:k, c in 1:k]
+        end
+        return cand, score
+    end
+
+    # The greedy walk: each position's best successor in the row of the token chosen just before, stopping
+    # before a token whose probability `1 / sum(exp(score - best))` is below `p_min`; a draft shorter
+    # than `n_min` is dropped.
+    function walk_drafts(cand, score; p_min = 0.0, n_min = 0)
+        drafts = Int[]
+        pred = 1
+        for i in eachindex(cand)
+            s = score[i][pred, :]
+            best = argmax(s)
+            p_min > 0 && 1 / sum(exp.(s .- s[best])) < p_min && break
+            push!(drafts, cand[i][best])
+            pred = best
+        end
+        return length(drafts) < n_min ? Int[] : drafts
+    end
+end
+
+@testitem "the Float64 conv reference reproduces hand-computed values" setup = [DFlashRef] begin
+    # Two channels, three tokens, kernel 2. Weights are `dyn + base` of the output token; tap 0 reads the
+    # current token, tap 1 the previous one inside the block (0 before the first).
+    x = [1.0 2.0 3.0; 10.0 20.0 30.0]
+    # One group of both channels (g = 2, ng = 1): rows are tap 0 and tap 1 of side 0, then of side 1.
+    dyn = [1.0 2.0 3.0; 0.5 1.0 2.0; 1.0 1.0 1.0; 2.0 2.0 2.0]
+    base = zeros(2, 2, 2)
+    base[:, :, 1] = [0.5 1.0; 0.0 -1.0]
+    base[:, :, 2] = [0.0 0.0; 1.0 1.0]
+    # side 0 weights: channel 1 tap 0 [1.5, 2.5, 3.5], tap 1 [1.5, 2, 3]; channel 2 tap 0 [1, 2, 3], tap 1 [-0.5, 0, 1]
+    @test conv(x, dyn, base, 0, 2) == [1.5 7.0 16.5; 10.0 40.0 110.0]
+    # side 1: channel 1 taps 1 and 2, channel 2 taps 2 and 3
+    @test conv(x, dyn, base, 1, 2) == [1.0 4.0 7.0; 20.0 70.0 120.0]
+    # One group per channel (g = 1, ng = 2): the group index is the fastest in a row, then the tap, then the side.
+    dyn2 = [1.0 1.0 1.0; 2.0 2.0 2.0; 3.0 3.0 3.0; 4.0 4.0 4.0; zeros(4, 3)]
+    @test conv(x, dyn2, zeros(2, 2, 2), 0, 1) == [1.0 5.0 9.0; 20.0 80.0 140.0]
+    # A block of one token has no previous token: only tap 0.
+    @test conv(x[:, 1:1], dyn2[:, 1:1], zeros(2, 2, 2), 0, 1) == [1.0; 20.0;;]
+end
+
+@testitem "the Float64 selector and walk reference reproduce a hand-computed 2 by 2 lattice" setup = [DFlashRef] begin
+    # Vocabulary of four tokens, rank 1, width 1, top-2, a block of the anchor and two masks.
+    logits = [0.0 0.1 0.2; 0.0 0.9 0.4; 0.0 0.5 0.8; 0.0 0.3 0.6]
+    res = [1.0 2.0 3.0]
+    Wh = [0.5;;]
+    pred = [1.0 2.0 3.0 4.0]
+    succ = [0.1 0.2 0.3 0.4]
+    @test topk_ids(logits[:, 2], 2) == [1, 2]
+    @test topk_ids(logits[:, 3], 2) == [2, 3]
+    cand, score = selector_lattice(logits, res, 0, Wh, pred, succ, 2)
+    @test cand == [[1, 2], [2, 3]]
+    # Row 1: gate 1.0, the anchor's predecessor value 1 for both rows: 0.2 + 0.9 and 0.3 + 0.5.
+    @test score[1] ≈ [1.1 0.8; 1.1 0.8]
+    # Row 2: gate 1.5, predecessors 1 and 2 (values 2 and 3): 0.3 * 3 + 0.8, 0.4 * 3 + 0.6, 0.3 * 4.5 + 0.8, 0.4 * 4.5 + 0.6.
+    @test score[2] ≈ [1.7 1.8; 2.15 2.4]
+    # The walk takes token 1 (1.1 beats 0.8), then the best of the row of the chosen predecessor
+    # (1.8 beats 1.7), not the largest score of the lattice (2.4).
+    @test walk_drafts(cand, score) == [1, 3]
+
+    # Scores with known probabilities: row 1 [0, ln 3] picks the second successor with probability 3/4;
+    # row 2 after it [ln 2, 0] picks the first with 2/3.
+    cand = [[10, 20], [30, 40]]
+    score = [[0.0 log(3.0); 0.0 log(3.0)], [5.0 5.0; log(2.0) 0.0]]
+    @test walk_drafts(cand, score) == [20, 30]
+    @test walk_drafts(cand, score; p_min = 0.7) == [20]
+    @test walk_drafts(cand, score; p_min = 0.8) == Int[]
+    @test walk_drafts(cand, score; p_min = 0.5) == [20, 30]
+    @test walk_drafts(cand, score; n_min = 3) == Int[]
+end
+
+@testitem "the Float64 inject and block references agree with a direct computation on a one-layer drafter" setup = [DFlashRef] begin
+    using Random
+    rng = Xoshiro(2)
+    E, hd, nh, nkv, T = 8, 4, 2, 1, 3
+    mat(m, k) = randn(rng, m, k) ./ sqrt(k)
+    layer = (;
+        attn_norm = 1 .+ 0.1 .* randn(rng, E), q = mat(nh * hd, E), k = mat(nkv * hd, E), v = mat(nkv * hd, E), o = mat(E, nh * hd),
+        q_norm = 1 .+ 0.1 .* randn(rng, hd), k_norm = 1 .+ 0.1 .* randn(rng, hd), ffn_norm = 1 .+ 0.1 .* randn(rng, E),
+        gate = mat(16, E), up = mat(16, E), down = mat(E, 16), attn_conv_proj = zeros(2 * 2 * (E ÷ 4), E), ffn_conv_proj = zeros(2 * 2 * (E ÷ 4), E),
+        attn_conv_base = zeros(E, 2, 2), ffn_conv_base = zeros(E, 2, 2), window = 0,
+    )
+    h = (; layers = [layer], fc = mat(E, 2E), enc_norm = ones(E), out_norm = ones(E), hd, nh, nkv, rope_base = 1.0e4, group = 4, causal = false)
+    feats = randn(rng, 2E, T)
+    ctx = inject_kv(feats, 0:(T - 1), h, 1.0e-5)
+    # Position 0 is not rotated: its key is the normed `attn_k` of the fused feature.
+    g = rmsnorm(h.fc * feats[:, 1], 1.0e-5)
+    @test ctx[1].K[:, 1, 1] ≈ rmsnorm(layer.k * g, layer.k_norm, 1.0e-5)
+    @test ctx[1].V[:, 1, 1] ≈ layer.v * g
+    @test sum(abs2, ctx[1].K[:, 1, 3]) ≈ sum(abs2, rmsnorm(layer.k * rmsnorm(h.fc * feats[:, 3], 1.0e-5), layer.k_norm, 1.0e-5))
+    # With a zero conv, a one-token block attends to the injected cells and itself: finite, and the
+    # row differs from a block placed before the cells' positions only through the rotation.
+    X = randn(rng, E, 1)
+    out = draft_block(X, T, ctx, h, 1.0e-5)
+    @test size(out) == (E, 1) && all(isfinite, out)
+    @test sum(abs2, out) ≈ E atol = 1.0e-3 # an rmsnorm with unit weight has mean square 1
+end
+
+@testitem "load_dflash reads the synthetic drafter and shares the target's embedding and output matrix" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+    target = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 32)
+    f = only(AnviLLM.synthetic_ggufs(Val(:dflash)))
+    h = load_dflash(f, DevArray, target)
+    @test h isa DFlashHead
+    @test h.embed === target.embed
+    @test h.output === target.output.w
+    @test h.target_layers == [0, 2, 3]
+    @test (h.fc.K, h.fc.M) == (3 * target.nembd, target.nembd)
+    @test [l.window for l in h.layers] == [6, 0]
+    @test (h.block_size, h.conv_kernel, h.conv_group, h.rank, h.topk, h.mask_token) == (8, 2, 4, 16, 4, 511)
+    @test (h.selector.hidden.K, h.selector.hidden.M) == (target.nembd, 16)
+    @test (h.selector.predecessor.K, h.selector.predecessor.M) == (16, target.output.w.M)
+    @test length(h.layers[1].vecs.attn_conv_base) == target.nembd * 2 * 2
+    release!(target)
+end
+
+@testitem "load_dflash refuses a drafter the target cannot serve, with the numbers" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+    target = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 32)
+    syn = AnviLLM.dflash_synthetic
+    @test_throws "fc.weight is 768 by 256, but 2 target layers of width 256 need an input of 512" load_dflash(syn(; target_layers = Int32[0, 2], fc_layers = 3), DevArray, target)
+    @test_throws "selector_predecessor.weight has 256 rows, the target's vocabulary has 512 tokens" load_dflash(syn(; vocab = 256), DevArray, target)
+    @test_throws "the drafter has no tokenizer.ggml.mask_token_id" load_dflash(syn(; mask_token = nothing), DevArray, target)
+    @test_throws "mask token id 600 is outside the vocabulary 0:511" load_dflash(syn(; mask_token = 600), DevArray, target)
+    @test_throws "target_layers [0, 9] are not all in 0:4" load_dflash(syn(; target_layers = Int32[0, 9]), DevArray, target)
+    # The target's embedding on the host.
+    host = AnviLLM.QWeight(AnviLLM.HostRows(UInt8[]), Q8_0Format(), target.embed.K, target.embed.M)
+    ht = AnviLLM.Model(target.kinds, target.order, host, target.embed_scale, target.embed_norm, target.output, target.nembd, target.eps, target.ids0, target.offload, target.streams, target.host)
+    @test_throws "the target's embedding table (512 rows of 256) is kept on the host" load_dflash(syn(), DevArray, ht)
+    # Other variants and backbones, by the tensors and keys llama.cpp detects them with.
+    @test_throws "the drafter is the DSPARK variant; only DFLASH2 is supported" load_dflash(syn(; extra = (("markov_w1.weight", :Float32, [4, 4]),)), DevArray, target)
+    f = syn(; selector = false)
+    @test_throws "the drafter is the DFLASH variant; only DFLASH2 is supported" load_dflash(f, DevArray, target)
+    f.metadata["lilicorr.hidden_size"] = UInt32(8)
+    @test_throws "the drafter is the LILICORR variant; only DFLASH2 is supported" load_dflash(f, DevArray, target)
+    f = syn()
+    f.metadata["dflash.attention.kv_lora_rank"] = UInt32(8)
+    @test_throws "only the BASE backbone is supported" load_dflash(f, DevArray, target)
+    f = syn()
+    f.metadata["dflash.logit_scale"] = 0.2f0
+    @test_throws "the key dflash.logit_scale, which is not supported" load_dflash(f, DevArray, target)
+    @test_throws "has tensor d2t, which is not supported" load_dflash(syn(; extra = (("d2t", :Float32, [8]),)), DevArray, target)
+    f = syn()
+    f.metadata["general.architecture"] = "qwen35"
+    @test_throws "general.architecture is \"qwen35\", not \"dflash\"" load_dflash(f, DevArray, target)
+    release!(target)
+end
+
+@testitem "BF16 rows and matvecs, bf16_rows! at any rank, and matmul! at the width of fc" setup = [Dev] begin
+    using AnviLLM, Random
+    rng = Xoshiro(5)
+    bf16(x) = UInt32(reinterpret(UInt32, x) >> 16)
+    unbf16(b) = reinterpret(Float32, UInt32(b) << 16)
+    words(v) = [bf16(v[2i - 1]) | (bf16(v[2i]) << 16) for i in 1:(length(v) ÷ 2)]
+    # The quantized-row kernels: whole blocks of 32 values.
+    K, M = 256, 8
+    W = randn(rng, Float32, M, K)
+    flat = vec(permutedims(W))
+    w = DevArray(words(flat))
+    ref = unbf16.(bf16.(flat))
+    out = devzeros(Float32, 2K)
+    AnviLLM.dequant_rows!(BF16Format(), out, w, DevArray(Int32[3, 0]), K)
+    @test Array(out) == vcat(ref[(3K + 1):(4K)], ref[1:K])
+    x = randn(rng, Float32, K)
+    y = devzeros(Float32, M)
+    AnviLLM.matvec_gather!(BF16Format(), y, w, DevArray(x), DevArray(Int32[0]), K, M, 0)
+    @test Array(y) ≈ reshape(ref, K, M)' * x rtol = 1.0e-4
+    # `bf16_rows!` for rows of 16 (the synthetic selector's rank) and of 7 (odd).
+    for r in (16, 7, 256)
+        V = 20
+        t = randn(rng, Float32, r * V + (isodd(r * V) ? 1 : 0))
+        tw = DevArray(words(t))
+        rows = DevArray(Int32[19, 0, 5])
+        o = devzeros(Float32, 3r)
+        AnviLLM.bf16_rows!(o, tw, rows, r)
+        tr = unbf16.(bf16.(t))
+        @test Array(o) == vcat(tr[(19r + 1):(20r)], tr[1:r], tr[(5r + 1):(6r)])
+        @test_throws "row indices must be in 0:" AnviLLM.bf16_rows!(o, tw, DevArray(Int32[V, 0, 0]), r)
+    end
+    # `matmul!` takes the 5 * 6656 values of the real drafter's `fc` input, in the column-by-column order of `matvec_gather!`.
+    K, M, T = 33280, 40, 3
+    nb = K ÷ 256
+    bytes = rand(rng, UInt8, M * nb * 144)
+    for b in 0:(M * nb - 1)
+        bytes[b * 144 .+ (1:4)] .= reinterpret(UInt8, [Float16(0.01), Float16(0.01)])
+    end
+    wq = DevArray(collect(reinterpret(UInt32, bytes)))
+    xs = randn(rng, Float32, K * T)
+    ym = devzeros(Float32, M * T)
+    AnviLLM.matmul!(ym, wq, DevArray(xs), Q4KFormat(), K, M)
+    yv = devzeros(Float32, M)
+    for t in 1:T
+        AnviLLM.matvec_gather!(Q4KFormat(), yv, wq, DevArray(xs[((t - 1) * K + 1):(t * K)]), DevArray(Int32[0]), K, M, 0)
+        @test Array(ym)[((t - 1) * M + 1):(t * M)] ≈ Array(yv) rtol = 2.0e-3 atol = 1.0e-3 * maximum(abs, Array(yv))
+    end
+end
