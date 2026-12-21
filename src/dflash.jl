@@ -268,18 +268,21 @@ The drafter's keys and values for `ctx` positions, and the buffers of [`inject!`
 to `chunk` positions at once (`chunk` at least the head's `block_size`). `caches` holds one
 [`KVCache`](@ref) per drafter layer, laid out as the target's: a layer with a sliding window
 `w` keeps a ring of `w + chunk - 1` positions (position `p` in slot `p % nslots`), any other layer
-`ctx` positions. Throws when the arrays would not fit in the free device memory. The arrays are
-placed on the device of `head`.
+`ctx` positions. The buffers of [`draft_block!`](@ref) for a block of `head.block_size` positions
+are part of the state. Throws when the arrays would not fit in the free device memory. The arrays
+are placed on the device of `head`.
 """
-struct DFlashState{C <: Tuple, A, P, I}
+struct DFlashState{C <: Tuple, A, P, I, B <: NamedTuple}
     caches::C
     g::A
     k::A
     v::A
     packed::P
     pos::I
+    blk::B
     ctx::Int
     chunk::Int
+    topk::Int
 end
 
 function DFlashState(head::DFlashHead, target::Model; ctx::Integer, chunk::Integer, cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format())
@@ -296,6 +299,7 @@ function DFlashState(head::DFlashHead, target::Model; ctx::Integer, chunk::Integ
         # `inject!` launches the key kernel without its argument checks.
         check_head_norms(nothing, L.vecs.k_norm, head.headdim)
     end
+    check_block_dims(head)
     proto = head.enc_norm
     # Arrays are made like the head's own, on whatever device it is on.
     place(x) = copyto!(similar(proto, eltype(x), size(x)), x)
@@ -311,7 +315,7 @@ function DFlashState(head::DFlashHead, target::Model; ctx::Integer, chunk::Integ
         scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk), (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...))
         DFlashState(
             caches, td(zeros(Float32, chunk * E)), td(zeros(Float32, chunk * nk)), td(zeros(Float32, chunk * nk)),
-            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), Int(ctx), Int(chunk),
+            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head), Int(ctx), Int(chunk), head.topk,
         )
     end
 end
@@ -323,7 +327,7 @@ Frees the state's device memory now.
 """
 function release!(ds::DFlashState)
     backend = get_backend(ds.g)
-    foreach(free_arrays!, (ds.caches, ds.g, ds.k, ds.v, ds.packed, ds.pos))
+    foreach(free_arrays!, (ds.caches, ds.g, ds.k, ds.v, ds.packed, ds.pos, values(ds.blk)...))
     settle_frees!(backend)
     return nothing
 end
@@ -366,4 +370,356 @@ function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVector{Float32},
         launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, head.nkv, hd, false, 1.0f0)
     end
     return ds
+end
+
+# --- The draft pass -------------------------------------------------------------------------
+
+# The block buffers of a state, for a block of `head.block_size` positions (`n` = one fewer drafted rows):
+# token ids and positions of the block; the residual stream `x`, a normed or convolved copy `h`, a second
+# copy `o`, the convolution coefficients `dyn`, queries, keys, values and attention output of one layer, the
+# feed-forward gate and up activations; the final hidden rows `res` of rows 1..n, their `logits`, the
+# top-k candidates `cand` with their logits `unary`, the selector's `sgate`, the predecessor ids `pids`
+# (the anchor, then the candidates of rows 1..n-1) with their table rows `prows`, the successors' `srows`,
+# and the lattice `lat` of `k + k^2` values per row.
+function block_buffers(td, head::DFlashHead)
+    T, E, k, r = head.block_size, head.nembd, head.topk, head.rank
+    n = T - 1
+    nq, nk = head.nheads * head.headdim, head.nkv * head.headdim
+    ff = maximum(L -> L.mats.gate.M, head.layers)
+    cd = maximum(L -> max(L.mats.attn_conv_proj.M, L.mats.ffn_conv_proj.M), head.layers)
+    npred = 1 + (n - 1) * k
+    weights = (head.output, head.selector.hidden, (w for L in head.layers for w in values(L.mats))...)
+    scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, T), weights)
+    f32(len) = td(zeros(Float32, len))
+    i32(len) = td(zeros(Int32, len))
+    return (;
+        tok = i32(T), bpos = i32(T), x = f32(E * T), h = f32(E * T), o = f32(E * T), dyn = f32(cd * T), q = f32(nq * T), kb = f32(nk * T),
+        vb = f32(nk * T), att = f32(nq * T), gate = f32(ff * T), up = f32(ff * T), res = f32(E * n), logits = f32(head.output.M * n),
+        cand = i32(k * n), unary = f32(k * n), sgate = f32(r * n), pids = i32(npred), prows = f32(r * npred), srows = f32(r * k * n),
+        lat = f32(n * (k + k * k)), packed = td(zeros(Float16, scratch)),
+    )
+end
+
+# Throws `DimensionMismatch` unless the head's tensors have the shapes the draft pass reads them with.
+function check_block_dims(head::DFlashHead)
+    E, hd = head.nembd, head.headdim
+    nq, nk = head.nheads * hd, head.nkv * hd
+    head.block_size >= 2 || throw(ArgumentError(lazy"the drafter's block size is $(head.block_size); a block needs the anchor and one more position"))
+    iszero(head.nheads % head.nkv) || throw(DimensionMismatch(lazy"$(head.nheads) query heads do not divide into $(head.nkv) key/value heads"))
+    cd = 2 * head.conv_kernel * (E ÷ head.conv_group)
+    for (i, L) in enumerate(head.layers)
+        ff = L.mats.gate.M
+        want = (; q = (E, nq), k = (E, nk), v = (E, nk), o = (nq, E), gate = (E, ff), up = (E, ff), down = (ff, E), attn_conv_proj = (E, cd), ffn_conv_proj = (E, cd))
+        for (name, (K, M)) in pairs(want)
+            w = L.mats[name]
+            (w.K, w.M) == (K, M) || throw(DimensionMismatch(lazy"layer $i's $name is $(w.K) by $(w.M), not $K by $M"))
+        end
+        check_head_norms(L.vecs.q_norm, L.vecs.k_norm, hd)
+        (length(L.vecs.attn_norm), length(L.vecs.ffn_norm), length(L.vecs.attn_conv_base), length(L.vecs.ffn_conv_base)) == (E, E, E * head.conv_kernel * 2, E * head.conv_kernel * 2) ||
+            throw(DimensionMismatch(lazy"layer $i's norms or convolution bases do not have $E values (and $(E * head.conv_kernel * 2))"))
+    end
+    V = head.output.M
+    (head.embed.K, head.output.K, head.embed.M) == (E, E, V) ||
+        throw(DimensionMismatch(lazy"the shared embedding is $(head.embed.K) by $(head.embed.M) and the output matrix $(head.output.K) by $V, the drafter's width is $E"))
+    s = head.selector
+    ((s.hidden.K, s.hidden.M), (s.predecessor.K, s.predecessor.M), (s.successor.K, s.successor.M)) == ((E, head.rank), (head.rank, V), (head.rank, V)) ||
+        throw(DimensionMismatch(lazy"the selector tables are not $E by $(head.rank) and $(head.rank) by $V"))
+    length(head.out_norm) == E || throw(DimensionMismatch(lazy"out_norm has $(length(head.out_norm)) values, not $E"))
+    return nothing
+end
+
+# Output `t`'s channel `c` of the block convolution: the taps `0:min(K, T) - 1` of the weights `dyn + base` of token `t`
+# (coefficient of group `c ÷ g`, tap, `side` in the column of `ld` values of `dyn`; `base` is channel fastest, then tap,
+# then side) times the inputs of `t - tap`, none before the block's first token.
+@kernel function block_conv_kernel!(out, x, dyn, base, side, ld, g, ::Val{E}, ::Val{K}) where {E, K}
+    i = @index(Global, Linear) - 1
+    t, c = divrem(i, E)
+    ng = E ÷ g
+    gi = c ÷ g
+    acc = 0.0f0
+    for tap in 0:(K - 1)
+        if tap <= t
+            w = dyn[t * ld + gi + ng * (tap + K * side) + 1] + base[c + E * (tap + K * side) + 1]
+            acc = muladd(w, x[(t - tap) * E + c + 1], acc)
+        end
+    end
+    out[i + 1] = acc
+end
+
+function block_conv!(out, x, dyn, base, side, head)
+    E = head.nembd
+    ld = 2 * head.conv_kernel * (E ÷ head.conv_group)
+    block_conv_kernel!(get_backend(out), 256)(out, x, dyn, base, side, ld, head.conv_group, Val(E), Val(head.conv_kernel); ndrange = length(x))
+    return out
+end
+
+@kernel function add_kernel!(x, y)
+    i = @index(Global, Linear)
+    x[i] += y[i]
+end
+
+# One workgroup of `HD` threads per (token, query head). Token `t` is at position `pos0 + t` and attends the
+# positions `first_position(pos0 + t, window)` to `last` (itself when `causal`) of the caches (position `p` in slot
+# `p % NS`, `HD × NKV` values per slot). Only those slots are read, so cells of other positions that share
+# a ring with them, or that a longer block left above `last`, never enter. Keys go through in steps of `HD`:
+# each thread scores one key, then each thread folds the step's keys into the online softmax and the
+# weighted sum of its own value dimension.
+@kernel function block_attention_kernel!(out, q, kc, vc, pos0, window, last, causal, scale, NS, ::Val{HD}, ::Val{NH}, ::Val{NKV}) where {HD, NH, NKV}
+    li = @index(Local, Linear)
+    t, h = divrem(@index(Group, Linear) - 1, NH)
+    kvh = h ÷ (NH ÷ NKV)
+    qs = @localmem Float32 (HD,)
+    sc = @localmem Float32 (HD,)
+    p1 = pos0 + t
+    lo = first_position(p1, window)
+    hi = causal ? p1 : last
+    qs[li] = q[(t * NH + h) * HD + li]
+    @synchronize
+    m = -Inf32
+    z = 0.0f0
+    acc = 0.0f0
+    for c0 in lo:HD:hi
+        j = c0 + li - 1
+        s = -Inf32
+        if j <= hi
+            kbase = ((j % NS) * NKV + kvh) * HD
+            d = 0.0f0
+            for e in 1:HD
+                d = muladd(qs[e], Float32(kc[kbase + e]), d)
+            end
+            s = d * scale
+        end
+        sc[li] = s
+        @synchronize
+        nk = min(HD, hi - c0 + 1)
+        mn = m
+        for i in 1:nk
+            mn = max(mn, sc[i])
+        end
+        a = exp(m - mn)
+        acc *= a
+        z *= a
+        for i in 1:nk
+            w = exp(sc[i] - mn)
+            z += w
+            acc = muladd(w, Float32(vc[(((c0 + i - 1) % NS) * NKV + kvh) * HD + li]), acc)
+        end
+        m = mn
+        @synchronize
+    end
+    out[(t * NH + h) * HD + li] = acc / z
+end
+
+# The queries of the block's tokens, normed and rotated in place at `positions`: `attn_heads_kernel!` with no key or value heads.
+function launch_q_heads!(q, qw, kcache, vcache, positions, head)
+    backend = get_backend(q)
+    W = default_reduction_width(backend)
+    wg = 256
+    nh, hd = head.nheads, head.headdim
+    attn_heads_kernel!(backend, wg)(
+        q, q, q, cache_data(kcache), cache_data(vcache), nothing, nothing, qw, nothing, nothing, positions, head.rope_base, 1.0f0, head.eps, 1.0f0,
+        0, 0, 0, nh * hd, Val(false), Val(hd), Val(hd), Val(nh), Val(0), Val(1), Val(wg), Val(W), backend; ndrange = wg * nh * length(positions)
+    )
+    return q
+end
+
+# The `k` best of each of the `n` columns of `V` values of `logits`: ids (0-based) to `ids[(row - 1) * k + 1 : row * k]`
+# and their values to `vals`, best first, the lower id first among equal values. One workgroup takes a row and
+# finds the best value after the previous one in that order, `k` times.
+@kernel function topk_rows_kernel!(ids, vals, logits, V, k, ::Val{WG}) where {WG}
+    li = @index(Local, Linear)
+    row = @index(Group, Linear) - 1
+    bv = @localmem Float32 (WG,)
+    bi = @localmem Int32 (WG,)
+    pv = Inf32
+    pj = Int32(-1)
+    for r in 0:(k - 1)
+        v = -Inf32
+        idx = Int32(typemax(Int32))
+        for i in li:WG:V
+            a = logits[row * V + i]
+            j = Int32(i - 1)
+            if (a < pv || (a == pv && j > pj)) && better(v, idx, a, j)
+                v = a
+                idx = j
+            end
+        end
+        bv[li] = v
+        bi[li] = idx
+        @synchronize
+        for st in 1:trailing_zeros(WG)
+            s = WG >> st
+            if li <= s && better(bv[li], bi[li], bv[li + s], bi[li + s])
+                bv[li] = bv[li + s]
+                bi[li] = bi[li + s]
+            end
+            @synchronize
+        end
+        pv = bv[1]
+        pj = bi[1]
+        if li == 1
+            ids[row * k + r + 1] = pj
+            vals[row * k + r + 1] = pv
+        end
+        @synchronize
+    end
+end
+
+"""
+    topk_rows!(ids, vals, logits, V, k) -> ids
+
+The `k` largest values of each of the `length(logits) ÷ V` columns of `V` logits: their 0-based ids to `ids` and
+the values to `vals` (`k` per column, largest first, the lower id first among equal values). Any `V`, unlike
+[`route_topk!`](@ref), which takes at most 1024.
+"""
+function topk_rows!(ids::DenseVector{Int32}, vals::DenseVector{Float32}, logits::DenseVector{Float32}, V::Integer, k::Integer)
+    V > 0 && iszero(length(logits) % V) || throw(ArgumentError(lazy"length(logits) = $(length(logits)) is not a multiple of V = $V"))
+    n = length(logits) ÷ V
+    1 <= k <= V || throw(ArgumentError(lazy"cannot select $k of $V values"))
+    length(ids) == k * n && length(vals) == k * n || throw(DimensionMismatch(lazy"ids and vals need $k values for each of $n columns, got $(length(ids)) and $(length(vals))"))
+    wg = 256
+    topk_rows_kernel!(get_backend(logits), wg)(ids, vals, logits, Int(V), Int(k), Val(wg); ndrange = wg * n)
+    return ids
+end
+
+# Value `w` of row `i` (0-based) of the lattice: for `w < k`, candidate `w`'s token id as a `Float32`; after that, entry
+# `j * k + c` is `successor(cand[i][c]) · (predecessor(p_j) .* gate[i]) + unary[i][c]`, with `p_j` the anchor in row 0 and
+# candidate `j` of row `i - 1` after it.
+@kernel function lattice_kernel!(lat, cand, unary, prows, srows, sgate, k, rank)
+    o = @index(Global, Linear) - 1
+    i, w = divrem(o, k + k * k)
+    if w < k
+        lat[o + 1] = Float32(cand[i * k + w + 1])
+    else
+        j, c = divrem(w - k, k)
+        pr = i == 0 ? 0 : 1 + (i - 1) * k + j
+        s = 0.0f0
+        for r in 1:rank
+            s = muladd(srows[(i * k + c) * rank + r], prows[pr * rank + r] * sgate[i * rank + r], s)
+        end
+        lat[o + 1] = s + unary[i * k + c + 1]
+    end
+end
+
+"""
+    draft_block!(ds::DFlashState, head::DFlashHead, anchor, pos0, n) -> ds
+
+Runs the block `[anchor; mask × n]` at the positions `pos0 .. pos0 + n` through the drafter and leaves its
+selector lattice in `ds.blk.lat`, for [`select_drafts!`](@ref). The rows are the embeddings of the block's
+tokens (the target's, with no norm; the mask token's for the `n` masks). Each layer norms its rows, convolves them
+with the weights `attn_conv_proj` gives each token, attends, convolves the output with the same weights' other side,
+adds the residual, and does the same around the feed-forward block. A query attends the cells injected at the
+positions of its window before `pos0` and the whole block, the block's own keys and values being written to the
+caches at their positions first. Only the cells of positions from `first_position(position, window)` to `pos0 + n`
+are read, so cells above `pos0 + n` that an earlier block left do not matter. The layers' sliding window is the standard one
+(a key at `p0` is hidden from a query at `p1` when `p1 - p0 >= window`), inside the block too.
+
+Rows `1..n` of the final hidden states go through the target's raw output matrix (no logit scale or soft cap); the anchor's
+row has no logits. The `head.topk` best tokens of each row over the whole vocabulary, in `ds.blk.cand`, and the
+selector's scores (`lat`, `head.topk + head.topk^2` values per row: the candidates' ids, then the score of successor `c` after
+predecessor `j` at `head.topk + j * head.topk + c`, 0-based) are computed on the device.
+
+`n + 1` is at most `head.block_size`; the positions must be inside the state's `ctx`, and those from `pos0 - window + 1`
+to `pos0 - 1` must hold injected cells. A block shorter than `head.block_size` hands views of the state's buffers to the
+ops, which a backend whose arrays are not `DenseVector`s when viewed (the CPU) does not accept.
+"""
+function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::Integer, n::Integer)
+    T = n + 1
+    n > 0 && T <= head.block_size ||
+        throw(ArgumentError(lazy"a block of $T positions (the anchor and $n masks) does not fit the drafter's block size of $(head.block_size)"))
+    0 <= pos0 && pos0 + T <= ds.ctx || throw(ArgumentError(lazy"positions $pos0:$(pos0 + n) are not within the state's $(ds.ctx) positions"))
+    0 <= anchor < head.embed.M || throw(ArgumentError(lazy"the anchor token $anchor is outside the vocabulary 0:$(head.embed.M - 1)"))
+    T == head.block_size || view(ds.blk.x, 1:(head.nembd * T)) isa DenseVector ||
+        throw(ArgumentError(lazy"a block of $T positions is below the drafter's block size of $(head.block_size), and the backend $(get_backend(ds.g)) drafts whole blocks only"))
+    for (L, c) in zip(head.layers, ds.caches)
+        c.k isa DenseVector{<:AbstractFloat} && c.v isa DenseVector{<:AbstractFloat} ||
+            throw(ArgumentError("the drafter's key and value caches must hold plain floats to be read by the block attention"))
+        reach = iszero(L.window) ? pos0 + T : min(L.window + n, pos0 + T)
+        reach <= c.nslots || throw(ArgumentError(lazy"a ring of $(c.nslots) slots cannot hold the $reach positions a block of $T at $pos0 attends"))
+    end
+    b = ds.blk
+    E, hd, nh, nkv = head.nembd, head.headdim, head.nheads, head.nkv
+    nq, nk, k = nh * hd, nkv * hd, head.topk
+    V = head.output.M
+    mm!(y, w, x; kw...) = matmul!(y, w.data, x, w.fmt, w.K, w.M; packed = b.packed, kw...)
+    x, h, o, dyn = prefix(b.x, E * T), prefix(b.h, E * T), prefix(b.o, E * T), prefix(b.dyn, length(b.dyn) ÷ head.block_size * T)
+    q, kb, vb, att = prefix(b.q, nq * T), prefix(b.kb, nk * T), prefix(b.vb, nk * T), prefix(b.att, nq * T)
+    gate, up = prefix(b.gate, length(b.gate) ÷ head.block_size * T), prefix(b.up, length(b.up) ÷ head.block_size * T)
+    tok, positions = prefix(b.tok, T), prefix(b.bpos, T)
+    copyto!(tok, Int32[anchor; fill(head.mask_token, n)])
+    copyto!(positions, Int32.(pos0:(pos0 + n)))
+    launch_dequant_rows!(head.embed.fmt, x, head.embed.data, tok, E)
+    for (L, c) in zip(head.layers, ds.caches)
+        rmsnorm!(h, x, L.vecs.attn_norm, head.eps, E)
+        mm!(dyn, L.mats.attn_conv_proj, h)
+        block_conv!(o, h, dyn, L.vecs.attn_conv_base, 0, head)
+        mm!(q, L.mats.q, o)
+        mm!(kb, L.mats.k, o)
+        mm!(vb, L.mats.v, o)
+        launch_q_heads!(q, L.vecs.q_norm, c.k, c.v, positions, head)
+        launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, nkv, hd, false, 1.0f0)
+        block_attention_kernel!(get_backend(att), hd)(
+            att, q, c.k, c.v, Int(pos0), L.window, Int(pos0 + n), head.causal, 1.0f0 / sqrt(Float32(hd)), c.nslots, Val(hd), Val(nh), Val(nkv);
+            ndrange = hd * nh * T,
+        )
+        mm!(o, L.mats.o, att)
+        block_conv!(h, o, dyn, L.vecs.attn_conv_base, 1, head)
+        add_kernel!(get_backend(x), 256)(x, h; ndrange = length(x))
+        rmsnorm!(h, x, L.vecs.ffn_norm, head.eps, E)
+        mm!(dyn, L.mats.ffn_conv_proj, h)
+        block_conv!(o, h, dyn, L.vecs.ffn_conv_base, 0, head)
+        mm!(gate, L.mats.gate, o)
+        mm!(up, L.mats.up, o)
+        mm!(h, L.mats.down, gate; pair = (up, silu_glu))
+        block_conv!(o, h, dyn, L.vecs.ffn_conv_base, 1, head)
+        add_kernel!(get_backend(x), 256)(x, o; ndrange = length(x))
+    end
+    rmsnorm!(h, x, head.out_norm, head.eps, E)
+    # Rows 1..n only: the anchor's row has no logits.
+    res = prefix(b.res, E * n)
+    copyto!(res, 1, h, E + 1, E * n)
+    logits = prefix(b.logits, V * n)
+    matmul!(logits, head.output.data, res, head.output.fmt, head.output.K, head.output.M; packed = b.packed)
+    cand, unary = prefix(b.cand, k * n), prefix(b.unary, k * n)
+    topk_rows!(cand, unary, logits, V, k)
+    sgate = prefix(b.sgate, head.rank * n)
+    mm!(sgate, head.selector.hidden, res)
+    # Predecessors: the anchor for row 1, then the candidates of the row before.
+    pids = prefix(b.pids, 1 + (n - 1) * k)
+    copyto!(pids, 1, Int32[anchor], 1, 1)
+    n > 1 && copyto!(pids, 2, cand, 1, (n - 1) * k)
+    prows, srows = prefix(b.prows, head.rank * length(pids)), prefix(b.srows, head.rank * k * n)
+    bf16_rows!(prows, head.selector.predecessor.data, pids, head.rank)
+    bf16_rows!(srows, head.selector.successor.data, cand, head.rank)
+    lat = prefix(b.lat, n * (k + k * k))
+    lattice_kernel!(get_backend(lat), 256)(lat, cand, unary, prows, srows, sgate, k, head.rank; ndrange = length(lat))
+    return ds
+end
+
+"""
+    select_drafts!(drafts, ds::DFlashState, n; p_min = 0) -> Int
+
+Walks the lattice of the last [`draft_block!`](@ref) of `n` masks on the host, copying its `n × (k + k^2)` values from
+the device, and writes the chosen tokens to `drafts[1:count]`, returning `count`. Row `i`'s token is the
+candidate of the successor with the best score in the row of the predecessor just chosen (the anchor's
+row for `i = 1`: all its rows are equal), so the walk is greedy, not a search. With `p_min > 0` the walk stops before a row
+whose chosen successor has probability `1 / Σ exp(score - best)` below `p_min`.
+"""
+function select_drafts!(drafts::AbstractVector{<:Integer}, ds::DFlashState, n::Integer; p_min::Real = 0)
+    k = ds.topk
+    row = k + k * k
+    0 < n && n * row <= length(ds.blk.lat) || throw(ArgumentError(lazy"n = $n rows of $row values do not fit the lattice of $(length(ds.blk.lat)) values"))
+    length(drafts) >= n || throw(ArgumentError(lazy"drafts holds $(length(drafts)) values, the walk may write $n"))
+    lat = Array(prefix(ds.blk.lat, n * row))
+    pred = 0
+    count = 0
+    for i in 0:(n - 1)
+        s = view(lat, (i * row + k + pred * k + 1):(i * row + k + pred * k + k))
+        best = argmax(s)
+        p_min > 0 && 1 / sum(x -> exp(x - s[best]), s) < p_min && break
+        count += 1
+        drafts[count] = Int(lat[i * row + best])
+        pred = best - 1
+    end
+    return count
 end

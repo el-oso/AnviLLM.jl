@@ -517,3 +517,231 @@ end
     release!(head)
     release!(target)
 end
+
+# A synthetic drafter on a synthetic target with the features of `pos0` positions injected, and the
+# drafter's weights as Float64 matrices for `DFlashRef`.
+@testmodule DFlashDraftFixture begin
+    export draft_case, embedding_rows
+    using AnviLLM, GGUFForge, Random
+    include(joinpath(pkgdir(AnviLLM), "test", "ggml_ref.jl"))
+
+    # Weight `name` of `f` as a Float64 `M × K` matrix, from ggml's dequantizer.
+    function weight(f, name)
+        raw = GGUFForge.raw_tensor_bytes(f, name)
+        meta = GGUFForge.tensor_meta(f, name)
+        K, M = meta.dims[end], meta.dims[end - 1]
+        fmt = AnviLLM.quant_format(meta.dtype)
+        # A BF16 row may be shorter than the format's block of 32 values (the selector tables' rank).
+        rowbytes = meta.dtype === Symbol("Core.BFloat16") ? 2K : K ÷ AnviLLM.block_elems(fmt) * AnviLLM.block_bytes(fmt)
+        return Float64.(reduce(hcat, ggml_row(raw, meta.dtype, r * rowbytes, K, rowbytes) for r in 0:(M - 1))')
+    end
+    vec64(f, name) = Float64.(vec(collect(GGUFForge.tensor_data(f, name))))
+    # Columns `ids` (0-based) of the `M × K` table `name`, as a `K × length(ids)` matrix.
+    embedding_rows(f, name, ids) = weight(f, name)[ids .+ 1, :]'
+
+    # Fills the tensors `names` of `f` (the synthetic files hold zeros in every quantized tensor) with random values of
+    # magnitudes that keep every sublayer's output of order one: valid blocks (the scale of a Q4_K or Q6_K block a small
+    # finite number) for quantized tensors, `1 + 0.3 randn` for Float32 ones (2.5 times that for q/k norms), a normal distribution for BF16 ones.
+    function randomize!(f, rng, names)
+        for name in names
+            meta = GGUFForge.tensor_meta(f, name)
+            raw = GGUFForge.raw_tensor_bytes(f, name)
+            if meta.dtype === :Float32
+                # Large q/k norm weights make the attention scores spread, so that a key the window hides would change the output.
+                s = occursin(r"_(q|k)_norm", name) ? 2.5f0 : 1.0f0
+                reinterpret(Float32, raw) .= s .* (1 .+ 0.3f0 .* randn(rng, Float32, length(raw) ÷ 4))
+            elseif meta.dtype === :Q4_K
+                rand!(rng, raw)
+                for b in 0:(length(raw) ÷ 144 - 1)
+                    raw[b * 144 .+ (1:4)] .= reinterpret(UInt8, Float16[2.0e-4, 2.0e-4])
+                end
+            elseif meta.dtype === :Q6_K
+                rand!(rng, raw)
+                for b in 0:(length(raw) ÷ 210 - 1)
+                    raw[b * 210 .+ (209:210)] .= reinterpret(UInt8, Float16[5.0e-5])
+                end
+            elseif meta.dtype === Symbol("Core.BFloat16")
+                s = occursin("conv_proj", name) ? 0.02f0 : occursin("hidden", name) ? 0.05f0 : 0.5f0
+                vals = s .* randn(rng, Float32, length(raw) ÷ 2)
+                reinterpret(UInt16, raw) .= UInt16.(reinterpret.(UInt32, vals) .>> 16)
+            else
+                error("no random values for $(meta.dtype) tensor $name")
+            end
+        end
+        return f
+    end
+
+    function draft_case(DevArray; sliding = (true, true), seed = 21, pos0 = 20, chunk = 10)
+        rng = Xoshiro(seed)
+        tf = randomize!(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), rng, ("token_embd.weight", "output.weight"))
+        target = load_model(tf, DevArray; warm = false, nctx = 32)
+        f = AnviLLM.dflash_synthetic(; sliding)
+        randomize!(f, rng, [info.name for info in f.tensor_infos])
+        head = load_dflash(f, DevArray, target)
+        layers = map(enumerate(head.layers)) do (i, L)
+            p = "blk.$(i - 1)."
+            (;
+                (Symbol(s) => weight(f, p * "attn_$s.weight") for s in ("q", "k", "v"))..., o = weight(f, p * "attn_output.weight"),
+                gate = weight(f, p * "ffn_gate.weight"), up = weight(f, p * "ffn_up.weight"), down = weight(f, p * "ffn_down.weight"),
+                attn_conv_proj = weight(f, p * "attn_conv_proj.weight"), ffn_conv_proj = weight(f, p * "ffn_conv_proj.weight"),
+                attn_norm = vec64(f, p * "attn_norm.weight"), ffn_norm = vec64(f, p * "ffn_norm.weight"),
+                q_norm = vec64(f, p * "attn_q_norm.weight"), k_norm = vec64(f, p * "attn_k_norm.weight"),
+                attn_conv_base = reshape(vec64(f, p * "attn_conv_base"), head.nembd, head.conv_kernel, 2),
+                ffn_conv_base = reshape(vec64(f, p * "ffn_conv_base"), head.nembd, head.conv_kernel, 2), window = L.window,
+            )
+        end
+        ref = (;
+            layers, fc = weight(f, "fc.weight"), enc_norm = vec64(f, "enc.output_norm.weight"), out_norm = vec64(f, "output_norm.weight"),
+            hd = head.headdim, nh = head.nheads, nkv = head.nkv, rope_base = Float64(head.rope_base), group = head.conv_group, causal = head.causal,
+        )
+        ds = DFlashState(head, target; ctx = 64, chunk, cache_k = F32Format(), cache_v = F32Format())
+        feats = randn(rng, Float32, head.fc.K, pos0)
+        for c0 in 0:chunk:(pos0 - chunk)
+            inject!(ds, head, DevArray(vec(feats[:, (c0 + 1):(c0 + chunk)])), c0, chunk)
+        end
+        return (; target, head, ds, ref, feats, f, tf, pos0)
+    end
+end
+
+@testitem "block hidden rows equal the reference at pos0 >= window" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
+    using AnviLLM
+    c = draft_case(DevArray)
+    anchor, n, pos0 = 300, 7, c.pos0
+    @test pos0 >= c.head.layers[1].window
+    E = c.head.nembd
+    eps = Float64(c.head.eps)
+    X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
+    ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
+    expected = draft_block(X, pos0, ctx, c.ref, eps)
+    draft_block!(c.ds, c.head, anchor, pos0, n)
+    got = reshape(Array(c.ds.blk.h), E, n + 1)
+    @test got ≈ expected rtol = 1.0e-4 atol = 1.0e-5 * maximum(abs, expected)
+    # The window is exercised: a block that ignored it would read the positions before pos0 - 5.
+    @test c.ref.layers[1].window == 6 && pos0 - 5 > 0
+    release!(c.ds)
+    release!(c.head)
+    release!(c.target)
+end
+
+@testitem "candidates equal the reference as sets by token id, and the lattice scores equal it" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
+    using AnviLLM
+    c = draft_case(DevArray; seed = 22)
+    anchor, n, pos0 = 301, 7, c.pos0
+    k = c.head.topk
+    eps = Float64(c.head.eps)
+    X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
+    ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
+    hid = draft_block(X, pos0, ctx, c.ref, eps)
+    logits = embedding_rows(c.tf, "output.weight", 0:(c.target.output.w.M - 1))' * hid
+    rank = c.head.rank
+    Wh = DFlashDraftFixture.weight(c.f, "selector_hidden.weight")
+    pred = embedding_rows(c.f, "selector_predecessor.weight", 0:(c.target.output.w.M - 1))
+    succ = embedding_rows(c.f, "selector_successor.weight", 0:(c.target.output.w.M - 1))
+    cand, score = selector_lattice(logits, hid, anchor, Wh, pred, succ, k)
+    draft_block!(c.ds, c.head, anchor, pos0, n)
+    lat = reshape(Array(c.ds.blk.lat), k + k^2, n)
+    mine = [Int.(lat[1:k, i]) for i in 1:n]
+    @test Int.(Array(c.ds.blk.cand)) == reduce(vcat, mine)
+    scale = maximum(maximum(abs, s) for s in score)
+    for i in 1:n
+        @test Set(mine[i]) == Set(cand[i])
+        for j in 1:k, cc in 1:k
+            jr = i == 1 ? 1 : findfirst(==(mine[i - 1][j]), cand[i - 1])
+            cr = findfirst(==(mine[i][cc]), cand[i])
+            @test lat[k + (j - 1) * k + cc, i] ≈ score[i][jr, cr] rtol = 1.0e-4 atol = 1.0e-5 * scale
+        end
+    end
+    release!(c.ds)
+    release!(c.head)
+    release!(c.target)
+end
+
+@testitem "the walk, including p_min stopping, equals the reference walk" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
+    using AnviLLM
+    c = draft_case(DevArray; seed = 23)
+    anchor, n, pos0 = 302, 7, c.pos0
+    k = c.head.topk
+    eps = Float64(c.head.eps)
+    X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
+    ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
+    hid = draft_block(X, pos0, ctx, c.ref, eps)
+    V = c.target.output.w.M
+    logits = embedding_rows(c.tf, "output.weight", 0:(V - 1))' * hid
+    Wh = DFlashDraftFixture.weight(c.f, "selector_hidden.weight")
+    cand, score = selector_lattice(
+        logits, hid, anchor, Wh, embedding_rows(c.f, "selector_predecessor.weight", 0:(V - 1)), embedding_rows(c.f, "selector_successor.weight", 0:(V - 1)), k,
+    )
+    draft_block!(c.ds, c.head, anchor, pos0, n)
+    drafts = zeros(Int, n)
+    @test select_drafts!(drafts, c.ds, n) == n
+    @test drafts == walk_drafts(cand, score)
+    # The probability of each step of the chain; a `p_min` just above the smallest stops before that step.
+    probs = Float64[]
+    let pred = 1
+        for i in 1:n
+            s = score[i][pred, :]
+            best = argmax(s)
+            push!(probs, 1 / sum(exp.(s .- s[best])))
+            pred = best
+        end
+    end
+    order = sortperm(probs)
+    s = order[1]
+    p_min = (probs[s] + probs[order[2]]) / 2
+    @test probs[order[2]] - probs[s] > 1.0e-3
+    fill!(drafts, 0)
+    @test select_drafts!(drafts, c.ds, n; p_min) == s - 1
+    @test drafts[1:(s - 1)] == walk_drafts(cand, score; p_min)
+    @test walk_drafts(cand, score; p_min) == walk_drafts(cand, score)[1:(s - 1)]
+    @test select_drafts!(drafts, c.ds, n; p_min = 1.01) == 0
+    @test_throws "drafts holds 3 values" select_drafts!(zeros(Int, 3), c.ds, n)
+    release!(c.ds)
+    release!(c.head)
+    release!(c.target)
+end
+
+@testitem "draft_block! does not read cells above pos0 + n" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
+    using AnviLLM
+    anchor, n = 303, 7
+    clean = draft_case(DevArray; sliding = (true, false), seed = 24)
+    dirty = draft_case(DevArray; sliding = (true, false), seed = 24)
+    pos0 = clean.pos0
+    # Cells of positions pos0 + n + 1 and above, as an earlier, longer block leaves them. In the ring of
+    # 15 slots they share slots with positions before the window; the full-length layer holds them by position.
+    for (c, positions) in zip(dirty.ds.caches, ((pos0 + n + 1):(pos0 + n + 2), (pos0 + n + 1):(pos0 + n + 5)))
+        for a in (c.k, c.v)
+            h = Array(a)
+            for p in positions
+                s = p % c.nslots
+                h[(s * 128 + 1):((s + 1) * 128)] .= 1.0f3
+            end
+            copyto!(a, h)
+        end
+    end
+    draft_block!(clean.ds, clean.head, anchor, pos0, n)
+    draft_block!(dirty.ds, dirty.head, anchor, pos0, n)
+    @test all(isfinite, Array(dirty.ds.blk.h))
+    @test Array(dirty.ds.blk.h) == Array(clean.ds.blk.h)
+    @test Array(dirty.ds.blk.lat) == Array(clean.ds.blk.lat)
+    # The planted cells are still there.
+    c = dirty.ds.caches[2]
+    @test all(==(1.0f3), Array(c.k)[((pos0 + n + 1) * 128 + 1):((pos0 + n + 2) * 128)])
+    # The block's own cells are written at its positions.
+    @test any(!=(1.0f3), Array(c.k)[(pos0 * 128 + 1):((pos0 + 1) * 128)])
+    for x in (clean, dirty)
+        release!(x.ds)
+        release!(x.head)
+        release!(x.target)
+    end
+end
+
+@testitem "draft_block! refuses a block the state cannot hold" setup = [Dev, DFlashDraftFixture] begin
+    using AnviLLM
+    c = draft_case(DevArray)
+    @test_throws "block of 9 positions" draft_block!(c.ds, c.head, 5, c.pos0, 8)
+    @test_throws "positions 60:67 are not within the state's 64 positions" draft_block!(c.ds, c.head, 5, 60, 7)
+    @test_throws "outside the vocabulary" draft_block!(c.ds, c.head, 512, c.pos0, 7)
+    release!(c.ds)
+    release!(c.head)
+    release!(c.target)
+end
