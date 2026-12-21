@@ -382,11 +382,12 @@ end
     end
 end
 
-@testitem "inject writes the reference K/V for 20 positions starting past the window" setup = [Dev, DFlashRef, GGMLRef] begin
+@testitem "inject writes the reference K/V for 20 positions starting past the window" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture] begin
     using AnviLLM, GGUFForge, Random
     rng = Xoshiro(11)
     target = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 32)
     f = only(AnviLLM.synthetic_ggufs(Val(:dflash)))
+    DFlashDraftFixture.randomize!(f, rng, [info.name for info in f.tensor_infos])
     head = load_dflash(f, DevArray, target)
     # Weight `name` of the file as a Float64 `M × K` matrix, from ggml's dequantizer.
     function weight(name)
@@ -432,11 +433,12 @@ end
     release!(target)
 end
 
-@testitem "inject! continues across the ring wrap, leaves untouched slots zero and keeps a non-sliding layer whole" setup = [Dev, DFlashRef, GGMLRef] begin
+@testitem "inject! continues across the ring wrap, leaves untouched slots zero and keeps a non-sliding layer whole" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture] begin
     using AnviLLM, GGUFForge, Random
     rng = Xoshiro(12)
     target = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 32)
     f = AnviLLM.dflash_synthetic(; sliding = (true, false))
+    DFlashDraftFixture.randomize!(f, rng, [info.name for info in f.tensor_infos])
     head = load_dflash(f, DevArray, target)
     function weight(name)
         raw = GGUFForge.raw_tensor_bytes(f, name)
@@ -571,11 +573,14 @@ end
         return f
     end
 
-    function draft_case(DevArray; sliding = (true, true), seed = 21, pos0 = 20, chunk = 10)
+    # `block` sets the drafter's block size, `nheads` and `nkv` its head counts, `cache` the format of its caches; positions
+    # before `from` are not injected.
+    function draft_case(DevArray; sliding = (true, true), seed = 21, pos0 = 20, chunk = 10, block = nothing, nheads = 2, nkv = 1, cache = F32Format(), from = 0)
         rng = Xoshiro(seed)
         tf = randomize!(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), rng, ("token_embd.weight", "output.weight"))
         target = load_model(tf, DevArray; warm = false, nctx = 32)
-        f = AnviLLM.dflash_synthetic(; sliding)
+        f = AnviLLM.dflash_synthetic(; sliding, nheads, nkv)
+        isnothing(block) || (f.metadata["dflash.block_size"] = UInt32(block))
         randomize!(f, rng, [info.name for info in f.tensor_infos])
         head = load_dflash(f, DevArray, target)
         layers = map(enumerate(head.layers)) do (i, L)
@@ -594,9 +599,9 @@ end
             layers, fc = weight(f, "fc.weight"), enc_norm = vec64(f, "enc.output_norm.weight"), out_norm = vec64(f, "output_norm.weight"),
             hd = head.headdim, nh = head.nheads, nkv = head.nkv, rope_base = Float64(head.rope_base), group = head.conv_group, causal = head.causal,
         )
-        ds = DFlashState(head, target; ctx = 64, chunk, cache_k = F32Format(), cache_v = F32Format())
+        ds = DFlashState(head, target; ctx = 64, chunk, cache_k = cache, cache_v = cache)
         feats = randn(rng, Float32, head.fc.K, pos0)
-        for c0 in 0:chunk:(pos0 - chunk)
+        for c0 in from:chunk:(pos0 - chunk)
             inject!(ds, head, DevArray(vec(feats[:, (c0 + 1):(c0 + chunk)])), c0, chunk)
         end
         return (; target, head, ds, ref, feats, f, tf, pos0)
@@ -605,22 +610,32 @@ end
 
 @testitem "block hidden rows equal the reference at pos0 >= window" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
     using AnviLLM
-    c = draft_case(DevArray)
-    anchor, n, pos0 = 300, 7, c.pos0
-    @test pos0 >= c.head.layers[1].window
-    E = c.head.nembd
-    eps = Float64(c.head.eps)
-    X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
-    ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
-    expected = draft_block(X, pos0, ctx, c.ref, eps)
-    draft_block!(c.ds, c.head, anchor, pos0, n)
-    got = reshape(Array(c.ds.blk.h), E, n + 1)
-    @test got ≈ expected rtol = 1.0e-4 atol = 1.0e-5 * maximum(abs, expected)
-    # The window is exercised: a block that ignored it would read the positions before pos0 - 5.
-    @test c.ref.layers[1].window == 6 && pos0 - 5 > 0
-    release!(c.ds)
-    release!(c.head)
-    release!(c.target)
+    # A block of 8 and a short one of 3, whose rows rely more on the injected context.
+    for (block, n) in ((8, 7), (3, 2))
+        c = draft_case(DevArray; block)
+        anchor, pos0 = 300, c.pos0
+        @test pos0 >= c.head.layers[1].window
+        E = c.head.nembd
+        eps = Float64(c.head.eps)
+        X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
+        ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
+        expected = draft_block(X, pos0, ctx, c.ref, eps)
+        draft_block!(c.ds, c.head, anchor, pos0, n)
+        got = reshape(Array(c.ds.blk.h), E, n + 1)
+        scale = maximum(abs, expected)
+        @test got ≈ expected rtol = 5.0e-6 atol = 1.0e-6 * scale
+        # A window one position wider or narrower moves the rows of the full block by far more than the tolerance
+        # (observed 1.4e-4 and 1.7e-4 of the largest value, against a tolerance of 5e-6).
+        for dw in (-1, 1)
+            block == 8 || continue
+            shifted = merge(c.ref, (; layers = [merge(L, (; window = L.window + dw)) for L in c.ref.layers]))
+            other = draft_block(X, pos0, ctx, shifted, eps)
+            @test maximum(abs, other - expected) > 10 * 5.0e-6 * scale
+        end
+        release!(c.ds)
+        release!(c.head)
+        release!(c.target)
+    end
 end
 
 @testitem "candidates equal the reference as sets by token id, and the lattice scores equal it" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
@@ -726,8 +741,19 @@ end
     # The planted cells are still there.
     c = dirty.ds.caches[2]
     @test all(==(1.0f3), Array(c.k)[((pos0 + n + 1) * 128 + 1):((pos0 + n + 2) * 128)])
-    # The block's own cells are written at its positions.
-    @test any(!=(1.0f3), Array(c.k)[(pos0 * 128 + 1):((pos0 + 1) * 128)])
+    # The block's own cells are written at its positions: the first layer's keys are the reference's.
+    L, ref = dirty.ref.layers[1], dirty.ref
+    eps = Float64(dirty.head.eps)
+    X = embedding_rows(dirty.tf, "token_embd.weight", [anchor; fill(dirty.head.mask_token, n)])
+    nrm = reduce(hcat, rmsnorm(col, L.attn_norm, eps) for col in eachcol(X))
+    Kb = L.k * conv(nrm, L.attn_conv_proj * nrm, L.attn_conv_base, 0, ref.group)
+    c1 = dirty.ds.caches[1]
+    cells = reshape(Array(c1.k), ref.hd, ref.nkv, c1.nslots)
+    for t in 0:n
+        heads = reshape(Kb[:, t + 1], ref.hd, ref.nkv)
+        expected = reduce(hcat, rope_neox(rmsnorm(heads[:, j], L.k_norm, eps), pos0 + t, ref.rope_base) for j in 1:(ref.nkv))
+        @test cells[:, :, (pos0 + t) % c1.nslots + 1] ≈ expected rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected)
+    end
     for x in (clean, dirty)
         release!(x.ds)
         release!(x.head)
@@ -737,11 +763,87 @@ end
 
 @testitem "draft_block! refuses a block the state cannot hold" setup = [Dev, DFlashDraftFixture] begin
     using AnviLLM
+    # A vector indexed from 0.
+    struct ZeroBased <: AbstractVector{Int}
+        v::Vector{Int}
+    end
+    Base.size(z::ZeroBased) = size(z.v)
+    Base.axes(z::ZeroBased) = (0:(length(z.v) - 1),)
+    Base.getindex(z::ZeroBased, i::Int) = z.v[i + 1]
     c = draft_case(DevArray)
     @test_throws "block of 9 positions" draft_block!(c.ds, c.head, 5, c.pos0, 8)
     @test_throws "positions 60:67 are not within the state's 64 positions" draft_block!(c.ds, c.head, 5, 60, 7)
     @test_throws "outside the vocabulary" draft_block!(c.ds, c.head, 512, c.pos0, 7)
+    @test_throws "the last draft_block! drafted 0" select_drafts!(zeros(Int, 7), c.ds, 7)
+    draft_block!(c.ds, c.head, 5, c.pos0, 7)
+    @test_throws "n = 6 rows, but the last draft_block! drafted 7" select_drafts!(zeros(Int, 7), c.ds, 6)
+    @test_throws ArgumentError select_drafts!(ZeroBased(zeros(Int, 7)), c.ds, 7)
     release!(c.ds)
     release!(c.head)
     release!(c.target)
+    # Cells never injected are refused, not read as zeros: a full-length layer reaches back to position 0, a window to pos0 - 5.
+    c = draft_case(DevArray; sliding = (true, false), from = 10)
+    @test_throws "position 0 before the block at 20 was never injected" draft_block!(c.ds, c.head, 5, c.pos0, 7)
+    release!(c.ds)
+    release!(c.head)
+    release!(c.target)
+    c = draft_case(DevArray; from = 10)
+    @test draft_block!(c.ds, c.head, 5, c.pos0, 7) === c.ds
+    @test_throws "position 21 before the block at 26 was never injected" draft_block!(c.ds, c.head, 5, 26, 7)
+    release!(c.ds)
+    release!(c.head)
+    release!(c.target)
+end
+
+@testitem "draft_block! equals the reference with grouped heads (4 query heads over 2 key/value heads)" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
+    using AnviLLM
+    c = draft_case(DevArray; nheads = 4, nkv = 2, seed = 25)
+    @test (c.head.nheads, c.head.nkv) == (4, 2)
+    anchor, n, pos0 = 304, 7, c.pos0
+    eps = Float64(c.head.eps)
+    X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
+    ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
+    expected = draft_block(X, pos0, ctx, c.ref, eps)
+    draft_block!(c.ds, c.head, anchor, pos0, n)
+    got = reshape(Array(c.ds.blk.h), c.head.nembd, n + 1)
+    @test got ≈ expected rtol = 5.0e-6 atol = 1.0e-6 * maximum(abs, expected)
+    release!(c.ds)
+    release!(c.head)
+    release!(c.target)
+end
+
+@testitem "draft_block! with the default Float16 caches equals the reference to Float16 rounding" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
+    using AnviLLM
+    c = draft_case(DevArray; cache = F16Format(), seed = 26)
+    anchor, n, pos0 = 305, 7, c.pos0
+    eps = Float64(c.head.eps)
+    X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
+    ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
+    expected = draft_block(X, pos0, ctx, c.ref, eps)
+    @test eltype(c.ds.caches[1].k) == Float16
+    draft_block!(c.ds, c.head, anchor, pos0, n)
+    got = reshape(Array(c.ds.blk.h), c.head.nembd, n + 1)
+    @test got ≈ expected rtol = 5.0e-3 atol = 2.0e-3 * maximum(abs, expected)
+    release!(c.ds)
+    release!(c.head)
+    release!(c.target)
+end
+
+@testitem "topk_rows! takes the k best of each column, the lower id first among equal values, at any V" setup = [Dev] begin
+    using AnviLLM, Random
+    rng = Xoshiro(31)
+    for V in (300, 100, 512, 7), k in (1, 5)
+        k <= V || continue
+        # Few distinct values, so that every column has ties, also among the best.
+        logits = Float32.(rand(rng, 0:6, V, 3))
+        ids = devzeros(Int32, 3k)
+        vals = devzeros(Float32, 3k)
+        AnviLLM.topk_rows!(ids, vals, DevArray(vec(logits)), V, k)
+        for col in 1:3
+            expected = sortperm(logits[:, col]; rev = true, alg = MergeSort)[1:k] .- 1
+            @test Array(ids)[((col - 1) * k + 1):(col * k)] == expected
+            @test Array(vals)[((col - 1) * k + 1):(col * k)] == logits[expected .+ 1, col]
+        end
+    end
+    @test_throws "cannot select 8 of 7 values" AnviLLM.topk_rows!(devzeros(Int32, 8), devzeros(Float32, 8), devzeros(Float32, 7), 7, 8)
 end

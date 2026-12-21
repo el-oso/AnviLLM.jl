@@ -280,6 +280,8 @@ struct DFlashState{C <: Tuple, A, P, I, B <: NamedTuple}
     packed::P
     pos::I
     blk::B
+    injected::BitVector
+    last_n::Base.RefValue{Int}
     ctx::Int
     chunk::Int
     topk::Int
@@ -315,7 +317,7 @@ function DFlashState(head::DFlashHead, target::Model; ctx::Integer, chunk::Integ
         scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk), (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...))
         DFlashState(
             caches, td(zeros(Float32, chunk * E)), td(zeros(Float32, chunk * nk)), td(zeros(Float32, chunk * nk)),
-            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head), Int(ctx), Int(chunk), head.topk,
+            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head), falses(ctx), Ref(0), Int(ctx), Int(chunk), head.topk,
         )
     end
 end
@@ -369,6 +371,7 @@ function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVector{Float32},
         # No query heads: the keys are normed and rotated into the cache, the values stored as they are.
         launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, head.nkv, hd, false, 1.0f0)
     end
+    ds.injected[(pos + 1):(pos + T)] .= true
     return ds
 end
 
@@ -431,11 +434,11 @@ end
 # Output `t`'s channel `c` of the block convolution: the taps `0:min(K, T) - 1` of the weights `dyn + base` of token `t`
 # (coefficient of group `c ÷ g`, tap, `side` in the column of `ld` values of `dyn`; `base` is channel fastest, then tap,
 # then side) times the inputs of `t - tap`, none before the block's first token.
-@kernel function block_conv_kernel!(out, x, dyn, base, side, ld, g, ::Val{E}, ::Val{K}) where {E, K}
+@kernel function block_conv_kernel!(out, x, dyn, base, side, ld, ::Val{G}, ::Val{E}, ::Val{K}) where {G, E, K}
     i = @index(Global, Linear) - 1
     t, c = divrem(i, E)
-    ng = E ÷ g
-    gi = c ÷ g
+    ng = E ÷ G
+    gi = c ÷ G
     acc = 0.0f0
     for tap in 0:(K - 1)
         if tap <= t
@@ -449,7 +452,7 @@ end
 function block_conv!(out, x, dyn, base, side, head)
     E = head.nembd
     ld = 2 * head.conv_kernel * (E ÷ head.conv_group)
-    block_conv_kernel!(get_backend(out), 256)(out, x, dyn, base, side, ld, head.conv_group, Val(E), Val(head.conv_kernel); ndrange = length(x))
+    block_conv_kernel!(get_backend(out), 256)(out, x, dyn, base, side, ld, Val(head.conv_group), Val(E), Val(head.conv_kernel); ndrange = length(x))
     return out
 end
 
@@ -464,7 +467,7 @@ end
 # a ring with them, or that a longer block left above `last`, never enter. Keys go through in steps of `HD`:
 # each thread scores one key, then each thread folds the step's keys into the online softmax and the
 # weighted sum of its own value dimension.
-@kernel function block_attention_kernel!(out, q, kc, vc, pos0, window, last, causal, scale, NS, ::Val{HD}, ::Val{NH}, ::Val{NKV}) where {HD, NH, NKV}
+@kernel function block_attention_kernel!(out, q, kc, vc, pos0, window, last, causal, scale, ::Val{NS}, ::Val{HD}, ::Val{NH}, ::Val{NKV}) where {NS, HD, NH, NKV}
     li = @index(Local, Linear)
     t, h = divrem(@index(Group, Linear) - 1, NH)
     kvh = h ÷ (NH ÷ NKV)
@@ -478,7 +481,8 @@ end
     m = -Inf32
     z = 0.0f0
     acc = 0.0f0
-    for c0 in lo:HD:hi
+    c0 = lo
+    while c0 <= hi
         j = c0 + li - 1
         s = -Inf32
         if j <= hi
@@ -506,6 +510,7 @@ end
         end
         m = mn
         @synchronize
+        c0 += HD
     end
     out[(t * NH + h) * HD + li] = acc / z
 end
@@ -536,13 +541,15 @@ end
     for r in 0:(k - 1)
         v = -Inf32
         idx = Int32(typemax(Int32))
-        for i in li:WG:V
+        i = li
+        while i <= V
             a = logits[row * V + i]
-            j = Int32(i - 1)
+            j = (i - 1) % Int32
             if (a < pv || (a == pv && j > pj)) && better(v, idx, a, j)
                 v = a
                 idx = j
             end
+            i += WG
         end
         bv[li] = v
         bi[li] = idx
@@ -585,19 +592,19 @@ end
 # Value `w` of row `i` (0-based) of the lattice: for `w < k`, candidate `w`'s token id as a `Float32`; after that, entry
 # `j * k + c` is `successor(cand[i][c]) · (predecessor(p_j) .* gate[i]) + unary[i][c]`, with `p_j` the anchor in row 0 and
 # candidate `j` of row `i - 1` after it.
-@kernel function lattice_kernel!(lat, cand, unary, prows, srows, sgate, k, rank)
+@kernel function lattice_kernel!(lat, cand, unary, prows, srows, sgate, ::Val{K}, rank) where {K}
     o = @index(Global, Linear) - 1
-    i, w = divrem(o, k + k * k)
-    if w < k
-        lat[o + 1] = Float32(cand[i * k + w + 1])
+    i, w = divrem(o, K + K * K)
+    if w < K
+        lat[o + 1] = Float32(cand[i * K + w + 1])
     else
-        j, c = divrem(w - k, k)
-        pr = i == 0 ? 0 : 1 + (i - 1) * k + j
+        j, c = divrem(w - K, K)
+        pr = i == 0 ? 0 : 1 + (i - 1) * K + j
         s = 0.0f0
         for r in 1:rank
-            s = muladd(srows[(i * k + c) * rank + r], prows[pr * rank + r] * sgate[i * rank + r], s)
+            s = muladd(srows[(i * K + c) * rank + r], prows[pr * rank + r] * sgate[i * rank + r], s)
         end
-        lat[o + 1] = s + unary[i * k + c + 1]
+        lat[o + 1] = s + unary[i * K + c + 1]
     end
 end
 
@@ -620,7 +627,7 @@ selector's scores (`lat`, `head.topk + head.topk^2` values per row: the candidat
 predecessor `j` at `head.topk + j * head.topk + c`, 0-based) are computed on the device.
 
 `n + 1` is at most `head.block_size`; the positions must be inside the state's `ctx`, and those from `pos0 - window + 1`
-to `pos0 - 1` must hold injected cells. A block shorter than `head.block_size` hands views of the state's buffers to the
+to `pos0 - 1` must have been injected (a window reaching a position that was not throws; a layer without a window needs 0 to `pos0 - 1`). A block shorter than `head.block_size` hands views of the state's buffers to the
 ops, which a backend whose arrays are not `DenseVector`s when viewed (the CPU) does not accept.
 """
 function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::Integer, n::Integer)
@@ -637,6 +644,12 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
         reach = iszero(L.window) ? pos0 + T : min(L.window + n, pos0 + T)
         reach <= c.nslots || throw(ArgumentError(lazy"a ring of $(c.nslots) slots cannot hold the $reach positions a block of $T at $pos0 attends"))
     end
+    # A cell that was never injected holds zeros, which attention would weigh as a key, not skip.
+    lo = minimum(L -> first_position(pos0, L.window), head.layers)
+    unset = findfirst(!, view(ds.injected, (lo + 1):pos0))
+    isnothing(unset) ||
+        throw(ArgumentError(lazy"position $(lo + unset - 1) before the block at $pos0 was never injected, and the window reaches back to $lo"))
+    ds.last_n[] = 0
     b = ds.blk
     E, hd, nh, nkv = head.nembd, head.headdim, head.nheads, head.nkv
     nq, nk, k = nh * hd, nkv * hd, head.topk
@@ -659,7 +672,7 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
         launch_q_heads!(q, L.vecs.q_norm, c.k, c.v, positions, head)
         launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, nkv, hd, false, 1.0f0)
         block_attention_kernel!(get_backend(att), hd)(
-            att, q, c.k, c.v, Int(pos0), L.window, Int(pos0 + n), head.causal, 1.0f0 / sqrt(Float32(hd)), c.nslots, Val(hd), Val(nh), Val(nkv);
+            att, q, c.k, c.v, Int(pos0), L.window, Int(pos0 + n), head.causal, 1.0f0 / sqrt(Float32(hd)), Val(c.nslots), Val(hd), Val(nh), Val(nkv);
             ndrange = hd * nh * T,
         )
         mm!(o, L.mats.o, att)
@@ -692,7 +705,8 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
     bf16_rows!(prows, head.selector.predecessor.data, pids, head.rank)
     bf16_rows!(srows, head.selector.successor.data, cand, head.rank)
     lat = prefix(b.lat, n * (k + k * k))
-    lattice_kernel!(get_backend(lat), 256)(lat, cand, unary, prows, srows, sgate, k, head.rank; ndrange = length(lat))
+    lattice_kernel!(get_backend(lat), 256)(lat, cand, unary, prows, srows, sgate, Val(k), head.rank; ndrange = length(lat))
+    ds.last_n[] = n
     return ds
 end
 
@@ -706,6 +720,8 @@ row for `i = 1`: all its rows are equal), so the walk is greedy, not a search. W
 whose chosen successor has probability `1 / Σ exp(score - best)` below `p_min`.
 """
 function select_drafts!(drafts::AbstractVector{<:Integer}, ds::DFlashState, n::Integer; p_min::Real = 0)
+    Base.require_one_based_indexing(drafts)
+    n == ds.last_n[] || throw(ArgumentError(lazy"n = $n rows, but the last draft_block! drafted $(ds.last_n[])"))
     k = ds.topk
     row = k + k * k
     0 < n && n * row <= length(ds.blk.lat) || throw(ArgumentError(lazy"n = $n rows of $row values do not fit the lattice of $(length(ds.blk.lat)) values"))

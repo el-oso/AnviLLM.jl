@@ -4,13 +4,13 @@
 # matrix are the target's, as in a real drafter file.
 #
 # `vocab` is the vocabulary of the selector tables, `target_layers` the layers the drafter reads,
-# `fc_layers` the number of them `fc` is sized for, and `mask_token` the mask token id
+# `fc_layers` the number of them `fc` is sized for, `nheads` and `nkv` the numbers of query and key/value heads, and `mask_token` the mask token id
 # (`nothing` for a file without one), `selector = false` leaves out the selector tensors (a DFLASH
 # file), and `extra` adds tensors `(name, dtype, dims)`.
 function dflash_synthetic(;
-        vocab = 512, target_layers = Int32[0, 2, 3], fc_layers = length(target_layers), mask_token = 511, selector = true, sliding = (true, true), extra = (),
+        vocab = 512, target_layers = Int32[0, 2, 3], fc_layers = length(target_layers), mask_token = 511, selector = true, sliding = (true, true), extra = (), nheads = 2, nkv = 1,
     )
-    n, nh, nkv, hd, ff, nl, rank, group, kernel = 256, 2, 1, 128, 512, 2, 16, 4, 2
+    n, nh, hd, ff, nl, rank, group, kernel = 256, nheads, 128, 512, 2, 16, 4, 2
     md = Dict{String, Any}(
         "general.architecture" => "dflash",
         "dflash.block_count" => UInt32(nl), "dflash.embedding_length" => UInt32(n), "dflash.feed_forward_length" => UInt32(ff),
