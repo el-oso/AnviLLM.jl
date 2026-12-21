@@ -8,6 +8,7 @@
 #   speed       decode tok/s at 1K and 8K context of src/model.jl ("same") and src/offload.jl ("other"), prompt tok/s, store counters per token
 #   decode      4096 greedy tokens of one prompt, with the cgroup's memory counters every 512
 #   logits      this engine's full-vocabulary logits at the first NSTEPS positions of PROMPT, fed llama.cpp's tokens, against the dump LOGITS
+#   prefill     PROMPT's last-position logits from the chunked prefill and from decode steps, against each other and llama.cpp's (dump LOGITS)
 #   run         every prompt: prefill, then NTOKENS (512) greedy tokens with the recorded steps; one line of timings and counters per prompt
 #
 # Tier sizes (MiB) come from the environment: STATIC_MIB, CACHE_MIB, HOST_MIB; CAL=1 reads the calibration file beside MODEL.
@@ -310,6 +311,34 @@ function mode_logits(path)
     release!(st)
     return release!(m)
 end
+# The logits at the last position of PROMPT's prompt from the chunked prefill (a) and from feeding the prompt token by token
+# through decode steps (b), compared with each other and with llama.cpp's first-step logits (step 0 of the dump LOGITS).
+function mode_prefill(path)
+    f, m = load(path)
+    tok = GGUFTokenizer(f)
+    name = get(ENV, "PROMPT", "lessons_07")
+    ids = prompt_ids(f, tok, name; bos = false, drop_newline = true)
+    nv = length(f.metadata["tokenizer.ggml.tokens"])
+    theirs = Float64.(reshape(reinterpret(Float32, read(ENV["LOGITS"])), nv, :)[:, 1])
+    st = ModelState(m, ROCArray; nctx = length(ids) + 16, chunk = 512)
+    a = Float64.(Array(prefill!(st, m, ids, 0)))
+    release!(st)
+    st = ModelState(m, ROCArray; nctx = length(ids) + 16, chunk = 512)
+    for (pos, t) in enumerate(ids)
+        forward!(st, m, Int32(t), pos - 1)
+    end
+    b = Float64.(Array(st.logits))
+    release!(st)
+    for (label, x, y) in (("(a) chunked prefill vs (b) token by token", a, b), ("(b) token by token vs llama.cpp", b, theirs), ("(a) chunked prefill vs llama.cpp", a, theirs))
+        d = x .- y
+        md = sum(d) / length(d)
+        mx, my = sum(x) / length(x), sum(y) / length(y)
+        r = sum((x .- mx) .* (y .- my)) / sqrt(sum(abs2, x .- mx) * sum(abs2, y .- my))
+        tx, ty = partialsortperm(x, 1:2; rev = true), partialsortperm(y, 1:2; rev = true)
+        @printf("PREFILL %s: prompt tokens %d; max|d| %.4f at token %d; rms d %.4f; rms d minus mean d %.4f (mean d %.4f); pearson %.8f; top-2 margin %.4f vs %.4f (delta %.4f); argmax %d vs %d\n", label, length(ids), maximum(abs, d), argmax(abs.(d)) - 1, sqrt(sum(abs2, d) / length(d)), sqrt(sum(abs2, d .- md) / length(d)), md, r, x[tx[1]] - x[tx[2]], y[ty[1]] - y[ty[2]], (x[tx[1]] - x[tx[2]]) - (y[ty[1]] - y[ty[2]]), tx[1] - 1, ty[1] - 1)
+    end
+    return release!(m)
+end
 
 path, mode = ARGS[1], ARGS[2]
-Dict("calibrate" => mode_calibrate, "bitwise" => mode_bitwise, "agree" => mode_agree, "speed" => mode_speed, "decode" => mode_decode, "run" => mode_run, "logits" => mode_logits)[mode](path)
+Dict("calibrate" => mode_calibrate, "bitwise" => mode_bitwise, "agree" => mode_agree, "speed" => mode_speed, "decode" => mode_decode, "run" => mode_run, "logits" => mode_logits, "prefill" => mode_prefill)[mode](path)
