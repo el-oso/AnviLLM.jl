@@ -119,15 +119,15 @@ end
     sp = Speculator(m, st; nmax = 7, lookup)
     out = [AnviLLM.start!(sp, prompt)]
     cycles = Tuple{Int, Int}[]    # (drafts, accepted) of each cycle
-    settled = false
+    settled = Ref(false)
     while length(out) < ntokens
         drafted, accepted = sp.drafted, sp.accepted
         append!(out, AnviLLM.cycle!(sp))
         push!(cycles, (sp.drafted - drafted, sp.accepted - accepted))
-        if !settled && last(cycles)[1] > 0 && iszero(last(cycles)[2])
+        if !settled[] && last(cycles)[1] > 0 && iszero(last(cycles)[2])
             # A fully rejected cycle: the state holds the positions up to and including the last token
             # the cycle kept; plain steps decode the rest from there.
-            settled = true
+            settled[] = true
             AnviLLM.settle!(sp, sp.n)
             pos = sp.n
             while length(out) < ntokens
@@ -142,7 +142,7 @@ end
     @test out == want
     # A full chunk of 8 positions with a rejection is the binding case for a ring of 64 + 8 - 1 slots.
     @test any(c -> c[1] == 7 && c[2] < 7, cycles)
-    @test settled
+    @test settled[]
 
     # Prefilled chunks after speculation read the same keys as after plain decoding.
     tail = Int.(mod.(13 .* (1:20) .+ 1, 200))
