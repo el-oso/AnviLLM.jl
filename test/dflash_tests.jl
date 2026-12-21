@@ -783,13 +783,13 @@ end
     release!(c.target)
     # Cells never injected are refused, not read as zeros: a full-length layer reaches back to position 0, a window to pos0 - 5.
     c = draft_case(DevArray; sliding = (true, false), from = 10)
-    @test_throws "position 0 before the block at 20 was never injected" draft_block!(c.ds, c.head, 5, c.pos0, 7)
+    @test_throws "layer 2's ring does not hold position 0" draft_block!(c.ds, c.head, 5, c.pos0, 7)
     release!(c.ds)
     release!(c.head)
     release!(c.target)
     c = draft_case(DevArray; from = 10)
     @test draft_block!(c.ds, c.head, 5, c.pos0, 7) === c.ds
-    @test_throws "position 21 before the block at 26 was never injected" draft_block!(c.ds, c.head, 5, 26, 7)
+    @test_throws "layer 1's ring does not hold position 21" draft_block!(c.ds, c.head, 5, 26, 7)
     release!(c.ds)
     release!(c.head)
     release!(c.target)
@@ -846,4 +846,36 @@ end
         end
     end
     @test_throws "cannot select 8 of 7 values" AnviLLM.topk_rows!(devzeros(Int32, 8), devzeros(Float32, 8), devzeros(Float32, 7), 7, 8)
+end
+
+@testitem "draft_block! refuses cells the ring no longer holds as injected, and inject then draft sequences match the reference" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
+    using AnviLLM, Random
+    # A block's own cells take their slots: after a draft at 20, the injected cells of 20..27 are gone, so a block
+    # that rewinds to 24 cannot read 20..23; one at the same position needs only what is before it.
+    c = draft_case(DevArray; seed = 27)
+    draft_block!(c.ds, c.head, 5, 20, 7)
+    @test draft_block!(c.ds, c.head, 5, 20, 7) === c.ds
+    @test_throws "layer 1's ring does not hold position 20" draft_block!(c.ds, c.head, 5, 24, 7)
+    # Re-injecting the rewound positions makes the block possible again, and it matches the reference.
+    rng = Xoshiro(99)
+    more = randn(rng, Float32, c.head.fc.K, 10)
+    inject!(c.ds, c.head, DevArray(vec(more)), 20, 10)
+    eps = Float64(c.head.eps)
+    feats = hcat(c.feats, more)
+    ctx = inject_kv(Float64.(feats), 0:29, c.ref, eps)
+    X = embedding_rows(c.tf, "token_embd.weight", [301; fill(c.head.mask_token, 7)])
+    expected = draft_block(X, 30, ctx, c.ref, eps)
+    draft_block!(c.ds, c.head, 301, 30, 7)
+    got = reshape(Array(c.ds.blk.h), c.head.nembd, 8)
+    @test got ≈ expected rtol = 5.0e-6 atol = 1.0e-6 * maximum(abs, expected)
+    release!(c.ds)
+    release!(c.head)
+    release!(c.target)
+    # A ring of 15 slots holding 25..39 has lost 15..19, which a block at 20 reads.
+    c = draft_case(DevArray; pos0 = 40, seed = 28)
+    @test_throws "layer 1's ring does not hold position 15" draft_block!(c.ds, c.head, 5, 20, 7)
+    @test draft_block!(c.ds, c.head, 5, 40, 7) === c.ds
+    release!(c.ds)
+    release!(c.head)
+    release!(c.target)
 end

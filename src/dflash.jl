@@ -280,7 +280,7 @@ struct DFlashState{C <: Tuple, A, P, I, B <: NamedTuple}
     packed::P
     pos::I
     blk::B
-    injected::BitVector
+    slot_pos::Vector{Vector{Int}}
     last_n::Base.RefValue{Int}
     ctx::Int
     chunk::Int
@@ -317,7 +317,7 @@ function DFlashState(head::DFlashHead, target::Model; ctx::Integer, chunk::Integ
         scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk), (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...))
         DFlashState(
             caches, td(zeros(Float32, chunk * E)), td(zeros(Float32, chunk * nk)), td(zeros(Float32, chunk * nk)),
-            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head), falses(ctx), Ref(0), Int(ctx), Int(chunk), head.topk,
+            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head), [fill(-1, c.nslots) for c in caches], Ref(0), Int(ctx), Int(chunk), head.topk,
         )
     end
 end
@@ -371,7 +371,9 @@ function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVector{Float32},
         # No query heads: the keys are normed and rotated into the cache, the values stored as they are.
         launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, head.nkv, hd, false, 1.0f0)
     end
-    ds.injected[(pos + 1):(pos + T)] .= true
+    for (record, c) in zip(ds.slot_pos, ds.caches), p in pos:(pos + T - 1)
+        record[p % c.nslots + 1] = p
+    end
     return ds
 end
 
@@ -626,8 +628,12 @@ row has no logits. The `head.topk` best tokens of each row over the whole vocabu
 selector's scores (`lat`, `head.topk + head.topk^2` values per row: the candidates' ids, then the score of successor `c` after
 predecessor `j` at `head.topk + j * head.topk + c`, 0-based) are computed on the device.
 
-`n + 1` is at most `head.block_size`; the positions must be inside the state's `ctx`, and those from `pos0 - window + 1`
-to `pos0 - 1` must have been injected (a window reaching a position that was not throws; a layer without a window needs 0 to `pos0 - 1`). A block shorter than `head.block_size` hands views of the state's buffers to the
+`n + 1` is at most `head.block_size`, and the positions must be inside the state's `ctx`. Every position from
+`first_position(pos0, window)` to `pos0 - 1` of each layer must be held by its ring as an injected cell: the host
+record `ds.slot_pos[layer][p % nslots + 1]` is `p` after `inject!` wrote `p` there, the number of the later position that took the
+slot, or `-1` for a slot never injected or taken by a block's own cell. Otherwise the call throws before launching anything (a zero or
+overwritten cell would be attended as a key, not skipped). A layer without a window needs `0` to `pos0 - 1`.
+A block shorter than `head.block_size` hands views of the state's buffers to the
 ops, which a backend whose arrays are not `DenseVector`s when viewed (the CPU) does not accept.
 """
 function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::Integer, n::Integer)
@@ -644,12 +650,17 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
         reach = iszero(L.window) ? pos0 + T : min(L.window + n, pos0 + T)
         reach <= c.nslots || throw(ArgumentError(lazy"a ring of $(c.nslots) slots cannot hold the $reach positions a block of $T at $pos0 attends"))
     end
-    # A cell that was never injected holds zeros, which attention would weigh as a key, not skip.
-    lo = minimum(L -> first_position(pos0, L.window), head.layers)
-    unset = findfirst(!, view(ds.injected, (lo + 1):pos0))
-    isnothing(unset) ||
-        throw(ArgumentError(lazy"position $(lo + unset - 1) before the block at $pos0 was never injected, and the window reaches back to $lo"))
+    # A cell the ring does not hold as an injected one (never written, overwritten, or a block's own) would be
+    # attended as a key, not skipped.
+    for (l, (L, c)) in enumerate(zip(head.layers, ds.caches)), p in first_position(pos0, L.window):(pos0 - 1)
+        ds.slot_pos[l][p % c.nslots + 1] == p ||
+            throw(ArgumentError(lazy"layer $l's ring does not hold position $p, which the block at $pos0 attends: it was never injected, or a later write took its slot"))
+    end
     ds.last_n[] = 0
+    # The block's own cells take their slots.
+    for (record, c) in zip(ds.slot_pos, ds.caches), p in pos0:(pos0 + n)
+        record[p % c.nslots + 1] = -1
+    end
     b = ds.blk
     E, hd, nh, nkv = head.nembd, head.headdim, head.nheads, head.nkv
     nq, nk, k = nh * hd, nkv * hd, head.topk
