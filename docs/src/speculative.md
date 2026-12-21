@@ -44,7 +44,10 @@ With `sampling = SamplingParams(...)` (and a `seed`) the tokens are sampled inst
 
 Ornith-1.5-35B-A3B (`qwen35moe`) keeps the block in its main file, so the same file serves as
 the draft (`load_draft_head` on that file). One draft per cycle is the best setting for it; see
-[Models](models.md) for its numbers. Muse Glimmer has no drafting.
+[Models](models.md) for its numbers. Muse Glimmer has no draft head, but its sliding-window
+ring holds `window + chunk - 1` positions, enough to speculate from a lookup alone: a verified
+chunk of at most `chunk` positions leaves every key a later query reads in place, so
+[`enable_trail!`](@ref AnviLLM.enable_trail!) accepts it and a state with a smaller `chunk` than the trail needs is refused.
 
 ## Checking and rolling back
 

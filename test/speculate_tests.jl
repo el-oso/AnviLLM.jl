@@ -92,3 +92,30 @@ end
     @test_throws "columns are not in" matvec_cols!(devzeros(Float32, 40), w, devzeros(Float32, 256 * 9), 9)
     @test_throws "y has" matvec_cols!(devzeros(Float32, 1), w, devzeros(Float32, 512), 2)
 end
+
+@testitem "lookup-only speculation on a synthetic muse-glimmer with window 64 and a context past the ring, with rejections, equals plain decoding" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    m = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 256)
+    prompt = repeat(Int.(mod.(7 .* (1:9) .+ 3, 200)), 12)
+    ntokens = 120    # the prompt and the output pass the ring's 64 + 8 - 1 positions
+
+    ref = ModelState(m, DevArray; nctx = 256, chunk = 8)
+    prefill!(ref, m, prompt)
+    want = Int[]
+    for p in length(prompt):(length(prompt) + ntokens - 1)
+        greedy!(ref)
+        t = Int(only(Array(ref.row)))
+        push!(want, t)
+        forward!(ref, m, Int32(t), p)
+    end
+
+    st = ModelState(m, DevArray; nctx = 256, chunk = 8)
+    @test_throws "exceeds the state's chunk of 8" AnviLLM.enable_trail!(st, 9)
+    lookup = AnviLLM.Lookup(["ngram-simple"]; spec_ngram_simple_size_n = 2, spec_ngram_simple_size_m = 7)
+    sp = Speculator(m, st; nmax = 7, lookup)
+    got = generate!(sp, prompt, ntokens)
+    @test got == want
+    @test sp.drafted > sp.accepted   # at least one cycle rejected a proposal
+    foreach(release!, (ref, st, sp, m))
+end

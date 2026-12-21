@@ -627,13 +627,16 @@ Makes every chunk run through `st` leave the recurrent states after each of its 
 positions' predecessors: slot `j` of a mixer's trail is its state after the chunk's first
 `j` tokens (`j = 0` is the state the chunk started from), for `j < n`. [`rollback!`](@ref)
 puts a slot back as the state. Allocates the slots (as much device memory as `n` copies of
-the recurrent states); `release!(st)` frees them. Throws `ArgumentError` for a state with a
-sliding-window ring of keys and values, which a trail does not cover. A state outside the blocks
-(`st.aux`) has its own trail slots.
+the recurrent states); `release!(st)` frees them. A sliding-window ring of keys and values
+needs no trail when `n` is at most the state's `chunk` (its ring holds `window + chunk - 1`
+positions, enough for any rejected chunk of at most `chunk` positions); a larger `n` on a
+state with such a ring throws `ArgumentError`. A state outside the blocks (`st.aux`) has its
+own trail slots.
 """
 function enable_trail!(st::ModelState, n::Integer)
     n > 0 || throw(ArgumentError(lazy"n = $n must be positive"))
-    has_ring(st.states, st.nctx) && throw(ArgumentError("a trail cannot roll back a sliding-window ring: use a Snapshot"))
+    chunk = isnothing(st.pre) ? 1 : st.pre.chunk
+    n <= chunk || !has_ring(st.states, st.nctx) || throw(ArgumentError(lazy"a trail of n = $n positions exceeds the state's chunk of $chunk, but its sliding-window ring holds only window + $chunk - 1 positions: use a Snapshot or a state with a larger chunk"))
     foreach(v -> map!(x -> grow_trail(x, n), v, v), st.states)
     isnothing(st.aux) || grow_trail(st.aux, n)
     # Recorded chunks write the trail arrays they were recorded with.
@@ -641,6 +644,13 @@ function enable_trail!(st::ModelState, n::Integer)
     return st
 end
 
+# A ring of `nslots = window + chunk - 1` cells holds position `p` in cell `p mod nslots`.
+# Verifying a chunk of `n` positions `p0:p0+n-1` writes them all; the rejected ones (all but
+# the first `j`, `j >= 0`) overwrite positions `p0+j-nslots : p0+n-1-nslots`. The next run
+# restarts at `p0+j`, whose query sees positions `p0+j-window+1 : p0+j`, and later queries see
+# only newer ones. No overwritten position is seen when `p0+n-1-nslots < p0+j-window+1` for
+# every `j >= 0`, that is `nslots >= window + n - 1`, i.e. `n <= chunk`. The restarted run
+# then rewrites the rejected positions' cells before any query reads them.
 has_ring(c::KVCache, nctx) = c.nslots < nctx
 has_ring(t::Union{Tuple, AbstractArray}, nctx) = any(s -> has_ring(s, nctx), t)
 has_ring(_, nctx) = false
