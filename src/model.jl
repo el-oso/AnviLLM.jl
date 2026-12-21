@@ -371,15 +371,54 @@ end
 # arrays it had placed. `kv_array` notes a cache array itself (`note!`) and places it with the
 # untracked `to_device`, because the backend's `cache_array` may return a view of an allocation
 # it has already released.
-struct Tracked{D}
+#
+# It also counts the bytes placed (`placed`, of which `cache` for the key/value caches) against `free`, the device
+# memory a state may take (`nothing`: not counted), and throws before the array that would exceed it is placed.
+mutable struct Tracked{D}
     to_device::D
     held::Vector{Any}
+    backend::Any
+    free::Union{Nothing, Int}
+    placed::Int
+    cache::Int
 end
-(t::Tracked)(x) = note!(t, t.to_device(x))
+Tracked(to_device, held) = Tracked(to_device, held, nothing, nothing, 0, 0)
+function (t::Tracked)(x)
+    charge!(t, x isa AbstractArray ? sizeof(x) : 0)
+    return note!(t, t.to_device(x))
+end
 untracked(t::Tracked) = t.to_device
 untracked(to_device) = to_device
 note!(t::Tracked, a) = (push!(t.held, a); a)
 note!(_, a) = a
+
+# Counts `bytes` of cache arrays the state is about to place.
+charge_cache!(t::Tracked, bytes) = (charge!(t, bytes); t.cache += bytes; nothing)
+charge_cache!(_, bytes) = nothing
+
+# Starts counting against the device memory that is free now.
+function count_device_memory!(t::Tracked)
+    t.backend = get_backend(t.to_device(UInt8[]))
+    t.free = free_device_memory(t.backend)
+    return t
+end
+count_device_memory!(_) = nothing
+
+function charge!(t::Tracked, bytes::Integer)
+    isnothing(t.free) && return nothing
+    t.placed += bytes
+    t.placed <= t.free && return nothing
+    # What the backend keeps for reuse may cover it.
+    GC.gc(true)
+    reclaim_device_memory!(t.backend)
+    t.free = something(free_device_memory(t.backend), 0) + t.placed - bytes
+    t.placed <= t.free && return nothing
+    gib(x) = round(x / 2^30; digits = 3)
+    error(
+        lazy"the state needs at least $(gib(t.placed)) GiB of device memory (key/value caches $(gib(t.cache)) GiB, states, scratch and logits $(gib(t.placed - t.cache)) GiB, counted up to an array of $(gib(bytes)) GiB that does not fit); ",
+        lazy"$(gib(t.free)) GiB of device memory are free",
+    )
+end
 
 # `f(to_device)`, where an exception frees every array `f` placed with `to_device` first.
 function freeing_on_error(f, to_device)
@@ -412,6 +451,7 @@ function build_state(
     graphs && !has_graphs(get_backend(m.ids0)) &&
         throw(ArgumentError(lazy"graphs = true needs recorded launches, which $(get_backend(m.ids0)) does not provide"))
     check_state!(m.host, nctx)
+    count_device_memory!(to_device)
     states = map(m.kinds) do layers
         [map(s -> state_for(s.block, Int(nctx), (k = cache_k, v = cache_v), to_device, max(Int(chunk), 1)), layer) for layer in layers]
     end
@@ -685,14 +725,20 @@ function load_model(
     tiered && isnothing(expert_cache_mib) && throw(ArgumentError("expert_host_mib and expert_calibration need expert_cache_mib: the experts are offloaded"))
     cache_bytes = isnothing(expert_cache_mib) ? nothing : Int(expert_cache_mib) << 20
     backend = get_backend(to_device(UInt8[]))
-    check_fits(f, backend; cache_bytes = isnothing(cache_bytes) ? nothing : cache_bytes + Int(expert_static_mib) << 20)
-    store = nothing
+    counts = nothing
     if tiered
         counts = if isnothing(expert_calibration)
             zeros(Int, expert_shape(f))
         else
             read_calibration(expert_calibration, f; model_path = first(data_file_offset(f)))
         end
+    end
+    # The slots the offload will allocate are known from the counts alone, before the host tier is read from the file.
+    expert_bytes = isnothing(cache_bytes) ? nothing :
+        offload_device_bytes(f, cache_bytes, counts, Int(expert_static_mib) << 20, Int(expert_host_mib) << 20)
+    check_fits(f, backend; expert_bytes)
+    store = nothing
+    if tiered
         store = ExpertStore(f, counts; backend, vram_static_bytes = Int(expert_static_mib) << 20, host_bytes = Int(expert_host_mib) << 20)
     end
     offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch, store)
@@ -827,23 +873,27 @@ end
 free_device_memory(::KernelAbstractions.Backend) = nothing
 reclaim_device_memory!(::KernelAbstractions.Backend) = nothing
 
-# Throws before anything is uploaded when the file's tensors do not fit in the device
-# memory left, after collecting garbage and reclaiming what the backend keeps. An
-# allocation that fails at full device memory is not safe to recover from on every driver.
-# The file's size is an upper bound: a recipe may leave some of its tensors out.
-function check_fits(f::GGUFForge.GGUFFile, backend; cache_bytes = nothing)
-    # With offloaded experts the device holds the cache in place of the expert tensors.
+# Throws before anything is uploaded when what the model puts on the device does not fit in the device memory left,
+# after collecting garbage and reclaiming what the backend keeps. An allocation that fails at full device memory is
+# not safe to recover from on every driver. The file's size is an upper bound for the weights: a recipe may leave some
+# of its tensors out. With `expert_bytes` (`pool_bytes` of the offload: slots filled by use, slots held for good, spare
+# slots), the expert tensors are not counted: the device holds those slots in their place.
+function check_fits(f::GGUFForge.GGUFFile, backend; expert_bytes = nothing)
     # The per-layer token embedding table stays in host memory (`HCHost`).
-    held(t) = t.name != "per_layer_token_embd.weight" && (isnothing(cache_bytes) || !contains(t.name, "_exps.weight"))
-    need = sum(t -> held(t) ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos; init = something(cache_bytes, 0))
+    held(t) = t.name != "per_layer_token_embd.weight" && (isnothing(expert_bytes) || !contains(t.name, "_exps.weight"))
+    weights = sum(t -> held(t) ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos; init = 0)
+    experts = something(expert_bytes, (lru = 0, static = 0, spare = 0))
+    need = weights + experts.lru + experts.static + experts.spare
     free = free_device_memory(backend)
     (isnothing(free) || free >= need) && return nothing
     GC.gc(true)
     reclaim_device_memory!(backend)
     free = something(free_device_memory(backend), 0)
-    free >= need ||
-        error(lazy"the model's tensors take $(round(need / 2^30; digits = 2)) GiB; $(round(free / 2^30; digits = 2)) GiB of device memory are free")
-    return nothing
+    free >= need && return nothing
+    gib(x) = round(x / 2^30; digits = 2)
+    parts = isnothing(expert_bytes) ? "" :
+        lazy" (weights $(gib(weights)) GiB, expert slots filled by use $(gib(experts.lru)) GiB, static tier $(gib(experts.static)) GiB, spare slots $(gib(experts.spare)) GiB)"
+    error(lazy"the model's tensors take $(gib(need)) GiB$parts, before any state; $(gib(free)) GiB of device memory are free")
 end
 
 """

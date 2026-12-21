@@ -1560,6 +1560,55 @@ function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; t
     end
 end
 
+# The pools of the routed layers `layers` (each `(gate, up, down)` tensors, `E` experts per layer): one per class of layers
+# whose experts have the same formats and sizes, in the order of each class's first layer, with `members` (layer indices),
+# the bytes per expert, `nslots` slots filled by use and `nstatic` slots held for good (the experts `tier` puts in the static
+# tier, or none). Every class first gets the slots one prompt chunk needs; the rest of `cache_bytes` is split by layer count.
+# The device holds `nslots + nstatic + 1` slots per pool (the last is a spare).
+function pool_plan(layers, E::Integer, cache_bytes::Integer, tier)
+    classes = Dict{Any, Vector{Int}}()
+    for (i, (g, u, d)) in enumerate(layers)
+        push!(get!(classes, (g[3], u[3], d[3], g[4], g[5], d[4], d[5]), Int[]), i)
+    end
+    ordered = sort(collect(classes); by = x -> first(x[2]))
+    slot_size(members) = (l = layers[first(members)]; (length(l[1][1]) + length(l[2][1]) + length(l[3][1])) ÷ E)
+    needed = sum(((_, members),) -> (E + 8) * slot_size(members), ordered)
+    cache_bytes >= needed ||
+        throw(ArgumentError(lazy"a cache of $(cache_bytes >> 20) MiB is too small: a prompt chunk needs at least $(E + 8) slots in each of $(length(ordered)) pool classes, $needed bytes in total"))
+    spare = cache_bytes - needed
+    return map(ordered) do (_, members)
+        g, u, d = layers[first(members)]
+        gate_len, up_len, down_len = length(g[1]) ÷ E, length(u[1]) ÷ E, length(d[1]) ÷ E
+        slot_bytes = gate_len + up_len + down_len
+        nslots = Int(((E + 8) * slot_bytes + spare * length(members) ÷ length(layers)) ÷ slot_bytes)
+        nstatic = isnothing(tier) ? 0 : count(==(TIER_STATIC), view(tier, members, :))
+        (; members, gate_len, up_len, down_len, slot_bytes, nslots, nstatic)
+    end
+end
+
+# The device bytes of the pools of `pool_plan`: slots filled by use, slots held for good, and the spare slot of each pool.
+function pool_bytes(plan)
+    lru = sum(c -> c.nslots * c.slot_bytes, plan)
+    static = sum(c -> c.nstatic * c.slot_bytes, plan)
+    spare = sum(c -> c.slot_bytes, plan)
+    return (; lru, static, spare)
+end
+
+# The device bytes the experts of `f` take when offloaded with `cache_bytes` of slots and `static_bytes` of experts held
+# for good (ranked by `counts`; `host_bytes` of the next experts live on the host and take no device memory).
+function offload_device_bytes(f::GGUFForge.GGUFFile, cache_bytes::Integer, counts, static_bytes::Integer, host_bytes::Integer)
+    _, layers = expert_layers(f)
+    g1, u1 = layers[1][1], layers[1][2]
+    ref = isempty(g1[1]) ? u1 : g1
+    E = n_experts(ref[3], ref[1], ref[4], ref[5])
+    tier = nothing
+    if !isnothing(counts)
+        bytes = [(length(l[1][1]) + length(l[2][1]) + length(l[3][1])) ÷ E for l in layers]
+        tier = assign_tiers(counts, bytes, static_bytes, host_bytes)
+    end
+    return pool_bytes(pool_plan(layers, E, cache_bytes, tier))
+end
+
 function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, trace::Bool, prefetch::Integer, store)
     backend = get_backend(to_device(UInt8[]))
     blocks, layers = expert_layers(f)
@@ -1571,33 +1620,16 @@ function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, t
     E = n_experts(ref[3], ref[1], ref[4], ref[5])
     isnothing(store) || size(store.tier, 2) == E ||
         throw(DimensionMismatch(lazy"the store has $(size(store.tier, 2)) experts per layer; the file has $E"))
-    classes = Dict{Any, Vector{Int}}()
-    for (i, (g, u, d)) in enumerate(layers)
-        push!(get!(classes, (g[3], u[3], d[3], g[4], g[5], d[4], d[5]), Int[]), i)
-    end
     pools = ExpertPool[]
-    ordered = sort(collect(classes); by = x -> first(x[2]))
-    slot_size(members) = (l = layers[first(members)]; (length(l[1][1]) + length(l[2][1]) + length(l[3][1])) ÷ E)
-    # Every class first gets the slots one prompt chunk needs; the rest of the cache is split by layer count.
-    needed = sum(((_, members),) -> (E + 8) * slot_size(members), ordered)
-    cache_bytes >= needed ||
-        throw(ArgumentError(lazy"a cache of $(cache_bytes >> 20) MiB is too small: a prompt chunk needs at least $(E + 8) slots in each of $(length(ordered)) pool classes, $needed bytes in total"))
-    spare = cache_bytes - needed
-    for (_, members) in ordered
-        g, u, d = layers[first(members)]
-        gate_len = length(g[1]) ÷ E
-        up_len = length(u[1]) ÷ E
-        down_len = length(d[1]) ÷ E
-        slot_bytes = gate_len + up_len + down_len
-        nslots = Int(((E + 8) * slot_bytes + spare * length(members) ÷ length(layers)) ÷ slot_bytes)
-        nstatic = isnothing(store) ? 0 : count(==(TIER_STATIC), view(store.tier, members, :))
+    for c in pool_plan(layers, E, cache_bytes, isnothing(store) ? nothing : store.tier)
+        g, _, d = layers[first(c.members)]
         gu_T, down_T = weight_eltype(g[3]), weight_eltype(d[3])
-        total = nslots + nstatic + 1
-        gu = similar(to_device(gu_T[]), (gate_len + up_len) * total ÷ sizeof(gu_T))
-        down = similar(to_device(down_T[]), down_len * total ÷ sizeof(down_T))
-        pool = ExpertPool(gu, down, gate_len + up_len, down_len, nslots, E; nstatic)
+        total = c.nslots + c.nstatic + 1
+        gu = similar(to_device(gu_T[]), (c.gate_len + c.up_len) * total ÷ sizeof(gu_T))
+        down = similar(to_device(down_T[]), c.down_len * total ÷ sizeof(down_T))
+        pool = ExpertPool(gu, down, c.gate_len + c.up_len, c.down_len, c.nslots, E; nstatic = c.nstatic)
         push!(pools, pool)
-        for i in members
+        for i in c.members
             layers[i] = (layers[i]..., pool)
         end
     end

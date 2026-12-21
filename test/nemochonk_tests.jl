@@ -1129,3 +1129,99 @@ end
     @test AnviLLM.write_calibration(cal, f4, counts) == cal
     @test AnviLLM.read_calibration(cal, f4; model_path = path) == counts
 end
+
+@testmodule StubDevice begin
+    using AnviLLM, KernelAbstractions
+
+    export Small, stub_device, FREE
+
+    # A backend whose free device memory is `FREE[]` bytes. `stub_device` places arrays on the host and answers for an
+    # empty one (which `load_model` and `ModelState` ask the backend with) with a handle of this backend.
+    struct Small <: KernelAbstractions.Backend end
+    struct Handle end
+    KernelAbstractions.get_backend(::Handle) = Small()
+    const FREE = Ref(0)
+    AnviLLM.free_device_memory(::Small) = FREE[]
+
+    function stub_device(placed)
+        return x -> isempty(x) ? Handle() : (push!(placed, sizeof(x)); x)
+    end
+end
+
+@testitem "a load whose static tier, LRU and buffers exceed free device memory is refused naming each part" setup = [StubDevice] begin
+    using AnviLLM, GGUFForge
+
+    f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+    counts = reshape(collect(1:48), 3, 16)
+    cal = AnviLLM.write_calibration(joinpath(mktempdir(), "stub.experts.toml"), f, counts)
+    kw = (expert_cache_mib = 64, expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal)
+
+    # What the offload allocates, from the plan alone.
+    parts = AnviLLM.offload_device_bytes(f, 64 << 20, counts, 1 << 20, 1 << 20)
+    @test parts.lru > 0 && parts.static > 0 && parts.spare > 0
+
+    placed = Int[]
+    FREE[] = 1000
+    err = try
+        load_model(f, stub_device(placed); warm = false, nctx = 64, kw...)
+    catch e
+        e
+    end
+    @test err isa ErrorException
+    for part in ("weights", "expert slots filled by use", "static tier", "spare slots", "GiB of device memory are free")
+        @test occursin(part, err.msg)
+    end
+    @test isempty(placed)   # refused before anything was uploaded
+end
+
+@testitem "a state whose KV and scratch would not fit is refused" setup = [StubDevice] begin
+    using AnviLLM, GGUFForge
+
+    f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+    m = load_model(f, Array; warm = false, nctx = 64)
+
+    placed = Int[]
+    FREE[] = 1000
+    err = try
+        ModelState(m, stub_device(placed); nctx = 4096)
+    catch e
+        e
+    end
+    @test err isa ErrorException
+    @test occursin("the state needs at least", err.msg)
+    @test occursin("key/value caches", err.msg) && occursin("scratch and logits", err.msg)
+    @test occursin("GiB of device memory are free", err.msg)
+
+    # The same state with room for it is built; its arrays are what the budget counted.
+    placed = Int[]
+    FREE[] = 1 << 40
+    st = ModelState(m, stub_device(placed); nctx = 4096)
+    @test st isa ModelState
+    @test sum(placed) > 0
+    release!(st)
+    release!(m)
+end
+
+@testitem "a configuration that fits loads unchanged" setup = [StubDevice] begin
+    using AnviLLM, GGUFForge
+
+    f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+    counts = reshape(collect(1:48), 3, 16)
+    cal = AnviLLM.write_calibration(joinpath(mktempdir(), "stub.experts.toml"), f, counts)
+    parts = AnviLLM.offload_device_bytes(f, 64 << 20, counts, 1 << 20, 1 << 20)
+    weights = sum(t -> contains(t.name, "_exps.weight") || t.name == "per_layer_token_embd.weight" ? 0 : length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos)
+    need = weights + parts.lru + parts.static + parts.spare
+
+    # Exactly enough passes; one byte less is refused.
+    FREE[] = need
+    @test isnothing(AnviLLM.check_fits(f, Small(); expert_bytes = parts))
+    FREE[] = need - 1
+    @test_throws "GiB of device memory are free" AnviLLM.check_fits(f, Small(); expert_bytes = parts)
+
+    # Without a device that reports its memory nothing is counted, and the model is the one loaded before.
+    m = load_model(f, Array; warm = false, nctx = 64)
+    st = ModelState(m, Array; nctx = 64)
+    @test st isa ModelState
+    release!(st)
+    release!(m)
+end
