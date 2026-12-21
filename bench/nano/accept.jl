@@ -44,8 +44,12 @@ function rendered_prompt(f, text)
     return startswith(r, bos) ? chop(r; head = ncodeunits(bos), tail = 0) : r
 end
 
-prompt_ids(f, tok, name; bos = true) =
-    Int32.(tokenize(tok, rendered_prompt(f, read(joinpath(DIR, "prompts", name * ".txt"), String)); parse_special = true, add_special = bos))
+function prompt_ids(f, tok, name; bos = true, drop_newline = false)
+    text = read(joinpath(DIR, "prompts", name * ".txt"), String)
+    # llama.cpp's `-f` drops one trailing newline, and the transcripts were made that way.
+    drop_newline && endswith(text, "\n") && (text = chop(text))
+    return Int32.(tokenize(tok, rendered_prompt(f, text); parse_special = true, add_special = bos))
+end
 
 function load(path)
     cal = get(ENV, "CAL", "0") == "1" ? string(first(splitext(path)), ".experts.toml") : nothing
@@ -160,7 +164,7 @@ function mode_agree(path)
     tok = GGUFTokenizer(f)
     for name in PROMPTS
         ref = tokenize(tok, read(joinpath(DIR, "llamacpp", name * ".txt"), String); parse_special = true, add_special = false)
-        ids = prompt_ids(f, tok, name; bos = false)
+        ids = prompt_ids(f, tok, name; bos = false, drop_newline = true)
         gen, gap, _ = greedy_run(m, ids, length(ref); stop = (gen, gap) -> gen[end] != ref[length(gen)])
         d = length(gen)
         if gen[d] == ref[d]
