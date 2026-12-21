@@ -255,3 +255,99 @@ function release!(head::DFlashHead)
     settle_frees!(get_backend(head.fc.data))
     return nothing
 end
+
+# --- State and the inject pass ------------------------------------------------------------
+
+"""
+    DFlashState(head::DFlashHead, target::Model; ctx, chunk, cache_k = F16Format(), cache_v = F16Format())
+
+The drafter's keys and values for `ctx` positions, and the buffers of [`inject!`](@ref) for up
+to `chunk` positions at once (`chunk` at least the head's `block_size`). `caches` holds one
+[`KVCache`](@ref) per drafter layer, laid out as the target's: a layer with a sliding window
+`w` keeps a ring of `w + chunk - 1` positions (position `p` in slot `p % nslots`, see
+[`enable_trail!`](@ref) for why that many), any other layer `ctx` positions. The arrays are
+placed on the device of `head`.
+"""
+struct DFlashState{C <: Tuple, A, P, I}
+    caches::C
+    g::A
+    k::A
+    v::A
+    packed::P
+    pos::I
+    ctx::Int
+    chunk::Int
+end
+
+function DFlashState(head::DFlashHead, target::Model; ctx::Integer, chunk::Integer, cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format())
+    ctx > 0 || throw(ArgumentError(lazy"ctx = $ctx must be positive"))
+    chunk >= head.block_size ||
+        throw(ArgumentError(lazy"chunk = $chunk is smaller than the drafter's block size of $(head.block_size)"))
+    E, nk = head.nembd, head.nkv * head.headdim
+    head.fc.M == E || throw(DimensionMismatch(lazy"fc gives $(head.fc.M) values, the drafter's width is $E"))
+    for (i, L) in enumerate(head.layers)
+        (L.mats.k.K, L.mats.k.M, L.mats.v.K, L.mats.v.M) == (E, nk, E, nk) ||
+            throw(DimensionMismatch(lazy"layer $i's attn_k is $(L.mats.k.K) by $(L.mats.k.M) and attn_v $(L.mats.v.K) by $(L.mats.v.M), not $E by $nk"))
+    end
+    proto = head.enc_norm
+    # Arrays are made like the head's own, on whatever device it is on.
+    to_device(x) = copyto!(similar(proto, eltype(x), size(x)), x)
+    caches = map(head.layers) do L
+        ns = iszero(L.window) ? Int(ctx) : min(Int(ctx), L.window + Int(chunk) - 1)
+        KVCache(kv_array(to_device, cache_k, head.headdim, head.nkv * ns), kv_array(to_device, cache_v, head.headdim, head.nkv * ns), ns)
+    end
+    scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk), (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...))
+    return DFlashState(
+        caches, to_device(zeros(Float32, chunk * E)), to_device(zeros(Float32, chunk * nk)),
+        to_device(zeros(Float32, chunk * nk)), to_device(zeros(Float16, scratch)), to_device(zeros(Int32, chunk)), Int(ctx), Int(chunk),
+    )
+end
+
+"""
+    release!(ds::DFlashState) -> nothing
+
+Frees the state's device memory now.
+"""
+function release!(ds::DFlashState)
+    backend = get_backend(ds.g)
+    foreach(free_arrays!, (ds.caches, ds.g, ds.k, ds.v, ds.packed, ds.pos))
+    settle_frees!(backend)
+    return nothing
+end
+
+# The first `n` values of `a`: `a` itself when that is all of it, so that a full-length call
+# hands the ops a plain array.
+prefix(a, n) = n == length(a) ? a : view(a, 1:n)
+
+"""
+    inject!(ds::DFlashState, head::DFlashHead, feats, pos, T) -> ds
+
+Writes the keys and values of every drafter layer for the `T` positions `pos, pos + 1, ...,
+pos + T - 1` to `ds.caches`. `feats` holds `T` columns of `head.fc.K` values: the target's layer
+inputs at `head.target_layers`, concatenated in that order, of each position. Each column goes
+through `fc` and the encoder norm; every layer's `attn_k` and `attn_v` then read the result with
+no layer norm or convolution, the keys are normed per head and rotated at their own position, and
+the values are stored as they are. All `T` columns are multiplied at once. `T` must be at most
+`ds.chunk` and `pos + T` at most `ds.ctx`; a `T` below `ds.chunk` hands views of the state's
+buffers to the ops, which a backend whose arrays are not `DenseVector`s when viewed (the CPU)
+does not accept.
+"""
+function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVector{Float32}, pos::Integer, T::Integer)
+    0 < T <= ds.chunk || throw(ArgumentError(lazy"T = $T must be in 1:$(ds.chunk)"))
+    0 <= pos && pos + T <= ds.ctx || throw(ArgumentError(lazy"positions $pos:$(pos + T - 1) are not within the state's $(ds.ctx) positions"))
+    length(feats) == T * head.fc.K || throw(DimensionMismatch(lazy"feats has $(length(feats)) values, not $T columns of $(head.fc.K)"))
+    E, nk, hd = head.nembd, head.nkv * head.headdim, head.headdim
+    g = prefix(ds.g, E * T)
+    matmul!(g, head.fc.data, feats, head.fc.fmt, head.fc.K, head.fc.M; packed = ds.packed)
+    rmsnorm!(g, g, head.enc_norm, head.eps, E)
+    positions = prefix(ds.pos, T)
+    copyto!(positions, Int32.(pos:(pos + T - 1)))
+    kb, vb = prefix(ds.k, nk * T), prefix(ds.v, nk * T)
+    for (L, c) in zip(head.layers, ds.caches)
+        matmul!(kb, L.mats.k.data, g, L.mats.k.fmt, E, nk; packed = ds.packed)
+        matmul!(vb, L.mats.v.data, g, L.mats.v.fmt, E, nk; packed = ds.packed)
+        # No query heads: the keys are normed and rotated into the cache, the values stored as they are.
+        launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, head.nkv, hd, false, 1.0f0)
+    end
+    return ds
+end

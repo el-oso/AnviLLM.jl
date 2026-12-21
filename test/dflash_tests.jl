@@ -377,3 +377,53 @@ end
         @test Array(ym)[((t - 1) * M + 1):(t * M)] ≈ Array(yv) rtol = 2.0e-3 atol = 1.0e-3 * maximum(abs, Array(yv))
     end
 end
+
+@testitem "inject writes the reference K/V for 20 positions starting past the window" setup = [Dev, DFlashRef, GGMLRef] begin
+    using AnviLLM, GGUFForge, Random
+    rng = Xoshiro(11)
+    target = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 32)
+    f = only(AnviLLM.synthetic_ggufs(Val(:dflash)))
+    head = load_dflash(f, DevArray, target)
+    # Weight `name` of the file as a Float64 `M × K` matrix, from ggml's dequantizer.
+    function weight(name)
+        raw = GGUFForge.raw_tensor_bytes(f, name)
+        meta = GGUFForge.tensor_meta(f, name)
+        K, M = meta.dims[end], meta.dims[end - 1]
+        fmt = AnviLLM.quant_format(meta.dtype)
+        rowbytes = K ÷ AnviLLM.block_elems(fmt) * AnviLLM.block_bytes(fmt)
+        return Float64.(reduce(hcat, ggml_row(raw, meta.dtype, r * rowbytes, K, rowbytes) for r in 0:(M - 1))')
+    end
+    vec32(name) = Float64.(vec(collect(GGUFForge.tensor_data(f, name))))
+    E, hd, nkv = head.nembd, head.headdim, head.nkv
+    ref = (;
+        layers = [
+            (; k = weight("blk.$L.attn_k.weight"), v = weight("blk.$L.attn_v.weight"), k_norm = vec32("blk.$L.attn_k_norm.weight")) for L in 0:1
+        ],
+        fc = weight("fc.weight"), enc_norm = vec32("enc.output_norm.weight"), hd, nkv, rope_base = Float64(head.rope_base),
+    )
+    T, p0, window = 20, 10, 6
+    feats = randn(rng, Float32, head.fc.K, T)
+    expected = inject_kv(Float64.(feats), p0:(p0 + T - 1), ref, Float64(head.eps))
+
+    ds = DFlashState(head, target; ctx = 64, chunk = T, cache_k = F32Format(), cache_v = F32Format())
+    @test [c.nslots for c in ds.caches] == [window + T - 1, window + T - 1]
+    @test_throws "smaller than the drafter's block size" DFlashState(head, target; ctx = 64, chunk = 4)
+    inject!(ds, head, DevArray(vec(feats)), p0, T)
+    for (il, c) in enumerate(ds.caches)
+        K = reshape(Array(c.k), hd, nkv, c.nslots)
+        V = reshape(Array(c.v), hd, nkv, c.nslots)
+        # The ring holds position `p` in slot `p % nslots`; positions 25..29 wrapped to slots 0..4.
+        for p in p0:(p0 + T - 1)
+            slot = p % c.nslots + 1
+            @test K[:, :, slot] ≈ expected[il].K[:, :, p - p0 + 1] rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected[il].K)
+            @test V[:, :, slot] ≈ expected[il].V[:, :, p - p0 + 1] rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected[il].V)
+        end
+    end
+    @test p0 > window && (p0 + T - 1) % ds.caches[1].nslots < p0
+    # An out-of-range or mis-sized call fails before anything is written.
+    @test_throws "are not within the state's 64 positions" inject!(ds, head, DevArray(vec(feats)), 50, T)
+    @test_throws "not 20 columns of" inject!(ds, head, DevArray(vec(feats)[1:(end - 1)]), p0, T)
+    release!(ds)
+    release!(head)
+    release!(target)
+end
