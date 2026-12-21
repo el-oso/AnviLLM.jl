@@ -4,7 +4,7 @@
 #
 #   calibrate   counts the greedy experts of every prompt (512 tokens each, tallies kept at 256 and 512), writes MODEL.experts.toml
 #   bitwise     512 greedy tokens of one prompt; prints the hash of every step's logits
-#   agree       greedy tokens of every prompt against the llama.cpp transcripts in bench/nano/llamacpp
+#   agree       teacher-forced: the first 64 tokens of every llama.cpp transcript in bench/nano/llamacpp; per prompt the positions where llama.cpp's token is not this engine's argmax, and the largest logit gap g
 #   speed       decode tok/s at 1K and 8K context of src/model.jl ("same") and src/offload.jl ("other"), prompt tok/s, store counters per token
 #   decode      4096 greedy tokens of one prompt, with the cgroup's memory counters every 512
 #   logits      this engine's full-vocabulary logits at the first NSTEPS positions of PROMPT, fed llama.cpp's tokens, against the dump LOGITS
@@ -161,20 +161,31 @@ function mode_bitwise(path)
     return release!(m)
 end
 
+# Teacher-forced agreement with llama.cpp: feeds the first NPOS (64) tokens of each llama.cpp transcript and, at every position,
+# reports g = largest logit minus the logit of llama.cpp's token (zero where they agree). g >= LIMIT is a bug.
 function mode_agree(path)
     f, m = load(path)
     tok = GGUFTokenizer(f)
+    npos = parse(Int, get(ENV, "NPOS", "64"))
+    limit = parse(Float64, get(ENV, "G_LIMIT", "0.30"))
+    piece(t) = repr(detokenize(tok, [Int(t)]; special = true))  # 0-based token id
     for name in PROMPTS
         ref = tokenize(tok, read(joinpath(DIR, "llamacpp", name * ".txt"), String); parse_special = true, add_special = false)
+        length(ref) >= npos || error("$name: transcript has only $(length(ref)) tokens")
         ids = prompt_ids(f, tok, name; bos = false, drop_newline = true)
-        gen, gap, _ = greedy_run(m, ids, length(ref); stop = (gen, gap) -> gen[end] != ref[length(gen)])
-        d = length(gen)
-        if gen[d] == ref[d]
-            println("AGREE $name: prompt tokens $(length(ids)); all $d reference tokens equal")
-        else
-            piece(t) = repr(detokenize(tok, [t]; special = true))
-            println("AGREE $name: prompt tokens $(length(ids)); first divergence at generated token $d (0-based $(d - 1)); anvillm $(gen[d]) $(piece(gen[d])), llama.cpp $(ref[d]) $(piece(ref[d])); top-1 minus top-2 logit gap $(gap[d]); of $(length(ref)) reference tokens")
+        st = ModelState(m, ROCArray; nctx = length(ids) + npos + 16, chunk = 512)
+        logits = Array(prefill!(st, m, ids, 0))
+        gs = zeros(npos)
+        for k in 1:npos
+            gs[k] = maximum(logits) - logits[ref[k] + 1]
+            gs[k] >= limit && println("AGREE BUG $name: position $(k - 1): g $(gs[k]); anvillm $(argmax(logits) - 1) $(piece(argmax(logits) - 1)), llama.cpp $(ref[k]) $(piece(ref[k]))")
+            k < npos || break
+            forward!(st, m, Int32(ref[k]), length(ids) + k - 1)
+            logits = Array(st.logits)
         end
+        release!(st)
+        pos = findall(>(0), gs)
+        @printf("AGREE %s: prompt tokens %d; positions %d; g>0 at %d; max g %.4f (position %d); g>0 list %s\n", name, length(ids), npos, length(pos), maximum(gs), argmax(gs) - 1, join(("$(i - 1):$(round(gs[i]; digits = 4))" for i in pos), " "))
         flush(stdout)
     end
     return release!(m)
