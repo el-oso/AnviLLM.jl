@@ -1133,18 +1133,25 @@ end
 @testmodule StubDevice begin
     using AnviLLM, KernelAbstractions
 
-    export Small, stub_device, FREE
+    export Small, stub_device, FREE, HOSTFREE
 
-    # A backend whose free device memory is `FREE[]` bytes. `stub_device` places arrays on the host and answers for an
-    # empty one (which `load_model` and `ModelState` ask the backend with) with a handle of this backend.
+    # A backend whose free device memory is `FREE[]` bytes; every array `stub_device` places takes its size from it.
+    # `stub_device` places arrays on the host and answers for an empty one (which `load_model` and `ModelState` ask the
+    # backend with) with a handle of this backend.
     struct Small <: KernelAbstractions.Backend end
-    struct Handle end
+    struct Handle{T} <: AbstractVector{T} end
+    Base.size(::Handle) = (0,)
+    Base.similar(::Handle, ::Type{T}, dims::Dims) where {T} = Array{T}(undef, dims)
     KernelAbstractions.get_backend(::Handle) = Small()
     const FREE = Ref(0)
     AnviLLM.free_device_memory(::Small) = FREE[]
 
+    # The host backend reports `HOSTFREE[]` bytes free while a test sets it (`nothing`: not known, as everywhere else).
+    const HOSTFREE = Ref{Union{Nothing, Int}}(nothing)
+    AnviLLM.free_device_memory(::typeof(KernelAbstractions.get_backend(zeros(1)))) = HOSTFREE[]
+
     function stub_device(placed)
-        return x -> isempty(x) ? Handle() : (push!(placed, sizeof(x)); x)
+        return x -> isempty(x) ? Handle{eltype(x)}() : (push!(placed, sizeof(x)); FREE[] -= sizeof(x); x)
     end
 end
 
@@ -1188,9 +1195,21 @@ end
         e
     end
     @test err isa ErrorException
-    @test occursin("the state needs at least", err.msg)
+    @test occursin("the state's arrays need at least", err.msg)
     @test occursin("key/value caches", err.msg) && occursin("scratch and logits", err.msg)
     @test occursin("GiB of device memory are free", err.msg)
+
+    # Just short of what the state takes: the caches are counted before the array that does not fit.
+    FREE[] = 1 << 40
+    st = ModelState(m, stub_device(Int[]); nctx = 4096)
+    need = (1 << 40) - FREE[]
+    release!(st)
+    FREE[] = need - 1
+    t = AnviLLM.Tracked(stub_device(Int[]), Any[])
+    AnviLLM.count_device_memory!(t)
+    @test_throws "key/value caches" AnviLLM.build_state(m, t; nctx = 4096)
+    @test t.cache > 0
+    @test t.placed > t.cache
 
     # The same state with room for it is built; its arrays are what the budget counted.
     placed = Int[]
@@ -1224,4 +1243,41 @@ end
     @test st isa ModelState
     release!(st)
     release!(m)
+end
+
+@testitem "a draft state that does not fit is refused" setup = [StubDevice] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.qwen4exp_synthetic(16; mtp = true)
+    m = load_model(f, Array; warm = false, nctx = 64)
+    head = load_draft_head(f, Array, m; shared = true)
+
+    FREE[] = 1 << 40
+    ds = DraftState(head, stub_device(Int[]); nctx = 64, chunk = 8)
+    need = (1 << 40) - FREE[]
+    release!(ds)
+
+    # The target-sized state inside the draft state fits; the draft's own rows and scratch do not.
+    FREE[] = need - 1
+    @test_throws "the state's arrays need at least" DraftState(head, stub_device(Int[]); nctx = 64, chunk = 8)
+    release!(head)
+    release!(m)
+end
+
+@testitem "a load that fits exactly loads through load_model, and one byte less is refused before anything is uploaded" setup = [StubDevice] begin
+    using AnviLLM, GGUFForge, KernelAbstractions
+
+    f = AnviLLM.qwen4exp_synthetic(16)
+    weights = sum(t -> t.name == "per_layer_token_embd.weight" ? 0 : length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos)
+    try
+        HOSTFREE[] = weights - 1
+        @test AnviLLM.free_device_memory(KernelAbstractions.get_backend(Array(UInt8[]))) == weights - 1
+        @test_throws "GiB of device memory are free" load_model(f, Array; warm = false, nctx = 64)
+        HOSTFREE[] = weights
+        m = load_model(f, Array; warm = false, nctx = 64)
+        @test m isa Model
+        release!(m)
+    finally
+        HOSTFREE[] = nothing
+    end
 end

@@ -218,6 +218,7 @@ end
 # apart. With 512-byte head slices (hd = 256 in Float16) it takes up to 1.5 times as long when
 # an array starts at a multiple of 512 bytes, and not when it starts 256 bytes past one;
 # the pool places allocations at either. Shapes with other head slices are not affected.
+AnviLLM.cache_alloc_len(::ROCBackend, ::Type{T}, len) where {T} = len + 512 ÷ sizeof(T)
 function AnviLLM.cache_array(::ROCBackend, to_device, ::Type{T}, len) where {T}
     whole = to_device(zeros(T, len + 512 ÷ sizeof(T)))
     skip = mod(256 - UInt(pointer(whole)), 512) ÷ sizeof(T)

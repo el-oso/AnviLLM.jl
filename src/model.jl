@@ -411,11 +411,16 @@ function charge!(t::Tracked, bytes::Integer)
     # What the backend keeps for reuse may cover it.
     GC.gc(true)
     reclaim_device_memory!(t.backend)
-    t.free = something(free_device_memory(t.backend), 0) + t.placed - bytes
+    free = free_device_memory(t.backend)
+    if isnothing(free)  # no longer known: do not refuse
+        t.free = nothing
+        return nothing
+    end
+    t.free = free + t.placed - bytes
     t.placed <= t.free && return nothing
-    gib(x) = round(x / 2^30; digits = 3)
+    gib(x) = round(x / 2^30; digits = 2)
     error(
-        lazy"the state needs at least $(gib(t.placed)) GiB of device memory (key/value caches $(gib(t.cache)) GiB, states, scratch and logits $(gib(t.placed - t.cache)) GiB, counted up to an array of $(gib(bytes)) GiB that does not fit); ",
+        lazy"the state's arrays need at least $(gib(t.placed)) GiB (key/value caches $(gib(t.cache)) GiB, states, scratch and logits $(gib(t.placed - t.cache)) GiB); ",
         lazy"$(gib(t.free)) GiB of device memory are free",
     )
 end
@@ -873,6 +878,8 @@ end
 free_device_memory(::KernelAbstractions.Backend) = nothing
 reclaim_device_memory!(::KernelAbstractions.Backend) = nothing
 
+# Counts the device memory of the weights, the slots and the spare slots; the staging buffers and the upload mailbox are
+# host-pinned (`host_alloc`), not device memory, and are not counted.
 # Throws before anything is uploaded when what the model puts on the device does not fit in the device memory left,
 # after collecting garbage and reclaiming what the backend keeps. An allocation that fails at full device memory is
 # not safe to recover from on every driver. The file's size is an upper bound for the weights: a recipe may leave some
@@ -888,8 +895,8 @@ function check_fits(f::GGUFForge.GGUFFile, backend; expert_bytes = nothing)
     (isnothing(free) || free >= need) && return nothing
     GC.gc(true)
     reclaim_device_memory!(backend)
-    free = something(free_device_memory(backend), 0)
-    free >= need && return nothing
+    free = free_device_memory(backend)
+    (isnothing(free) || free >= need) && return nothing
     gib(x) = round(x / 2^30; digits = 2)
     parts = isnothing(expert_bytes) ? "" :
         lazy" (weights $(gib(weights)) GiB, expert slots filled by use $(gib(experts.lru)) GiB, static tier $(gib(experts.static)) GiB, spare slots $(gib(experts.spare)) GiB)"

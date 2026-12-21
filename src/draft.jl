@@ -114,6 +114,7 @@ function DraftState(
     st = ModelState(head.model, to_device; nctx, cache_k, cache_v, chunk, graphs = false)
     try
         return freeing_on_error(to_device) do td
+            count_device_memory!(td)
             n = head.model.nembd
             S = head.model.streams
             z(len) = td(zeros(Float32, len))

@@ -106,10 +106,11 @@ end
 free_arrays!(c::KVCache) = (free_arrays!(c.k); free_arrays!(c.v))
 
 # `len` zeros of `T` for a cache's keys or values, placed on the device by `cache_array`.
-kv_array(to_device, ::Type{T}, len) where {T} = (
-    charge_cache!(to_device, len * sizeof(T));
-    note!(to_device, cache_array(get_backend(untracked(to_device)(T[])), untracked(to_device), T, len))
-)
+function kv_array(to_device, ::Type{T}, len) where {T}
+    backend = get_backend(untracked(to_device)(T[]))
+    charge_cache!(to_device, cache_alloc_len(backend, T, len) * sizeof(T))
+    return note!(to_device, cache_array(backend, untracked(to_device), T, len))
+end
 # `nrows` zero rows of `hd` values stored in `fmt`, for a cache's keys or values.
 kv_array(to_device, ::F16Format, hd, nrows) = kv_array(to_device, Float16, hd * nrows)
 kv_array(to_device, ::F32Format, hd, nrows) = kv_array(to_device, Float32, hd * nrows)
@@ -120,6 +121,8 @@ kv_array(to_device, fmt::KVFormat, hd, nrows) =
 # Where a cache array starts decides how fast `attention!` reads it on some devices (see the
 # AMD method); the default places nothing.
 cache_array(::KernelAbstractions.Backend, to_device, ::Type{T}, len) where {T} = to_device(zeros(T, len))
+# The elements `cache_array` allocates to return `len` of them.
+cache_alloc_len(::KernelAbstractions.Backend, ::Type, len) = len
 
 # A sliding window's ring holds `window + chunk - 1` positions: a chunk of `chunk` positions
 # writes all its keys before its first position's attention reads the window before it.
