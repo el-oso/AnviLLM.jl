@@ -506,7 +506,10 @@ end
         sel = reshape(Array(work.ia_sel), top, :)
         for t in 1:T
             r = p0 + t - 1
-            s = ti_scores(w, Float64.(X[:, t]), IK, r, eps)
+            # Score each distinct key once and copy the result to its repeats: a BLAS product may round
+            # identical columns differently, which would split a group of equal scores.
+            su = ti_scores(w, Float64.(X[:, t]), IK[:, [1:100; (p0 + 1):(r + 1)]], 99 + r + 1 - p0, eps)
+            s = su[[mod.(0:(p0 - 1), 100) .+ 1; 100 .+ (1:(r + 1 - p0))]]
             order = sortperm(collect(zip(-s, 1:(r + 1))))
             @test s[order[top]] == s[order[top + 1]]
             distinct = sort(unique(s); rev = true)
