@@ -13,7 +13,7 @@ end
 
 # Tensors and keys the DFLASH2 graph here has no code for; a file holding one would be run
 # without it.
-const DFLASH_UNSUPPORTED_TENSORS = ("fc_norm.weight", "token_embd_norm.weight", "token_embd.weight", "output.weight", "d2t")
+const DFLASH_UNSUPPORTED_TENSORS = ("rope_freqs.weight", "fc_norm.weight", "token_embd_norm.weight", "token_embd.weight", "output.weight", "d2t")
 const DFLASH_UNSUPPORTED_LAYER_TENSORS = (
     "attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_output.bias", "attn_gate.weight", "post_attention_norm.weight",
     "post_ffw_norm.weight", "layer_output_scale.weight", "attn_sinks.weight", "ctx_mix.weight",
@@ -111,6 +111,9 @@ function check_dflash(f::GGUFForge.GGUFFile, target::Model)
     end
     for k in DFLASH_UNSUPPORTED_KEYS
         haskey(md, "dflash." * k) && throw(ArgumentError(lazy"the drafter has the key dflash.$k, which is not supported"))
+    end
+    for k in keys(md)
+        startswith(k, "dflash.rope.scaling.") && throw(ArgumentError(lazy"the drafter has the key $k, which is not supported"))
     end
     act = get(md, "dflash.hidden_activation", "silu")
     act == "silu" || throw(ArgumentError(lazy"the drafter's dflash.hidden_activation is $(repr(act)); only \"silu\" is supported"))
@@ -264,8 +267,8 @@ end
 The drafter's keys and values for `ctx` positions, and the buffers of [`inject!`](@ref) for up
 to `chunk` positions at once (`chunk` at least the head's `block_size`). `caches` holds one
 [`KVCache`](@ref) per drafter layer, laid out as the target's: a layer with a sliding window
-`w` keeps a ring of `w + chunk - 1` positions (position `p` in slot `p % nslots`, see
-[`enable_trail!`](@ref) for why that many), any other layer `ctx` positions. The arrays are
+`w` keeps a ring of `w + chunk - 1` positions (position `p` in slot `p % nslots`), any other layer
+`ctx` positions. Throws when the arrays would not fit in the free device memory. The arrays are
 placed on the device of `head`.
 """
 struct DFlashState{C <: Tuple, A, P, I}
@@ -284,23 +287,33 @@ function DFlashState(head::DFlashHead, target::Model; ctx::Integer, chunk::Integ
     chunk >= head.block_size ||
         throw(ArgumentError(lazy"chunk = $chunk is smaller than the drafter's block size of $(head.block_size)"))
     E, nk = head.nembd, head.nkv * head.headdim
+    E == target.nembd || throw(DimensionMismatch(lazy"the drafter's width is $E, the target's $(target.nembd)"))
     head.fc.M == E || throw(DimensionMismatch(lazy"fc gives $(head.fc.M) values, the drafter's width is $E"))
+    iseven(head.headdim) || throw(ArgumentError(lazy"head size $(head.headdim) is odd"))
     for (i, L) in enumerate(head.layers)
         (L.mats.k.K, L.mats.k.M, L.mats.v.K, L.mats.v.M) == (E, nk, E, nk) ||
             throw(DimensionMismatch(lazy"layer $i's attn_k is $(L.mats.k.K) by $(L.mats.k.M) and attn_v $(L.mats.v.K) by $(L.mats.v.M), not $E by $nk"))
+        # `inject!` launches the key kernel without its argument checks.
+        check_head_norms(nothing, L.vecs.k_norm, head.headdim)
     end
     proto = head.enc_norm
     # Arrays are made like the head's own, on whatever device it is on.
-    to_device(x) = copyto!(similar(proto, eltype(x), size(x)), x)
-    caches = map(head.layers) do L
-        ns = iszero(L.window) ? Int(ctx) : min(Int(ctx), L.window + Int(chunk) - 1)
-        KVCache(kv_array(to_device, cache_k, head.headdim, head.nkv * ns), kv_array(to_device, cache_v, head.headdim, head.nkv * ns), ns)
+    place(x) = copyto!(similar(proto, eltype(x), size(x)), x)
+    return freeing_on_error(place) do td
+        count_device_memory!(td)
+        # A sliding layer's ring holds `window + chunk - 1` positions: a chunk of `chunk` positions
+        # writes all its keys before the next chunk's queries read the window before them, so the
+        # ring must hold the window plus the whole chunk less the position being read.
+        caches = map(head.layers) do L
+            ns = iszero(L.window) ? Int(ctx) : min(Int(ctx), L.window + Int(chunk) - 1)
+            KVCache(kv_array(td, cache_k, head.headdim, head.nkv * ns), kv_array(td, cache_v, head.headdim, head.nkv * ns), ns)
+        end
+        scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk), (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...))
+        DFlashState(
+            caches, td(zeros(Float32, chunk * E)), td(zeros(Float32, chunk * nk)), td(zeros(Float32, chunk * nk)),
+            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), Int(ctx), Int(chunk),
+        )
     end
-    scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk), (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...))
-    return DFlashState(
-        caches, to_device(zeros(Float32, chunk * E)), to_device(zeros(Float32, chunk * nk)),
-        to_device(zeros(Float32, chunk * nk)), to_device(zeros(Float16, scratch)), to_device(zeros(Int32, chunk)), Int(ctx), Int(chunk),
-    )
 end
 
 """
@@ -335,6 +348,9 @@ does not accept.
 function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVector{Float32}, pos::Integer, T::Integer)
     0 < T <= ds.chunk || throw(ArgumentError(lazy"T = $T must be in 1:$(ds.chunk)"))
     0 <= pos && pos + T <= ds.ctx || throw(ArgumentError(lazy"positions $pos:$(pos + T - 1) are not within the state's $(ds.ctx) positions"))
+    # The ops take whole arrays: a partial chunk needs views of the buffers to be `DenseVector`s.
+    T == ds.chunk || view(ds.g, 1:(head.nembd * T)) isa DenseVector ||
+        throw(ArgumentError(lazy"T = $T is below the state's chunk of $(ds.chunk), and the backend $(get_backend(ds.g)) injects whole chunks only"))
     length(feats) == T * head.fc.K || throw(DimensionMismatch(lazy"feats has $(length(feats)) values, not $T columns of $(head.fc.K)"))
     E, nk, hd = head.nembd, head.nkv * head.headdim, head.headdim
     g = prefix(ds.g, E * T)

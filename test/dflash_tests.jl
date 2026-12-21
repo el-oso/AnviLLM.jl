@@ -323,6 +323,10 @@ end
     @test_throws "the key dflash.logit_scale, which is not supported" load_dflash(f, DevArray, target)
     @test_throws "has tensor d2t, which is not supported" load_dflash(syn(; extra = (("d2t", :Float32, [8]),)), DevArray, target)
     f = syn()
+    f.metadata["dflash.rope.scaling.factor"] = 2.0f0
+    @test_throws "the key dflash.rope.scaling.factor, which is not supported" load_dflash(f, DevArray, target)
+    @test_throws "has tensor rope_freqs.weight, which is not supported" load_dflash(syn(; extra = (("rope_freqs.weight", :Float32, [64]),)), DevArray, target)
+    f = syn()
     f.metadata["general.architecture"] = "qwen35"
     @test_throws "general.architecture is \"qwen35\", not \"dflash\"" load_dflash(f, DevArray, target)
     release!(target)
@@ -424,6 +428,92 @@ end
     @test_throws "are not within the state's 64 positions" inject!(ds, head, DevArray(vec(feats)), 50, T)
     @test_throws "not 20 columns of" inject!(ds, head, DevArray(vec(feats)[1:(end - 1)]), p0, T)
     release!(ds)
+    release!(head)
+    release!(target)
+end
+
+@testitem "inject! continues across the ring wrap, leaves untouched slots zero and keeps a non-sliding layer whole" setup = [Dev, DFlashRef, GGMLRef] begin
+    using AnviLLM, GGUFForge, Random
+    rng = Xoshiro(12)
+    target = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 32)
+    f = AnviLLM.dflash_synthetic(; sliding = (true, false))
+    head = load_dflash(f, DevArray, target)
+    function weight(name)
+        raw = GGUFForge.raw_tensor_bytes(f, name)
+        meta = GGUFForge.tensor_meta(f, name)
+        K, M = meta.dims[end], meta.dims[end - 1]
+        fmt = AnviLLM.quant_format(meta.dtype)
+        rowbytes = K ÷ AnviLLM.block_elems(fmt) * AnviLLM.block_bytes(fmt)
+        return Float64.(reduce(hcat, ggml_row(raw, meta.dtype, r * rowbytes, K, rowbytes) for r in 0:(M - 1))')
+    end
+    vec32(name) = Float64.(vec(collect(GGUFForge.tensor_data(f, name))))
+    hd, nkv = head.headdim, head.nkv
+    ref = (;
+        layers = [(; k = weight("blk.$L.attn_k.weight"), v = weight("blk.$L.attn_v.weight"), k_norm = vec32("blk.$L.attn_k_norm.weight")) for L in 0:1],
+        fc = weight("fc.weight"), enc_norm = vec32("enc.output_norm.weight"), hd, nkv, rope_base = Float64(head.rope_base),
+    )
+    chunk, ctx, window = 8, 64, 6
+    ds = DFlashState(head, target; ctx, chunk, cache_k = F32Format(), cache_v = F32Format())
+    @test [c.nslots for c in ds.caches] == [window + chunk - 1, ctx]
+    # Three whole chunks at positions 3..26: the sliding ring (13 slots) wraps in the second and third.
+    p0 = 3
+    feats = randn(rng, Float32, head.fc.K, 3chunk)
+    expected = inject_kv(Float64.(feats), p0:(p0 + 3chunk - 1), ref, Float64(head.eps))
+    cells(c, a) = reshape(Array(a), hd, nkv, c.nslots)
+    for ic in 0:2
+        cols = (ic * chunk + 1):((ic + 1) * chunk)
+        inject!(ds, head, DevArray(vec(feats[:, cols])), p0 + ic * chunk, chunk)
+        for (il, c) in enumerate(ds.caches), j in 1:((ic + 1) * chunk)
+            p = p0 + j - 1
+            # Only the last `nslots` positions written so far are in the ring; each holds its own K/V.
+            p > p0 + (ic + 1) * chunk - 1 - c.nslots || continue
+            @test cells(c, c.k)[:, :, p % c.nslots + 1] ≈ expected[il].K[:, :, j] rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected[il].K)
+            @test cells(c, c.v)[:, :, p % c.nslots + 1] ≈ expected[il].V[:, :, j] rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected[il].V)
+        end
+    end
+    # The non-sliding layer holds every position at its own slot; slots never written are zero.
+    c = ds.caches[2]
+    last = p0 + 3chunk - 1
+    @test all(iszero, cells(c, c.k)[:, :, (last + 2):end]) && all(iszero, cells(c, c.v)[:, :, (last + 2):end])
+    @test all(iszero, cells(c, c.k)[:, :, 1:p0]) && all(iszero, cells(c, c.v)[:, :, 1:p0])
+    # A fresh state: the sliding ring's slots outside the first chunk's positions are zero.
+    ds2 = DFlashState(head, target; ctx, chunk, cache_k = F32Format(), cache_v = F32Format())
+    inject!(ds2, head, DevArray(vec(feats[:, 1:chunk])), p0, chunk)
+    c = ds2.caches[1]
+    used = [(p0 + j) % c.nslots + 1 for j in 0:(chunk - 1)]
+    free = setdiff(1:c.nslots, used)
+    @test !isempty(free) && all(iszero, cells(c, c.k)[:, :, free]) && all(iszero, cells(c, c.v)[:, :, free])
+    # A partial chunk is refused on a backend whose views are not dense vectors.
+    if !(view(ds.g, 1:2) isa DenseVector)
+        @test_throws "injects whole chunks only" inject!(ds, head, DevArray(vec(feats[:, 1:(chunk - 1)])), p0, chunk - 1)
+    end
+    release!(ds)
+    release!(ds2)
+    release!(head)
+    release!(target)
+end
+
+@testitem "DFlashState refuses a short k_norm and a drafter that does not fit in device memory" setup = [Dev, StubDevice] begin
+    using AnviLLM, GGUFForge
+    target = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 32)
+    head = load_dflash(only(AnviLLM.synthetic_ggufs(Val(:dflash))), DevArray, target)
+    L = head.layers[1]
+    short = AnviLLM.DFlashLayer(L.mats, merge(L.vecs, (; k_norm = L.vecs.k_norm[1:(end - 1)])), L.window)
+    bad = AnviLLM.DFlashHead((short, head.layers[2]), (getfield(head, i) for i in 2:fieldcount(AnviLLM.DFlashHead))...)
+    @test_throws "norm weights need hd = 128 values or nothing" DFlashState(bad, target; ctx = 64, chunk = 8)
+    # The caches are counted against the free memory, which the host backend reports through HOSTFREE here.
+    if DevArray === Array
+        try
+            HOSTFREE[] = 1000
+            @test_throws "the state's arrays need at least" DFlashState(head, target; ctx = 64, chunk = 8)
+            HOSTFREE[] = 1 << 40
+            ds = DFlashState(head, target; ctx = 64, chunk = 8)
+            @test ds isa DFlashState
+            release!(ds)
+        finally
+            HOSTFREE[] = nothing
+        end
+    end
     release!(head)
     release!(target)
 end
