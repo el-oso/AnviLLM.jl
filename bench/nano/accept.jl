@@ -7,6 +7,7 @@
 #   agree       greedy tokens of every prompt against the llama.cpp transcripts in bench/nano/llamacpp
 #   speed       decode tok/s at 1K and 8K context of src/model.jl ("same") and src/offload.jl ("other"), prompt tok/s, store counters per token
 #   decode      4096 greedy tokens of one prompt, with the cgroup's memory counters every 512
+#   run         every prompt: prefill, then NTOKENS (512) greedy tokens with the recorded steps; one line of timings and counters per prompt
 #
 # Tier sizes (MiB) come from the environment: STATIC_MIB, CACHE_MIB, HOST_MIB; CAL=1 reads the calibration file beside MODEL.
 # The memory counters are those of the cgroup the process runs in.
@@ -223,6 +224,45 @@ function mode_speed(path)
     cg_report("after speed")
     return release!(m)
 end
+# Decodes every prompt greedily with the recorded steps and the stores' counters off, printing each prompt's line when it ends.
+function mode_run(path)
+    f, m = load(path)
+    tok = GGUFTokenizer(f)
+    n = parse(Int, get(ENV, "NTOKENS", "512"))
+    cache = parse(Int, get(ENV, "CACHE_MIB", "4096")) << 20
+    counts = AnviLLM.read_calibration(AnviLLM.calibration_path(path), f; model_path = path)
+    pb = AnviLLM.offload_device_bytes(f, cache, counts, parse(Int, get(ENV, "STATIC_MIB", "0")) << 20, parse(Int, get(ENV, "HOST_MIB", "0")) << 20)
+    weights = sum(t -> (contains(t.name, "_exps.weight") || t.name == "per_layer_token_embd.weight") ? 0 : length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos)
+    gib(x) = round(x / 2^30; digits = 3)
+    @printf("DEVICE TOTAL weights %.3f + slots %.3f + static %.3f + spare %.3f = %.3f GiB (before the state)\n", gib(weights), gib(pb.lru), gib(pb.static), gib(pb.spare), gib(weights + pb.lru + pb.static + pb.spare))
+    rates = Float64[]
+    for p in PROMPTS
+        ids = prompt_ids(f, tok, p)
+        st = ModelState(m, ROCArray; nctx = length(ids) + n + 16, chunk = 512)
+        reset_offload_stats!(m)
+        t0 = time()
+        prefill!(st, m, ids, 0)
+        AMDGPU.synchronize()
+        tp = time() - t0
+        greedy!(st)
+        t1 = time()
+        for i in 0:(n - 1)
+            Array(st.row)
+            forward!(st, m, length(ids) + i)
+            greedy!(st)
+        end
+        AMDGPU.synchronize()
+        td = time() - t1
+        s = offload_stats(m)
+        push!(rates, n / td)
+        @printf("RUN %s: wall %.1f s, prefill %d tokens %.1f tok/s, decode %.2f tok/s (%.2f ms/token); static_hits %d demand_hits %d host_misses %d disk_reads %d\n", p, tp + td, length(ids), length(ids) / tp, n / td, 1000td / n, s.static_hits, s.demand_hits, s.host_misses, s.disk_reads)
+        @printf("RUN %s: prefetch requested %d issued %d dropped %d used %d predicted %d predicted_right %d; per token wait %.2f ms sync %.2f ms break %.2f ms\n", p, s.prefetch_requested, s.prefetch_issued, s.prefetch_dropped, s.prefetch_used, s.predicted, s.predicted_right, s.wait_ns / n / 1.0e6, s.sync_ns / n / 1.0e6, s.break_ns / n / 1.0e6)
+        cg_report("after $p")
+        release!(st)
+    end
+    @printf("RUN mean decode %.2f tok/s\n", sum(rates) / length(rates))
+    return release!(m)
+end
 
 path, mode = ARGS[1], ARGS[2]
-Dict("calibrate" => mode_calibrate, "bitwise" => mode_bitwise, "agree" => mode_agree, "speed" => mode_speed, "decode" => mode_decode)[mode](path)
+Dict("calibrate" => mode_calibrate, "bitwise" => mode_bitwise, "agree" => mode_agree, "speed" => mode_speed, "decode" => mode_decode, "run" => mode_run)[mode](path)
