@@ -122,13 +122,13 @@ end
     settled = false
     while length(out) < ntokens
         drafted, accepted = sp.drafted, sp.accepted
-        append!(out, cycle!(sp))
+        append!(out, AnviLLM.cycle!(sp))
         push!(cycles, (sp.drafted - drafted, sp.accepted - accepted))
         if !settled && last(cycles)[1] > 0 && iszero(last(cycles)[2])
             # A fully rejected cycle: the state holds the positions up to and including the last token
             # the cycle kept; plain steps decode the rest from there.
             settled = true
-            settle!(sp, sp.n)
+            AnviLLM.settle!(sp, sp.n)
             pos = sp.n
             while length(out) < ntokens
                 forward!(st, m, Int32(out[end]), pos)
