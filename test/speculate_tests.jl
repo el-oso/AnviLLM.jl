@@ -97,8 +97,11 @@ end
     using AnviLLM, GGUFForge
 
     m = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 256)
+    # A period-9 prompt: the lookup (key of 2 tokens, drafts of up to 7) proposes full drafts of 7
+    # tokens, so a cycle verifies a chunk of 8 positions, the state's whole chunk. The prompt alone
+    # is past the ring of 64 + 8 - 1 slots.
     prompt = repeat(Int.(mod.(7 .* (1:9) .+ 3, 200)), 12)
-    ntokens = 120    # the prompt and the output pass the ring's 64 + 8 - 1 positions
+    ntokens = 120
 
     ref = ModelState(m, DevArray; nctx = 256, chunk = 8)
     prefill!(ref, m, prompt)
@@ -114,8 +117,38 @@ end
     @test_throws "exceeds the state's chunk of 8" AnviLLM.enable_trail!(st, 9)
     lookup = AnviLLM.Lookup(["ngram-simple"]; spec_ngram_simple_size_n = 2, spec_ngram_simple_size_m = 7)
     sp = Speculator(m, st; nmax = 7, lookup)
-    got = generate!(sp, prompt, ntokens)
-    @test got == want
-    @test sp.drafted > sp.accepted   # at least one cycle rejected a proposal
+    out = [AnviLLM.start!(sp, prompt)]
+    cycles = Tuple{Int, Int}[]    # (drafts, accepted) of each cycle
+    settled = false
+    while length(out) < ntokens
+        drafted, accepted = sp.drafted, sp.accepted
+        append!(out, cycle!(sp))
+        push!(cycles, (sp.drafted - drafted, sp.accepted - accepted))
+        if !settled && last(cycles)[1] > 0 && iszero(last(cycles)[2])
+            # A fully rejected cycle: the state holds the positions up to and including the last token
+            # the cycle kept; plain steps decode the rest from there.
+            settled = true
+            settle!(sp, sp.n)
+            pos = sp.n
+            while length(out) < ntokens
+                forward!(st, m, Int32(out[end]), pos)
+                greedy!(st)
+                push!(out, Int(only(Array(st.row))))
+                pos += 1
+            end
+        end
+    end
+    resize!(out, ntokens)
+    @test out == want
+    # A full chunk of 8 positions with a rejection is the binding case for a ring of 64 + 8 - 1 slots.
+    @test any(c -> c[1] == 7 && c[2] < 7, cycles)
+    @test settled
+
+    # Prefilled chunks after speculation read the same keys as after plain decoding.
+    tail = Int.(mod.(13 .* (1:20) .+ 1, 200))
+    at = length(prompt) + ntokens - 1
+    prefill!(ref, m, tail, at)
+    prefill!(st, m, tail, at)
+    @test Array(st.logits) == Array(ref.logits)
     foreach(release!, (ref, st, sp, m))
 end
