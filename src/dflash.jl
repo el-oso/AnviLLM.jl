@@ -20,7 +20,7 @@ const DFLASH_UNSUPPORTED_LAYER_TENSORS = (
 )
 const DFLASH_UNSUPPORTED_KEYS = (
     "logit_scale", "final_logit_softcapping", "embedding_scale", "attention.scale", "attention.value_scale",
-    "selector_softcap_after_correction",
+    "selector_softcap_after_correction", "rope.dimension_sections", "attention.rope_pattern",
 )
 
 """
@@ -112,8 +112,8 @@ function check_dflash(f::GGUFForge.GGUFFile, target::Model)
     for k in DFLASH_UNSUPPORTED_KEYS
         haskey(md, "dflash." * k) && throw(ArgumentError(lazy"the drafter has the key dflash.$k, which is not supported"))
     end
-    act = get(md, "dflash.hidden_act", "silu")
-    act == "silu" || throw(ArgumentError(lazy"the drafter's dflash.hidden_act is $(repr(act)); only \"silu\" is supported"))
+    act = get(md, "dflash.hidden_activation", "silu")
+    act == "silu" || throw(ArgumentError(lazy"the drafter's dflash.hidden_activation is $(repr(act)); only \"silu\" is supported"))
     tap = get(md, "dflash.target_feature_tap", "layer_input")
     tap == "layer_input" || throw(ArgumentError(lazy"the drafter's dflash.target_feature_tap is $(repr(tap)); only \"layer_input\" is supported"))
     for name in dflash_required_tensors(nl)
@@ -239,4 +239,19 @@ function bf16_rows!(out::DenseVector{Float32}, w::DenseVector{UInt32}, rows::Den
     all(x -> 0 <= x < nrows, rh) || throw(ArgumentError(lazy"row indices must be in 0:$(nrows - 1), got extrema $(extrema(rh))"))
     bf16_rows_kernel!(get_backend(out), 64)(out, w, rows, Int(r); ndrange = length(rows) * r)
     return out
+end
+
+"""
+    release!(head::DFlashHead) -> nothing
+
+Frees the device memory of the head's own weights now. The token embedding and output matrix
+it shares with its target model are left to the target.
+"""
+function release!(head::DFlashHead)
+    seen = IdSet{Any}()
+    push!(seen, head.embed.data)
+    push!(seen, head.output.data)
+    foreach(x -> free_reachable!(x, seen), (head.layers, head.fc, head.selector, head.enc_norm, head.out_norm))
+    settle_frees!(get_backend(head.fc.data))
+    return nothing
 end

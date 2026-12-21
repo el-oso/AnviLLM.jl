@@ -1,7 +1,6 @@
 # A DFLASH2 drafter in memory, for a synthetic muse-glimmer target of the same width and vocabulary
-# (`synthetic_ggufs(Val(Symbol("muse-glimmer")))`): two layers, the first sliding with window 6 and
-# the second not; block 8, convolution kernel 2 over groups of 4 channels, selector rank 16 and
-# top-k 4, reading the layer inputs 0, 2 and 3 of the target. Its token embedding and output
+# (`synthetic_ggufs(Val(Symbol("muse-glimmer")))`): two layers with window 6 (`sliding` says which have it); block 8, convolution kernel 2 over
+# groups of 4 channels, selector rank 16 and top-k 4, reading the layer inputs 0, 2 and 3 of the target. Its token embedding and output
 # matrix are the target's, as in a real drafter file.
 #
 # `vocab` is the vocabulary of the selector tables, `target_layers` the layers the drafter reads,
@@ -9,7 +8,7 @@
 # (`nothing` for a file without one), `selector = false` leaves out the selector tensors (a DFLASH
 # file), and `extra` adds tensors `(name, dtype, dims)`.
 function dflash_synthetic(;
-        vocab = 512, target_layers = Int32[0, 2, 3], fc_layers = length(target_layers), mask_token = 511, selector = true, extra = (),
+        vocab = 512, target_layers = Int32[0, 2, 3], fc_layers = length(target_layers), mask_token = 511, selector = true, sliding = (true, true), extra = (),
     )
     n, nh, nkv, hd, ff, nl, rank, group, kernel = 256, 2, 1, 128, 512, 2, 16, 4, 2
     md = Dict{String, Any}(
@@ -19,7 +18,7 @@ function dflash_synthetic(;
         "dflash.attention.head_count_kv" => UInt32(nkv), "dflash.attention.key_length" => UInt32(hd),
         "dflash.attention.value_length" => UInt32(hd), "dflash.attention.layer_norm_rms_epsilon" => 1.0f-5,
         "dflash.attention.causal" => false, "dflash.attention.sliding_window" => UInt32(6),
-        "dflash.attention.sliding_window_pattern" => [true, false], "dflash.rope.freq_base" => 5.0f5,
+        "dflash.attention.sliding_window_pattern" => collect(Bool, sliding), "dflash.rope.freq_base" => 5.0f5,
         "dflash.block_size" => UInt32(8), "dflash.conv_kernel_size" => UInt32(kernel), "dflash.conv_group_size" => UInt32(group),
         "dflash.selector_rank" => UInt32(rank), "dflash.selector_top_k" => UInt32(4),
         "dflash.target_layers" => Int32.(target_layers),
@@ -58,3 +57,4 @@ function dflash_synthetic(;
 end
 
 synthetic_ggufs(::Val{:dflash}) = [dflash_synthetic()]
+@strict_exempt dflash_synthetic reason = "writes test model files"

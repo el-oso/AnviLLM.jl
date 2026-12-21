@@ -177,23 +177,28 @@ end
 end
 
 @testitem "the Float64 selector and walk reference reproduce a hand-computed 2 by 2 lattice" setup = [DFlashRef] begin
-    # Vocabulary of four tokens, rank 1, width 1, top-2, a block of the anchor and two masks.
+    # Vocabulary of four tokens, rank 2, width 1, top-2, a block of the anchor and two masks.
     logits = [0.0 0.1 0.2; 0.0 0.9 0.4; 0.0 0.5 0.8; 0.0 0.3 0.6]
     res = [1.0 2.0 3.0]
-    Wh = [0.5;;]
-    pred = [1.0 2.0 3.0 4.0]
-    succ = [0.1 0.2 0.3 0.4]
+    Wh = [0.5; 1.0;;]
+    pred = [1.0 2.0 0.0 1.0; 0.0 1.0 3.0 2.0]
+    succ = [0.1 0.3 0.2 -0.2; 0.2 -0.1 0.4 0.5]
     @test topk_ids(logits[:, 2], 2) == [1, 2]
     @test topk_ids(logits[:, 3], 2) == [2, 3]
     cand, score = selector_lattice(logits, res, 0, Wh, pred, succ, 2)
     @test cand == [[1, 2], [2, 3]]
-    # Row 1: gate 1.0, the anchor's predecessor value 1 for both rows: 0.2 + 0.9 and 0.3 + 0.5.
-    @test score[1] ≈ [1.1 0.8; 1.1 0.8]
-    # Row 2: gate 1.5, predecessors 1 and 2 (values 2 and 3): 0.3 * 3 + 0.8, 0.4 * 3 + 0.6, 0.3 * 4.5 + 0.8, 0.4 * 4.5 + 0.6.
-    @test score[2] ≈ [1.7 1.8; 2.15 2.4]
-    # The walk takes token 1 (1.1 beats 0.8), then the best of the row of the chosen predecessor
-    # (1.8 beats 1.7), not the largest score of the lattice (2.4).
-    @test walk_drafts(cand, score) == [1, 3]
+    # Row 1: gate [1, 2]; the anchor's predecessor [1, 0] gated is [1, 0]; the successors of tokens 1 and 2
+    # give 0.3 + 0.9 and 0.2 + 0.5.
+    @test score[1] ≈ [1.2 0.7; 1.2 0.7]
+    # Row 2: gate [1.5, 3]; predecessor token 1 gated is [3, 3], token 2 is [0, 9]; the successors of tokens 2
+    # and 3 are [0.2, 0.4] and [-0.2, 0.5]: 0.6 + 1.2 + 0.8, -0.6 + 1.5 + 0.6, 3.6 + 0.8, 4.5 + 0.6.
+    @test score[2] ≈ [2.6 1.5; 4.4 5.1]
+    # The walk takes token 1 (1.2 beats 0.7), then the best of the row of the chosen predecessor
+    # (2.6 beats 1.5), not the largest score of the lattice (5.1).
+    @test walk_drafts(cand, score) == [1, 2]
+    # Exchanging the two tables changes the scores.
+    _, swapped = selector_lattice(logits, res, 0, Wh, succ, pred, 2)
+    @test !(swapped[1] ≈ score[1]) && !(swapped[2] ≈ score[2])
 
     # Scores with known probabilities: row 1 [0, ln 3] picks the second successor with probability 3/4;
     # row 2 after it [ln 2, 0] picks the first with 2/3.
@@ -211,11 +216,12 @@ end
     rng = Xoshiro(2)
     E, hd, nh, nkv, T = 8, 4, 2, 1, 3
     mat(m, k) = randn(rng, m, k) ./ sqrt(k)
+    conv_base() = (b = 0.1 .* randn(rng, E, 2, 2); b[:, 1, :] .= 1; b)
     layer = (;
         attn_norm = 1 .+ 0.1 .* randn(rng, E), q = mat(nh * hd, E), k = mat(nkv * hd, E), v = mat(nkv * hd, E), o = mat(E, nh * hd),
         q_norm = 1 .+ 0.1 .* randn(rng, hd), k_norm = 1 .+ 0.1 .* randn(rng, hd), ffn_norm = 1 .+ 0.1 .* randn(rng, E),
-        gate = mat(16, E), up = mat(16, E), down = mat(E, 16), attn_conv_proj = zeros(2 * 2 * (E ÷ 4), E), ffn_conv_proj = zeros(2 * 2 * (E ÷ 4), E),
-        attn_conv_base = zeros(E, 2, 2), ffn_conv_base = zeros(E, 2, 2), window = 0,
+        gate = mat(16, E), up = mat(16, E), down = mat(E, 16), attn_conv_proj = 0.3 .* mat(2 * 2 * (E ÷ 4), E), ffn_conv_proj = 0.3 .* mat(2 * 2 * (E ÷ 4), E),
+        attn_conv_base = conv_base(), ffn_conv_base = conv_base(), window = 0,
     )
     h = (; layers = [layer], fc = mat(E, 2E), enc_norm = ones(E), out_norm = ones(E), hd, nh, nkv, rope_base = 1.0e4, group = 4, causal = false)
     feats = randn(rng, 2E, T)
@@ -225,12 +231,41 @@ end
     @test ctx[1].K[:, 1, 1] ≈ rmsnorm(layer.k * g, layer.k_norm, 1.0e-5)
     @test ctx[1].V[:, 1, 1] ≈ layer.v * g
     @test sum(abs2, ctx[1].K[:, 1, 3]) ≈ sum(abs2, rmsnorm(layer.k * rmsnorm(h.fc * feats[:, 3], 1.0e-5), layer.k_norm, 1.0e-5))
-    # With a zero conv, a one-token block attends to the injected cells and itself: finite, and the
-    # row differs from a block placed before the cells' positions only through the rotation.
+    # The block of one token at position T, directly: the convolutions' weights are `1 + small` for
+    # tap 0 plus a coefficient from the projection, so every sublayer contributes.
+    eps = 1.0e-5
     X = randn(rng, E, 1)
-    out = draft_block(X, T, ctx, h, 1.0e-5)
+    out = draft_block(X, T, ctx, h, eps)
+    x = X[:, 1]
     @test size(out) == (E, 1) && all(isfinite, out)
-    @test sum(abs2, out) ≈ E atol = 1.0e-3 # an rmsnorm with unit weight has mean square 1
+    @test vec(out) != rmsnorm(x, ones(E), eps)
+    silu(v) = v / (1 + exp(-v))
+    # Tap 0 of side `side`: group `(c - 1) ÷ 4` of the 2 groups, 2 taps, so the row is `gi + 1 + 4 * side`.
+    tap0(v, dyn, base, side) = [dyn[(c - 1) ÷ 4 + 1 + 4 * side] + base[c, 1, side + 1] for c in 1:E] .* v
+    n0 = rmsnorm(x, layer.attn_norm, eps)
+    dyn_a = layer.attn_conv_proj * n0
+    n1 = tap0(n0, dyn_a, layer.attn_conv_base, 0)
+    qs = reshape(layer.q * n1, hd, nh)
+    k = rope_neox(rmsnorm(layer.k * n1, layer.k_norm, eps), T, h.rope_base)
+    v = layer.v * n1
+    heads = map(1:nh) do hh
+        q = rope_neox(rmsnorm(qs[:, hh], layer.q_norm, eps), T, h.rope_base)
+        s = [sum(q .* ctx[1].K[:, 1, c]) for c in 1:T]
+        push!(s, sum(q .* k))
+        w = exp.(s ./ sqrt(hd) .- maximum(s ./ sqrt(hd)))
+        w ./= sum(w)
+        sum(w[c] * ctx[1].V[:, 1, c] for c in 1:T) + w[T + 1] * v
+    end
+    a = tap0(layer.o * vcat(heads...), dyn_a, layer.attn_conv_base, 1)
+    hres = a + x
+    m0 = rmsnorm(hres, layer.ffn_norm, eps)
+    dyn_f = layer.ffn_conv_proj * m0
+    m = tap0(m0, dyn_f, layer.ffn_conv_base, 0)
+    m = tap0(layer.down * (silu.(layer.gate * m) .* (layer.up * m)), dyn_f, layer.ffn_conv_base, 1)
+    @test vec(out) ≈ rmsnorm(m + hres, ones(E), eps)
+    # The injected context reaches the output.
+    other = inject_kv(randn(rng, 2E, T), 0:(T - 1), h, eps)
+    @test sum(abs2, draft_block(X, T, other, h, eps) - out) > 1.0e-6
 end
 
 @testitem "load_dflash reads the synthetic drafter and shares the target's embedding and output matrix" setup = [Dev] begin
@@ -243,11 +278,13 @@ end
     @test h.output === target.output.w
     @test h.target_layers == [0, 2, 3]
     @test (h.fc.K, h.fc.M) == (3 * target.nembd, target.nembd)
-    @test [l.window for l in h.layers] == [6, 0]
+    @test [l.window for l in h.layers] == [6, 6]
+    @test [l.window for l in load_dflash(AnviLLM.dflash_synthetic(; sliding = (true, false)), DevArray, target).layers] == [6, 0]
     @test (h.block_size, h.conv_kernel, h.conv_group, h.rank, h.topk, h.mask_token) == (8, 2, 4, 16, 4, 511)
     @test (h.selector.hidden.K, h.selector.hidden.M) == (target.nembd, 16)
     @test (h.selector.predecessor.K, h.selector.predecessor.M) == (16, target.output.w.M)
     @test length(h.layers[1].vecs.attn_conv_base) == target.nembd * 2 * 2
+    release!(h)
     release!(target)
 end
 
@@ -273,6 +310,14 @@ end
     f = syn()
     f.metadata["dflash.attention.kv_lora_rank"] = UInt32(8)
     @test_throws "only the BASE backbone is supported" load_dflash(f, DevArray, target)
+    f = syn()
+    f.metadata["dflash.hidden_activation"] = "gelu"
+    @test_throws "dflash.hidden_activation is \"gelu\"; only \"silu\"" load_dflash(f, DevArray, target)
+    for k in ("rope.dimension_sections", "attention.rope_pattern")
+        fk = syn()
+        fk.metadata["dflash." * k] = UInt32[1]
+        @test_throws "the key dflash.$k, which is not supported" load_dflash(fk, DevArray, target)
+    end
     f = syn()
     f.metadata["dflash.logit_scale"] = 0.2f0
     @test_throws "the key dflash.logit_scale, which is not supported" load_dflash(f, DevArray, target)
@@ -313,6 +358,7 @@ end
         tr = unbf16.(bf16.(t))
         @test Array(o) == vcat(tr[(19r + 1):(20r)], tr[1:r], tr[(5r + 1):(6r)])
         @test_throws "row indices must be in 0:" AnviLLM.bf16_rows!(o, tw, DevArray(Int32[V, 0, 0]), r)
+        @test_throws "rows of $r need $(3r)" AnviLLM.bf16_rows!(devzeros(Float32, 3r - 1), tw, rows, r)
     end
     # `matmul!` takes the 5 * 6656 values of the real drafter's `fc` input, in the column-by-column order of `matvec_gather!`.
     K, M, T = 33280, 40, 3
