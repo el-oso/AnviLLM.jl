@@ -7,6 +7,7 @@
 #   agree       greedy tokens of every prompt against the llama.cpp transcripts in bench/nano/llamacpp
 #   speed       decode tok/s at 1K and 8K context of src/model.jl ("same") and src/offload.jl ("other"), prompt tok/s, store counters per token
 #   decode      4096 greedy tokens of one prompt, with the cgroup's memory counters every 512
+#   logits      this engine's full-vocabulary logits at the first NSTEPS positions of PROMPT, fed llama.cpp's tokens, against the dump LOGITS
 #   run         every prompt: prefill, then NTOKENS (512) greedy tokens with the recorded steps; one line of timings and counters per prompt
 #
 # Tier sizes (MiB) come from the environment: STATIC_MIB, CACHE_MIB, HOST_MIB; CAL=1 reads the calibration file beside MODEL.
@@ -275,6 +276,40 @@ function mode_run(path)
     @printf("RUN mean decode %.2f tok/s\n", sum(rates) / length(rates))
     return release!(m)
 end
+# Feeds llama.cpp's greedy tokens of one prompt and compares this engine's full-vocabulary logits at generated steps 0..NSTEPS-1
+# with the float32 dump LOGITS (steps x n_vocab) taken from llama.cpp at the same positions.
+function mode_logits(path)
+    f, m = load(path)
+    tok = GGUFTokenizer(f)
+    name = get(ENV, "PROMPT", "lessons_07")
+    nsteps = parse(Int, get(ENV, "NSTEPS", "5"))
+    ref = tokenize(tok, read(joinpath(DIR, "llamacpp", name * ".txt"), String); parse_special = true, add_special = false)
+    ids = prompt_ids(f, tok, name; bos = false, drop_newline = true)
+    theirs = reshape(reinterpret(Float32, read(ENV["LOGITS"])), length(f.metadata["tokenizer.ggml.tokens"]), :)
+    st = ModelState(m, ROCArray; nctx = length(ids) + nsteps + 16, chunk = 512)
+    logits = Array(prefill!(st, m, ids, 0))
+    piece(t) = repr(detokenize(tok, [Int(t)]; special = true))  # 0-based token id
+    top5(v) = partialsortperm(v, 1:5; rev = true)
+    for k in 0:(nsteps - 1)
+        a, b = Float64.(logits), Float64.(theirs[:, k + 1])
+        d = a .- b
+        mean_d = sum(d) / length(d)
+        ma, mb = sum(a) / length(a), sum(b) / length(b)
+        r = sum((a .- ma) .* (b .- mb)) / sqrt(sum(abs2, a .- ma) * sum(abs2, b .- mb))
+        ta, tb = top5(a), top5(b)
+        @printf("LOGITS step %d (fed %s): max|d| %.4f at token %d; rms d %.4f; rms d minus mean d %.4f (mean d %.4f); pearson %.8f\n", k, k == 0 ? "prompt" : piece(ref[k]), maximum(abs, d), argmax(abs.(d)) - 1, sqrt(sum(abs2, d) / length(d)), sqrt(sum(abs2, d .- mean_d) / length(d)), mean_d, r)
+        println("LOGITS step $k anvillm top5: ", join(("$(i - 1) $(piece(i - 1)) $(round(a[i]; digits = 4))" for i in ta), " | "))
+        println("LOGITS step $k llama   top5: ", join(("$(i - 1) $(piece(i - 1)) $(round(b[i]; digits = 4))" for i in tb), " | "))
+        @printf("LOGITS step %d top-2 margin: anvillm %.4f, llama.cpp %.4f, delta %.4f; llama.cpp's top-2 tokens in anvillm: %.4f vs %.4f\n", k, a[ta[1]] - a[ta[2]], b[tb[1]] - b[tb[2]], (a[ta[1]] - a[ta[2]]) - (b[tb[1]] - b[tb[2]]), a[tb[1]], a[tb[2]])
+        flush(stdout)
+        k + 1 < nsteps || break
+        ref[k + 1] == Int(argmax(b)) - 1 || println("LOGITS note: the reference token $(ref[k + 1]) is not llama.cpp's step-$k argmax")
+        forward!(st, m, Int32(ref[k + 1]), length(ids) + k)
+        logits = Array(st.logits)
+    end
+    release!(st)
+    return release!(m)
+end
 
 path, mode = ARGS[1], ARGS[2]
-Dict("calibrate" => mode_calibrate, "bitwise" => mode_bitwise, "agree" => mode_agree, "speed" => mode_speed, "decode" => mode_decode, "run" => mode_run)[mode](path)
+Dict("calibrate" => mode_calibrate, "bitwise" => mode_bitwise, "agree" => mode_agree, "speed" => mode_speed, "decode" => mode_decode, "run" => mode_run, "logits" => mode_logits)[mode](path)
