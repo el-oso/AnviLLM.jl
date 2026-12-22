@@ -156,6 +156,91 @@
     end
 end
 
+# Running error bounds of one product of a weight with `T` columns, on the paths `dflash_product!` takes. Each bound follows the
+# route's kernel in its order of operations and adds, for every `Float32` rounding of an exact value `z` with bound `E` so far,
+# `u32 (|z| + 2E)` (Higham §3.3); `few_ref.jl`'s `few_bound` is the bound of `:few`.
+@testmodule ProductBound begin
+    export product_bound
+    using AnviLLM, LinearAlgebra
+    include(joinpath(pkgdir(AnviLLM), "test", "few_ref.jl"))
+
+    const U32 = 2.0^-24
+    const U16SQ = 2.0^-22
+
+    """
+        product_bound(route, W, dec, qw, backend, T, xv) -> (y, e)
+
+    The Float64 product `y = W * xv` (`xv`: `K × T`) and a bound `e` on its distance from the device's `Float32` product on
+    `route` with exactly `xv` as the activations. `dec` is the Q4_K decoding of `W` (`q4k_decode`) for `:few`, `qw` the
+    `QWeight` the device multiplies.
+    """
+    function product_bound(route, W, dec, qw, backend, T, xv)
+        M, K = size(W)
+        fmt = qw.fmt
+        y = W * xv
+        wround = fmt isa AnviLLM.BF16Format ? 0.0 : fmt isa AnviLLM.Q8_0Format ? 1.0 : 3.0
+        store = U32 * abs.(y)
+        e = if route === :few
+            last(few_bound(Val(:f16x2), dec, Float32.(xv)))
+        elseif route === :cols
+            lane_bound(W, xv, AnviLLM.cols_schedule(fmt, K, M, T, backend).Lphys, wround)
+        elseif AnviLLM.has_mma_tile(backend)
+            tile_bound(W, xv)
+        else
+            # `matmul!` without `mma_tile` runs `launch_mv_id!`.
+            L = min(AnviLLM.mv_lanes(fmt, K, 1, backend), first(AnviLLM.tiling(AnviLLM.chunks_per_block(fmt) * (K ÷ AnviLLM.block_elems(fmt)), backend)))
+            lane_bound(W, xv, L, wround)
+        end
+        return y, e + store
+    end
+
+    # `Σ_k W[r, k] x[k, t]` in `L` interleaved lanes of `Float32` sums, the lanes then added in order; the weights are
+    # rounded to `Float32` (`wround` roundings) and each product rounds once.
+    function lane_bound(W, xv, L, wround)
+        M, K = size(W)
+        T = size(xv, 2)
+        tot = zeros(M, T)
+        etot = zeros(M, T)
+        for l in 1:min(L, K)
+            acc = zeros(M, T)
+            e = zeros(M, T)
+            for k in l:L:K
+                z = W[:, k] * xv[k:k, :]
+                e .+= U32 * (1 + wround) * abs.(z)
+                acc .+= z
+                e .+= U32 .* (abs.(acc) .+ 2e)
+            end
+            if l == 1
+                tot, etot = acc, e
+            else
+                tot .+= acc
+                etot .+= e
+                etot .+= U32 .* (abs.(tot) .+ 2etot)
+            end
+        end
+        return etot
+    end
+
+    # The tile product: each activation and each weight split into two `Float16` parts (`u16²` of the value lost each, and
+    # 2^-25 per activation for subnormals), 4 tile multiplies per step of 16 values, each adding at most
+    # `4 u32 (|C| + Σ|a b|)`, the steps summed in order in `Float32`.
+    function tile_bound(W, xv)
+        M, K = size(W)
+        T = size(xv, 2)
+        A = abs.(W) * abs.(xv)
+        e = U16SQ * (A + A) + 2.0^-25 * (abs.(W) * ones(K, T))
+        acc = zeros(M, T)
+        for k0 in 1:16:K
+            ks = k0:min(k0 + 15, K)
+            acc .+= W[:, ks] * xv[ks, :]
+            S = abs.(W[:, ks]) * abs.(xv[ks, :])
+            e .+= 16U32 .* (abs.(acc) .+ S)
+            e .+= U32 .* (abs.(acc) .+ 2e)
+        end
+        return e
+    end
+end
+
 @testitem "the Float64 conv reference reproduces hand-computed values" setup = [DFlashRef] begin
     # Two channels, three tokens, kernel 2. Weights are `dyn + base` of the output token; tap 0 reads the
     # current token, tap 1 the previous one inside the block (0 before the first).
@@ -721,25 +806,76 @@ end
     end
 end
 
-@testitem "draft_block! and inject! on every route equal the Float64 reference within the route's bound, T in 1, 4, 8, 9, 16" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture] begin
-    using AnviLLM, KernelAbstractions
+@testitem "dflash_product! on every route is within its running bound of the Float64 product, reaching 1% of it, T in 1, 4, 8, 9, 16" setup = [Dev, GGMLRef, DFlashDraftFixture, ProductBound] begin
+    using AnviLLM, GGUFForge, KernelAbstractions
     bf16 = Symbol("Core.BFloat16")
-    # Q4_K and Q8_0 attention, feed-forward and fc weights with BF16 convolution projections and selector.
+    # Q4_K, Q8_0 and BF16 attention, feed-forward and fc weights, with BF16 convolution projections and selector.
     typesets = (
         (; attn = :Q4_K, ffn = :Q4_K, fc = :Q4_K, conv = bf16, hidden = bf16, tables = bf16),
         (; attn = :Q8_0, ffn = :Q8_0, fc = :Q8_0, conv = bf16, hidden = bf16, tables = bf16),
+        (; attn = bf16, ffn = bf16, fc = bf16, conv = bf16, hidden = bf16, tables = bf16),
     )
-    # Relative bounds, by route, on the block's rows and on the injected cells, from each route's per-product bound at
-    # the drafter's K of 256 and 512 (u32 = 2^-24, relative to the sum of the absolute terms): `:cols` rounds each weight and
-    # sums K / 4 + 4 Float32 terms per row, at most 4e-6 and 8e-6; `:tile` and `:few` take at most 4 u32 per tile multiply,
-    # K / 16 steps of 2 parts, at most 8e-6 and 1.6e-5 (`:few` adds the minimum term's multiplies). The bounds below are the
-    # larger figure of each route; the norms between products keep relative errors.
+    names = (q = "attn_q", k = "attn_k", v = "attn_v", o = "attn_output", gate = "ffn_gate", up = "ffn_up", down = "ffn_down", attn_conv_proj = "attn_conv_proj", ffn_conv_proj = "ffn_conv_proj")
+    for types in typesets
+        c = draft_case(DevArray; block = 16, chunk = 16, pos0 = 32, types, seed = 31)
+        backend = get_backend(c.ds.g)
+        @test all(L -> L.gate != L.up, c.ref.layers)
+        L1 = c.head.layers[1].mats
+        products = [(string(s), getproperty(L1, s), c.ref.layers[1][s], "blk.0.$(names[s]).weight") for s in keys(names)]
+        push!(products, ("fc", c.head.fc, c.ref.fc, "fc.weight"))
+        # The first set takes every product; the others a plain, a gated and a wide-input weight, to keep the device
+        # compiles few.
+        types === first(typesets) || filter!(p -> p[1] in ("q", "down", "fc"), products)
+        for (name, qw, W, tensor) in products
+            dec = qw.fmt isa AnviLLM.Q4KFormat ? ProductBound.q4k_decode(reinterpret(UInt32, collect(GGUFForge.raw_tensor_bytes(c.f, tensor))), 1:qw.M, qw.K) : nothing
+            K, M = qw.K, qw.M
+            for T in (1, 4, 8, 9, 16)
+                x = randn(Float32, K, T)
+                u = randn(Float32, K, T)
+                # The down product takes its activations as the gate and up values' `silu_glu`, which the device forms in `Float32`.
+                gated = name == "down"
+                act = gated ? Float64.(AnviLLM.silu_glu.(x, u)) : Float64.(x)
+                scratch = (;
+                    packed = DevArray(zeros(Float16, AnviLLM.matmul_scratch_length(qw.fmt, K, T))), act = DevArray(zeros(Float32, K * T)),
+                    few = DevArray(zeros(Int8, 4 * K * T)),
+                )
+                for route in (:tile, :cols, :few)
+                    AnviLLM.route_available(route, qw, T, backend) || continue
+                    y = DevArray(zeros(Float32, M * T))
+                    pair = gated ? (DevArray(vec(u)), AnviLLM.silu_glu) : nothing
+                    AnviLLM.dflash_product!(y, qw, DevArray(vec(x)), T, scratch; pair, prefer = route)
+                    ref, own = ProductBound.product_bound(route, W, dec, qw, backend, T, act)
+                    # `act` is the exact `silu_glu` of the `Float32` inputs; the device's own `Float32` value differs by at most 8 u32.
+                    e = own + abs.(W) * ((gated ? 8 * ProductBound.U32 : 0.0) .* abs.(act))
+                    err = abs.(reshape(Array(y), M, T) .- ref)
+                    @test all(err .<= e)
+                    @test maximum(err ./ e) >= 0.01
+                end
+            end
+        end
+        release!(c.ds)
+        release!(c.head)
+        release!(c.target)
+    end
+end
+
+@testitem "draft_block! and inject! on every route equal the Float64 reference, T in 1, 4, 8, 9, 16" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture] begin
+    using AnviLLM, KernelAbstractions
+    bf16 = Symbol("Core.BFloat16")
+    typesets = (
+        (; attn = :Q4_K, ffn = :Q4_K, fc = :Q4_K, conv = bf16, hidden = bf16, tables = bf16),
+        (; attn = :Q8_0, ffn = :Q8_0, fc = :Q8_0, conv = bf16, hidden = bf16, tables = bf16),
+        (; attn = bf16, ffn = bf16, fc = bf16, conv = bf16, hidden = bf16, tables = bf16),
+    )
+    # End-to-end agreement of the block's rows and the injected cells with the reference, by route. The bound of each
+    # product is the item "dflash_product! on every route ..."'s; a bound accumulated through the block's norms and
+    # attention is not finite for these weights (the first-order bound on a feed-forward input exceeds its value), so
+    # these relative limits are the largest per-product relative bound of each route at the drafter's K of 256 and 512.
     block_rtol = (; tile = 2.0e-5, cols = 1.0e-5, few = 2.0e-5)
     inject_rtol = (; tile = 2.0e-5, cols = 1.0e-5, few = 2.0e-5)
     for types in typesets
         c = draft_case(DevArray; block = 16, chunk = 16, pos0 = 32, types, seed = 31)
         backend = get_backend(c.ds.g)
-        @test all(L -> L.gate != L.up, c.ref.layers)
         eps = Float64(c.head.eps)
         E = c.head.nembd
         routes = [:tile, :cols]

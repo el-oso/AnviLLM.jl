@@ -59,8 +59,11 @@ chunk_weights(a::Attention) = (a.proj..., a.wo)
 chunk_rows(g::GLU) = 2 * g.gate.M
 chunk_weights(g::GLU) = (g.gate, g.up, g.down)
 # The activations `act.(gate, up)` of up to `COLS_MAX` tokens, formed apart for `matvec_cols!`, and the
-# scratch `matmul_few!` forms them in for up to `SHORT_MAX` tokens.
-chunk_buffers(g::GLU, chunk) = (glu_act = g.down.K * min(chunk, COLS_MAX), glu_few = (Int8, few_scratch_length(g.down, min(chunk, SHORT_MAX), FEW_VARIANT)))
+# scratch `matmul_few!` forms them in for up to `SHORT_MAX` tokens (`chunk_few`, only on a backend that has it).
+chunk_buffers(g::GLU, chunk) = (glu_act = g.down.K * min(chunk, COLS_MAX),)
+chunk_few(b, chunk, backend) = 0
+chunk_few(g::GLU, chunk, backend) = has_few(backend, g.down.fmt) ? few_scratch_length(g.down, min(chunk, SHORT_MAX), FEW_VARIANT) : 0
+chunk_few(p::Parallel, chunk, backend) = max(chunk_few(p.a, chunk, backend), chunk_few(p.b, chunk, backend))
 
 # The router's products take two parts whatever the state's `parts`: they choose the experts.
 chunk_rows(::MoE) = 0
@@ -126,6 +129,8 @@ function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = 
     spec(s) = s isa Integer ? (Float32, Int(s)) : (s[1], Int(s[2]))
     named = foldl(merge_buffers, (chunk_buffers(b, chunk, nctx) for b in blocks); init = (;))
     named = merge_buffers(named, chunk_staging(blocks, chunk, parts, cache_k, cache_v))
+    few = maximum(b -> chunk_few(b, chunk, get_backend(m.ids0)), blocks)
+    few > 0 && (named = merge(named, (glu_few = (Int8, few),)))
     buf = map(s -> to_device(zeros(spec(s)...)), named)
     E, k = foldl((a, b) -> max.(a, b), (chunk_experts(b) for b in blocks); init = (0, 0))
     slots = iszero(E) ? nothing : ExpertSlots(to_device, E, k, chunk)
@@ -162,7 +167,7 @@ function chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, a::Gated, T; ldy = w.
     x = view(a.x, 1:(w.K * T))
     u = view(a.u, 1:(w.K * T))
     if has_chunk_matmul(get_backend(y)) && T <= SHORT_MAX
-        scratch = (; packed = pre.packed, act = pre.buf.glu_act, few = pre.buf.glu_few)
+        scratch = (; packed = pre.packed, act = pre.buf.glu_act, few = get(pre.buf, :glu_few, nothing))
         return dflash_product!(y, w, x, T, scratch; ldy, yoff, parts = pre.parts, pair = (u, a.act))
     end
     if T <= COLS_MAX || !has_chunk_matmul(get_backend(y))

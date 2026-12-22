@@ -343,6 +343,7 @@ const ROUTE_LOGS = (
     G0 = "bench/remeasure/dflash7b/G0_products.log",
     G2 = "bench/remeasure/dflash7b/G2_few.log",
     G3pre = "bench/remeasure/dflash7b/G3_few_pre.log",
+    X5 = "bench/remeasure/dflash7b/X5_route_all_T.log",
 )
 const PRODUCT_ROUTES = Dict{Tuple{Symbol, Int, Int, Int}, @NamedTuple{route::Symbol, us::Float64, log::Symbol}}(
     (:BF16Format, 6656, 256, 1) => (route = :cols, us = 38.3, log = :G0),
@@ -448,6 +449,10 @@ function product_route(w::QWeight, T::Integer, backend)
     return isnothing(r) ? (T <= COLS_MAX ? :cols : :tile) : r.route
 end
 
+# The path `dflash_product!` takes: `prefer` where `w` and `T` allow it, else `product_route`.
+resolve_route(w::QWeight, T::Integer, backend, prefer) =
+    !isnothing(prefer) && route_available(prefer, w, T, backend) ? prefer : product_route(w, T, backend)
+
 """
     dflash_product!(y, w::QWeight, x, T, scratch; pair = nothing, ldy = w.M, yoff = 0, parts = 2, prefer = nothing) -> y
 
@@ -461,8 +466,7 @@ values, used by `:cols` with a `pair`) and `few` (`Int8`, [`few_scratch_length`]
 by `:few` with a `pair`); a field the call does not use may be `nothing`.
 """
 function dflash_product!(y, w::QWeight, x, T::Integer, scratch; pair = nothing, ldy::Integer = w.M, yoff::Integer = 0, parts::Integer = 2, prefer = nothing)
-    backend = get_backend(y)
-    route = !isnothing(prefer) && route_available(prefer, w, T, backend) ? prefer : product_route(w, T, backend)
+    route = resolve_route(w, T, get_backend(y), prefer)
     if route === :few
         isnothing(pair) ? matmul_few!(y, w, x, T, FEW_VARIANT; ldy, yoff, scratch = nothing) :
             matmul_few!(y, w, x, T, FEW_VARIANT; ldy, yoff, pair, scratch = scratch.few)

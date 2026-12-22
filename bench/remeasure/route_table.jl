@@ -5,25 +5,34 @@
 #   G3_few_pre.log:  `DIAG variant K M T pair µs MB ratio` (the paired down product, f16x2)
 # Where several weights share a shape the fastest measurement counts. The paired down shape takes
 # its few-column rows from G3_few_pre.log only.
+#   X5_route_all_T.log: `ROUTE set name fmt K M T path µs bytes floor_µs ratio` (paths tile, cols, few; every T in 1:16,
+#   the down product with its pair). When it exists it is the only source: the table is every shape and T, fastest path.
 const DIR = joinpath(@__DIR__, "dflash7b")
 const PAIRED = (19968, 6656)
 best = Dict{Tuple{String, Int, Int, Int}, NamedTuple}()
+const X5 = joinpath(DIR, "X5_route_all_T.log")
 function offer!(key, route, us, log)
     cur = get(best, key, nothing)
     return (isnothing(cur) || us < cur.us) && (best[key] = (; route, us, log))
 end
-for l in eachline(joinpath(DIR, "G0_products.log"))
+if isfile(X5)
+    for l in eachline(X5)
+        f = split(l)
+        f[1] == "ROUTE" && offer!((f[4], parse(Int, f[5]), parse(Int, f[6]), parse(Int, f[7])), Symbol(f[8]), parse(Float64, f[9]), :X5)
+    end
+end
+for l in (isfile(X5) ? String[] : eachline(joinpath(DIR, "G0_products.log")))
     f = split(l)
     f[1] == "PRODUCT" && offer!((f[4], parse(Int, f[5]), parse(Int, f[6]), parse(Int, f[7])), Symbol(f[8] == "matmul" ? "tile" : f[8]), parse(Float64, f[10]), :G0)
 end
-for l in eachline(joinpath(DIR, "G2_few.log"))
+for l in (isfile(X5) ? String[] : eachline(joinpath(DIR, "G2_few.log")))
     f = split(l)
     f[1] == "FEW" && f[8] == "f16x2" && f[9] != "UNAVAILABLE" || continue
     K, M = parse(Int, f[5]), parse(Int, f[6])
     (K, M) == PAIRED && continue
     offer!((f[4], K, M, parse(Int, f[7])), :few, parse(Float64, f[9]), :G2)
 end
-for l in eachline(joinpath(DIR, "G3_few_pre.log"))
+for l in (isfile(X5) ? String[] : eachline(joinpath(DIR, "G3_few_pre.log")))
     f = split(l)
     f[1] == "DIAG" && f[2] == "f16x2" && f[6] == "silu" && offer!(("Q4KFormat", parse(Int, f[3]), parse(Int, f[4]), parse(Int, f[5])), :few, parse(Float64, f[7]), :G3pre)
 end

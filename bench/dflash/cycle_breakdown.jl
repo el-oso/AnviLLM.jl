@@ -37,6 +37,9 @@ const PROF = Ref(false)
 const COUNT = Ref(false)
 const EVENTS = Tuple{String, HIP.HIPEvent, HIP.HIPEvent}[]
 const KERNEL_LABELS = Dict{Any, String}()
+const RANGE = Ref(false)
+# Largest |activation| entering a `few_kernel!` launch, by (K, M, T) of the product.
+const RANGES = Dict{Tuple{Int, Int, Int}, Float64}()
 
 kernel_label(ker) = get!(KERNEL_LABELS, typeof(ker)) do
     s = string(typeof(ker))
@@ -45,9 +48,26 @@ kernel_label(ker) = get!(KERNEL_LABELS, typeof(ker)) do
     string(isnothing(mt) ? first(s, 60) : mt.match, isnothing(fmt) ? "" : " " * fmt.captures[1])
 end
 
+# Records the largest |activation| of a `few_kernel!` launch from its arguments: the arrays y, w and the activations (`Float32`,
+# or the `Int8` scratch holding `Float32` values), the first `Int` T, and the `Val`s of K and M. Synchronizes the device.
+function note_range(args)
+    arrays = filter(a -> a isa AbstractArray, args)
+    ints = filter(a -> a isa Int, args)
+    vals = filter(a -> a isa Val{<:Integer}, args)
+    K, M = only(typeof(vals[1]).parameters), only(typeof(vals[2]).parameters)
+    T = ints[1]
+    AMDGPU.synchronize()
+    xs = Array(arrays[3])
+    x = eltype(xs) === Int8 ? reinterpret(Float32, xs[1:(4K * T)]) : xs[1:(K * T)]
+    key = (K, M, T)
+    RANGES[key] = max(get(RANGES, key, 0.0), Float64(maximum(abs, x)))
+    return nothing
+end
+
 @eval AMDGPU.Runtime function launch_tuple(ker::HIPKernel, args::Tuple; stream::HIP.HIPStream = AMDGPU.stream(), call_kwargs...)
     AMDGPU.throw_if_exception(stream.device)
     counting = $COUNT[]
+    $RANGE[] && !HIP.is_capturing(stream) && occursin("few_kernel", $kernel_label(ker)) && $note_range(args)
     capturing = counting && HIP.is_capturing(stream)
     counting && !capturing && ($LAUNCHES[] += 1)
     prof = counting && $PROF[] && !capturing
@@ -228,6 +248,18 @@ function breakdown(sp, tok, name, prompt, d, n)
         end
         new
     end
+    # Pass 4: the largest |activation| entering each `few` product (the f16x2 variant needs it below 65504) in 3 phased cycles;
+    # a replayed verify graph passes no launch hook, so the verify products are read in `plain_reference`.
+    empty!(RANGES)
+    nr = Ref(0)
+    run_cycles(sp, tok, prompt, d, n) do nmax
+        RANGE[] = nr[] < 3
+        nr[] += 1
+        new = first(phased_cycle!(sp, nmax))
+        RANGE[] = false
+        new
+    end
+    report_ranges("draft and inject, $name d=$d")
     COUNT[] = false
     for p in PHASES
         ks = sort([(l, v...) for ((q, l), v) in sums if q == p]; by = x -> -x[2])
@@ -239,6 +271,15 @@ function breakdown(sp, tok, name, prompt, d, n)
     end
     flush(stdout)
     return out
+end
+
+# One line per few-routed product (K, M, T) with the largest |activation| seen.
+function report_ranges(what)
+    for ((K, M, T), v) in sort!(collect(RANGES))
+        @printf("RANGE %s K=%d M=%d T=%d max|x|=%.4g\n", what, K, M, T, v)
+    end
+    empty!(RANGES)
+    return flush(stdout)
 end
 
 # Plain decoding after `prompt` with the speculator's state (graphs as made), and the launches of one step and one
@@ -275,7 +316,11 @@ function plain_reference(sp, bare, prompt, T, nsteps)
     step_launches = LAUNCHES[] - l1
     logits = similar(st.logits, T * m.output.w.M)
     chunk = fill(Int(only(Array(bare.row))), T)
+    RANGE[] = true
     prefill!(bare, m, chunk, length(prompt) + 2; logits)
+    KA.synchronize(backend)
+    RANGE[] = false
+    report_ranges("verify chunk of $T positions")
     KA.synchronize(backend)
     l2 = LAUNCHES[]
     prefill!(bare, m, chunk, length(prompt) + 2; logits)
