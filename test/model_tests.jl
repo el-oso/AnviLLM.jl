@@ -1477,53 +1477,74 @@ end
     using AnviLLM: chunk_attention!
 
     rng = MersenneTwister(3)
-    # Columns normalized on their own, bit for bit as one column at a time.
+    # Columns normalized on their own, against a Float64 transcription column by column. A
+    # column's sum of squares over n values and its few single roundings bound the relative error
+    # at (n + 4) unit roundoffs, doubled here because eps(Float32) = 2u (measured on the CPU
+    # backend: 1.5e-7 against a bound of 6.4e-4).
     n, T = 5376, 37
+    rms(v, eps) = v ./ sqrt(sum(abs2, v) / length(v) + eps)
     for nc in (1, 3)
         xh, oh = randn(rng, Float32, n * T), randn(rng, Float32, n * T)
-        w1 = DevArray(randn(rng, Float32, n))
-        w2 = ntuple(_ -> DevArray(randn(rng, Float32, n)), nc)
+        w1h, w2h = randn(rng, Float32, n), [randn(rng, Float32, n) for _ in 1:nc]
+        w1 = DevArray(w1h)
+        w2 = ntuple(j -> DevArray(w2h[j]), nc)
         w2a = nc == 1 ? only(w2) : w2
         x, o, h = DevArray(xh), DevArray(oh), devzeros(Float32, n * T * nc)
         residual_norm!(x, h, o, w1, w2a, 0.5, 1.0e-6; n)
-        xr, hr = similar(xh), zeros(Float32, n * T * nc)
+        xr, hr = zeros(n * T), zeros(n * T * nc)
         for t in 0:(T - 1)
             cols = (t * n + 1):((t + 1) * n)
-            xc, oc, hc = DevArray(xh[cols]), DevArray(oh[cols]), devzeros(Float32, n * nc)
-            residual_norm!(xc, hc, oc, w1, w2a, 0.5, 1.0e-6)
-            xr[cols] = Array(xc)
-            hch = Array(hc)
+            xc = (Float64.(xh[cols]) .+ rms(Float64.(oh[cols]), 1.0e-6) .* w1h) .* 0.5
+            xr[cols] = xc
             for j in 0:(nc - 1)
-                hr[((j * T + t) * n + 1):((j * T + t + 1) * n)] = hch[(j * n + 1):((j + 1) * n)]
+                hr[((j * T + t) * n + 1):((j * T + t + 1) * n)] = rms(xc, 1.0e-6) .* w2h[j + 1]
             end
         end
-        @test Array(x) == xr
-        @test Array(h) == hr
+        tol = (n + 4) * Base.eps(Float32)
+        @test maximum(abs, Array(x) .- xr) <= tol * maximum(abs, xr)
+        @test maximum(abs, Array(h) .- hr) <= tol * maximum(abs, hr)
     end
 
-    # A chunk's heads prepared at once, bit for bit as one position at a time, including a
-    # ring smaller than the chunk (only the last positions are cached).
+    # A chunk's heads prepared at once, against a Float64 transcription per position, including a
+    # ring smaller than the chunk (only the last positions are cached). The normalization over hd
+    # values, the rotation's two products and the Float32 angle pos * base^(-2i/rot), whose
+    # rounding is pos unit roundoffs, bound the relative error at (hd + 8 + pos) * eps(Float32); a
+    # Float16 cache adds one rounding of 2^-11 (measured on the CPU backend: 2.6e-4 with the
+    # Float16 cache, at most 5.2e-6 for queries and 4.7e-7 with the Float32 one).
     for (hd, nh, nkv, rot, vak, ns, T, p0, KT) in ((256, 8, 4, 256, false, 64, 37, 100, Float16), (256, 8, 2, 64, true, 16, 37, 5, Float32))
         nq, nk = hd * nh, hd * nkv
         R = nq + (vak ? nk : 2nk) + 17
         qo, ko = 0, nq + 17
         vo = vak ? ko : ko + nk
         yh = randn(rng, Float32, R * T)
-        qw, kw = DevArray(randn(rng, Float32, hd)), DevArray(randn(rng, Float32, hd))
+        qwh, kwh = randn(rng, Float32, hd), randn(rng, Float32, hd)
         pos = Int32.(p0:(p0 + T - 1))
         y, kc, vc = DevArray(yh), devzeros(KT, nk * ns), devzeros(KT, nk * ns)
-        attn_heads!(y, R, qo, ko, vo, kc, vc, qw, kw, nothing, DevArray(pos), 10000.0, 1.0e-6, hd, nh, nkv; rot, qscale = 0.25)
-        kr, vr, qr = devzeros(KT, nk * ns), devzeros(KT, nk * ns), similar(yh, nq * T)
+        attn_heads!(y, R, qo, ko, vo, kc, vc, DevArray(qwh), DevArray(kwh), nothing, DevArray(pos), 10000.0, 1.0e-6, hd, nh, nkv; rot, qscale = 0.25)
+        function rope(u, p)
+            z = copy(u)
+            for i in 0:(rot ÷ 2 - 1)
+                θ = p * 10000.0^(-2i / rot)
+                z[i + 1] = u[i + 1] * cos(θ) - u[i + rot ÷ 2 + 1] * sin(θ)
+                z[i + rot ÷ 2 + 1] = u[i + 1] * sin(θ) + u[i + rot ÷ 2 + 1] * cos(θ)
+            end
+            return z
+        end
+        heads(a, nh_) = [Float64.(a[(j - 1) * hd .+ (1:hd)]) for j in 1:nh_]
+        qr, kr, vr = zeros(nq * T), zeros(nk * ns), zeros(nk * ns)
         for t in 0:(T - 1)
             col = yh[(t * R + 1):((t + 1) * R)]
-            q, k = DevArray(col[(qo + 1):(qo + nq)]), DevArray(col[(ko + 1):(ko + nk)])
-            v = vak ? k : DevArray(col[(vo + 1):(vo + nk)])
-            attn_heads!(q, k, v, kr, vr, qw, kw, nothing, DevArray(Int32[pos[t + 1]]), 10000.0, 1.0e-6, hd, nh, nkv; rot, qscale = 0.25)
-            qr[(t * nq + 1):((t + 1) * nq)] = Array(q)
+            p = pos[t + 1]
+            qr[(t * nq + 1):((t + 1) * nq)] = reduce(vcat, [rope(rms(h, 1.0e-6) .* qwh, p) .* 0.25 for h in heads(col[(qo + 1):(qo + nq)], nh)])
+            slot = (p % ns) * nk .+ (1:nk)
+            kr[slot] = reduce(vcat, [rope(rms(h, 1.0e-6) .* kwh, p) for h in heads(col[(ko + 1):(ko + nk)], nkv)])
+            vr[slot] = reduce(vcat, [rms(h, 1.0e-6) for h in heads(col[((vak ? ko : vo) + 1):((vak ? ko : vo) + nk)], nkv)])
         end
-        @test vec(reshape(Array(y), R, T)[(qo + 1):(qo + nq), :]) == qr
-        @test Array(kc) == Array(kr)
-        @test Array(vc) == Array(vr)
+        tol = (hd + 8 + p0 + T) * Base.eps(Float32) + (KT === Float16 ? 2.0^-11 : 0.0)
+        near(a, b) = maximum(abs, Float64.(a) .- b) <= tol * maximum(abs, b)
+        @test near(vec(reshape(Array(y), R, T)[(qo + 1):(qo + nq), :]), qr)
+        @test near(Array(kc), kr)
+        @test near(Array(vc), vr)
     end
 
     # chunk_attention! takes mma_tile, which not every backend has.
