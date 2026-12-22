@@ -255,13 +255,14 @@ AnviLLM.mma_tile(a::NTuple{8, Float16}, b::NTuple{8, Float16}, c::NTuple{8, Floa
 AnviLLM.mma_tile_i8(a::NTuple{2, UInt32}, b::NTuple{2, UInt32}, c::NTuple{8, Int32}, e::FewWave) = few_wave_mma(e, a, b, c, few_i8val)::NTuple{8, Int32}
 
 """
-    few_emulate(variant, w, x::Matrix{Float32}, M) -> y::Matrix{Float32}
+    few_emulate(variant, w, x::Matrix{Float32}, M; pair = nothing) -> y::Matrix{Float32}
 
 `matmul_few!`'s result computed on the host by the kernel's own per-lane functions
-(`few_lane`, `few_park!`, `few_total`, `few_store!`, and for `Val(:int8)` `few_quant_sub!`),
-with every wavefront's 32 lanes run as tasks around a host tile multiply.
+(`few_lane`, `few_park!`, `few_total`, `few_store!`, for `Val(:int8)` `few_quant_sub!`, and for
+`Val(:f16x2)` with a `pair = (u, f)` `few_pre_store!`), with every wavefront's 32 lanes run as
+tasks around a host tile multiply.
 """
-function few_emulate(variant::Val, w::Vector{UInt32}, x::Matrix{Float32}, M)
+function few_emulate(variant::Val, w::Vector{UInt32}, x::Matrix{Float32}, M; pair = nothing)
     K, T = size(x)
     NU = K ÷ 256
     fmt = AnviLLM.Q4KFormat()
@@ -270,11 +271,17 @@ function few_emulate(variant::Val, w::Vector{UInt32}, x::Matrix{Float32}, M)
     xs = if variant === Val(:int8)
         q = zeros(Int8, NU * AnviLLM.FEW_UNIT_BYTES)
         for u in 0:(NU - 1), s in 0:7, t in 0:(T - 1)
-            AnviLLM.few_quant_sub!(q, xv, nothing, t, u, s, K)
+            AnviLLM.few_quant_sub!(q, xv, pair, t, u, s, K)
         end
         q
-    else
+    elseif isnothing(pair)
         xv
+    else
+        p = zeros(Int8, AnviLLM.few_scratch_length(AnviLLM.QWeight(w, fmt, K, M), T, variant))
+        GC.@preserve p for i in eachindex(xv)
+            AnviLLM.few_pre_store!(p, xv, pair, i)
+        end
+        p
     end
     H = T <= 8 ? 8 : 16
     GC.@preserve w xs xv y for g in 1:cld(M, 16)

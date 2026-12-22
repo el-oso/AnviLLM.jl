@@ -1,5 +1,5 @@
 @testmodule FewRef begin
-    export q4k_random, few_activations, q4k_decode, few_bound, few_emulate, few_case
+    export q4k_random, few_activations, q4k_decode, few_bound, few_emulate, few_case, few_paired
     using AnviLLM, LinearAlgebra, Random
     include(joinpath(pkgdir(AnviLLM), "test", "few_ref.jl"))
 
@@ -11,6 +11,19 @@
         x = few_activations(rng, K, 16; big)
         dec = q4k_decode(w, 1:M, K)
         return w, x, Dict(v => few_bound(v, dec, x) for v in (Val(:int8), Val(:f16x2)))
+    end
+
+    # As `few_case` for the gated product: `x` is the gate, `u` the up activations, and the
+    # references are for the activations `activation(x, u)` returns (`silu_glu.(x, u)`, computed
+    # where the test needs them).
+    function few_paired(seed, K, M, activation)
+        rng = Xoshiro(seed)
+        w = q4k_random(rng, M, K)
+        x = few_activations(rng, K, 16)
+        u = randn(rng, Float32, K, 16)
+        dec = q4k_decode(w, 1:M, K)
+        a = activation(x, u)
+        return w, x, u, Dict(v => few_bound(v, dec, a) for v in (Val(:int8), Val(:f16x2)))
     end
 end
 
@@ -44,6 +57,21 @@ end
                 end
                 @test all(isnan, yh[outside])
             end
+        end
+        # The gated product, `pair = (u, silu_glu)`, against activations from a device broadcast.
+        K, M = 6656, 200
+        w, x, u, refs = few_paired(11, K, M, (x, u) -> Array(AnviLLM.silu_glu.(DevArray(x), DevArray(u))))
+        wq = AnviLLM.QWeight(DevArray(w), AnviLLM.Q4KFormat(), K, M)
+        y64, bound = refs[variant]
+        for T in (4, 9, 16)
+            yd = DevArray(fill(NaN32, M * T))
+            scratch = DevArray(zeros(Int8, AnviLLM.few_scratch_length(wq, T, variant)))
+            AnviLLM.matmul_few!(yd, wq, DevArray(vec(x[:, 1:T])), T, variant; pair = (DevArray(vec(u[:, 1:T])), AnviLLM.silu_glu), scratch)
+            err = abs.(reshape(Array(yd), M, T) .- y64[:, 1:T])
+            b = bound[:, 1:T]
+            println("$variant pair K = $K M = $M T = $T: max err $(round(maximum(err); sigdigits = 3)), max err/bound $(round(maximum(err ./ b); sigdigits = 3))")
+            @test all(err .<= b)
+            @test maximum(err ./ b) >= 0.01
         end
         K, M, T = 512, 40, 4
         w, x, _ = few_case(9, K, M)
@@ -81,7 +109,7 @@ end
     @test !AnviLLM.has_few(AnviLLM.KernelAbstractions.CPU(), AnviLLM.Q4KFormat())
     @test_throws "matmul_few! needs has_few, which $(nameof(typeof(AnviLLM.KernelAbstractions.CPU()))) does not provide for Q4KFormat" AnviLLM.matmul_few!(y, w, x, 4, Val(:int8); scratch = zeros(Int8, 2 * AnviLLM.FEW_UNIT_BYTES))
     @test AnviLLM.few_scratch_length(w, 4, Val(:int8)) == 2 * AnviLLM.FEW_UNIT_BYTES
-    @test iszero(AnviLLM.few_scratch_length(w, 4, Val(:f16x2)))
+    @test AnviLLM.few_scratch_length(w, 4, Val(:f16x2)) == 4 * 4 * K
 end
 
 @testitem "matmul_few!'s lanes, emulated on the host, are within each variant's bound" setup = [FewRef] begin
@@ -98,6 +126,15 @@ end
             @test all(err .<= bound[:, 1:T])
             @test maximum(err ./ bound[:, 1:T]) >= 0.01
         end
+    end
+    # The gated product, `pair = (u, silu_glu)`.
+    w, x, u, refs = few_paired(13, K, M, (x, u) -> AnviLLM.silu_glu.(x, u))
+    for v in (Val(:int8), Val(:f16x2)), T in (4, 16)
+        y = few_emulate(v, w, x[:, 1:T], M; pair = (vec(u[:, 1:T]), AnviLLM.silu_glu))
+        y64, bound = refs[v]
+        err = abs.(y .- y64[:, 1:T])
+        @test all(err .<= bound[:, 1:T])
+        @test maximum(err ./ bound[:, 1:T]) >= 0.01
     end
     w, x, _ = few_case(9, K, M)
     x[100, 2] = NaN32

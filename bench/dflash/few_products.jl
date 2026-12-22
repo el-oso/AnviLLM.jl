@@ -47,7 +47,7 @@ function few_product(set, name, w, DevArray, time_us; floor_gbps = 640.0)
     if !AnviLLM.has_few(backend, fmt)
         for T in FEW_T, v in FEW_VARIANTS
             try
-                AnviLLM.matmul_few!(y, w, x, T, v; pair, scratch = v === Val(:int8) ? DevArray(zeros(Int8, AnviLLM.few_scratch_length(w, T, v))) : nothing)
+                AnviLLM.matmul_few!(y, w, x, T, v; pair, scratch = DevArray(zeros(Int8, AnviLLM.few_scratch_length(w, T, v))))
                 error("matmul_few! ran where has_few is false")
             catch e
                 e isa ArgumentError || rethrow()
@@ -61,7 +61,7 @@ function few_product(set, name, w, DevArray, time_us; floor_gbps = 640.0)
     xa = Array(isdown ? AnviLLM.silu_glu.(x, up) : x)
     refs = Dict(v => few_bound(v, dec, reshape(xa, K, Tmax)) for v in FEW_VARIANTS)
     for T in FEW_T, v in FEW_VARIANTS
-        scratch = v === Val(:int8) ? DevArray(zeros(Int8, AnviLLM.few_scratch_length(w, T, v))) : nothing
+        scratch = DevArray(zeros(Int8, AnviLLM.few_scratch_length(w, T, v)))
         xt, yt = view(x, 1:(K * T)), view(y, 1:(M * T))
         p = isdown ? (view(up, 1:(K * T)), AnviLLM.silu_glu) : nothing
         call() = AnviLLM.matmul_few!(yt, w, xt, T, v; pair = p, scratch)
@@ -86,7 +86,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
         K, M, T = w.K, w.M, 4
         x, y = DevArray(randn(Float32, K * T)), DevArray(zeros(Float32, M * T))
         for v in FEW_VARIANTS
-            scratch = v === Val(:int8) ? DevArray(zeros(Int8, AnviLLM.few_scratch_length(w, T, v))) : nothing
+            scratch = DevArray(zeros(Int8, AnviLLM.few_scratch_length(w, T, v)))
             io = IOBuffer()
             AMDGPU.@device_code_gcn io = io AnviLLM.matmul_few!(y, w, x, T, v; scratch)
             asm = String(take!(io))

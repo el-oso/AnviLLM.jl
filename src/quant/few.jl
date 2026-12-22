@@ -23,6 +23,8 @@
 const FEW_ROWS = 16
 const FEW_WAVES = 4
 const FEW_COLS = 3:16
+# The few-column variant DFlash multiplies with.
+const FEW_VARIANT = Val(:f16x2)
 const FEW_WG = 32 * FEW_WAVES
 # Bytes of one unit of `Val(:int8)` activations: for each of the 8 sub-blocks, 16 columns of 32
 # quants, then the 8 × 16 scales and the 8 × 16 scaled sums (`Float32`).
@@ -58,10 +60,11 @@ has_few(backend, fmt) = few_format(fmt) && has_mma_tile(backend) && has_mma_tile
     few_scratch_length(w::QWeight, T, variant) -> Int
 
 Length of the activation scratch `matmul_few!` needs: for `Val(:int8)`, `Int8` values holding
-the activations rounded per 32 values with their scales and sums; for `Val(:f16x2)`, 0.
+the activations rounded per 32 values with their scales and sums; for `Val(:f16x2)`, `Int8`
+values holding the `T` columns of activations as `Float32`, which a call with a `pair` needs.
 """
 few_scratch_length(w::QWeight, T::Integer, ::Val{:int8}) = w.K ÷ block_elems(w.fmt) * FEW_UNIT_BYTES
-few_scratch_length(w::QWeight, T::Integer, ::Val{:f16x2}) = 0
+few_scratch_length(w::QWeight, T::Integer, ::Val{:f16x2}) = 4 * T * w.K
 few_scratch_length(w::QWeight, T::Integer, v::Val) = throw(ArgumentError(lazy"unknown few-column variant $v: use Val(:int8) or Val(:f16x2)"))
 
 # --- Per-lane pieces, shared with the host emulation in the tests ------------------------
@@ -89,9 +92,10 @@ end
 # The 8 bytes of two words as `Float16` values.
 @inline few_f16(ws::NTuple{2, UInt32}) = ntuple(k -> Float16((ws[(k - 1) ÷ 4 + 1] >> (8 * ((k - 1) % 4))) & 0xff), Val(8))
 
-# 8 activations after `i0`: a 16-byte-aligned vector load, or with a pair `(u, f)`, `f.(x, u)`.
+# 8 activations after `i0`, as a 16-byte-aligned vector load: from `x`, or from the `Float32`
+# activations `few_pre_kernel!` leaves in an `Int8` scratch.
 @inline few_x8(x, ::Nothing, i0) = vload8(x, i0)
-@inline few_x8(x, pair, i0) = ntuple(k -> mm_value(x, pair, i0 + k), Val(8))
+@inline few_x8(xs::AbstractVector{Int8}, ::Nothing, i0) = few_f32x8(xs, 4i0)
 
 # `f(…f(f(acc, 0), 1)…, N - 1)`, written out: a recursion over the steps would defeat inference.
 @generated function few_fold(f, acc, ::Val{N}) where {N}
@@ -214,6 +218,17 @@ end
 # rounded to `Int8` with scale `amax / 127`, stored with its scale and the scale times the sum of
 # the rounded values. The quants are stored in the order `0:7, 16:23, 8:15, 24:31`, so lane half
 # `h` reads its two steps' 8 values as 16 contiguous bytes at `16h`.
+# `f(x[i], u[i])` as `Float32` at byte `4(i - 1)` of `xs`, for `Val(:f16x2)` with a pair: formed once
+# here rather than by every workgroup of the product, which would each repeat it.
+@kernel function few_pre_kernel!(xs, x, pair, n)
+    i = @index(Global, Linear)
+    i <= n && few_pre_store!(xs, x, pair, i)
+end
+@inline function few_pre_store!(xs, x, pair, i)
+    unsafe_store!(reinterpret(Core.LLVMPtr{Float32, 1}, pointer(xs)), mm_value(x, pair, i), i)
+    return nothing
+end
+
 @kernel function few_quant_kernel!(xs, x, pair, T, ::Val{K}) where {K}
     i = @index(Global, Linear) - 1
     us, t = divrem(i, T)
@@ -262,8 +277,10 @@ of `x`, with `3 <= T <= 16`, on a backend with [`has_few`](@ref) for `w.fmt`. Wi
 
 `variant` is `Val(:int8)`, which rounds each 32 activations to `Int8` with a `Float32` scale
 into `scratch` (an `Int8` vector of at least [`few_scratch_length`](@ref) values) before the
-products, or `Val(:f16x2)`, which multiplies the activations as two `Float16` parts each and
-takes `scratch = nothing`.
+products, or `Val(:f16x2)`, which multiplies the activations as two `Float16` parts each. With a
+`pair`, `Val(:f16x2)` first forms `f.(x, u)` in `scratch` (an `Int8` vector of at least
+`few_scratch_length` values); without one it does not use `scratch`, which may be `nothing`.
+`FEW_VARIANT` is the variant DFlash uses.
 
 For `Val(:f16x2)` the activations must lie below 65504 in magnitude: they enter the tile as
 `Float16` parts. `Val(:int8)` takes any finite activations; a 32-value block whose largest
@@ -299,9 +316,17 @@ function matmul_few!(
         few_quant_kernel!(backend, 256)(scratch, x, pair, Int(T), Val(Int(K)); ndrange = nu * 8 * T)
         few_kernel!(backend, FEW_WG)(y, w.data, scratch, nothing, fmt, variant, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(H), backend; ndrange)
     else
-        isnothing(scratch) || throw(ArgumentError("Val(:f16x2) takes scratch = nothing"))
-        isnothing(pair) && !iszero(UInt(pointer(x)) % 16) && throw(ArgumentError("x must be 16-byte aligned"))
-        few_kernel!(backend, FEW_WG)(y, w.data, x, pair, fmt, variant, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(H), backend; ndrange)
+        if isnothing(pair)
+            iszero(UInt(pointer(x)) % 16) || throw(ArgumentError("x must be 16-byte aligned"))
+            few_kernel!(backend, FEW_WG)(y, w.data, x, nothing, fmt, variant, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(H), backend; ndrange)
+        else
+            need = few_scratch_length(w, T, variant)
+            scratch isa DenseVec{Int8} && length(scratch) >= need ||
+                throw(ArgumentError(lazy"Val(:f16x2) with a pair needs an Int8 scratch of at least $need values, got $(typeof(scratch)) of length $(length(scratch))"))
+            iszero(UInt(pointer(scratch)) % 16) || throw(ArgumentError("the scratch must be 16-byte aligned"))
+            few_pre_kernel!(backend, 256)(scratch, x, pair, Int(T * K); ndrange = T * K)
+            few_kernel!(backend, FEW_WG)(y, w.data, scratch, nothing, fmt, variant, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(H), backend; ndrange)
+        end
     end
     return y
 end
