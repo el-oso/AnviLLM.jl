@@ -818,7 +818,7 @@ end
     tab = fill(Int32(-1), 2E)
     lck = ReentrantLock()
     # An upload queue that nothing serves: every fill stays pending, and waiting for one would never return.
-    u = AnviLLM.Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing)
+    u = AnviLLM.Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing, zeros(Int, 2, 2), AnviLLM.DiskReadTimes[])
     off = AnviLLM.ExpertOffload(
         AnviLLM.ExpertPool[pool], AnviLLM.ExpertLayer[], zeros(Int32, 2E), E, k, 0, u, Int32[], Int32[], Int32[], Int32[],
         -1, zeros(Int32, 4), (; tab), 0, false, AnviLLM.OffloadStats(2), nothing, 0, Any[],
@@ -1047,6 +1047,38 @@ end
         @test_throws "too few for the experts one step needs" AnviLLM.claim_slots!(off, l1, Int32[7], off.hsids, 1)
         @test off.stats.idle_waits == 1 && off.stats.idle_ns >= 0
         pool.pending .= 0
+    finally
+        close_fake!(off)
+    end
+end
+
+@testitem "each disk-tier read splits into waiting, pread and upload, and direct breaks' waits add up per layer" setup = [FakeOffload] begin
+    using AnviLLM
+
+    E = 8
+    H, D = AnviLLM.TIER_HOST, AnviLLM.TIER_DISK
+    tier = [fill(H, 1, E); fill(H, 1, E ÷ 2) fill(D, 1, E ÷ 2)]
+    off = fake_offload(; E, tier)
+    l0, l1 = off.layers
+    try
+        for (a, b) in ((0, 4), (1, 5), (2, 6), (3, 7))
+            demand!(off, l0, Int32[a]; pred = Int32[2, 3])
+            demand!(off, l1, Int32[b])
+        end
+        AnviLLM.wait_idle!(off.uploader)
+        s = offload_stats(off)
+        @test s.demand_disk == 4 && length(s.reads) == 4
+        @test sort([r.key for r in s.reads]) == E .+ (4:7)
+        @test all(r -> r.demand && r.queue_ns >= 0 && r.pread_ns > 0 && r.upload_ns >= 0, s.reads)
+        @test all(r -> r.queue_ns + r.pread_ns + r.upload_ns == r.total_ns, s.reads)
+        @test s.lat_ns[AnviLLM.MISS_DISK, 2] == sum(r -> r.upload_ns, s.reads)
+        @test s.lat_ns[AnviLLM.MISS_HOST, 2] > 0 && s.lat_ns[AnviLLM.MISS_HOST, 1] > 0 && iszero(s.lat_ns[AnviLLM.MISS_DISK, 1])
+        # Every break here is direct: the per-layer waits are the whole wait.
+        @test sum(off.stats.wait_layer_ns) == off.stats.wait_ns > 0
+        @test all(>(0), off.stats.wait_layer_ns)
+        AnviLLM.reset_offload_stats!(off)
+        s = offload_stats(off)
+        @test isempty(s.reads) && iszero(s.lat_ns) && iszero(s.wait_layer_ns)
     finally
         close_fake!(off)
     end
