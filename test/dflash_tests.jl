@@ -531,7 +531,7 @@ end
 # A synthetic drafter on a synthetic target with the features of `pos0` positions injected, and the
 # drafter's weights as Float64 matrices for `DFlashRef`.
 @testmodule DFlashDraftFixture begin
-    export draft_case, embedding_rows
+    export draft_case, embedding_rows, glimmer_file, glimmer_layer_inputs
     using AnviLLM, GGUFForge, Random
     include(joinpath(pkgdir(AnviLLM), "test", "ggml_ref.jl"))
 
@@ -549,9 +549,16 @@ end
     # Columns `ids` (0-based) of the `M × K` table `name`, as a `K × length(ids)` matrix.
     embedding_rows(f, name, ids) = weight(f, name)[ids .+ 1, :]'
 
+    # Per quantized format: the block's bytes, the offset of its Float16 scales and their values (the largest weights about
+    # 0.1 to 0.4).
+    const QSCALES = Dict(
+        :Q4_0 => (18, 0, Float16[0.01]), :Q8_0 => (34, 0, Float16[5.0e-4]), :Q4_K => (144, 0, Float16[2.0e-4, 2.0e-4]),
+        :Q5_K => (176, 0, Float16[2.0e-4, 2.0e-4]), :Q6_K => (210, 208, Float16[5.0e-5]),
+    )
+
     # Fills the tensors `names` of `f` (the synthetic files hold zeros in every quantized tensor) with random values of
-    # magnitudes that keep every sublayer's output of order one: valid blocks (the scale of a Q4_K or Q6_K block a small
-    # finite number) for quantized tensors, `1 + 0.3 randn` for Float32 ones (2.5 times that for q/k norms), a normal distribution for BF16 ones.
+    # magnitudes that keep every sublayer's output of order one: valid blocks (each block's scales small finite numbers,
+    # `QSCALES`) for quantized tensors, `1 + 0.3 randn` for Float32 ones (2.5 times that for q/k norms), a normal distribution for BF16 ones.
     function randomize!(f, rng, names)
         for name in names
             meta = GGUFForge.tensor_meta(f, name)
@@ -560,15 +567,11 @@ end
                 # Large q/k norm weights make the attention scores spread, so that a key the window hides would change the output.
                 s = occursin(r"_(q|k)_norm", name) ? 2.5f0 : 1.0f0
                 reinterpret(Float32, raw) .= s .* (1 .+ 0.3f0 .* randn(rng, Float32, length(raw) ÷ 4))
-            elseif meta.dtype === :Q4_K
+            elseif haskey(QSCALES, meta.dtype)
+                bytes, at, scales = QSCALES[meta.dtype]
                 rand!(rng, raw)
-                for b in 0:(length(raw) ÷ 144 - 1)
-                    raw[b * 144 .+ (1:4)] .= reinterpret(UInt8, Float16[2.0e-4, 2.0e-4])
-                end
-            elseif meta.dtype === :Q6_K
-                rand!(rng, raw)
-                for b in 0:(length(raw) ÷ 210 - 1)
-                    raw[b * 210 .+ (209:210)] .= reinterpret(UInt8, Float16[5.0e-5])
+                for b in 0:(length(raw) ÷ bytes - 1)
+                    raw[b * bytes .+ at .+ (1:(2 * length(scales)))] .= reinterpret(UInt8, scales)
                 end
             elseif meta.dtype === Symbol("Core.BFloat16")
                 s = occursin("conv_proj", name) ? 0.02f0 : occursin("hidden", name) ? 0.05f0 : 0.5f0
@@ -579,6 +582,74 @@ end
             end
         end
         return f
+    end
+
+    # The synthetic muse-glimmer file with every tensor filled by `randomize!`.
+    glimmer_file(rng) = let f = first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer"))))
+        randomize!(f, rng, [info.name for info in f.tensor_infos])
+    end
+
+    # The Float64 residual stream of the muse-glimmer file `f` entering each layer of `layers` (0-based, ascending) at
+    # positions `0:length(ids)-1`: the `length(layers) * n` rows of each position's column, one layer after another.
+    # Written from llama.cpp's `muse-glimmer.cpp` and the file's tensors (not the recipe): the embedding row RMS-normalized
+    # without a weight; per layer, attention (q/k norms, NORM rotation of pairs `2i, 2i + 1` on sliding-window layers
+    # only, a window of `sliding_window` keys there, output times `sigmoid(attn_gate x)`) and a SiLU-gated feed-forward
+    # block, each between a norm before it and a norm after it with eps 1e-8, added to the stream.
+    function glimmer_layer_inputs(f, ids, layers)
+        md = f.metadata
+        key(k) = md["muse-glimmer." * k]
+        eps = Float64(key("attention.layer_norm_rms_epsilon"))
+        hd, nh, nkv = Int(key("attention.key_length")), Int(key("attention.head_count")), Int(key("attention.head_count_kv"))
+        window, base = Int(key("attention.sliding_window")), Float64(key("rope.freq_base"))
+        rms(x, w, e) = x ./ sqrt.(sum(abs2, x; dims = 1) ./ size(x, 1) .+ e) .* w
+        sigmoid(x) = 1 / (1 + exp(-x))
+        function rope!(v, pos)
+            for i in 0:(hd ÷ 2 - 1)
+                s, c = sincos(pos * base^(-2i / hd))
+                a, b = v[2i + 1], v[2i + 2]
+                v[2i + 1], v[2i + 2] = a * c - b * s, a * s + b * c
+            end
+            return v
+        end
+        N = length(ids)
+        X = rms(Matrix(embedding_rows(f, "token_embd.weight", ids)), 1.0, eps)
+        out = Matrix{Float64}[]
+        for L in 0:maximum(layers)
+            L in layers && push!(out, copy(X))
+            p = "blk.$L."
+            W(s) = weight(f, p * s * ".weight")
+            sliding = Bool(key("attention.sliding_window_pattern")[L + 1])
+            H = rms(X, vec64(f, p * "attn_norm.weight"), eps)
+            Q, G, K, V = W("attn_q") * H, W("attn_gate") * H, W("attn_k") * H, W("attn_v") * H
+            qn, kn = vec64(f, p * "attn_q_norm.weight"), vec64(f, p * "attn_k_norm.weight")
+            for t in 1:N
+                for h in 0:(nh - 1)
+                    q = view(Q, (h * hd + 1):((h + 1) * hd), t)
+                    q .= rms(q, qn, eps) ./ sqrt(hd)
+                    sliding && rope!(q, t - 1)
+                end
+                for h in 0:(nkv - 1)
+                    k = view(K, (h * hd + 1):((h + 1) * hd), t)
+                    k .= rms(k, kn, eps)
+                    sliding && rope!(k, t - 1)
+                end
+            end
+            O = zeros(nh * hd, N)
+            for h in 0:(nh - 1), t in 1:N
+                r = (h ÷ (nh ÷ nkv) * hd + 1):((h ÷ (nh ÷ nkv) + 1) * hd)
+                lo = sliding ? max(1, t - window + 1) : 1
+                sc = K[r, lo:t]' * Q[(h * hd + 1):((h + 1) * hd), t]
+                w = exp.(sc .- maximum(sc))
+                O[(h * hd + 1):((h + 1) * hd), t] = V[r, lo:t] * (w ./ sum(w))
+            end
+            O .*= sigmoid.(G)
+            X = X .+ rms(W("attn_output") * O, vec64(f, p * "post_attention_norm.weight"), 1.0e-8)
+            H = rms(X, vec64(f, p * "ffn_norm.weight"), eps)
+            A = W("ffn_gate") * H
+            Y = W("ffn_down") * (A .* sigmoid.(A) .* (W("ffn_up") * H))
+            X = X .+ rms(Y, vec64(f, p * "post_ffw_norm.weight"), 1.0e-8)
+        end
+        return reduce(vcat, out)
     end
 
     # `block` sets the drafter's block size, `nheads` and `nkv` its head counts, `cache` the format of its caches; positions
@@ -910,4 +981,102 @@ end
         HOSTFREE[] = nothing
     end
     release!(target)
+end
+
+@testitem "captured layer inputs equal the Float64 residual stream of a synthetic muse-glimmer at layers [0, 2, 3] for chunks of 5 and 13" setup = [Dev, DFlashDraftFixture] begin
+    using AnviLLM, Random
+    tf = glimmer_file(Xoshiro(31))
+    m = load_model(tf, DevArray; warm = false, nctx = 64)
+    layers = [0, 2, 3]
+    ids = rand(Xoshiro(32), 0:(m.embed.M - 1), 29)
+    ref = glimmer_layer_inputs(tf, ids, layers)
+    # Each captured value carries the Float32 rounding of the products before it. A dot product of `K` terms is within
+    # `K u Σ|wᵢ xᵢ|` (u = 2^-24) of the exact one; the sublayers before layer 3's input chain products of K = 256
+    # (q, k, v, gate), 128 (scores), at most 29 (the softmax's sum), 256 (output) and 256 + 512 (feed-forward):
+    # about 1440 u per layer, 3 layers, and `Σ|wᵢ xᵢ| / |Σ wᵢ xᵢ|` taken as at most 4: 3 × 1440 × 4 u ≈ 1.0e-3 of the
+    # stream's largest value. Two Float16 parts add 2^-22 per product term, inside that.
+    tol = 1.0e-3 * maximum(abs, ref)
+    for chunk in (5, 13)
+        if chunk > AnviLLM.COLS_MAX && !AnviLLM.has_chunk_matmul(DEV_BACKEND)
+            @info "chunks of $chunk need has_chunk_matmul, which $DEV_BACKEND does not provide"
+            continue
+        end
+        st = ModelState(m, DevArray; nctx = 64, chunk, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format(), capture = layers)
+        got = fill(NaN32, size(ref))
+        prefill!(st, m, ids; on_chunk = (s, c) -> (got[:, c] = Array(captured(s, length(c)))))
+        err = maximum(abs, got .- ref)
+        @info "chunk $chunk: largest difference from the Float64 stream $err, tolerance $tol"
+        @test err <= tol
+        release!(st)
+    end
+    release!(m)
+end
+
+@testitem "a replayed chunk graph still captures" setup = [Dev, DFlashDraftFixture] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM, Random
+    m = load_model(glimmer_file(Xoshiro(33)), DevArray; warm = false, nctx = 64)
+    ids = rand(Xoshiro(34), 0:(m.embed.M - 1), 12)
+    states = [ModelState(m, DevArray; nctx = 64, chunk = 8, graphs, capture = [0, 2, 3]) for graphs in (true, false)]
+    sg, sd = states
+    # Three chunks of 4 within attention's first 64 positions: one recording, then two replays with other tokens.
+    keys = map(0:4:8) do p
+        for s in states
+            prefill!(s, m, view(ids, (p + 1):(p + 4)), p)
+        end
+        @test Array(captured(sg, 4)) == Array(captured(sd, 4))
+        sg.graphs.chunks[4].key
+    end
+    @test !isnothing(sg.graphs.chunks[4].exec)
+    @test allequal(keys)
+    foreach(release!, states)
+    release!(m)
+end
+
+@testitem "without capture the logits are bitwise unchanged and the state's buffers are the same sizes" setup = [Dev, DFlashDraftFixture] begin
+    using AnviLLM, Random
+    m = load_model(glimmer_file(Xoshiro(35)), DevArray; warm = false, nctx = 64)
+    layers = [0, 2, 3]
+    ids = rand(Xoshiro(36), 0:(m.embed.M - 1), 20)
+    V = m.output.w.M
+    for chunk in (5, 13)
+        chunk > AnviLLM.COLS_MAX && !AnviLLM.has_chunk_matmul(DEV_BACKEND) && continue
+        sizes = (Pair{String, Int}[], Pair{String, Int}[])
+        states = map(sizes, (Int[], layers)) do placed, capture
+            td(x) = (x isa AbstractArray && push!(placed, string(eltype(x)) => length(x)); DevArray(x))
+            ModelState(m, td; nctx = 64, chunk, capture)
+        end
+        # The state with capture holds one more array, the captured columns; every other array is the same.
+        @test sort(vcat(sizes[1], "Float32" => length(layers) * m.nembd * chunk)) == sort(sizes[2])
+        @test isnothing(states[1].pre.cap)
+        all_logits = map(states) do st
+            L = DevArray(zeros(Float32, V * chunk))
+            prefill!(st, m, view(ids, 1:chunk); logits = L)
+            prefill!(st, m, view(ids, (chunk + 1):(length(ids) - 1)), chunk)
+            forward!(st, m, last(ids), length(ids) - 1)
+            (Array(L), Array(st.logits))
+        end
+        @test all_logits[1] == all_logits[2]
+        foreach(release!, states)
+    end
+    release!(m)
+end
+
+@testitem "ModelState refuses a capture outside the chunk path or the model's layers" setup = [Dev] begin
+    using AnviLLM
+    m = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 32)
+    @test_throws "capture needs chunk > 0" ModelState(m, DevArray; nctx = 32, capture = [0])
+    @test_throws "capture = [2, 0] must be ascending" ModelState(m, DevArray; nctx = 32, chunk = 4, capture = [2, 0])
+    @test_throws "capture = [1, 1] must be ascending" ModelState(m, DevArray; nctx = 32, chunk = 4, capture = [1, 1])
+    @test_throws "capture = [0, 5] names layers outside 0:4" ModelState(m, DevArray; nctx = 32, chunk = 4, capture = [0, 5])
+    @test_throws "capture = [-1] names layers outside 0:4" ModelState(m, DevArray; nctx = 32, chunk = 4, capture = [-1])
+    m2 = AnviLLM.Model(m.kinds, m.order, m.embed, m.embed_scale, m.embed_norm, m.output, m.nembd, m.eps, m.ids0, m.offload, 2, m.host)
+    @test_throws "capture needs a model with one residual stream, not 2" ModelState(m2, DevArray; nctx = 32, chunk = 4, capture = [0])
+    st = ModelState(m, DevArray; nctx = 32, chunk = 4)
+    @test_throws "the state captures no layer inputs" captured(st, 1)
+    release!(st)
+    st = ModelState(m, DevArray; nctx = 32, chunk = 4, capture = [1])
+    @test_throws "captured(st, 5): the state holds columns for chunks of at most 4 positions" captured(st, 5)
+    @test size(captured(st, 3)) == (m.nembd, 3)
+    release!(st)
+    release!(m)
 end
