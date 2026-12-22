@@ -1017,6 +1017,10 @@ end
     indexed_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.IndexedState]
     # One-part chunk products round to Float16 once more than forward!'s float32 columns do.
     for (parts, tol) in ((1, 2.0e-2), (2, 2.0e-3)), chunk in (8, 16, 70)
+        if chunk > AnviLLM.COLS_MAX && !AnviLLM.has_chunk_matmul(DEV_BACKEND)
+            @test_skip "a chunk of $chunk needs has_chunk_matmul, which $DEV_BACKEND does not provide"
+            continue
+        end
         st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = parts, cache_k = F32Format(), cache_v = F32Format())
         logits = prefill!(st, m, toks)
         got = Array(logits)
@@ -1090,7 +1094,9 @@ end
 
     m = load_model(read_gguf(AnviLLM.nemochonk_synthetic(; seed = 9)), DevArray; warm = false, nctx = 256)
     toks = Int32.(mod.(13 .* (1:80) .+ 1, 500))
-    st = ModelState(m, DevArray; nctx = 256, chunk = 16, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
+    # A chunk above COLS_MAX = 8 needs `has_chunk_matmul`; chunks of 8 also split each prompt into several.
+    chunk = AnviLLM.has_chunk_matmul(DEV_BACKEND) ? 16 : 8
+    st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
     prefill!(st, m, toks[1:40], 0)
     fresh = Array(prefill!(st, m, toks[41:70], 40))
     forward!(st, m, toks[71], 70)
@@ -1130,7 +1136,9 @@ end
         release!(st)
         return out, margins
     end
-    (want, margins), others = generate(1), [c => generate(c)[1] for c in (8, 64)]
+    chunks = AnviLLM.has_chunk_matmul(DEV_BACKEND) ? (8, 64) : (8,)
+    AnviLLM.has_chunk_matmul(DEV_BACKEND) || @test_skip "a chunk of 64 needs has_chunk_matmul, which $DEV_BACKEND does not provide"
+    (want, margins), others = generate(1), [c => generate(c)[1] for c in chunks]
     @test length(unique(want)) > 3
     # A chunk of at most COLS_MAX = 8 columns runs `matvec_cols!` in Float32, which differs from
     # single-token steps by summation order only (at most 1.8e-6 of the largest logit, measured

@@ -410,7 +410,9 @@ end
     f = AnviLLM.qwen4exp_synthetic(16)
     m = load_model(f, DevArray; warm = false, nctx = 256)
     toks = Int32.(mod.(7 .* (1:30) .+ 3, 500))
-    st = ModelState(m, DevArray; nctx = 256, chunk = 16)
+    # A chunk above COLS_MAX = 8 needs `has_chunk_matmul`; with 8 the 20-token prompt is three chunks, and the trail
+    # still follows the last 4-token one.
+    st = ModelState(m, DevArray; nctx = 256, chunk = AnviLLM.has_chunk_matmul(DEV_BACKEND) ? 16 : 8)
     AnviLLM.enable_trail!(st, 4)
     prefill!(st, m, toks[1:20])
     prefill!(st, m, toks[21:24])   # the trail's slots follow this chunk
