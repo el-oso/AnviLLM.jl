@@ -272,10 +272,14 @@ const WAIT_NS = 15 * 10^9
 # from its request to then.
 const DiskReadTimes = @NamedTuple{key::Int, demand::Bool, queue_ns::Int, pread_ns::Int, upload_ns::Int, total_ns::Int}
 
+# The most `DiskReadTimes` records kept between resets of the statistics (48 MiB of them); the upload task fails at the
+# next read past it.
+const DISK_READS_MAX = 1 << 20
+
 # The upload task's requests: `hi` for experts a break waits for, `lo` for those fetched ahead. The upload task also
 # keeps, under `lock`, the time from each expert's bytes being ready in host memory to its upload finishing, summed in
-# `lat_ns[MISS_HOST or MISS_DISK, 1 (fetched ahead) or 2 (demanded)]`, and the times of each read from the disk tier
-# (`reads`, `DiskReadTimes`).
+# `lat_ns[MISS_HOST or MISS_DISK, 1 (fetched ahead) or 2 (demanded)]`, and, when the offload traces (`reads` is not
+# `nothing`), the times of each read from the disk tier (`DiskReadTimes`).
 mutable struct Uploader
     lock::ReentrantLock
     cond::Threads.Condition
@@ -288,7 +292,7 @@ mutable struct Uploader
     tab::Vector{Int32}
     reader::Any
     lat_ns::Matrix{Int}
-    reads::Vector{DiskReadTimes}
+    reads::Union{Nothing, Vector{DiskReadTimes}}
 end
 
 take_queued!(u::Uploader, q) = (Threads.atomic_sub!(u.queued, 1); popfirst!(q))
@@ -332,10 +336,11 @@ end
 function finish_done!(u::Uploader, backend, events, inflight, p::UploadProgress)
     while p.finished < p.issued && event_done(backend, events[p.finished % MAX_INFLIGHT + 1])
         pool, s, key, stg, demand, t_submit, t_handoff, pread_ns = popfirst!(inflight)
+        p.t = time_ns()
+        # Counted before the slot is reported filled, so that a full trace fails the task before a break can go on.
+        key >= 0 && note_latency!(u, key, stg > 0, demand, t_submit, t_handoff, pread_ns, Int(p.t))
         finish_slot!(u.tab, pool, s, key)
         stg > 0 && release_staging!(u.reader, stg)
-        p.t = time_ns()
-        key >= 0 && note_latency!(u, key, stg > 0, demand, t_submit, t_handoff, pread_ns, Int(p.t))
         Threads.atomic_sub!(u.outstanding, 1)
         p.finished += 1
     end
@@ -348,7 +353,11 @@ function note_latency!(u::Uploader, key::Integer, disk::Bool, demand::Bool, t_su
     lock(u.lock)
     try
         u.lat_ns[disk ? MISS_DISK : MISS_HOST, demand ? 2 : 1] += done - t_handoff
-        disk && push!(u.reads, (; key = Int(key), demand, queue_ns = t_handoff - t_submit - pread_ns, pread_ns = Int(pread_ns), upload_ns = done - t_handoff, total_ns = done - t_submit))
+        if disk && !isnothing(u.reads)
+            length(u.reads) < DISK_READS_MAX ||
+                throw(ErrorException(lazy"the trace of disk-tier reads holds $DISK_READS_MAX records: reset the offload's statistics more often, or load without trace_experts"))
+            push!(u.reads, (; key = Int(key), demand, queue_ns = t_handoff - t_submit - pread_ns, pread_ns = Int(pread_ns), upload_ns = done - t_handoff, total_ns = done - t_submit))
+        end
     finally
         unlock(u.lock)
     end
@@ -397,11 +406,11 @@ function upload_loop(u::Uploader, backend)
     return nothing
 end
 
-function Uploader(backend, tab::Vector{Int32}; store = nothing)
+function Uploader(backend, tab::Vector{Int32}; store = nothing, trace::Bool = false)
     Threads.nthreads() >= 2 ||
         throw(ArgumentError("expert offload uploads on a second thread: start Julia with at least 2 threads (-t 2)"))
     lck = ReentrantLock()
-    u = Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing, zeros(Int, 2, 2), DiskReadTimes[])
+    u = Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing, zeros(Int, 2, 2), trace ? DiskReadTimes[] : nothing)
     u.task = spawn_on_device(() -> upload_loop(u, backend), backend)
     isnothing(store) || (u.reader = DiskReader(u, store))
     return u
@@ -1823,7 +1832,7 @@ function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, t
     mail = Mailbox(backend, to_device, length(layers) * E)
     off = try
         ExpertOffload(
-            pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, mail.tab; store),
+            pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, mail.tab; store, trace),
             host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, 64), host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, E),
             -1, zeros(Int32, 64), mail, 0, false, OffloadStats(length(layers)), trace ? Int32[] : nothing, Int(prefetch), Any[],
             MAIL_SPINS, nothing, Threads.Atomic{Int}(0), false, backend, zeros(Int32, length(layers) * E), zeros(Int32, E), Int32[], false, 0, 0, true, nothing, registered, store, nothing, ExpertLayer[],
@@ -1908,15 +1917,16 @@ waits for every upload when the only slots a demanded expert could take were bei
 
 `wait_layer_ns[layer]` is the part of `wait_ns` the host waited in direct breaks of each routed layer. The upload task
 adds, as uploads finish: `lat_ns[MISS_HOST or MISS_DISK, 1 (fetched ahead) or 2 (demanded)]`, the nanoseconds from an
-expert's bytes being in host memory to its upload having finished, and `reads`, the times of each read from the disk
-tier (`DiskReadTimes`: waiting for the reader, its `pread`s, then the upload). An upload requested before a reset and
+expert's bytes being in host memory to its upload having finished, and, for a model loaded with `trace_experts`,
+`reads`, the times of each read from the disk tier (`DiskReadTimes`: waiting for the reader, its `pread`s, then the
+upload; else `nothing`), of which it keeps `DISK_READS_MAX` and fails past them. An upload requested before a reset and
 finished after it is counted after it.
 """
 offload_stats(m::Model) = offload_stats(m.offload)
 function offload_stats(off::ExpertOffload)
     s = off.stats
     u = off.uploader
-    lat_ns, reads = lock(() -> (copy(u.lat_ns), copy(u.reads)), u.lock)
+    lat_ns, reads = lock(() -> (copy(u.lat_ns), isnothing(u.reads) ? nothing : copy(u.reads)), u.lock)
     return merge(
         (; (f => copy(getfield(s, f)) for f in fieldnames(OffloadStats))...),
         (; wait_ns = s.wait_ns + 1000 * mod(device_wait_us(off) - off.wait_base, 1 << 32), lat_ns, reads),
@@ -1928,7 +1938,7 @@ function reset_offload_stats!(off::ExpertOffload)
     off.stats = OffloadStats(size(off.stats.miss_layer, 1))
     off.wait_base = device_wait_us(off)
     u = off.uploader
-    lock(() -> (fill!(u.lat_ns, 0); empty!(u.reads)), u.lock)
+    lock(() -> (fill!(u.lat_ns, 0); isnothing(u.reads) || empty!(u.reads)), u.lock)
     return nothing
 end
 

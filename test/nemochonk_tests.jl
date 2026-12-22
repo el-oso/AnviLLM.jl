@@ -818,7 +818,7 @@ end
     tab = fill(Int32(-1), 2E)
     lck = ReentrantLock()
     # An upload queue that nothing serves: every fill stays pending, and waiting for one would never return.
-    u = AnviLLM.Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing, zeros(Int, 2, 2), AnviLLM.DiskReadTimes[])
+    u = AnviLLM.Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing, zeros(Int, 2, 2), nothing)
     off = AnviLLM.ExpertOffload(
         AnviLLM.ExpertPool[pool], AnviLLM.ExpertLayer[], zeros(Int32, 2E), E, k, 0, u, Int32[], Int32[], Int32[], Int32[],
         -1, zeros(Int32, 4), (; tab), 0, false, AnviLLM.OffloadStats(2), nothing, 0, Any[],
@@ -886,8 +886,8 @@ end
     # An offload of `L` routed layers of `E` experts (`len` bytes each of gate, up and down), `k` chosen per position and
     # `npred` predicted, sharing one pool of `nslots` slots; each layer but the last predicts the next. With `tier`
     # (`L × E`, `TIER_HOST` or `TIER_DISK`), the experts are read from a store: the host tier's from host memory, the disk
-    # tier's from a file.
-    function fake_offload(; E = 8, k = 1, npred = 2, nslots = 8, L = 2, len = 16, tier = nothing)
+    # tier's from a file. With `trace`, the upload task keeps the times of each read from the disk tier.
+    function fake_offload(; E = 8, k = 1, npred = 2, nslots = 8, L = 2, len = 16, tier = nothing, trace = false)
         nkeys = L * E
         mail = AnviLLM.Mailbox(zeros(Int32, AnviLLM.MAIL_WORDS), nothing, UInt32[0, 0], fill(Int32(-1), nkeys), nothing)
         store = nothing
@@ -909,7 +909,7 @@ end
                 zeros(UInt8, nhost), [zeros(UInt8, 3 * len) for _ in 1:2], false,
             )
         end
-        u = AnviLLM.Uploader(FakeBackend(), mail.tab; store)
+        u = AnviLLM.Uploader(FakeBackend(), mail.tab; store, trace)
         pool = AnviLLM.ExpertPool(FakeSlots(zeros(UInt8, 2 * len * (nslots + 1))), FakeSlots(zeros(UInt8, len * (nslots + 1))), 2 * len, len, nslots, 1)
         off = AnviLLM.ExpertOffload(
             AnviLLM.ExpertPool[pool], AnviLLM.ExpertLayer[], zeros(Int32, nkeys), E, k, 0, u, zeros(Int32, 64), zeros(Int32, 64),
@@ -1058,7 +1058,7 @@ end
     E = 8
     H, D = AnviLLM.TIER_HOST, AnviLLM.TIER_DISK
     tier = [fill(H, 1, E); fill(H, 1, E ÷ 2) fill(D, 1, E ÷ 2)]
-    off = fake_offload(; E, tier)
+    off = fake_offload(; E, tier, trace = true)
     l0, l1 = off.layers
     try
         for (a, b) in ((0, 4), (1, 5), (2, 6), (3, 7))
@@ -1079,6 +1079,28 @@ end
         AnviLLM.reset_offload_stats!(off)
         s = offload_stats(off)
         @test isempty(s.reads) && iszero(s.lat_ns) && iszero(s.wait_layer_ns)
+        # A full trace fails the upload task at the next read from the disk tier, rather than growing.
+        pool = only(off.pools)
+        off.epoch += 1
+        AnviLLM.refill!(off, pool)
+        AnviLLM.reclaim!(off, true)
+        resize!(off.uploader.reads, AnviLLM.DISK_READS_MAX)
+        @test_throws "the trace of disk-tier reads holds" demand!(off, l1, Int32[4])
+    finally
+        close_fake!(off)
+    end
+
+    # Without tracing, the times are summed and no read is kept.
+    off = fake_offload(; E, tier)
+    l0, l1 = off.layers
+    try
+        demand!(off, l0, Int32[0]; pred = Int32[2, 3])
+        demand!(off, l1, Int32[4])
+        AnviLLM.wait_idle!(off.uploader)
+        s = offload_stats(off)
+        @test isnothing(s.reads) && s.demand_disk == 1 && s.lat_ns[AnviLLM.MISS_DISK, 2] > 0
+        AnviLLM.reset_offload_stats!(off)
+        @test isnothing(offload_stats(off).reads)
     finally
         close_fake!(off)
     end

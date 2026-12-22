@@ -7,7 +7,8 @@
 # src/offload.jl ("other-prompt"), then three passes of 64 decoded tokens, pass 1 discarded. The states launch directly
 # (`graphs = false`), so every break is a direct one and its wait is the host's (`wait_layer_ns`). `MTP=1` loads the model
 # with `expert_mtp = true` and adds one `cycle1` cell: a speculator with one draft per cycle on the same-prompt 1K text,
-# three passes of 64 tokens, one row per cycle. The model is loaded with `trace_experts = true`.
+# three passes of 64 tokens, one row per cycle. The model is loaded with `trace_experts = true`, which also keeps the times
+# of each read from the disk tier.
 #
 # Written to OUT (default bench/results/miss_attrib/mtpMTP), one file each:
 #   steps.csv  one row per token (per cycle in `cycle1`) and routed layer, and a row with layer -1 holding the token's
