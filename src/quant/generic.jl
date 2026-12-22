@@ -16,10 +16,11 @@ elems_per_word(::Union{BF16Format, F16Format}) = 2
 const HalvesFormat = Union{Q4_0Format, Q4_1Format, Q5_0Format, Q5_1Format, IQ4_NLFormat, IQ4_XSFormat, MXFP4Format, IQ2_XSFormat, IQ2_SFormat, IQ1_MFormat}
 nsubgroups(::Union{Q4KFormat, Q5KFormat, HalvesFormat}) = 2
 nsubgroups(::Union{Q6KFormat, Q2KFormat, Q3KFormat, TQ2_0Format}) = 4
-nsubgroups(::Union{Q8_0Format, F32Format, BF16Format, F16Format, TQ1_0Format, IQ2_XXSFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat}) = 1
+nsubgroups(::Union{Q8_0Format, F32Format, BF16Format, F16Format, TQ1_0Format, FQ4_G256Format, IQ2_XXSFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat}) = 1
 words_per_subgroup(::Union{Q4KFormat, Q5KFormat, Q8_0Format, IQ2_XXSFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat}) = 8
 words_per_subgroup(::Union{Q6KFormat, Q2KFormat, Q3KFormat, TQ1_0Format, TQ2_0Format}) = 1
 words_per_subgroup(::HalvesFormat) = 4
+words_per_subgroup(::FQ4_G256Format) = 16
 words_per_subgroup(::F32Format) = 32
 words_per_subgroup(::Union{BF16Format, F16Format}) = 16
 
@@ -67,12 +68,15 @@ end
 # `IQ1Delta` (IQ1_S, IQ1_M) reads bits 0–1 as a value in -1, 0, 1 (3 encodes -1) and bit 2 as
 # the sign of a ±1/8 shift. Q4_1 and Q5_1 (`d * q + m`) are `AffineMin` with the minimum
 # negated into `dmin` and unit sub-group scales.
+# `ScaledOffset` (FQ4_G256) adds the block's offset, which `superscale` returns in place of
+# `dmin`, to each code before the multiply-add.
 struct AffineMin end
 struct Offset{C} end
 struct Signed8 end
 struct Plain end
 struct Table{LO, HI} end
 struct IQ1Delta end
+struct ScaledOffset end
 Table(values) = Table{pack_bytes(values[1:8]), pack_bytes(values[9:16])}()
 pack_bytes(bytes) = foldr((b, acc) -> (acc << 8) | (reinterpret(UInt8, Int8(b)) % UInt64), bytes; init = UInt64(0))
 const IQ4NL_VALUES = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
@@ -90,6 +94,7 @@ value_rule(::Union{F32Format, BF16Format, F16Format}) = Plain()
 value_rule(::Union{IQ4_NLFormat, IQ4_XSFormat}) = IQ4NL_TABLE
 value_rule(::MXFP4Format) = FP4_TABLE
 value_rule(::Union{IQ1_SFormat, IQ1_MFormat}) = IQ1Delta()
+value_rule(::FQ4_G256Format) = ScaledOffset()
 
 @inline elem_value(::AffineMin, q) = Float32(q)
 @inline elem_value(::Offset{C}, q) where {C} = Float32(q) - Float32(C)
@@ -97,10 +102,13 @@ value_rule(::Union{IQ1_SFormat, IQ1_MFormat}) = IQ1Delta()
 @inline elem_value(::Plain, q) = reinterpret(Float32, q)
 @inline elem_value(::Table{LO, HI}, q) where {LO, HI} = Float32(reinterpret(Int8, (ifelse(q < 8, LO, HI) >> (8 * (q & 7))) % UInt8))
 @inline elem_value(::IQ1Delta, q) = Float32(Int32((q + 1) & 3) - Int32(1)) + ifelse(iszero(q & 4), 0.125f0, -0.125f0)
+# The value of code `q` in a block whose super-scales are `(d, dmin)`.
+@inline elem_value(rule, q, dmin) = elem_value(rule, q)
+@inline elem_value(::ScaledOffset, q, o) = Float32(q) + o
 
 # `AffineMin` accumulates with plain `+`/`*`; the other rules by fused multiply-add
 # throughout. Switching either form changes the rounding of every value `row_dot` produces.
-const FMARule = Union{Offset, Signed8, Plain, Table, IQ1Delta}
+const FMARule = Union{Offset, Signed8, Plain, Table, IQ1Delta, ScaledOffset}
 @inline accum(::AffineMin, acc, a, b) = acc + a * b
 @inline accum(::FMARule, acc, a, b) = muladd(a, b, acc)
 @inline combine(::AffineMin, d, dmin, sc_dot, mn_xs, acc) = acc + (d * sc_dot - dmin * mn_xs)
@@ -483,6 +491,21 @@ end
     return Float32(2 * ((sc >> (6 * (j & 1) + 3 * s)) & 0x07) + 1), 0.0f0
 end
 
+# FQ4_G256: `d` and `o` (f16), then 128 code bytes, byte `i` holding value `2i` in its low
+# nibble and `2i + 1` in its high one. A chunk is 64 values, 32 code bytes at `4 + 32j`, read
+# as 8 words (132-byte blocks keep 4-byte alignment) and taken as one sub-group of 16 words of
+# 4 values: word `wi` is code bytes `2wi`, `2wi + 1`, their 4 nibbles spread to one byte each
+# in value order.
+@inline superscale(::FQ4_G256Format, w, base) = (checked_f16(w, base, 0), checked_f16(w, base, 2))
+@inline chunk_xoffset(::FQ4_G256Format, j) = 64 * j
+@inline load_words(::FQ4_G256Format, w, base, j) = ntuple(i -> load_u32(w, base + 4 + 32 * j + 4 * (i - 1), Val(4)), Val(8))
+@inline function group_word(::FQ4_G256Format, words, s, wi)
+    u = (words[(wi >> 1) + 1] >> (16 * (wi & 1))) & 0x0000ffff
+    u = (u | (u << 8)) & 0x00ff00ff
+    return (u | (u << 4)) & 0x0f0f0f0f
+end
+@inline decode_sub(::FQ4_G256Format, w, base, j, s) = (1.0f0, 0.0f0)
+
 # One chunk's weight data: super-scale(s), sub-group (scale, min) pairs and raw words, all
 # read from `w` before any activation, so a caller can issue the next chunk's loads before
 # computing this one.
@@ -510,7 +533,7 @@ end
             for b in 0:(epw - 1)
                 qraw = gather_byte(fmt, word, s, b)
                 xv = xload(xp, xoff0 + wi * epw + b + 1)
-                dot = accum(rule, dot, elem_value(rule, qraw), xv)
+                dot = accum(rule, dot, elem_value(rule, qraw, dmin), xv)
                 xs += xv
             end
         end

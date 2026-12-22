@@ -1905,6 +1905,16 @@ nibbles index a 16-entry `Table` rule; TQ1_0's chunk is the 4 values that share 
 position, extracted by the base-3 multiply. Buffers are words only for blocks of a
 multiple of 16 bytes (`weight_eltype`), bytes otherwise.
 
+**FQ4_G256** (ggml type 44, Betelgeuse-AI's fork: `ggml-common.h`'s `block_fq4_g256`) is one
+type beyond ggml's: per 256 values an f16 scale `d`, an f16 offset `o` and 128 code bytes,
+value `2i` in the low nibble of byte `i` and `2i + 1` in the high one, each value
+`(q + o) * d` (132 bytes). Its chunk is Q4_K's 64 values as one sub-group: `group_word`
+spreads the 4 nibbles of two code bytes into one byte each, in value order, so the
+activations are read contiguously as for Q4_K; its `ScaledOffset` rule adds `o` to each code
+before the multiply-add, which keeps a product within γ(K + 1) Σ |w x| of the exact one even
+where `q + o` cancels. `dequant_rows!` matches Betelgeuse's `dequantize_row_fq4_g256` bit for
+bit (`test/fq4_tests.jl`). Its launch settings are Q4_K's, not measured for it.
+
 Correctness: `dequant_rows!` of every format matches ggml's `dequantize_row_*` bit for bit
 (`isequal`, every value) on 1216 random blocks per format, on ggml's own quantization of
 random values, and on real tensors (mradermacher's Qwen3-0.6B-i1 files, Qwen2.5-0.5B's

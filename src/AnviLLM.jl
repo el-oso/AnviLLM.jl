@@ -65,7 +65,7 @@ export DFlashHead, DFlashState, inject!, load_dflash, draft_block!, select_draft
 export QWeight, forward!, prefill!, shift_context!, shift_refusal, reset!, Snapshot, snapshot, snapshot!, snapshot_nbytes, restore!, SequenceSave, save_sequence, load_sequence!, sequence_nbytes, SamplingParams, Sampler, sample!, resample!, apply_token_mask!
 export load_hf, load_model, Model, ModelState, Sublayer, OutputHead, NoNorm, AttentionSpec, Attention, GLU, MoE, Parallel, DeltaNetSpec, GatedDeltaNet
 export AbstractQuantFormat, Q4KFormat, Q5KFormat, Q6KFormat, Q4_0Format, Q8_0Format, F32Format, BF16Format, quant_format
-export F8E4M3Format, F16Format, Q4_1Format, Q5_0Format, Q5_1Format, Q2KFormat, Q3KFormat, IQ4_NLFormat, IQ4_XSFormat, MXFP4Format, TQ1_0Format, TQ2_0Format
+export F8E4M3Format, F16Format, Q4_1Format, Q5_0Format, Q5_1Format, Q2KFormat, Q3KFormat, IQ4_NLFormat, IQ4_XSFormat, MXFP4Format, TQ1_0Format, TQ2_0Format, FQ4_G256Format
 export IQ2_XXSFormat, IQ2_XSFormat, IQ2_SFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat, IQ1_MFormat
 export block_bytes, block_elems, matvec_cols!, matvec_gather!, matvec_gather_routed!, matvec_gather2!
 export n_experts, check_expert_ids

@@ -14,7 +14,8 @@ const COLS_MAX = 8
 # of its own; with few lanes per row, the lanes of a wavefront (on other rows) read the same
 # lines. With 32 lanes per row the activation loads, not the weights, bound the product of 3
 # or more columns.
-cols_lanes(::Union{Q4KFormat, Q5KFormat}) = 4
+# FQ4_G256's chunks are Q4_K's 64 values, so it takes Q4_K's settings here, unmeasured.
+cols_lanes(::Union{Q4KFormat, Q5KFormat, FQ4_G256Format}) = 4
 cols_lanes(::Q8_0Format) = 8
 cols_lanes(fmt) = typemax(Int)
 # Rows per lane for `T` columns. Each adds `T` sums and a fetched chunk to the lane's
@@ -23,10 +24,10 @@ cols_lanes(fmt) = typemax(Int)
 # The rows per lane of the other formats depend on `T`, and the segments per row (`split_segments`) on the rows per
 # lane, so a column's sums are added in an order that depends on how many columns share the launch: the same column
 # in chunks of different sizes can differ in its last bits, within the product's rounding bound.
-cols_rows(::Union{Q4KFormat, Q5KFormat, Q8_0Format}, T) = 2
+cols_rows(::Union{Q4KFormat, Q5KFormat, FQ4_G256Format, Q8_0Format}, T) = 2
 cols_rows(fmt, T) = clamp(16 ÷ T, 1, 4)
 # Lanes below which the rows' chunks are split among segments (`split_segments`).
-cols_split_lanes(::Union{Q4KFormat, Q5KFormat, Q8_0Format}) = 1 << 14
+cols_split_lanes(::Union{Q4KFormat, Q5KFormat, FQ4_G256Format, Q8_0Format}) = 1 << 14
 cols_split_lanes(fmt) = SPLIT_LANES
 # Whether a chunk's products are summed apart before they are added to the lane's sums. With
 # few lanes per row a lane adds a long run of chunks, and adding each product to its sums
@@ -34,12 +35,13 @@ cols_split_lanes(fmt) = SPLIT_LANES
 # `matvec_gather!` does; summed apart it rounds no farther.
 sums_apart(fmt) = cols_lanes(fmt) < 32
 
-@inline raw_value(::Union{AffineMin, Offset}, q) = Float32(q)
+@inline raw_value(::Union{AffineMin, Offset, ScaledOffset}, q) = Float32(q)
 @inline raw_value(rule::Union{Signed8, Plain, Table, IQ1Delta}, q) = elem_value(rule, q)
 
 # A sub-group's value is `alpha * raw + beta`.
 @inline value_affine(::AffineMin, d, dmin, sc, mn) = (d * sc, -(dmin * mn))
 @inline value_affine(::Offset{C}, d, dmin, sc, mn) where {C} = (d * sc, -(Float32(C) * (d * sc)))
+@inline value_affine(::ScaledOffset, d, o, sc, mn) = (d * sc, (d * sc) * o)
 @inline value_affine(::Union{Signed8, Plain, Table, IQ1Delta}, d, dmin, sc, mn) = (d * sc, 0.0f0)
 
 # Sub-group `s`'s `(alpha, beta)` of a fetched chunk.
