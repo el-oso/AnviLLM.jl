@@ -157,7 +157,7 @@ function check_dflash(f::GGUFForge.GGUFFile, target::Model)
     for name in ("selector_predecessor.weight", "selector_successor.weight")
         fmt = quant_format(GGUFForge.tensor_meta(f, name).dtype)
         fmt isa BF16Format || iszero(rank % block_elems(fmt)) ||
-            throw(ArgumentError(lazy"$name is $fmt, whose blocks of $(block_elems(fmt)) values do not divide selector_rank = $rank; such a table must be BF16"))
+            throw(ArgumentError(lazy"$name is $(nameof(typeof(fmt))), whose blocks of $(block_elems(fmt)) values do not divide selector_rank = $rank; such a table must be BF16"))
     end
     kernel, group = Int(key("conv_kernel_size")), Int(key("conv_group_size"))
     (group > 0 && iszero(E % group)) || throw(ArgumentError(lazy"conv_group_size = $group does not divide the embedding width $E"))
@@ -358,7 +358,7 @@ end
 prefix(a, n) = n == length(a) ? a : view(a, 1:n)
 
 """
-    inject!(ds::DFlashState, head::DFlashHead, feats, pos, T) -> ds
+    inject!(ds::DFlashState, head::DFlashHead, feats, pos, T; prefer = nothing) -> ds
 
 Writes the keys and values of every drafter layer for the `T` positions `pos, pos + 1, ...,
 pos + T - 1` to `ds.caches`. `feats` holds `T` columns of `head.fc.K` values: the target's layer
@@ -371,21 +371,24 @@ the values are stored as they are. All `T` columns are multiplied at once. `T` m
 When `pos` is at most `ds.valid[]`, the written positions continue the sequence and
 `ds.valid[]` becomes `pos + T` (cells of later positions belong to a sequence this one
 replaces); after a gap it is left as it is.
+
+The products take the paths `product_route` gives them; `prefer` is as for [`draft_block!`](@ref).
 """
-function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVec{Float32}, pos::Integer, T::Integer)
+function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVec{Float32}, pos::Integer, T::Integer; prefer = nothing)
     0 < T <= ds.chunk || throw(ArgumentError(lazy"T = $T must be in 1:$(ds.chunk)"))
     0 <= pos && pos + T <= ds.ctx || throw(ArgumentError(lazy"positions $pos:$(pos + T - 1) are not within the state's $(ds.ctx) positions"))
     length(feats) == T * head.fc.K || throw(DimensionMismatch(lazy"feats has $(length(feats)) values, not $T columns of $(head.fc.K)"))
     E, nk, hd = head.nembd, head.nkv * head.headdim, head.headdim
     g = prefix(ds.g, E * T)
-    matmul!(g, head.fc.data, feats, head.fc.fmt, head.fc.K, head.fc.M; packed = ds.packed)
+    scratch = (; packed = ds.packed, act = nothing, few = nothing)
+    dflash_product!(g, head.fc, feats, T, scratch; prefer)
     rmsnorm!(g, g, head.enc_norm, head.eps, E)
     positions = prefix(ds.pos, T)
     copyto!(positions, Int32.(pos:(pos + T - 1)))
     kb, vb = prefix(ds.k, nk * T), prefix(ds.v, nk * T)
     for (L, c) in zip(head.layers, ds.caches)
-        matmul!(kb, L.mats.k.data, g, L.mats.k.fmt, E, nk; packed = ds.packed)
-        matmul!(vb, L.mats.v.data, g, L.mats.v.fmt, E, nk; packed = ds.packed)
+        dflash_product!(kb, L.mats.k, g, T, scratch; prefer)
+        dflash_product!(vb, L.mats.v, g, T, scratch; prefer)
         # No query heads: the keys are normed and rotated into the cache, the values stored as they are.
         launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, head.nkv, hd, false, 1.0f0)
     end
@@ -517,6 +520,8 @@ function block_buffers(td, head::DFlashHead)
     npred = 1 + (n - 1) * k
     weights = (head.output, head.selector.hidden, (w for L in head.layers for w in values(L.mats))...)
     scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, T), weights)
+    ff_in = maximum(L -> L.mats.down.K, head.layers)
+    few = maximum(L -> few_scratch_length(L.mats.down, T, FEW_VARIANT), head.layers)
     f32(len) = td(zeros(Float32, len))
     i32(len) = td(zeros(Int32, len))
     return (;
@@ -524,6 +529,7 @@ function block_buffers(td, head::DFlashHead)
         vb = f32(nk * T), att = f32(nq * T), gate = f32(ff * T), up = f32(ff * T), res = f32(E * n), logits = f32(head.output.M * n),
         cand = i32(k * n), unary = f32(k * n), sgate = f32(r * n), pids = i32(npred), prows = f32(r * npred), srows = f32(r * k * n),
         lat = f32(n * (k + k * k)), probs = f32(k * n), packed = td(zeros(Float16, scratch)),
+        act = f32(ff_in * T), few = td(zeros(Int8, few)),
     )
 end
 
@@ -733,7 +739,7 @@ end
 end
 
 """
-    draft_block!(ds::DFlashState, head::DFlashHead, anchor, pos0, n) -> ds
+    draft_block!(ds::DFlashState, head::DFlashHead, anchor, pos0, n; prefer = nothing) -> ds
 
 Runs the block `[anchor; mask × n]` at the positions `pos0 .. pos0 + n` through the drafter and leaves its
 selector lattice in `ds.blk.lat`, for [`select_drafts!`](@ref). The rows are the embeddings of the block's
@@ -750,13 +756,15 @@ row has no logits. The `head.topk` best tokens of each row over the whole vocabu
 selector's scores (`lat`, `head.topk + head.topk^2` values per row: the candidates' ids, then the score of successor `c` after
 predecessor `j` at `head.topk + j * head.topk + c`, 0-based) are computed on the device.
 
+Each product takes the path `product_route` gives it (`dflash_product!`); `prefer = :few`, `:cols` or `:tile` takes that path wherever the weight and the number of columns allow it.
+
 `n + 1` is at most `head.block_size`, and the positions must be inside the state's `ctx`. Every position from
 `first_position(pos0, window)` to `pos0 - 1` of each layer must be held by its ring as an injected cell: the host
 record `ds.slot_pos[layer][p % nslots + 1]` is `p` after `inject!` wrote `p` there, the number of the later position that took the
 slot, or `-1` for a slot never injected or taken by a block's own cell. Otherwise the call throws before launching anything (a zero or
 overwritten cell would be attended as a key, not skipped). A layer without a window needs `0` to `pos0 - 1`.
 """
-function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::Integer, n::Integer)
+function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::Integer, n::Integer; prefer = nothing)
     T = n + 1
     n > 0 && T <= head.block_size ||
         throw(ArgumentError(lazy"a block of $T positions (the anchor and $n masks) does not fit the drafter's block size of $(head.block_size)"))
@@ -783,7 +791,7 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
     E, hd, nh, nkv = head.nembd, head.headdim, head.nheads, head.nkv
     nq, nk, k = nh * hd, nkv * hd, head.topk
     V = head.output.M
-    mm!(y, w, x; kw...) = matmul!(y, w.data, x, w.fmt, w.K, w.M; packed = b.packed, kw...)
+    mm!(y, w, x, t = T; kw...) = dflash_product!(y, w, x, t, b; prefer, kw...)
     x, h, o, dyn = prefix(b.x, E * T), prefix(b.h, E * T), prefix(b.o, E * T), prefix(b.dyn, length(b.dyn) ÷ head.block_size * T)
     q, kb, vb, att = prefix(b.q, nq * T), prefix(b.kb, nk * T), prefix(b.vb, nk * T), prefix(b.att, nq * T)
     gate, up = prefix(b.gate, length(b.gate) ÷ head.block_size * T), prefix(b.up, length(b.up) ÷ head.block_size * T)
@@ -821,11 +829,11 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
     res = prefix(b.res, E * n)
     copyto!(res, 1, h, E + 1, E * n)
     logits = prefix(b.logits, V * n)
-    matmul!(logits, head.output.data, res, head.output.fmt, head.output.K, head.output.M; packed = b.packed)
+    mm!(logits, head.output, res, n)
     cand, unary = prefix(b.cand, k * n), prefix(b.unary, k * n)
     topk_rows!(cand, unary, logits, V, k)
     sgate = prefix(b.sgate, head.rank * n)
-    mm!(sgate, head.selector.hidden, res)
+    mm!(sgate, head.selector.hidden, res, n)
     # Predecessors: the anchor for row 1, then the candidates of the row before.
     pids = prefix(b.pids, 1 + (n - 1) * k)
     copyto!(pids, 1, Int32[anchor], 1, 1)

@@ -150,3 +150,30 @@ end
         @test all(isfinite, y[:, [1, 3, 4]])
     end
 end
+
+@testitem "product_route takes the fastest measured path of a table entry, else cols then tile" begin
+    using AnviLLM, KernelAbstractions
+    struct FewBackend <: KernelAbstractions.Backend end
+    AnviLLM.has_mma_tile(::FewBackend) = true
+    AnviLLM.has_mma_tile_i8(::FewBackend) = true
+    q4k(K, M) = AnviLLM.QWeight(nothing, AnviLLM.Q4KFormat(), K, M)
+    bf16(K, M) = AnviLLM.QWeight(nothing, AnviLLM.BF16Format(), K, M)
+    # Entries of the table: cols wins at 4 columns and few at 16 on a large Q4_K shape; a BF16 shape has no few kernel.
+    @test AnviLLM.product_route(q4k(6656, 4096), 4, FewBackend()) === :cols
+    @test AnviLLM.product_route(q4k(6656, 4096), 16, FewBackend()) === :few
+    @test AnviLLM.product_route(q4k(6656, 4096), 9, FewBackend()) === :tile
+    @test AnviLLM.product_route(bf16(6656, 1664), 16, FewBackend()) === :tile
+    # A backend without the few-column kernel takes the default for an entry whose route is few.
+    @test AnviLLM.product_route(q4k(6656, 4096), 16, CPU()) === :tile
+    # Shapes and column counts with no entry: cols up to COLS_MAX, then the tile product.
+    @test AnviLLM.product_route(q4k(256, 512), 8, FewBackend()) === :cols
+    @test AnviLLM.product_route(q4k(256, 512), 9, FewBackend()) === :tile
+    @test AnviLLM.product_route(q4k(6656, 4096), 7, FewBackend()) === :cols
+    # Every entry names a route this module defines and a log it records.
+    for (key, r) in AnviLLM.PRODUCT_ROUTES
+        @test r.route in (:few, :cols, :tile)
+        @test haskey(AnviLLM.ROUTE_LOGS, r.log)
+        @test r.route === :few ? key[1] === :Q4KFormat && key[4] in AnviLLM.FEW_COLS : true
+    end
+    @test_throws "unknown product route" AnviLLM.route_available(:fast, q4k(256, 512), 4, CPU())
+end

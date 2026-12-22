@@ -721,6 +721,70 @@ end
     end
 end
 
+@testitem "draft_block! and inject! on every route equal the Float64 reference within the route's bound, T in 1, 4, 8, 9, 16" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture] begin
+    using AnviLLM, KernelAbstractions
+    bf16 = Symbol("Core.BFloat16")
+    # Q4_K and Q8_0 attention, feed-forward and fc weights with BF16 convolution projections and selector.
+    typesets = (
+        (; attn = :Q4_K, ffn = :Q4_K, fc = :Q4_K, conv = bf16, hidden = bf16, tables = bf16),
+        (; attn = :Q8_0, ffn = :Q8_0, fc = :Q8_0, conv = bf16, hidden = bf16, tables = bf16),
+    )
+    # Relative bounds, by route, on the block's rows and on the injected cells, from each route's per-product bound at
+    # the drafter's K of 256 and 512 (u32 = 2^-24, relative to the sum of the absolute terms): `:cols` rounds each weight and
+    # sums K / 4 + 4 Float32 terms per row, at most 4e-6 and 8e-6; `:tile` and `:few` take at most 4 u32 per tile multiply,
+    # K / 16 steps of 2 parts, at most 8e-6 and 1.6e-5 (`:few` adds the minimum term's multiplies). The bounds below are the
+    # larger figure of each route; the norms between products keep relative errors.
+    block_rtol = (; tile = 2.0e-5, cols = 1.0e-5, few = 2.0e-5)
+    inject_rtol = (; tile = 2.0e-5, cols = 1.0e-5, few = 2.0e-5)
+    for types in typesets
+        c = draft_case(DevArray; block = 16, chunk = 16, pos0 = 32, types, seed = 31)
+        backend = get_backend(c.ds.g)
+        @test all(L -> L.gate != L.up, c.ref.layers)
+        eps = Float64(c.head.eps)
+        E = c.head.nembd
+        routes = [:tile, :cols]
+        AnviLLM.has_few(backend, c.head.layers[1].mats.q.fmt) && push!(routes, :few)
+        ctx = inject_kv(Float64.(c.feats), 0:(c.pos0 - 1), c.ref, eps)
+        for T in (4, 8, 9, 16)
+            n = T - 1
+            X = embedding_rows(c.tf, "token_embd.weight", [301; fill(c.head.mask_token, n)])
+            expected = draft_block(X, c.pos0, ctx, c.ref, eps)
+            scale = maximum(abs, expected)
+            for route in routes
+                AnviLLM.route_available(route, c.head.layers[1].mats.q, T, backend) || continue
+                draft_block!(c.ds, c.head, 301, c.pos0, n; prefer = route)
+                got = reshape(Array(c.ds.blk.h)[1:(E * T)], E, T)
+                @test got ≈ expected rtol = block_rtol[route] atol = block_rtol[route] * scale
+            end
+        end
+        # Injection writes `T` positions from 10, past the window of 6, into a state of its own.
+        ds = DFlashState(c.head, c.target; ctx = 64, chunk = 16, cache_k = F32Format(), cache_v = F32Format())
+        hd, nkv, p0 = c.head.headdim, c.head.nkv, 10
+        for T in (1, 4, 8, 9, 16)
+            feats = randn(Float32, c.head.fc.K, T)
+            expected = inject_kv(Float64.(feats), p0:(p0 + T - 1), c.ref, eps)
+            for route in routes
+                AnviLLM.route_available(route, c.head.fc, T, backend) || continue
+                inject!(ds, c.head, DevArray(vec(feats)), p0, T; prefer = route)
+                for (il, cache) in enumerate(ds.caches)
+                    K = reshape(Array(cache.k), hd, nkv, cache.nslots)
+                    V = reshape(Array(cache.v), hd, nkv, cache.nslots)
+                    for p in p0:(p0 + T - 1)
+                        slot = p % cache.nslots + 1
+                        r = inject_rtol[route]
+                        @test K[:, :, slot] ≈ expected[il].K[:, :, p - p0 + 1] rtol = r atol = r * maximum(abs, expected[il].K)
+                        @test V[:, :, slot] ≈ expected[il].V[:, :, p - p0 + 1] rtol = r atol = r * maximum(abs, expected[il].V)
+                    end
+                end
+            end
+        end
+        release!(ds)
+        release!(c.ds)
+        release!(c.head)
+        release!(c.target)
+    end
+end
+
 @testitem "candidates equal the reference as sets by token id, and the lattice scores equal it" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
     using AnviLLM
     # Blocks of the drafter's full size and a shorter one.
@@ -802,7 +866,7 @@ end
     f = AnviLLM.dflash_synthetic(; types)
     tf = first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer"))))
     target = load_model(tf, DevArray; warm = false, nctx = 32)
-    @test_throws "selector_predecessor.weight is Q4_0Format(), whose blocks of 32 values do not divide selector_rank = 16; such a table must be BF16" load_dflash(f, DevArray, target)
+    @test_throws "selector_predecessor.weight is Q4_0Format, whose blocks of 32 values do not divide selector_rank = 16; such a table must be BF16" load_dflash(f, DevArray, target)
     release!(target)
 end
 

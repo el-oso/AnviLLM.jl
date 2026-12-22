@@ -1,0 +1,33 @@
+# Prints the `PRODUCT_ROUTES` table of src/quant/few.jl from the logs in dflash7b/: for each
+# (format, K, M, T) the fastest measured path. Run with `julia route_table.jl` (Base only).
+#   G0_products.log: `PRODUCT who name fmt K M T path kernels µs bytes MB ratio` (paths matmul, cols)
+#   G2_few.log:      `FEW who name fmt K M T variant µs bytes MB ratio err bound` (variant f16x2 only)
+#   G3_few_pre.log:  `DIAG variant K M T pair µs MB ratio` (the paired down product, f16x2)
+# Where several weights share a shape the fastest measurement counts. The paired down shape takes
+# its few-column rows from G3_few_pre.log only.
+const DIR = joinpath(@__DIR__, "dflash7b")
+const PAIRED = (19968, 6656)
+best = Dict{Tuple{String, Int, Int, Int}, NamedTuple}()
+function offer!(key, route, us, log)
+    cur = get(best, key, nothing)
+    return (isnothing(cur) || us < cur.us) && (best[key] = (; route, us, log))
+end
+for l in eachline(joinpath(DIR, "G0_products.log"))
+    f = split(l)
+    f[1] == "PRODUCT" && offer!((f[4], parse(Int, f[5]), parse(Int, f[6]), parse(Int, f[7])), Symbol(f[8] == "matmul" ? "tile" : f[8]), parse(Float64, f[10]), :G0)
+end
+for l in eachline(joinpath(DIR, "G2_few.log"))
+    f = split(l)
+    f[1] == "FEW" && f[8] == "f16x2" && f[9] != "UNAVAILABLE" || continue
+    K, M = parse(Int, f[5]), parse(Int, f[6])
+    (K, M) == PAIRED && continue
+    offer!((f[4], K, M, parse(Int, f[7])), :few, parse(Float64, f[9]), :G2)
+end
+for l in eachline(joinpath(DIR, "G3_few_pre.log"))
+    f = split(l)
+    f[1] == "DIAG" && f[2] == "f16x2" && f[6] == "silu" && offer!(("Q4KFormat", parse(Int, f[3]), parse(Int, f[4]), parse(Int, f[5])), :few, parse(Float64, f[7]), :G3pre)
+end
+for k in sort!(collect(keys(best)); by = k -> (k[1], k[2], k[3], k[4]))
+    v = best[k]
+    println("    (:", k[1], ", ", k[2], ", ", k[3], ", ", k[4], ") => (route = :", v.route, ", us = ", v.us, ", log = :", v.log, "),")
+end

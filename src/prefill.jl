@@ -58,8 +58,9 @@ chunk_weights(a::Attention) = (a.proj..., a.wo)
 
 chunk_rows(g::GLU) = 2 * g.gate.M
 chunk_weights(g::GLU) = (g.gate, g.up, g.down)
-# The activations `act.(gate, up)` of up to `COLS_MAX` tokens, formed apart for `matvec_cols!`.
-chunk_buffers(g::GLU, chunk) = (glu_act = g.down.K * min(chunk, COLS_MAX),)
+# The activations `act.(gate, up)` of up to `COLS_MAX` tokens, formed apart for `matvec_cols!`, and the
+# scratch `matmul_few!` forms them in for up to `SHORT_MAX` tokens.
+chunk_buffers(g::GLU, chunk) = (glu_act = g.down.K * min(chunk, COLS_MAX), glu_few = (Int8, few_scratch_length(g.down, min(chunk, SHORT_MAX), FEW_VARIANT)))
 
 # The router's products take two parts whatever the state's `parts`: they choose the experts.
 chunk_rows(::MoE) = 0
@@ -141,9 +142,12 @@ end
 head_packed(pre, chunk, parts) = 0
 
 # `y[t * ldy + yoff .+ (1:w.M)] = w * x[t * w.K .+ (1:w.K)]` for the chunk's `T` tokens.
+# Up to `SHORT_MAX` tokens take the path `product_route` gives (`dflash_product!`).
 chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, x, T; ldy = w.M, yoff = 0) =
-if T <= COLS_MAX || !has_chunk_matmul(get_backend(y))
+if !has_chunk_matmul(get_backend(y))
     cols_project!(y, w, view(x, 1:(w.K * T)), T; ldy, yoff)
+elseif T <= SHORT_MAX
+    dflash_product!(y, w, view(x, 1:(w.K * T)), T, (; packed = pre.packed, act = nothing, few = nothing); ldy, yoff, parts = pre.parts)
 else
     matmul!(y, w.data, view(x, 1:(w.K * T)), w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff)
 end
@@ -157,6 +161,10 @@ end
 function chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, a::Gated, T; ldy = w.M, yoff = 0)
     x = view(a.x, 1:(w.K * T))
     u = view(a.u, 1:(w.K * T))
+    if has_chunk_matmul(get_backend(y)) && T <= SHORT_MAX
+        scratch = (; packed = pre.packed, act = pre.buf.glu_act, few = pre.buf.glu_few)
+        return dflash_product!(y, w, x, T, scratch; ldy, yoff, parts = pre.parts, pair = (u, a.act))
+    end
     if T <= COLS_MAX || !has_chunk_matmul(get_backend(y))
         for t0 in 0:COLS_MAX:(T - 1)
             nc = min(COLS_MAX, T - t0)
@@ -536,6 +544,16 @@ function captured(st::ModelState, T::Integer)
     return reshape(view(pre.cap, 1:(rows * T)), rows, T)
 end
 
+# The logits of a chunk of `T <= SHORT_MAX` positions: `matmul_few!` where the route table has it, else
+# `cols_project!`.
+function chunk_logits!(y, w::QWeight, x, T)
+    backend = get_backend(y)
+    if has_chunk_matmul(backend) && product_route(w, T, backend) === :few
+        return dflash_product!(y, w, x, T, (; packed = nothing, act = nothing, few = nothing))
+    end
+    return cols_project!(y, w, x, T)
+end
+
 # Every one of the chunk's `T` positions' logits into `logits` (`vocabulary` values each,
 # one after another), and the last into `st.logits`: all are products of `pre.h`'s columns, the
 # last one already in `st.logits` when `head`.
@@ -544,7 +562,7 @@ function all_logits!(logits, st::ModelState, m::Model, T::Integer, head::Bool)
     V = m.output.w.M
     length(logits) >= V * T || throw(DimensionMismatch(lazy"logits has $(length(logits)) values, $T positions need $(V * T)"))
     if T <= SHORT_MAX
-        cols_project!(view(logits, 1:(T * V)), m.output.w, view(st.pre.h, 1:(T * n)), T)
+        chunk_logits!(view(logits, 1:(T * V)), m.output.w, view(st.pre.h, 1:(T * n)), T)
     else
         for t in 1:(T - 1)
             matvec!(view(logits, ((t - 1) * V + 1):(t * V)), m.output.w, view(st.pre.h, ((t - 1) * n + 1):(t * n)), m.ids0)
