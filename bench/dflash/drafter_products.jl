@@ -26,13 +26,13 @@ const VOCAB = 202048
 
 median_of(v) = (s = sort(v); iseven(length(s)) ? (s[length(s) ÷ 2] + s[length(s) ÷ 2 + 1]) / 2 : s[(length(s) + 1) ÷ 2])
 
-# Median µs of `f()` over `REPS` calls after `WARM`, each between two synchronizations of `backend`.
-function time_us(f, backend)
-    for _ in 1:WARM
+# Median µs of `f()` over `reps` calls after `warm`, each between two synchronizations of `backend`.
+function time_us(f, backend; warm = WARM, reps = REPS)
+    for _ in 1:warm
         f()
     end
     KA.synchronize(backend)
-    ts = map(1:REPS) do _
+    ts = map(1:reps) do _
         KA.synchronize(backend)
         t0 = time_ns()
         f()
