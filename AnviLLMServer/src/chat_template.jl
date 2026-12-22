@@ -1413,8 +1413,11 @@ end
 # Jinja2's `unique`: the first of the items that compare equal, by `attribute` when given and,
 # unless `case_sensitive`, with strings compared in lowercase.
 function b_unique(v, pos, kw)
-    length(pos) + length(kw) <= 2 || tplerror("unique takes at most case_sensitive and attribute")
-    case_sensitive = argval(pos, kw, "case_sensitive", 1, false) === true
+    length(pos) <= 2 || tplerror("unique takes at most case_sensitive and attribute")
+    for (k, _) in kw
+        k in ("case_sensitive", "attribute") || tplerror("unique got an unexpected keyword argument '", k, "'")
+    end
+    case_sensitive = truthy(argval(pos, kw, "case_sensitive", 1, false))
     attribute = argval(pos, kw, "attribute", 2, UNDEFINED)
     function key(x)
         attribute isa Undefined || (x = attribute_path(x, attribute))

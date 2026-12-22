@@ -155,19 +155,29 @@ end
     @test r("{{ [] | unique | length }}") == "0"
     @test_throws "unknown filter 'unique'" r("{{ 'abc' | unique }}")
     @test_throws "unique takes at most" r("{{ [1] | unique(true, 'n', 3) }}")
+    @test_throws "unexpected keyword argument 'casesensitive'" r("{{ [1] | unique(casesensitive=true) }}")
+    # case_sensitive is taken by its truth value.
+    @test r("{{ ['a', 'A'] | unique(case_sensitive=1) | join(',') }}") == "a,A"
+    @test r("{{ ['a', 'A'] | unique(case_sensitive='') | join(',') }}") == "a"
 end
 
-@testitem "the lazy Muse tool grammar starts at a call, not at reasoning, commentary or the answer" begin
+@testitem "the Muse tool grammar names the recipient of every message" begin
     using AnviLLMServer
     const S = AnviLLMServer
     tools = [Dict("type" => "function", "function" => Dict("name" => "get_weather", "parameters" => Dict("type" => "object", "properties" => Dict("city" => Dict("type" => "string")))))]
     g = S.tool_grammar(S.MuseReply(), tools, :auto, true)
-    trigger = Regex(only(g.triggers).second)
-    fires(text) = occursin(trigger, text)
-    @test fires("<|start|>assistant to=get_weather<|message|>")
-    @test fires(" to=get_weather<|message|>")
-    @test !fires("<|start|>assistant to=self<|message|>")
-    @test !fires("<|start|>assistant to=commentary<|message|>")
-    @test !fires("<|start|>assistant to=user<|message|>")
+    @test !g.lazy && isempty(g.triggers)
     @test (g.thinking_start, g.thinking_ends) == ("<|start|>assistant to=self<|message|>", ["<|eom|>"])
+    grammar = S.Grammar(S.parse_gbnf(g.text; token_id = _ -> nothing))
+    state(text) = S.accept_bytes(grammar, grammar.initial, codeunits(text))
+    accepts(text) = (s = state(text); !iszero(s) && S.accepting(grammar, s))
+    call = "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+    reasoning = "<|start|>assistant to=self<|message|>Look it up.<|eom|>"
+    @test accepts(reasoning * call)
+    @test accepts(reasoning * "<|start|>assistant to=commentary<|message|>Checking.<|eom|>" * call)
+    @test accepts(reasoning * "<|start|>assistant to=user<|message|>Sunny.")
+    @test accepts(reasoning * "<|start|>assistant<|message|>Sunny.<|eom|>" * call)
+    # A recipient that is not a tool of the request cannot start, so a call names the tool it opened.
+    @test iszero(state("<|start|>assistant to=bash"))
+    @test iszero(state("<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\""))
 end
