@@ -1631,12 +1631,233 @@ end
     @test isnothing(AnviLLM.check_fits(f, SmallDevice()))
 end
 
-@testitem "ModelState refuses a chunk above COLS_MAX on a backend without has_chunk_matmul" begin
+@testitem "ModelState refuses a chunk above SHORT_MAX on a backend without has_chunk_matmul" begin
     using AnviLLM
 
     m = load_model(first(AnviLLM.synthetic_ggufs(Val(:qwen35))), Array; warm = false)
     @test_throws "chunk = 64 needs has_chunk_matmul" ModelState(m, Array; nctx = 128, chunk = 64)
-    @test ModelState(m, Array; nctx = 128, chunk = AnviLLM.COLS_MAX).pre.chunk == AnviLLM.COLS_MAX
+    @test_throws "chunk = $(AnviLLM.SHORT_MAX + 1) needs has_chunk_matmul" ModelState(m, Array; nctx = 128, chunk = AnviLLM.SHORT_MAX + 1)
+    @test ModelState(m, Array; nctx = 128, chunk = AnviLLM.SHORT_MAX).pre.chunk == AnviLLM.SHORT_MAX
+    # With offloaded experts a chunk above COLS_MAX needs the tile multiplies; `ModelState` reads only
+    # whether there is an offload before it refuses.
+    mo = AnviLLM.Model(ntuple(i -> fieldname(AnviLLM.Model, i) === :offload ? :offload : getfield(m, i), fieldcount(AnviLLM.Model))...)
+    @test_throws "chunk = $(AnviLLM.COLS_MAX + 1) with offloaded experts needs the tile multiplies" ModelState(mo, Array; nctx = 128, chunk = AnviLLM.COLS_MAX + 1)
+    @test ModelState(mo, Array; nctx = 128, chunk = AnviLLM.COLS_MAX).pre.chunk == AnviLLM.COLS_MAX
+end
+
+@testitem "a chunk is recorded only when its first and last positions have the same grid keys" begin
+    using AnviLLM
+
+    # Attention over the whole context: its grids change every 64 positions (`attention_chunks`).
+    keys = (AnviLLM.AttentionWindow(0),)
+    key(p, T) = AnviLLM.chunk_key(keys, p, T, false)
+    gk(p) = AnviLLM.grid_key(keys[1], p)
+    # 16 positions from 56 and from 60 agree at both ends; their first groups of COLS_MAX end at
+    # 63 and 67, on either side of 64: neither has a key.
+    @test gk(56) == gk(60) && gk(56 + 15) == gk(60 + 15) && gk(63) != gk(67)
+    @test isnothing(key(56, 16)) && isnothing(key(60, 16))
+    # 9 positions from 56 and from 93 agree at their last position, not in their first group's.
+    @test gk(56 + 8) == gk(93 + 8) && isnothing(key(56, 9))
+    @test key(93, 9) == key(100, 9) != key(0, 9)
+    @test key(0, 16) == key(40, 16) && key(48, 16) == key(0, 16)
+    @test key(64, 16) == key(112, 16)
+    @test key(64, 16) != AnviLLM.chunk_key(keys, 64, 16, true)
+    # A sliding window of 64 spans one chunk of 64 at every position: alone it never sends a
+    # chunk to direct launches, and with full attention only chunks across a multiple of 64 go.
+    w = (AnviLLM.AttentionWindow(64),)
+    @test all(p -> AnviLLM.chunk_key(w, p, 16, false) == AnviLLM.chunk_key(w, 0, 16, false), 0:300)
+    both = (w..., keys...)
+    @test [p for p in 0:200 if isnothing(AnviLLM.chunk_key(both, p, 16, false))] == [49:63; 113:127; 177:191]
+end
+
+@testmodule RandomGlimmer begin
+    export random_glimmer
+    using AnviLLM, Random
+
+    # muse-glimmer's synthetic layers (dense attention and gated feed-forward blocks, a sliding
+    # window of 64) with random weights: scales of about 1e-3 keep the logits inside the
+    # softcap's range (about ±15 of 20).
+    function random_glimmer(rng)
+        g = first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer"))))
+        scales = Dict(:Q4_0 => (0,), :Q4_K => (0, 2), :Q5_K => (0, 2), :Q6_K => (208,), :Q8_0 => (0,))
+        for info in g.tensor_infos
+            length(info.dims) == 2 || continue
+            raw, dtype, fmt = AnviLLM.tensor_layout(g, info.name)
+            haskey(scales, dtype) || continue
+            rand!(rng, raw)
+            bb = block_bytes(fmt)
+            for b in 0:(length(raw) ÷ bb - 1), off in scales[dtype]
+                h = reinterpret(UInt16, Float16(1.0e-3 * (0.5 + rand(rng))))
+                raw[b * bb + off + 1] = h % UInt8
+                raw[b * bb + off + 2] = (h >> 8) % UInt8
+            end
+        end
+        return g
+    end
+end
+
+@testitem "prefill! chunks of up to SHORT_MAX positions replay their recorded launches with the direct launches' logits" setup = [Dev, RandomGlimmer] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM, Random
+
+    rng = MersenneTwister(3)
+    g = random_glimmer(rng)
+    m = load_model(g, DevArray; warm = false, nctx = 256)
+    V = m.output.w.M
+    sg, sd = (ModelState(m, DevArray; nctx = 256, chunk = AnviLLM.SHORT_MAX, graphs) for graphs in (true, false))
+    @test !isnothing(sg.graphs) && isnothing(sd.graphs)
+    # Each size records, then replays at later positions; the positions cross 64, where the
+    # full-attention layers' grid keys change (a new recording), and the window of 64. The
+    # 9-position chunk at 56 ends past 64 and its first group before: it runs directly, and
+    # the one at 93 records.
+    sizes = (16, 16, 12, 12, 9, 16, 12, 9, 16, 16)
+    differ = 0
+    # With every position's logits (`head = false`), then again without (`head = true`).
+    for head in (false, true)
+        foreach(reset!, (sg, sd))
+        for (T, p) in zip(sizes, cumsum((0, sizes[1:(end - 1)]...)))
+            toks = Int32.(rand(rng, 0:(V - 1), T))
+            if head
+                prefill!(sg, m, toks, p)
+                prefill!(sd, m, toks, p)
+            else
+                lg, ld = devzeros(Float32, V * T), devzeros(Float32, V * T)
+                prefill!(sg, m, toks, p; logits = lg)
+                prefill!(sd, m, toks, p; logits = ld)
+                global differ += Array(lg) != Array(ld)
+            end
+            global differ += Array(sg.logits) != Array(sd.logits)
+        end
+    end
+    @test iszero(differ)
+    @test count(c -> !isnothing(c.exec), sg.graphs.chunks) == 3
+    @test maximum(abs, Array(sd.logits)) > 1
+    # 16 positions from 56, then again from 60 (a rewind, as after rejected draft tokens): the
+    # grid keys agree at both ends (positions 56, 60 and 71, 75), the first groups' last
+    # positions (63, 67) do not, so neither chunk may replay the other's launches.
+    foreach(reset!, (sg, sd))
+    for (p, T) in ((0, 16), (16, 16), (32, 16), (48, 8), (56, 16), (60, 16))
+        toks = Int32.(rand(rng, 0:(V - 1), T))
+        lg, ld = devzeros(Float32, V * T), devzeros(Float32, V * T)
+        prefill!(sg, m, toks, p; logits = lg)
+        prefill!(sd, m, toks, p; logits = ld)
+        @test Array(lg) == Array(ld)
+    end
+    release!(sg)
+    release!(sd)
+    release!(m)
+end
+
+@testitem "without has_chunk_matmul a chunk of SHORT_MAX positions equals two chunks of COLS_MAX bit for bit" setup = [Dev, RandomGlimmer] begin
+    using AnviLLM, Random
+
+    # The same launches either way: products and attention take `COLS_MAX` columns per launch
+    # from the chunk's start, and every other kernel works column by column.
+    if AnviLLM.has_chunk_matmul(DEV_BACKEND)
+        @test_skip "the backend multiplies a chunk of more than COLS_MAX positions together"
+    else
+        rng = MersenneTwister(5)
+        m = load_model(random_glimmer(rng), DevArray; warm = false, nctx = 256)
+        V = m.output.w.M
+        N, C = AnviLLM.SHORT_MAX, AnviLLM.COLS_MAX
+        a, b = (ModelState(m, DevArray; nctx = 256, chunk) for chunk in (N, C))
+        toks = Int32.(rand(rng, 0:(V - 1), 3N))
+        # Three chunks, the third across position 64.
+        for p in 0:N:(2N)
+            la, lb = devzeros(Float32, V * N), devzeros(Float32, V * N)
+            prefill!(a, m, toks[(p + 1):(p + N)], p; logits = la)
+            prefill!(b, m, toks[(p + 1):(p + C)], p; logits = view(lb, 1:(V * C)))
+            prefill!(b, m, toks[(p + C + 1):(p + N)], p + C; logits = view(lb, (V * C + 1):(V * N)))
+            @test Array(la) == Array(lb)
+            @test Array(a.logits) == Array(b.logits)
+        end
+        @test maximum(abs, Array(a.logits)) > 1
+        foreach(release!, (a, b))
+        release!(m)
+    end
+end
+
+@testitem "attention of a chunk of 9 to SHORT_MAX positions, in groups of COLS_MAX: each position within rounding of exact attention, across position 64" setup = [Dev, RandomGlimmer, AttnRef] begin
+    using AnviLLM, Random
+
+    A = AnviLLM
+    rng = MersenneTwister(13)
+    m = load_model(random_glimmer(rng), DevArray; warm = false, nctx = 256)
+    st = ModelState(m, DevArray; nctx = 256, chunk = A.SHORT_MAX)
+    u = eps(Float32) / 2
+    γ(n) = n * u / (1 - n * u)
+    # Error of each position's output against exact attention over the Float16 values the
+    # caches hold. The bound is the tile path's (`attention!` with `mma_attention`), which
+    # exceeds the scalar path's. With u = 2^-24 and h = 2^-25 (half Float16's subnormal step):
+    # - Queries are split into two Float16 parts, |q - q₁ - q₂| <= 4u|q| + h and
+    #   |q₁| + |q₂| <= (1 + 2^-10)|q| + 3h; keys are exact. The 2hd part products are exact in
+    #   Float32 and summed with γ(2hd) of their magnitudes, so each score is off by at most
+    #   δ = 4u Σ|q k| + h Σ|k| + γ(2hd)((1 + 2^-10) Σ|q k| + 3h Σ|k|).
+    # - A weight exp(s - m) is then off by a factor within f^±1, f = exp(2δ + u r (1 + c))
+    #   (1 + u)^(4 + 5c): r bounds the computed score range (the exponent's rounding), exp is
+    #   taken to be correct to 2 ulp, at most 4u relative (an assumption about the device's
+    #   exp, not checked), and each of the c = nchunks merges of ATTN_CHUNK-position partial
+    #   results rescales by one more exp and a product. ε = f - 1.
+    # - The weights' sum Z adds n + c + 2 terms in Float32; the weighted values split each
+    #   weight into two parts as the queries (the values exact) and add 2n + 2c + 2 terms with
+    #   g = γ(2n + 2c + 2). So the numerator is within E = (1 + ε)(1 + 4u)(1 + (1 + 2^-10) g) - 1
+    #   of Σ w|v| plus (1 + 3g) h Σ|v|, and the sum within E′ = (1 + ε)(1 + γ(n + c + 2)) - 1 of
+    #   Z, so |o - ô| <= ((E + E′) Σ p|v| + (1 + 3g) h Σ|v| / Z) / (1 - E′).
+    worst = Ref(0.0)
+    function check(kind, p, T)
+        a, c = m.kinds[kind][1][1].block, st.states[kind][1][1]
+        s = A.spec(a)
+        hd, nh, nkv, ns, nq = s.hd, s.nh, s.nkv, c.nslots, s.hd * s.nh
+        copyto!(c.k, Float16.(randn(rng, Float32, length(c.k))))
+        copyto!(c.v, Float16.(randn(rng, Float32, length(c.v))))
+        R = nq + 40
+        y = randn(rng, Float32, R * T) .* 0.1f0
+        copyto!(view(st.pre.pos, 1:T), Int32.(p:(p + T - 1)))
+        att = devzeros(Float32, nq * T)
+        A.chunk_dense_attention!(att, a, c, st, m, p, T, DevArray(y), R)
+        got = reshape(Array(att), nq, T)
+        kv, vv = held_values(c.k), held_values(c.v)
+        hf = 2.0^-25
+        ok = true
+        for t in 0:(T - 1)
+            last = p + t
+            first = iszero(s.window) ? 0 : max(0, last - s.window + 1)
+            q = y[(t * R + 1):(t * R + nq)]
+            oh = exact_attention(q, kv, vv, first, last, hd, nh, nkv, ns)
+            n, nc = last - first + 1, cld(last - first + 1, A.ATTN_CHUNK)
+            for h in 0:(nh - 1)
+                row(j) = ((j % ns) * nkv + h ÷ (nh ÷ nkv)) * hd
+                qh = Float64.(q[(h * hd + 1):(h * hd + hd)])
+                ks = [kv[(row(j) + 1):(row(j) + hd)] for j in first:last]
+                sc = [sum(qh .* k) for k in ks]
+                δ = maximum(4u * sum(abs.(qh .* k)) + hf * sum(abs, k) + γ(2hd) * ((1 + 2.0^-10) * sum(abs.(qh .* k)) + 3hf * sum(abs, k)) for k in ks)
+                r = maximum(sc) - minimum(sc) + 2δ
+                ε = exp(2δ + u * r * (1 + nc)) * (1 + u)^(4 + 5nc) - 1
+                gN = γ(2n + 2nc + 2)
+                E = (1 + ε) * (1 + 4u) * (1 + (1 + 2.0^-10) * gN) - 1
+                E′ = (1 + ε) * (1 + γ(n + nc + 2)) - 1
+                w = exp.(sc .- maximum(sc))
+                Z = sum(w)
+                pw = w ./ Z
+                for d in 1:hd
+                    vs = [vv[row(j) + d] for j in first:last]
+                    bound = ((E + E′) * sum(pw .* abs.(vs)) + (1 + 3gN) * hf * sum(abs, vs) / Z) / (1 - E′)
+                    err = abs(got[h * hd + d, t + 1] - oh[h * hd + d])
+                    ok &= err <= bound
+                    worst[] = max(worst[], err / bound)
+                end
+            end
+        end
+        return ok
+    end
+    full = findfirst(k -> k[1][1].block isa A.Attention && iszero(A.spec(k[1][1].block).window), m.kinds)
+    windowed = findfirst(k -> k[1][1].block isa A.Attention && A.spec(k[1][1].block).window == 64, m.kinds)
+    # Groups that end before 64 and after it, one that crosses it, chunks past the window.
+    for kind in (full, windowed), (p, T) in ((56, 16), (60, 16), (56, 9), (57, 12), (0, 16), (120, A.SHORT_MAX), (130, 13))
+        @test check(kind, p, T)
+    end
+    println("attention of 9 to SHORT_MAX positions: largest error ", worst[], " of the bound")
+    release!(st)
+    release!(m)
 end
 
 @testitem "expert offload (Ornith-1.5-35B, real GGUF): prefill and decode logits equal the all-on-device model's bit for bit" tags = [:real_model] setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin

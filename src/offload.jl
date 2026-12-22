@@ -174,12 +174,13 @@ end
 
 What `MoE` holds when its experts are offloaded: the layer's place in the model, its pool,
 and where each expert's bytes are in host memory (`gate`, `up`, `down`: the file's tensors
-of all experts, `*_len` bytes per expert). `router`, `prenorm` and `escale` are the router
-of the layer and the norm weight of its input; those of the following layer (`next_*`, set by
+of all experts, `*_len` bytes per expert). `router`, `prenorm`, `escale` and `bias` are the router
+of the layer, the norm weight of its input, its expert scale and the bias of its sigmoid scores (each `nothing` where the
+model has none); those of the following layer (`next_*`, set by
 `link_layers!` when `has_next`) predict which experts it will choose, the `npred` best of its router,
 for each position of a break that the mailbox entry has room for (`predicted_positions`).
 """
-mutable struct ExpertLayer{P <: ExpertPool, R, V, S, A <: AbstractVector{UInt8}}
+mutable struct ExpertLayer{P <: ExpertPool, R, V, S, B, A <: AbstractVector{UInt8}}
     off::OffloadHost
     index::Int
     base::Int
@@ -193,13 +194,15 @@ mutable struct ExpertLayer{P <: ExpertPool, R, V, S, A <: AbstractVector{UInt8}}
     router::R
     prenorm::V
     escale::S
+    bias::B
     npred::Int
     has_next::Bool
     next_router::R
     next_prenorm::V
     next_escale::S
-    function ExpertLayer(off, index, base, pool::P, gate::A, up::A, down::A, gate_len, up_len, down_len, router::R, prenorm::V, escale::S, npred) where {P, A, R, V, S}
-        return new{P, R, V, S, A}(off, index, base, pool, gate, up, down, gate_len, up_len, down_len, router, prenorm, escale, npred, false)
+    next_bias::B
+    function ExpertLayer(off, index, base, pool::P, gate::A, up::A, down::A, gate_len, up_len, down_len, router::R, prenorm::V, escale::S, bias::B, npred) where {P, A, R, V, S, B}
+        return new{P, R, V, S, B, A}(off, index, base, pool, gate, up, down, gate_len, up_len, down_len, router, prenorm, escale, bias, npred, false)
     end
 end
 
@@ -628,7 +631,7 @@ mutable struct ExpertOffload <: OffloadHost
     owner::Any
     registered::Vector{Ptr{UInt8}}
     store::Any
-    plan::Any   # `(blocks, layers, ntrunk)` as `build_offload` returns it, for the layers added later
+    plan::Any   # `(blocks, layers, ntrunk, predict)` as `build_offload` returns it, for the layers added later
     heads::Vector{ExpertLayer}   # the layers of draft heads, which a model's recorded steps do not run
 end
 
@@ -695,16 +698,17 @@ end
 
 # The slot an expert to be uploaded goes to, or 0. While the device runs, an expert is never
 # evicted from under it (`drop!`), and a prefetch takes only an empty slot, so that it never has
-# to wait for the device.
+# to wait for the device. A prefetch never waits for uploads either: with every slot asked for by
+# the current break or being filled, it gets none.
 function take_slot!(off::ExpertOffload, pool::ExpertPool, demand::Bool)
     v, filling = victim(pool, off.epoch)
     if iszero(v) && filling
-        off.live && !demand && return v
+        demand || return v
         wait_idle!(off.uploader)
         v, filling = victim(pool, off.epoch)
     end
     if iszero(v)
-        off.live && !demand && return v
+        demand || return v
         throw(ArgumentError(lazy"the expert cache holds $(pool.nslots) slots, too few for the experts one step needs"))
     end
     (!off.live || pool.key_of[v] < 0) && return v
@@ -992,9 +996,17 @@ end
 # Gives each of the `n` experts `hids` of `layer` a slot (`hsids`, 0-based). An expert that
 # several positions chose is acquired once, for the first of them (`off.tally[e + 1]` holds its
 # slot, 1-based, from then on).
+# The experts already in slots are marked as asked for first, so that
+# a miss never evicts one that a later position of the break uses (`process_break!` does the same).
 function claim_slots!(off::ExpertOffload, layer::ExpertLayer, hids, hsids, n)
     tally = off.tally
     fill!(tally, 0)
+    for i in 1:n
+        e = hids[i]
+        0 <= e < off.E || throw(ArgumentError(lazy"the device chose expert $e of 0:$(off.E - 1)"))
+        s = off.slot_of[layer.base + e + 1]
+        0 < s <= layer.pool.nslots && (layer.pool.stamp[s] = off.epoch)
+    end
     for i in 1:n
         e = hids[i]
         0 <= e < off.E || throw(ArgumentError(lazy"the device chose expert $e of 0:$(off.E - 1)"))
@@ -1013,6 +1025,11 @@ end
 # that are demanded, the link being busy about as long as a layer takes to compute.
 ahead_ranks(layer::ExpertLayer) = max(1, 3 * layer.npred ÷ 4)
 
+# Whether expert `e` (0-based) of routed layer `l` (1-based) is only in the file of `store` (`nothing`: no store). Such an
+# expert is never fetched ahead: the disk reader serves one read at a time, so a read that is not used delays the
+# demanded ones behind it by a whole read.
+on_disk(store, l::Integer, e::Integer) = !isnothing(store) && store.tier[l, e + 1] == TIER_DISK
+
 # Starts the uploads of the experts `hpred` predicted for the layer after `layer` by a break over
 # `T` positions. The statistics of predictions (`prev_pred`) follow the steps of one position only.
 function prefetch_ahead!(off::ExpertOffload, layer::ExpertLayer, hpred, T::Integer)
@@ -1020,7 +1037,8 @@ function prefetch_ahead!(off::ExpertOffload, layer::ExpertLayer, hpred, T::Integ
     for j in 1:npredicted(layer, T)
         e = hpred[j]
         0 <= e < off.E || throw(ArgumentError(lazy"the device predicted expert $e of 0:$(off.E - 1)"))
-        ((j - 1) % layer.npred < ahead_ranks(layer) || !iszero(off.slot_of[nxt.base + e + 1])) && acquire!(nxt, e, false)
+        ahead = (j - 1) % layer.npred < ahead_ranks(layer) && !on_disk(off.store, nxt.index + 1, e)
+        (ahead || !iszero(off.slot_of[nxt.base + e + 1])) && acquire!(nxt, e, false)
     end
     off.predicted_for = isone(T) ? nxt.index : -1
     isone(T) && copyto!(off.prev_pred, 1, hpred, 1, layer.npred)
@@ -1034,18 +1052,33 @@ The host's part of one MoE block over `T` positions, after the router has writte
 experts' ids to `buf.ids`: reads them back, makes sure every one is in a slot of the
 layer's pool (waiting for uploads), writes the slots' numbers to `buf.sids` (for a chunk of
 more than `COLS_MAX` positions, the slot of each expert, to `buf.e2s`), and starts uploading
-the experts predicted for the next layer (`buf.pred`, when `predicts(layer, T)`).
+the experts predicted for the next layer (`buf.pred`, when `predicts(layer, T)`). It is
+[`start_break!`](@ref) followed by [`finish_break!`](@ref).
 """
 function run_break!(layer::ExpertLayer, buf, T::Integer)
+    start_break!(layer, buf, T)
+    finish_break!(layer, buf, T)
+    return nothing
+end
+
+"""
+    start_break!(layer::ExpertLayer, buf, T)
+
+The first half of [`run_break!`](@ref): waits for the stream, reads back the ids (and the
+prediction, which must be complete by then), and gives every chosen expert a slot, which starts
+the uploads of the missing ones. The device may then compute what reads neither the layer's pool
+nor `buf.sids` or `buf.e2s` before [`finish_break!`](@ref) waits for the uploads.
+"""
+function start_break!(layer::ExpertLayer, buf, T::Integer)
     off = layer.off::ExpertOffload
+    off.recording && throw(ArgumentError("a break cannot run on the host while launches are recorded"))
     off.marked = true
-    predicted = predicts(layer, T)
     t0 = time_ns()
     empty!(off.waiting)
     n = off.k * T
     hids = host_vector!(off, :hids, n)
     copy_to_host_async!(hids, view(buf.ids, 1:n), 4n)
-    if predicted
+    if predicts(layer, T)
         np = npredicted(layer, T)
         hpred = host_vector!(off, :hpred, np)
         copy_to_host_async!(hpred, view(buf.pred, 1:np), 4np)
@@ -1057,8 +1090,7 @@ function run_break!(layer::ExpertLayer, buf, T::Integer)
     off.epoch += 1
     off.stats.breaks += 1
     isone(T) && note_prediction!(off, layer, hids)
-    by_expert = T > COLS_MAX
-    if by_expert
+    if T > COLS_MAX
         he2s = host_vector!(off, :he2s, off.E)
         # A head's chunk re-ranks the pools but does not halve the counts again: the model's first layer did so for this prompt chunk.
         layer === first(off.layers) ? begin_chunk!(off) : any(h -> h === layer, off.heads) && begin_chunk!(off; decay = false)
@@ -1066,12 +1098,26 @@ function run_break!(layer::ExpertLayer, buf, T::Integer)
     else
         claim_slots!(off, layer, hids, host_vector!(off, :hsids, n), n)
     end
+    off.stats.break_ns += time_ns() - t0
+    return nothing
+end
+
+"""
+    finish_break!(layer::ExpertLayer, buf, T)
+
+The second half of [`run_break!`](@ref), after [`start_break!`](@ref) for the same `layer`,
+`buf` and `T`: waits for the uploads of the chosen experts, enqueues the copy of their slots
+to the device, and starts uploading the predicted experts.
+"""
+function finish_break!(layer::ExpertLayer, buf, T::Integer)
+    off = layer.off::ExpertOffload
     t1 = time_ns()
     wait_slots!(off)
     off.stats.wait_ns += time_ns() - t1
-    by_expert ? copy_to_device_async!(buf.e2s, 0, pointer(off.he2s), 4 * off.E) : copy_to_device_async!(buf.sids, 0, pointer(off.hsids), 4n)
-    predicted && prefetch_ahead!(off, layer, off.hpred, T)
-    off.stats.break_ns += time_ns() - t0
+    n = off.k * T
+    T > COLS_MAX ? copy_to_device_async!(buf.e2s, 0, pointer(off.he2s), 4 * off.E) : copy_to_device_async!(buf.sids, 0, pointer(off.hsids), 4n)
+    predicts(layer, T) && prefetch_ahead!(off, layer, off.hpred, T)
+    off.stats.break_ns += time_ns() - t1
     return nothing
 end
 
@@ -1467,13 +1513,16 @@ end
 
 # --- Setting up --------------------------------------------------------------------------
 
-# The layers of an offloaded model, each linked to the one after it.
-function link_layers!(off::ExpertOffload)
+# Links each routed layer of the model (`off.layers`) to the next, which it predicts, when the offload predicts
+# (`off.plan.predict`); the last one and a draft head's layers (`off.heads`) predict nothing.
+function link_layers!(off)
+    off.plan.predict || return off
     for (a, b) in zip(off.layers, Iterators.drop(off.layers, 1))
-        (typeof(a.router), typeof(a.prenorm), typeof(a.escale)) == (typeof(b.router), typeof(b.prenorm), typeof(b.escale)) || throw(ArgumentError("consecutive offloaded layers differ in the types of their routers or norms"))
+        (typeof(a.router), typeof(a.prenorm), typeof(a.escale), typeof(a.bias)) == (typeof(b.router), typeof(b.prenorm), typeof(b.escale), typeof(b.bias)) || throw(ArgumentError("consecutive offloaded layers differ in the types of their routers or norms"))
         a.next_router = b.router
         a.next_prenorm = b.prenorm
         a.next_escale = b.escale
+        a.next_bias = b.bias
         a.has_next = true
     end
     return off
@@ -1553,13 +1602,13 @@ function expert_shape(f::GGUFForge.GGUFFile; mtp::Bool = false)
 end
 
 """
-    ExpertOffload(f, to_device, cache_bytes; trace = false, prefetch = 0, store = nothing, mtp = false) -> (offload, plan)
+    ExpertOffload(f, to_device, cache_bytes; trace = false, prefetch = 0, predict = true, store = nothing, mtp = false) -> (offload, plan)
 
 The offload of the experts of GGUF file `f` (layers `blk.L.ffn_{gate,up,down}_exps.weight`, or `ffn_gate_up_exps.weight` and `ffn_down_exps.weight`,
 or `ffn_up_exps.weight` and `ffn_down_exps.weight`)
 with `cache_bytes` of device slots, shared among the layers whose experts have the same
 formats and sizes: each such class first gets the slots one prompt chunk needs, and the rest of the cache is split in proportion to the classes' layer counts. Each layer predicts the `prefetch` best experts of the next (at
-least the number it routes to; `0`: that number). `plan` lists each routed block and its tensors and pool,
+least the number it routes to; `0`: that number), once the recipe links the layers (`link_layers!`), and only with `predict`. `plan` lists each routed block and its tensors and pool,
 for `expert_layer!`.
 
 With an [`ExpertStore`](@ref) `store`, whose layers are the routed ones, the experts are read from it and not
@@ -1569,9 +1618,9 @@ served from its host tier or read from the file. The offload owns the store and 
 With `mtp`, the experts of the file's next-token-prediction block are one more routed layer after the model's own (the store's layers include it
 too): its pool class, tiers and slots are those of the other layers, and a draft head adds its layer to the offload with `expert_layer!`.
 """
-function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; trace::Bool = false, prefetch::Integer = 0, store = nothing, mtp::Bool = false)
+function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; trace::Bool = false, prefetch::Integer = 0, predict::Bool = true, store = nothing, mtp::Bool = false)
     return try
-        build_offload(f, to_device, cache_bytes, trace, prefetch, store, mtp)
+        build_offload(f, to_device, cache_bytes, trace, prefetch, predict, store, mtp)
     catch
         isnothing(store) || close_store!(store)
         rethrow()
@@ -1627,7 +1676,7 @@ function offload_device_bytes(f::GGUFForge.GGUFFile, cache_bytes::Integer, count
     return pool_bytes(pool_plan(layers, E, cache_bytes, tier))
 end
 
-function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, trace::Bool, prefetch::Integer, store, mtp::Bool)
+function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, trace::Bool, prefetch::Integer, predict::Bool, store, mtp::Bool)
     backend = get_backend(to_device(UInt8[]))
     blocks, layers = expert_layers(f; mtp)
     isnothing(store) || size(store.tier, 1) == length(layers) ||
@@ -1678,7 +1727,7 @@ function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, t
         host_free(backend, mail.tab)
         rethrow()
     end
-    plan = (; blocks, layers, ntrunk = mtp ? length(expert_layers(f)[1]) : length(blocks))
+    plan = (; blocks, layers, ntrunk = mtp ? length(expert_layers(f)[1]) : length(blocks), predict)
     off.plan = plan
     if !isnothing(store)
         try
@@ -1692,13 +1741,13 @@ function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, t
 end
 
 """
-    expert_layer!(off, plan, L, router, prenorm, escale, k) -> (layer, gate_up, down)
+    expert_layer!(off, plan, L, router, prenorm, escale, k; bias = nothing) -> (layer, gate_up, down)
 
-Adds layer `L` (0-based block) to `off`, which routes each position to `k` experts, and returns its
+Adds layer `L` (0-based block) to `off`, which routes each position to `k` experts (`bias`: the bias of sigmoid scores), and returns its
 `ExpertLayer` and the `QWeight`s `gate_up` and `down` that read from its pool's slots. Without a gate tensor,
 `gate_up` holds the up matrices alone.
 """
-function expert_layer!(off::ExpertOffload, plan, L::Integer, router, prenorm, escale, k::Integer)
+function expert_layer!(off::ExpertOffload, plan, L::Integer, router, prenorm, escale, k::Integer; bias = nothing)
     ordinal = findfirst(==(L), plan.blocks)
     isnothing(ordinal) && throw(ArgumentError(lazy"block $L has no experts to offload"))
     g, u, d, pool = plan.layers[ordinal]
@@ -1717,7 +1766,7 @@ function expert_layer!(off::ExpertOffload, plan, L::Integer, router, prenorm, es
     length(off.prev_pred) >= npred || resize!(off.prev_pred, npred)
     layer = ExpertLayer(
         off, ordinal - 1, (ordinal - 1) * off.E, pool, g[1], u[1], d[1], length(g[1]) ÷ off.E, length(u[1]) ÷ off.E, length(d[1]) ÷ off.E,
-        router, prenorm, escale, npred,
+        router, prenorm, escale, bias, npred,
     )
     push!(mine, layer)
     return layer, gate_up, down
@@ -1760,6 +1809,8 @@ end
 # The host's bookkeeping handles layers whose types differ in their weights' types, and the
 # vectors it reads back are sized on first use.
 @strict_exempt :typestable run_break! reason = "indexes layers of different concrete types"
+@strict_exempt :typestable start_break! reason = "indexes layers of different concrete types"
+@strict_exempt :typestable finish_break! reason = "indexes layers of different concrete types"
 @strict_exempt :typestable acquire! reason = "reads the layer's untyped host-side tensors"
 @strict_exempt :typestable link_layers! reason = "links layers of different concrete types"
 @strict_exempt :typestable host_vector! reason = "replaces a field with a vector of another size"

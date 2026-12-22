@@ -227,9 +227,9 @@ function ti_choose!(s::IndexedState, idx::TokenIndexer, work, x, positions, n, n
     xn = view(work.ia_xn, 1:(nin * n))
     ti_layernorm!(xn, x, idx.q_norm_w, idx.q_norm_b, idx.eps, nin)
     qi = view(work.ia_qi, 1:(NH * D * n))
-    hdn_project!(qi, idx.wq_b, xn, n; ldy = NH * D, yoff = 0)
+    cols_project!(qi, idx.wq_b, xn, n; ldy = NH * D, yoff = 0)
     w = view(work.ia_w, 1:(NH * n))
-    hdn_project!(w, idx.proj, x, n; ldy = NH, yoff = 0)
+    cols_project!(w, idx.proj, x, n; ldy = NH, yoff = 0)
     LD = cache_length(s.ik) ÷ D
     nj = min(njmax, LD)
     ti_score_kernel!(backend, 128)(
@@ -275,7 +275,7 @@ function indexed_attention!(y, ia::IndexedAttention, s::IndexedState, x, positio
     yy = view(work.ia_y, 1:(R * T))
     off = 0
     for w in a.proj
-        hdn_project!(yy, w, x, T; ldy = R, yoff = off)
+        cols_project!(yy, w, x, T; ldy = R, yoff = off)
         off += w.M
     end
     attn_heads!(
@@ -283,7 +283,7 @@ function indexed_attention!(y, ia::IndexedAttention, s::IndexedState, x, positio
         rot = sp.rot, vnorm = sp.vnorm, qscale = sp.scale, mscale = sp.rope_mscale,
     )
     kraw = view(work.ia_kraw, 1:(idx.dim * T))
-    hdn_project!(kraw, idx.wk, x, T; ldy = idx.dim, yoff = 0)
+    cols_project!(kraw, idx.wk, x, T; ldy = idx.dim, yoff = 0)
     ti_layernorm!(kraw, kraw, idx.k_norm_w, idx.k_norm_b, idx.eps, idx.dim)
     backend = get_backend(kraw)
     qsa_store_keys_kernel!(backend, 256)(cache_data(s.ik), cache_block_format(s.ik), kraw, positions, Val(idx.dim); ndrange = T * idx.dim ÷ store_unit(cache_block_format(s.ik)))
@@ -310,6 +310,6 @@ function indexed_attention!(y, ia::IndexedAttention, s::IndexedState, x, positio
             )
         end
     end
-    hdn_project!(y, a.wo, att, T; ldy = a.wo.M, yoff = 0)
+    cols_project!(y, a.wo, att, T; ldy = a.wo.M, yoff = 0)
     return y
 end

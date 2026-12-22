@@ -319,7 +319,7 @@ end
 end
 
 @testitem "a trail rolls back the Householder delta net's state to any position of a chunk" setup = [Dev, HDNRef] begin
-    using AnviLLM, GGUFForge, Random
+    using AnviLLM, GGUFForge, KernelAbstractions, Random
 
     # The small shape in Float32 weights, and the model's shape with the weight formats of the Nano file (Q8_0) and a
     # superblock format (Q4_K), whose products split rows into segments by the number of columns.
@@ -337,9 +337,22 @@ end
         X = DevArray(vec(randn(rng, Float32, n, T)))
         run!(r, p) = AnviLLM.householder_mix!(DevArray(zeros(Float32, n * p)), d, r, view(X, 1:(n * p)), p)
 
+        # The rolled-back state and a fresh run of `p` tokens are compared bit for bit only where both do the same arithmetic
+        # on every column: the products take `COLS_MAX` columns per launch from the chunk's start (`cols_project!`), so the
+        # runs differ only in the launch that holds column `p`, and there every projection must have the same schedule
+        # (`cols_schedule`) in both. A column's sums otherwise add in another order (src/quant/cols.jl).
+        # Equal schedules give equal bits only while the code compiled for each column count (`Val(T)`) does the same operations
+        # on a column, e.g. contracts the same multiply-adds; the comparison assumes it.
+        backend = KernelAbstractions.get_backend(X)
+        launch(p, T) = min(AnviLLM.COLS_MAX, T - AnviLLM.COLS_MAX * fld(p - 1, AnviLLM.COLS_MAX))
+        schedules(p, T) = map(w -> AnviLLM.cols_schedule(w.fmt, w.K, w.M, launch(p, T), backend), (d.wq, d.wk, d.wv, d.wgate, d.walpha, d.wbeta, d.wo))
+        same = filter(p -> iszero(p) || schedules(p, T) == schedules(p, p), 0:(T - 1))
+        # Positions at the end of a launch always qualify.
+        @test issubset(0:AnviLLM.COLS_MAX:(T - 1), same)
+
         r = AnviLLM.grow_trail(AnviLLM.state_for(d, 0, nothing, DevArray), T)
         @test AnviLLM.trail_slots(r) == T
-        for p in 0:(T - 1)
+        for p in same
             # Every slot a chunk records is written by it: unwritten memory would fail the comparisons.
             fill!(r.conv_trail, NaN32)
             fill!(r.s_trail, NaN32)
@@ -700,7 +713,7 @@ end
         moe = moe_layer(w, DevArray; k, scale)
         buf = map(len -> len isa Tuple ? DevArray(zeros(len...)) : DevArray(zeros(Float32, len)), AnviLLM.buffers(moe, nothing))
         out = DevArray(zeros(Float32, n))
-        AnviLLM.latent_moe_column!(out, moe, DevArray(h), DevArray(sc), buf, eps, DevArray(Int32[0]))
+        AnviLLM.latent_moe!(out, moe, DevArray(h), DevArray(sc), nothing, buf, eps, DevArray(Int32[0]), 1, (y, w, x) -> AnviLLM.matvec!(y, w, x, DevArray(Int32[0])))
         ids, wts, want = moe_reference(w, h, sc, Float64(eps); k, scale)
         got_ids = Array(buf.lm_ids)
         @test sort(Int.(got_ids)) == ids
@@ -726,10 +739,372 @@ end
     buf = map(len -> len isa Tuple ? DevArray(zeros(len...)) : DevArray(zeros(Float32, len)), AnviLLM.buffers(moe, nothing))
     out = DevArray(zeros(Float32, n))
     sc = fill(10.0f0, n)
-    AnviLLM.latent_moe_column!(out, moe, DevArray(randn(rng, Float32, n)), DevArray(sc), buf, eps, DevArray(Int32[0]))
+    AnviLLM.latent_moe!(out, moe, DevArray(randn(rng, Float32, n)), DevArray(sc), nothing, buf, eps, DevArray(Int32[0]), 1, (y, w, x) -> AnviLLM.matvec!(y, w, x, DevArray(Int32[0])))
     p = sigmoid64.(Float64.(w.router) * Float64.(sc))
     @test sum(sort(p; rev = true)[1:k]) < 6.1035e-5
     @test Array(buf.lm_rw) ≈ sort(p; rev = true)[1:k] ./ 6.103515625e-5 .* scale rtol = 1.0e-4
+end
+
+@testitem "latent_moe! over 1 to COLS_MAX positions: each dense product within rounding of a Float64 product, the routing a Float64 routing's where the scores' gap allows" setup = [Dev, NanoRef] begin
+    using AnviLLM, GGUFForge, KernelAbstractions, Random
+
+    A = AnviLLM
+    E, k, scale, eps = 12, 4, 3.16f0, 1.0f-5
+    u = Base.eps(Float32) / 2
+    # A term of a product rounds at most four times relative to the Float64 product of the weight's dequantized value
+    # with the input, and a sum of K terms in any order K - 1 times: |y - ref| <= γ(K + 4) Σ |w x|.
+    γ(n) = n * u / (1 - n * u)
+    f64(x) = Float64.(x)
+    backend = KernelAbstractions.get_backend(DevArray(zeros(Float32, 1)))
+
+    # Q8_0 rows of `m` (`rows × cols`) and their dequantized values, scale `max |v| / 127` per block of 32.
+    function q8(m)
+        rows, cols = size(m)
+        raw = UInt8[]
+        deq = zeros(rows, cols)
+        for r in 1:rows, b in 0:(cols ÷ 32 - 1)
+            v = m[r, (32b + 1):(32b + 32)]
+            s = Float16(maximum(abs, v) / 127)
+            q = round.(Int8, clamp.(v ./ Float32(s), -127, 127))
+            h = reinterpret(UInt16, s)
+            append!(raw, (h % UInt8, (h >> 8) % UInt8), reinterpret(UInt8, q))
+            deq[r, (32b + 1):(32b + 32)] = Float64(s) .* q
+        end
+        return A.QWeight(DevArray(collect(reinterpret(A.weight_eltype(A.Q8_0Format()), raw))), A.Q8_0Format(), cols, rows), deq
+    end
+    f32(m) = A.QWeight(DevArray(vec(permutedims(m))), A.F32Format(), size(m, 2), size(m, 1))
+    qe(ms) = A.QWeight(DevArray(reduce(vcat, [vec(permutedims(m)) for m in ms])), A.F32Format(), size(first(ms), 2), size(first(ms), 1))
+    segments(w, T) = A.cols_schedule(w.fmt, w.K, w.M, T, backend).SK
+
+    # Each product, column by column, against the Float64 product of `W` with the input the kernel had.
+    within(got, W, x, K, M, T; extra = zeros(M * T)) = all(1:T) do t
+        xt = f64(x[((t - 1) * K + 1):(t * K)])
+        e = extra[((t - 1) * M + 1):(t * M)]
+        all(abs.(got[((t - 1) * M + 1):(t * M)] .- (W * xt .+ e)) .<= γ(K + 4 + !iszero(e)) .* (abs.(W) * abs.(xt) .+ abs.(e)))
+    end
+
+    # The products of a prompt chunk, through the state's own `chunk_matmul!`.
+    m = load_model(read_gguf(A.nemochonk_synthetic(; seed = 5)), DevArray; warm = false, nctx = 64)
+    st = ModelState(m, DevArray; nctx = 64, chunk = A.COLS_MAX)
+    pre = st.pre
+
+    rng = Xoshiro(7)
+    checked, total, last_moe = zeros(Int, 2), zeros(Int, 2), Ref{Any}(nothing)
+    # Small rows; and rows long enough that every dense product but the latent up projection and the shared down projection
+    # (at most 128 values) splits each row among segments. The long rows' router is scaled down and their bias spread out:
+    # the logits' bound grows with the row, and the k-th and (k + 1)-th scores must still be more than twice it apart for
+    # the routing to be checked. Its choice then follows mostly the bias (logits near 0.1 against a bias spread of 0.5), so the
+    # small case is the one whose routing catches a column mixed up in the logits.
+    for (case, (n, d, F, trials)) in enumerate(((32, 32, 64, 3), (4096, 64, 128, 1))), trial in 1:trials, T in 1:A.COLS_MAX
+        w = moe_weights(rng; n, d, F, E)
+        n > 1024 && (w = merge(w, (; router = w.router ./ 16, bias = 0.5f0 .* randn(rng, Float32, E))))
+        # The dense weights as Nano stores them: the router in F32, the latent projections and the shared block in Q8_0.
+        (down, Wdown), (lup, Wlup), (sup, Wsup), (sdown, Wsdown) = q8(w.down), q8(w.lup), q8(w.sup), q8(w.sdown)
+        moe = A.LatentMoE(f32(w.router), DevArray(w.bias), down, qe(w.up), qe(w.dn), DevArray(w.rnorm), lup, A.ReluSqFFN(sup, sdown); k, scale)
+        last_moe[] = moe
+        n > 1024 && @test all(wt -> segments(wt, T) > 1, (moe.router, down, sup))
+        buf = map(len -> len isa Tuple ? DevArray(zeros(len...)) : DevArray(zeros(Float32, len)), A.buffers(moe, nothing; tokens = T))
+        h, sc = randn(rng, Float32, n * T), randn(rng, Float32, n * T)
+        out = DevArray(zeros(Float32, n * T))
+        A.latent_moe!(out, moe, DevArray(h), DevArray(sc), nothing, buf, eps, DevArray(Int32[0]), T, A.chunk_products(pre, T))
+        host(v, len) = Array(v)[1:len]
+        logits, ids, rw = host(buf.lm_logits, E * T), host(buf.lm_ids, k * T), host(buf.lm_rw, k * T)
+        latent, acc, shared, sact = host(buf.lm_latent, d * T), host(buf.lm_acc, d * T), host(buf.lm_shared, n * T), host(buf.lm_sact, F * T)
+
+        Wr = f64(w.router)
+        @test within(logits, Wr, sc, n, E, T)
+        @test within(latent, Wdown, sc, n, d, T)
+        @test within(shared, Wsdown, sact, F, n, T)
+        @test within(Array(out), Wlup, acc, d, n, T; extra = f64(shared))
+        # The activations: `relusq_clamp` changes by at most 32 max(tanh sech²) = 64 / (3√3) < 12.32 times the change of its
+        # argument. Its Float32 evaluation is allowed 8u of the exact value, an empirical allowance (measured 4.1u on the
+        # CPU over 2e6 points; a device's tanh may differ).
+        @test all(1:T) do t
+            ht = f64(h[((t - 1) * n + 1):(t * n)])
+            ref = relusq64.(Wsup * ht)
+            all(abs.(sact[((t - 1) * F + 1):(t * F)] .- ref) .<= 12.32 .* γ(n + 4) .* (abs.(Wsup) * abs.(ht)) .+ 8u .* ref)
+        end
+
+        for t in 1:T
+            sct = f64(sc[((t - 1) * n + 1):(t * n)])
+            δ = maximum(γ(n + 4) .* (abs.(Wr) * abs.(sct)))
+            p = sigmoid64.(Wr * sct)
+            score = p .+ f64(w.bias)
+            order = sortperm(score; rev = true)
+            sel = sort(order[1:k] .- 1)
+            got = ids[((t - 1) * k + 1):(t * k)]
+            total[case] += 1
+            # A score is within δ / 4 + 6u of the Float64 score (the sigmoid's slope is at most 1/4; its Float32
+            # evaluation is allowed 4u, an empirical allowance (measured 1.5u on the CPU; a device's exp may differ); the
+            # bias's addition one rounding), which is at most δ once δ >= 8u: the choice can differ only where the k-th and
+            # (k + 1)-th scores are within 2δ.
+            score[order[k]] - score[order[k + 1]] > 2 * max(δ, 8u) || continue
+            checked[case] += 1
+            @test sort(Int.(got)) == sel
+            # The weights p / Σp * scale, each p within ε = δ / 4 + 4u, and k + 3 roundings of the quotient.
+            ε = δ / 4 + 4u
+            S = sum(p[order[1:k]])
+            for (j, e) in enumerate(got)
+                ref = p[e + 1] / S * scale
+                @test abs(rw[(t - 1) * k + j] - ref) <= scale * (ε / S + p[e + 1] * k * ε / S^2) + (k + 3) * u * ref
+            end
+            # The experts are the per-position kernels on the position's latent vector, choice and weights: bit for bit.
+            a = DevArray(zeros(Float32, F * k))
+            col(v, w) = DevArray(v[((t - 1) * w + 1):(t * w)])
+            A.matvec_gather!(moe.up_exps.fmt, a, moe.up_exps.data, col(latent, d), col(ids, k), d, F, 0)
+            a .= A.relusq_clamp.(a)
+            r = DevArray(zeros(Float32, d))
+            A.matvec_gather_routed!(moe.down_exps.fmt, DevArray(zeros(Float32, d * k)), r, moe.down_exps.data, a, col(ids, k), col(rw, k), F, d, F)
+            A.rmsnorm!(r, r, moe.routed_norm, eps, d)
+            @test Array(r) == acc[((t - 1) * d + 1):(t * d)]
+        end
+    end
+    # Most positions' choice is checked, in each case.
+    @test all(checked .>= 0.9 .* total)
+
+    # The rows per lane of an F32 product change between 5 and 6 columns, and with them, for some row counts, the segments
+    # per row and so the order of a column's sums. At such a row count the 11 columns of a chunk split 5 | 6 and 6 | 5
+    # give each column's product from a launch of 5 and one of 6: each within the bound, and not the same bits.
+    K = 4096
+    M = findfirst(M -> A.cols_schedule(A.F32Format(), K, M, 5, backend).SK != A.cols_schedule(A.F32Format(), K, M, 6, backend).SK, 1:2048)
+    @test !isnothing(M)
+    W = randn(rng, Float32, M, K) ./ sqrt(Float32(K))
+    router = f32(W)
+    x = randn(rng, Float32, 11K)
+    ys = map(((5, 6), (6, 5))) do split
+        y = zeros(Float32, 11M)
+        c = 0
+        for T in split
+            yT = DevArray(zeros(Float32, M * T))
+            A.chunk_products(pre, T)(yT, router, DevArray(x[(c * K + 1):((c + T) * K)]))
+            y[(c * M + 1):((c + T) * M)] = Array(yT)
+            c += T
+        end
+        @test within(y, f64(W), x, K, M, 11)
+        y
+    end
+    @test ys[1] != ys[2]
+
+    @test_throws "9 positions are not in 1:8" A.latent_moe!(DevArray(zeros(Float32, 9 * 32)), last_moe[], nothing, nothing, nothing, (;), eps, nothing, 9, nothing)
+    release!(st)
+    release!(m)
+end
+
+
+@testitem "predict_next! reads the streams with the next layer's read and gives its router's experts of largest sigmoid score plus bias" setup = [Dev, NanoRef] begin
+    using AnviLLM, Random
+
+    n, S, E, npred, P, T, scale, eps = 32, 3, 12, 6, 3, 4, 3.16f0, 1.0f-5
+    rng = Xoshiro(41)
+    router = randn(rng, Float32, E, n) ./ sqrt(Float32(n))
+    bias = 0.05f0 .* randn(rng, Float32, E)
+    w, norm = 0.4f0 .+ 0.1f0 .* randn(rng, Float32, S), 1 .+ 0.2f0 .* randn(rng, Float32, n)
+    x = randn(rng, Float32, S * n * T)
+    read = AnviLLM.HCRead(DevArray(w), DevArray(norm), eps)
+    qr = AnviLLM.QWeight(DevArray(vec(permutedims(router))), AnviLLM.F32Format(), n, E)
+    pred = DevArray(fill(Int32(-7), npred * T))
+    pred_rw = DevArray(zeros(Float32, npred * T))
+    logits, xn = DevArray(zeros(Float32, E)), DevArray(zeros(Float32, n))
+    predict(P) = AnviLLM.predict_next!(pred, pred_rw, logits, xn, read, qr, DevArray(bias), scale, DevArray(x), n, npred, P, DevArray(Int32[0]))
+    predict(P)
+    got, got_rw = Array(pred), Array(pred_rw)
+    for t in 1:P
+        streams = reshape(Float64.(x[((t - 1) * S * n + 1):(t * S * n)]), n, S)
+        p = sigmoid64.(Float64.(router) * rms64(streams * Float64.(w), Float64.(norm), Float64(eps)))
+        best = sortperm(p .+ Float64.(bias); rev = true)[1:npred]
+        r = ((t - 1) * npred + 1):(t * npred)
+        @test got[r] == best .- 1
+        # The weights `route_sigmoid_topk!` gives, though only the choice is fetched ahead.
+        @test got_rw[r] ≈ p[best] ./ sum(p[best]) .* scale rtol = 1.0e-4
+    end
+    # Positions past `P` are not predicted.
+    @test all(==(-7), got[(P * npred + 1):end])
+    predict(0)
+    @test Array(pred) == got
+end
+
+@testitem "routed layers predict the next routed layer; the last one and a draft head's layers predict nothing" begin
+    using AnviLLM
+
+    struct NoHost <: AnviLLM.OffloadHost end
+    pool = AnviLLM.ExpertPool(UInt8[], UInt8[], 1, 1, 2, 1)
+    layer(i; bias = Float32[i]) = AnviLLM.ExpertLayer(NoHost(), i, 16i, pool, UInt8[], UInt8[], UInt8[], 0, 0, 0, Float32[i, i], Float32[i], Float32(i), bias, 4)
+    off = (; layers = [layer(0), layer(1), layer(2)], heads = [layer(3)], plan = (; predict = true))
+    AnviLLM.link_layers!(off)
+    for (a, b) in zip(off.layers, off.layers[2:end])
+        @test a.has_next
+        @test a.next_router === b.router && a.next_bias === b.bias && a.next_escale === b.escale && a.next_prenorm === b.prenorm
+    end
+    @test !last(off.layers).has_next && !only(off.heads).has_next
+    @test AnviLLM.predicted_positions(last(off.layers), 1) == 0 && !AnviLLM.predicts(only(off.heads), 1)
+    @test_throws "differ in the types" AnviLLM.link_layers!((; layers = [layer(0), layer(1; bias = nothing)], heads = [], plan = (; predict = true)))
+    # An offload that does not predict links nothing.
+    off = (; layers = [layer(0), layer(1)], heads = [], plan = (; predict = false))
+    AnviLLM.link_layers!(off)
+    @test !any(l -> l.has_next, off.layers) && !AnviLLM.predicts(first(off.layers), 1)
+    # Unless `load_model` is told, a nemochonk model does not predict and the other recipes' models do.
+    @test !AnviLLM.predicts_experts(Val(:nemochonk))
+    @test all(a -> AnviLLM.predicts_experts(Val(a)), (:qwen35moe, :gemma4, :qwen4exp))
+end
+
+@testitem "the nemochonk trunk links its routed layers once all are built, and not without prediction" begin
+    using AnviLLM
+
+    struct NoHost <: AnviLLM.OffloadHost end
+    pool = AnviLLM.ExpertPool(UInt8[], UInt8[], 1, 1, 2, 1)
+    for predict in (true, false)
+        off = (; layers = AnviLLM.ExpertLayer[], heads = AnviLLM.ExpertLayer[], plan = (; predict))
+        # Blocks 0-2 have no experts; 3-5 are routed, as in the synthetic file.
+        function block(L)
+            if L >= 3
+                l = AnviLLM.ExpertLayer(NoHost(), L - 3, 16(L - 3), pool, UInt8[], UInt8[], UInt8[], 0, 0, 0, Float32[L], Float32[L], Float32(L), Float32[L], 4)
+                push!(off.layers, l)
+                @test !l.has_next
+            end
+            return L
+        end
+        @test AnviLLM.nemochonk_trunk(block, 6, (off, nothing)) == 0:5
+        @test [l.has_next for l in off.layers] == (predict ? [true, true, false] : [false, false, false])
+        predict && @test off.layers[1].next_router === off.layers[2].router
+    end
+    @test AnviLLM.nemochonk_trunk(identity, 2, nothing) == [0, 1]
+end
+
+@testitem "a direct break's prefetch neither evicts the break's experts or pending fills, nor waits, at the smallest pool" begin
+    using AnviLLM
+
+    E, k, nslots = 8, 2, 4
+    struct NoDevice <: AbstractVector{UInt8} end
+    Base.size(::NoDevice) = (0,)
+    pool = AnviLLM.ExpertPool(NoDevice(), NoDevice(), 16, 16, nslots, 1)
+    tab = fill(Int32(-1), 2E)
+    lck = ReentrantLock()
+    # An upload queue that nothing serves: every fill stays pending, and waiting for one would never return.
+    u = AnviLLM.Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing)
+    off = AnviLLM.ExpertOffload(
+        AnviLLM.ExpertPool[pool], AnviLLM.ExpertLayer[], zeros(Int32, 2E), E, k, 0, u, Int32[], Int32[], Int32[], Int32[],
+        -1, zeros(Int32, 4), (; tab), 0, false, AnviLLM.OffloadStats(), nothing, 0, Any[],
+        0, nothing, Threads.Atomic{Int}(0), false, nothing, zeros(Int32, 2E), zeros(Int32, E), Int32[], false, 0, 0, true, nothing, Ptr{UInt8}[], nothing,
+        (; predict = true), AnviLLM.ExpertLayer[],
+    )
+    bytes = zeros(UInt8, 16E)
+    for i in 0:1
+        push!(off.layers, AnviLLM.ExpertLayer(off, i, i * E, pool, bytes, bytes, bytes, 16, 0, 16, nothing, nothing, nothing, nothing, 4))
+    end
+    off.layers[1].has_next = true
+    layer, nxt = off.layers
+    @test !off.live
+    # Layer 0's break demands experts 3 and 5, which take two slots; the prediction for layer 1 has 3 ranks fetched ahead
+    # and finds two slots left.
+    off.epoch += 1
+    hsids = zeros(Int32, k)
+    AnviLLM.claim_slots!(off, layer, Int32[3, 5], hsids, k)
+    demanded = Int.(hsids .+ 1)
+    off.stats = AnviLLM.OffloadStats()
+    t = @elapsed AnviLLM.prefetch_ahead!(off, layer, Int32[0, 1, 2, 6], 1)
+    s = off.stats
+    @test s.prefetch_requested == 3 && s.prefetch_issued == 2 && s.prefetch_dropped == 1
+    @test t < 1
+    @test pool.key_of[demanded] == [3, 5]
+    @test sort(pool.key_of[setdiff(1:nslots, demanded)]) == [E + 0, E + 1]
+    @test all(==(1), pool.pending)
+    @test all(==(off.epoch), pool.stamp)
+    # The next break: layer 1 demands a predicted expert, a hit on its pending fill; an expert of layer 0 that is in a slot
+    # stays there although an earlier position's miss needs a slot.
+    off.epoch += 1
+    pool.pending .= 0
+    AnviLLM.claim_slots!(off, nxt, Int32[1, 7], hsids, k)
+    @test pool.key_of[hsids[1] + 1] == E + 1
+    @test off.stats.demand_hits == 1 && off.stats.demand_misses == 1
+    off.epoch += 1
+    pool.pending .= 0
+    keep = findfirst(==(E + 7), pool.key_of)
+    # The slot that keeps expert 7 is the least recently used: without the break's marks, the miss of expert 4 would take it.
+    AnviLLM.cool!(pool, keep)
+    AnviLLM.claim_slots!(off, nxt, Int32[4, 7], hsids, k)
+    @test hsids[2] + 1 == keep
+end
+
+@testitem "on_disk tells the experts that are only in the store's file" begin
+    using AnviLLM
+
+    store = (; tier = [AnviLLM.TIER_STATIC AnviLLM.TIER_HOST AnviLLM.TIER_DISK; AnviLLM.TIER_DISK AnviLLM.TIER_HOST AnviLLM.TIER_HOST])
+    @test [AnviLLM.on_disk(store, l, e) for l in 1:2, e in 0:2] == [false false true; true false false]
+    @test !AnviLLM.on_disk(nothing, 1, 0)
+end
+
+@testitem "latent_moe! with offloaded experts publishes the router's choice, predicts the next layer's experts into their own buffer, then waits" begin
+    using AnviLLM
+
+    function find_def(e, name)
+        e isa Expr || return nothing
+        e.head === :function && e.args[1] isa Expr && (e.args[1].args[1] === name) && return e
+        for a in e.args
+            r = find_def(a, name)
+            isnothing(r) || return r
+        end
+        return nothing
+    end
+    # The calls among `names` in source order, a dense product `mm!(y, moe.w, x)` as `:w`.
+    function calls_in_order!(out, e, names)
+        e isa Expr || return out
+        if e.head === :call && e.args[1] in names
+            p = e.args[1] === :mm! ? e.args[3] : nothing
+            push!(out, Meta.isexpr(p, :.) && p.args[1] === :moe ? p.args[2].value : e.args[1])
+        end
+        foreach(a -> calls_in_order!(out, a, names), e.args)
+        return out
+    end
+    has_expr(e, x) = e == x || (e isa Expr && any(a -> has_expr(a, x), e.args))
+    # `pred = v` as a named tuple's field.
+    field(v) = Expr(:kw, :pred, v)
+    src = Meta.parseall(read(joinpath(pkgdir(AnviLLM), "src", "latent_moe.jl"), String))
+    def = find_def(src, :latent_moe!)
+    @test !isnothing(def)
+    # The router before the publication; the latent projection and the shared block between the prediction and the wait.
+    names = (:mm!, :offload_publish!, :predict_next!, :relusq_ffn!, :offload_break!)
+    @test calls_in_order!(Symbol[], def, names) == [:router, :offload_publish!, :predict_next!, :latent_down, :relusq_ffn!, :offload_break!, :latent_up]
+    # The break reads the prediction from `lm_pred`, never from the ids the layer chose.
+    @test has_expr(def, field(:(buf.lm_pred)))
+    @test !has_expr(def, field(:(buf.lm_ids)))
+end
+
+@testitem "chunked prefill with the tiered store publishes before the latent projection and waits after the shared FFN" begin
+    using AnviLLM
+
+    function find_def(e, name)
+        e isa Expr || return nothing
+        e.head === :function && e.args[1] isa Expr && (e.args[1].args[1] === name) && return e
+        for a in e.args
+            r = find_def(a, name)
+            isnothing(r) || return r
+        end
+        return nothing
+    end
+    has_expr(e, x) = e == x || (e isa Expr && any(a -> has_expr(a, x), e.args))
+    # The calls among `names` in source order (not those in their arguments), a product of `moe.latent_down` as `:latent_down`.
+    function calls_in_order!(out, e, names)
+        e isa Expr || return out
+        e.head === :call && e.args[1] in names && return push!(out, has_expr(e, :(moe.latent_down)) ? :latent_down : e.args[1])
+        foreach(a -> calls_in_order!(out, a, names), e.args)
+        return out
+    end
+    src = Meta.parseall(read(joinpath(pkgdir(AnviLLM), "src", "nano_blocks.jl"), String))
+    def = find_def(src, :chunk_latent_moe!)
+    @test !isnothing(def)
+    names = (:route_sigmoid_topk!, :start_break!, :chunk_matmul!, :relusq_ffn!, :finish_break!, :offload_break!, :remap_tiles!, :matmul_experts!)
+    # The latent projection and the shared FFN run while the uploads the break started go on; the experts' products after the wait.
+    @test calls_in_order!(Symbol[], def, names) == [
+        :route_sigmoid_topk!, :start_break!, :latent_down, :relusq_ffn!, :finish_break!, :remap_tiles!, :matmul_experts!, :matmul_experts!, :chunk_matmul!,
+    ]
+    # Only an offloaded block's buffers have `lm_e2s`: every read of it is behind `isnothing(moe.offload) ||`.
+    guarded(e) = Meta.isexpr(e, :||) && e.args[1] == :(isnothing(moe.offload))
+    count_reads(e) = e == :(b.lm_e2s) ? 1 : (e isa Expr && !guarded(e) ? sum(count_reads, e.args; init = 0) : 0)
+    @test has_expr(def, :(b.lm_e2s))
+    @test iszero(count_reads(def))
+    # A direct break is the two halves in order.
+    def = find_def(Meta.parseall(read(joinpath(pkgdir(AnviLLM), "src", "offload.jl"), String)), :run_break!)
+    @test calls_in_order!(Symbol[], def, (:start_break!, :finish_break!, :wait_slots!, :stream_sync!)) == [:start_break!, :finish_break!]
 end
 
 @testitem "an indexed attention layer rejects a query, key or value norm" setup = [Dev, TIRef] begin
@@ -799,7 +1174,9 @@ end
     recurrent_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.RecurrentState]
     indexed_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.IndexedState]
     # One-part chunk products round to Float16 once more than forward!'s float32 columns do.
-    for (parts, tol) in ((1, 2.0e-2), (2, 2.0e-3)), chunk in (8, 16, 70)
+    # Without has_chunk_matmul a chunk holds at most SHORT_MAX positions.
+    chunks = unique((8, 16, AnviLLM.has_chunk_matmul(DEV_BACKEND) ? 70 : AnviLLM.SHORT_MAX))
+    for (parts, tol) in ((1, 2.0e-2), (2, 2.0e-3)), chunk in chunks
         st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = parts, cache_k = F32Format(), cache_v = F32Format())
         logits = prefill!(st, m, toks)
         got = Array(logits)
@@ -1059,7 +1436,7 @@ end
     cal = AnviLLM.write_calibration(joinpath(mktempdir(), "tier.experts.toml"), f, counts)
 
     # One MiB of static slots and one of host tier hold a few experts each; the rest of the 48 are on disk.
-    tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal)
+    tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal, expert_predict = true)
     mib = tiny_cache_mib(f, DevArray; tiers...)
     m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, tiers...)
     tier = m.offload.store.tier
@@ -1067,15 +1444,78 @@ end
     @test hash_run(m, DevArray; graphs = true) == expected
     s = offload_stats(m)
     @test s.static_hits > 0 && s.host_misses > 0 && s.disk_reads > 0
-    @test s.demand_misses == s.host_misses + s.disk_reads
+    @test s.demand_misses + s.prefetch_issued == s.host_misses + s.disk_reads
+    @test s.prefetch_issued > 0
     reset_offload_stats!(m)
     @test hash_run(m, DevArray; graphs = false) == expected
     @test offload_stats(m).disk_reads > 0
+
+    # A prediction of experts that are only in the file and in no slot fetches none of them ahead, while the same
+    # prediction of host-tier experts in no slot does. The idle offload's slots of a layer with both are emptied first.
+    off = m.offload
+    AnviLLM.wait_idle!(off.uploader)
+    AnviLLM.reclaim!(off, true)
+    tiers_of(l) = [off.store.tier[l.index + 1, e + 1] for e in 0:(off.E - 1)]
+    i = findlast(l -> AnviLLM.TIER_DISK in tiers_of(l) && AnviLLM.TIER_HOST in tiers_of(l), off.layers)
+    @test !isnothing(i) && i > 1
+    layer, nxt = off.layers[i - 1], off.layers[i]
+    @test layer.has_next
+    function absent(t)
+        es = Int32[e for e in 0:(off.E - 1) if off.store.tier[nxt.index + 1, e + 1] == t]
+        for e in es
+            slot = off.slot_of[nxt.base + e + 1]
+            0 < slot <= nxt.pool.nslots && AnviLLM.empty_slot!(off, nxt.pool, slot)
+        end
+        @test all(e -> iszero(off.slot_of[nxt.base + e + 1]), es)
+        return [es[mod1(j, length(es))] for j in 1:(layer.npred)]
+    end
+    reset_offload_stats!(m)
+    AnviLLM.prefetch_ahead!(off, layer, absent(AnviLLM.TIER_DISK), 1)
+    AnviLLM.wait_idle!(off.uploader)
+    s = offload_stats(m)
+    @test s.prefetch_requested == 0 && s.disk_reads == 0
+    reset_offload_stats!(m)
+    AnviLLM.prefetch_ahead!(off, layer, absent(AnviLLM.TIER_HOST), 1)
+    AnviLLM.wait_idle!(off.uploader)
+    @test offload_stats(m).prefetch_requested > 0
     release!(m)
 
     # Without a calibration the experts are ranked in layer order; the host tier alone changes no result.
     m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, expert_host_mib = 1)
     @test hash_run(m, DevArray; graphs = true) == expected
+    release!(m)
+end
+
+@testitem "offloaded nemochonk issues predicted uploads and predicts some experts right" setup = [Dev, TierSetup] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    expected = hash_run(m, DevArray; graphs = true)
+    release!(m)
+    mib = tiny_cache_mib(f, DevArray)
+    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, expert_predict = true)
+    off = m.offload
+    # Each routed layer predicts the next one's experts with that layer's router and bias; the last predicts nothing.
+    moes = AnviLLM.moe_blocks(m)
+    @test [l.has_next for l in off.layers] == [fill(true, length(moes) - 1); false]
+    @test all(i -> off.layers[i].next_router === moes[i + 1].router && off.layers[i].next_bias === moes[i + 1].bias, 1:(length(moes) - 1))
+    for graphs in (true, false)
+        reset_offload_stats!(m)
+        @test hash_run(m, DevArray; graphs) == expected
+        s = offload_stats(m)
+        @test s.predicted > 0 && s.predicted_right > 0
+        @test s.prefetch_issued > 0
+    end
+    release!(m)
+
+    # By default no layer predicts or fetches ahead, and the logits are the same.
+    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib)
+    @test !any(l -> l.has_next, m.offload.layers)
+    reset_offload_stats!(m)
+    @test hash_run(m, DevArray; graphs = true) == expected
+    s = offload_stats(m)
+    @test s.predicted == 0 && s.prefetch_requested == 0 && s.prefetch_issued == 0
     release!(m)
 end
 
@@ -1444,7 +1884,7 @@ end
         return f
     end
 
-    # A model of `f` with tiered experts (static, host and disk tiers, a calibration and the smallest cache) and a reserved layer
+    # A model of `f` with tiered experts (static, host and disk tiers, a calibration and the smallest cache), predicting, and a reserved layer
     # for its head's experts; `f` is written to a file, which the store reads.
     function load_tiered(f, DevArray, TierSetup; mtp = true)
         path = AnviLLM.write_synthetic_gguf(joinpath(mktempdir(), "tier.gguf"), f)
@@ -1453,7 +1893,7 @@ end
         counts = AnviLLM.record_expert_counts(m, [Int32.(mod.(7 .* (1:5) .+ 3, 500))]; tokens = 12)
         release!(m)
         cal = AnviLLM.write_calibration(joinpath(mktempdir(), "tier.experts.toml"), fm, counts)
-        tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal, expert_mtp = mtp)
+        tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal, expert_mtp = mtp, expert_predict = true)
         mib = TierSetup.tiny_cache_mib(fm, DevArray; tiers...)
         return fm, load_model(fm, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, tiers...)
     end
@@ -1665,6 +2105,8 @@ end
     @test length(off.heads) == 1 && length(off.layers) == ntrunk
     layer = only(off.heads)
     @test layer.index == ntrunk
+    # The head's layer is never predicted: the trunk's last routed layer predicts nothing, nor does the head's.
+    @test !layer.has_next && [l.has_next for l in off.layers] == [fill(true, ntrunk - 1); false]
     ds = DraftState(head, DevArray; nctx = 64, chunk = 8)
     reset_offload_stats!(m)
     @test AnviLLM.draft_rows!(ds, head, [5, 9, 17], h, 0) |> Array == want_rows

@@ -9,6 +9,11 @@
 # products, so the sums differ from its by float rounding.
 
 const COLS_MAX = 8
+# Chunks of up to `SHORT_MAX` positions (a speculative verification block) take `prefill!`'s short route:
+# recorded and replayed launches, `attention!` `COLS_MAX` positions per launch, and every position's
+# logits by `cols_project!`. Their other products take `matmul!` beyond `COLS_MAX` positions, or
+# `cols_project!` on a backend without `has_chunk_matmul`.
+const SHORT_MAX = 16
 # Lanes sharing a row, at most the reduction width. A Q4_K or Q5_K chunk spans 64 contiguous
 # activations and a Q8_0 chunk 32, so each lane of a row reads activations from a cache line
 # of its own; with few lanes per row, the lanes of a wavefront (on other rows) read the same
@@ -20,6 +25,9 @@ cols_lanes(fmt) = typemax(Int)
 # Rows per lane for `T` columns. Each adds `T` sums and a fetched chunk to the lane's
 # registers and shares the lane's activation loads. A lane keeps at most 16 sums: with 24 or
 # more the kernel allocates its tuples of sums on the heap.
+# The rows per lane of the other formats depend on `T`, and the segments per row (`split_segments`) on the rows per
+# lane, so a column's sums are added in an order that depends on how many columns share the launch: the same column
+# in chunks of different sizes can differ in its last bits, within the product's rounding bound.
 cols_rows(::Union{Q4KFormat, Q5KFormat, Q8_0Format}, T) = 2
 cols_rows(fmt, T) = clamp(16 ÷ T, 1, 4)
 # Lanes below which the rows' chunks are split among segments (`split_segments`).
@@ -124,11 +132,22 @@ end
     return nothing
 end
 
+# The launch of `matvec_cols!` for `T` columns of a `K × M`-weight: `L` chunks per row, `Lphys` lanes per row segment, `R`
+# rows per lane and `SK` segments per row.
+function cols_schedule(fmt, K, M, T, backend)
+    L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
+    Lphys = min(cols_lanes(fmt), tiling(L, backend)[1])
+    WG = workgroup(fmt)
+    R = cols_rows(fmt, T)
+    return (; L, Lphys, WG, R, SK = split_segments(M, R, 1, Lphys, L, WG, cols_split_lanes(fmt)))
+end
+
 """
     matvec_cols!(y, w::QWeight, x, T; ldy = w.M, yoff = 0) -> y
 
 `y[(t - 1) * ldy + yoff + r] = (W x_t)[r]` for the `T <= COLS_MAX` activation vectors
-`x_t = x[(t - 1) * w.K .+ (1:w.K)]`: the products `matvec!` gives, up to float rounding.
+`x_t = x[(t - 1) * w.K .+ (1:w.K)]`: the products `matvec!` gives, up to float rounding. The order of a column's sums, and so
+its rounding, depends on `T` (`cols_schedule`).
 """
 function matvec_cols!(y::DenseVec{Float32}, w::QWeight, x::DenseVec{Float32}, T::Integer; ldy::Integer = w.M, yoff::Integer = 0)
     (; fmt, K, M) = w
@@ -137,15 +156,23 @@ function matvec_cols!(y::DenseVec{Float32}, w::QWeight, x::DenseVec{Float32}, T:
         throw(ArgumentError(lazy"y has $(length(y)) values; $T columns of M = $M at ldy = $ldy, yoff = $yoff need $((T - 1) * ldy + yoff + M)"))
     check_matvec_args(K, M, K, T, length(w.data) * sizeof(eltype(w.data)), block_bytes(fmt), block_elems(fmt), length(x), T * M) == 1 ||
         throw(ArgumentError("matvec_cols! takes a weight of one matrix"))
-    L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
     backend = KernelAbstractions.get_backend(w.data)
-    Lphys = min(cols_lanes(fmt), tiling(L, backend)[1])
-    WG = workgroup(fmt)
-
-    R = cols_rows(fmt, T)
-    SK = split_segments(M, R, 1, Lphys, L, WG, cols_split_lanes(fmt))
+    (; L, Lphys, WG, R, SK) = cols_schedule(fmt, K, M, T, backend)
     nreps = cld(L, Lphys * SK)
     groups = padded_groups(cld(M, WG ÷ Lphys ÷ SK * R), WG)
     mv_cols!(backend, WG)(y, w.data, x, fmt, Int(ldy), Int(yoff), Val(K), Val(M), Val(Int(T)), Val(Lphys), Val(nreps), Val(WG), Val(R), Val(SK), backend; ndrange = groups * WG)
+    return y
+end
+
+# `y[(t - 1) * ldy + yoff + r] = (W x_t)[r]` for any number `T` of columns of `x`, `COLS_MAX` columns
+# per `matvec_cols!` launch from the first. A column's sum order depends on its launch's column count only
+# through `cols_rows` (rows per lane, which sets the row segments); for the formats whose `cols_rows` is
+# constant (Q4_K, Q5_K, Q8_0) a column's product equals the one a launch of fewer columns gives it, bit for
+# bit. For other formats they may differ in the last bits.
+function cols_project!(y, w::QWeight, x, T; ldy = w.M, yoff = 0)
+    for t0 in 0:COLS_MAX:(T - 1)
+        nc = min(COLS_MAX, T - t0)
+        matvec_cols!(view(y, (t0 * ldy + 1):length(y)), w, view(x, (t0 * w.K + 1):((t0 + nc) * w.K)), nc; ldy, yoff)
+    end
     return y
 end

@@ -6,6 +6,8 @@
 # decode passes then continue on) and of src/offload.jl ("other-prompt"), then three passes of 64 tokens, pass 1
 # discarded. Every cell runs plain decoding and the speculator at 1, 2 and 3 drafts per cycle from the same prefill.
 # Greedy speculative output must equal plain output token for token over the 192 tokens of the three passes.
+# PREDICT=1 loads the model with next-layer expert prediction (`expert_predict = true`); the default,
+# PREDICT=0, loads it without.
 using AnviLLM, GGUFForge, AMDGPU, Printf
 
 # Device free memory, printed so that a log shows how close a stage came to the card's limit.
@@ -17,12 +19,13 @@ end
 function load(path)
     cal = get(ENV, "CAL", "0") == "1" ? string(first(splitext(path)), ".experts.toml") : nothing
     mib(k, d) = parse(Int, get(ENV, k, string(d)))
+    predict = parse(Bool, get(ENV, "PREDICT", "0"))
     f = read_gguf(path)
-    println("Threads.nthreads() = ", Threads.nthreads(), "; static ", mib("STATIC_MIB", 0), " MiB, cache ", mib("CACHE_MIB", 4096), " MiB, host ", mib("HOST_MIB", 0), " MiB, calibration ", cal); flush(stdout)
+    println("Threads.nthreads() = ", Threads.nthreads(), "; static ", mib("STATIC_MIB", 0), " MiB, cache ", mib("CACHE_MIB", 4096), " MiB, host ", mib("HOST_MIB", 0), " MiB, calibration ", cal, ", prediction ", predict); flush(stdout)
     t0 = time()
     m = load_model(
         f, ROCArray; nctx = 9000, expert_cache_mib = mib("CACHE_MIB", 4096), expert_static_mib = mib("STATIC_MIB", 0),
-        expert_host_mib = mib("HOST_MIB", 0), expert_calibration = cal, expert_mtp = true,
+        expert_host_mib = mib("HOST_MIB", 0), expert_calibration = cal, expert_mtp = true, expert_predict = predict,
     )
     head = AnviLLM.load_draft_head(f, ROCArray, m; shared = true)
     AMDGPU.synchronize()

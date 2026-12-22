@@ -282,16 +282,18 @@ the step's logits contain NaN and the next `forward!` throws.
 With `graphs` (the default on a backend with `has_graphs`, such as AMDGPU, unless
 `persistent`), `forward!` records each step's launches once and replays them while the
 blocks' `grid_key`s stay the same (for attention, every 64 positions), with the same
-results as launching them; `prefill!` does the same for each chunk of up to `COLS_MAX`
-positions, by its size.
+results as launching them; `prefill!` does the same for each chunk of up to `SHORT_MAX`
+positions (`COLS_MAX` with offloaded experts), by its size, whose first and last positions
+have the same `grid_key`s; other chunks launch directly.
 
 With `chunk > 0`, the state can also run prompts `chunk` positions at a time ([`prefill!`](@ref)):
 it holds buffers for a chunk, and each sliding window's cache holds `window + chunk - 1`
 positions. The chunk's matrix products take `prefill_parts` `Float16` parts of each value
 (1 or 2, see `matmul!`). Models with blocks that have no chunk path throw `ArgumentError`, as
-does a `chunk` above `COLS_MAX` on a backend without `has_chunk_matmul` (products of a
-whole chunk). Without `mma_tile`, such a chunk attends up to `COLS_MAX` positions per launch
-of `attention!`.
+does a `chunk` above `SHORT_MAX` on a backend without `has_chunk_matmul` (products of a
+whole chunk), and a `chunk` above `COLS_MAX` with offloaded experts on a backend without
+`mma_tile`. A chunk of up to `SHORT_MAX` positions, and without `mma_tile` any chunk,
+attends up to `COLS_MAX` positions per launch of `attention!`.
 
 With `capture`, 0-based layer indices in ascending order (each layer once), every chunk also
 copies the residual stream entering those layers into a buffer of the state, read with
@@ -353,8 +355,8 @@ end
 Recorded{H, N}() where {H, N} = Recorded{H, N}(ntuple(_ -> -1, Val(N)), nothing)
 
 # A state's recorded launches: the step at a position whose grid keys (`keys`, the model's
-# distinct `grid_keys`) gave `key`, and in `chunks[T]` a chunk of `T <= COLS_MAX` positions,
-# keyed by whether it forms the last position's logits and its last position's grid keys.
+# distinct `grid_keys`) gave `key`, and in `chunks[T]` a chunk of `T <= SHORT_MAX` positions,
+# keyed by `chunk_key`: whether it forms the last position's logits and its last position's grid keys.
 mutable struct StepGraphs{H, K <: Tuple, N, C}
     keys::K
     key::NTuple{N, Int}
@@ -363,7 +365,7 @@ mutable struct StepGraphs{H, K <: Tuple, N, C}
 end
 StepGraphs{H}(keys::Tuple) where {H} =
     StepGraphs{H, typeof(keys), length(keys), Recorded{H, length(keys) + 1}}(
-    keys, ntuple(_ -> -1, length(keys)), nothing, [Recorded{H, length(keys) + 1}() for _ in 1:COLS_MAX],
+    keys, ntuple(_ -> -1, length(keys)), nothing, [Recorded{H, length(keys) + 1}() for _ in 1:SHORT_MAX],
 )
 
 function StepGraphs(m::Model, backend)
@@ -458,8 +460,10 @@ function build_state(
             throw(ArgumentError(lazy"capture = $(repr(capture)) names layers outside 0:$(nlayers(m) - 1)"))
     end
     prefill_parts in (1, 2) || throw(ArgumentError(lazy"prefill_parts must be 1 or 2, got $prefill_parts"))
-    chunk <= COLS_MAX || has_chunk_matmul(get_backend(m.ids0)) ||
-        throw(ArgumentError(lazy"chunk = $chunk needs has_chunk_matmul, which $(get_backend(m.ids0)) does not provide; without it a chunk holds at most $COLS_MAX positions"))
+    chunk <= SHORT_MAX || has_chunk_matmul(get_backend(m.ids0)) ||
+        throw(ArgumentError(lazy"chunk = $chunk needs has_chunk_matmul, which $(get_backend(m.ids0)) does not provide; without it a chunk holds at most $SHORT_MAX positions"))
+    chunk <= COLS_MAX || isnothing(m.offload) || mma_products(get_backend(m.ids0)) ||
+        throw(ArgumentError(lazy"chunk = $chunk with offloaded experts needs the tile multiplies (mma_tile), which $(get_backend(m.ids0)) does not provide; without them a chunk holds at most $COLS_MAX positions"))
     persistent && !has_grid_sync(get_backend(m.ids0)) &&
         throw(ArgumentError(lazy"persistent = true needs device-scope atomics, which $(get_backend(m.ids0)) does not provide"))
     graphs && persistent &&
@@ -686,11 +690,15 @@ Sets the current token (`st.row`) to the argmax of `st.logits`, on the device.
 """
 greedy!(st::ModelState) = greedy!(st.row, st.logits, st.bestv, st.besti)
 
+# Whether an architecture's offloaded layers predict the next layer's experts unless `load_model` is told
+# (`expert_predict`); a recipe whose breaks cost more than the prediction saves defines its own method.
+predicts_experts(::Val) = true
+
 """
     load_model(f::GGUFForge.GGUFFile, to_device; warm = true, nctx = 4096, cache_k = F16Format(),
                cache_v = F16Format(),
                expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing,
-               trace_experts = false, expert_prefetch = 0, expert_mtp = false, rope = RopeScaling()) -> Model
+               trace_experts = false, expert_prefetch = 0, expert_predict = nothing, expert_mtp = false, rope = RopeScaling()) -> Model
 
 The model in GGUF file `f`, its weights moved to the device by `to_device` (e.g.
 `ROCArray`), built by the recipe registered for its `general.architecture`. Throws
@@ -711,9 +719,10 @@ With `expert_cache_mib`, the experts of a mixture-of-experts model (recipes `qwe
 memory, in the mapped file, and the device holds that many MiB of expert slots filled as tokens
 choose experts (src/offload.jl); the results are those of a model with every expert on the device.
 It needs Julia to run with at least two threads. With `trace_experts`, the offload records every
-expert a break demanded (`m.offload.trace`). Each layer starts uploading the
+expert a break demanded (`m.offload.trace`). With `expert_predict = true`, each layer starts uploading the
 `expert_prefetch` experts its router ranks best for the next layer (at least the number the model
-routes to; 0: that number).
+routes to; 0: that number); with `expert_predict = false`, no layer predicts the next layer's experts or fetches them ahead.
+The default, `nothing`, is the recipe's choice: `nemochonk` does not predict, the other recipes do.
 
 With `expert_host_mib` or an `expert_calibration` (the path of a file [`write_calibration`](@ref) wrote for this model), the
 experts are kept in three tiers (src/expert_store.jl) instead of the mapped file, which is then not read at all: the experts
@@ -733,7 +742,8 @@ function load_model(
         f::GGUFForge.GGUFFile, to_device; warm::Bool = true, nctx::Integer = 4096,
         cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format(),
         expert_cache_mib::Union{Nothing, Integer} = nothing, expert_static_mib::Integer = 0, expert_host_mib::Integer = 0,
-        expert_calibration::Union{Nothing, AbstractString} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0, expert_mtp::Bool = false,
+        expert_calibration::Union{Nothing, AbstractString} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0, expert_predict::Union{Nothing, Bool} = nothing,
+        expert_mtp::Bool = false,
         rope::RopeScaling = NO_ROPE_SCALING,
     )
     arch = get(f.metadata, "general.architecture", nothing)
@@ -766,7 +776,7 @@ function load_model(
     if tiered
         store = ExpertStore(f, counts; backend, vram_static_bytes = Int(expert_static_mib) << 20, host_bytes = Int(expert_host_mib) << 20, mtp = expert_mtp)
     end
-    offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch, store, mtp = expert_mtp)
+    offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch, predict = something(expert_predict, predicts_experts(Val(Symbol(arch)))), store, mtp = expert_mtp)
     loader = WeightLoader(to_device; deferred = warm, offload, rope)
     m = nothing
     try
