@@ -907,3 +907,87 @@ end
     @test isdefined(KernelAbstractions.POCL.AS, :CrossWorkgroup)
     @test hasmethod(AnviLLM.Adapt.adapt_structure, Tuple{KernelAbstractions.POCL.KernelAdaptor, AnviLLM.ArrayView{Float32}})
 end
+
+@testitem "IQ3_S launch defaults: 8 lanes at K = 768, two rows up to 4096 rows, 64-thread routed groups; within rounding of a Float64 product" setup = [GGMLRef, Dev] begin
+    using KernelAbstractions, Random
+
+    A = AnviLLM
+    fmt = IQ3_SFormat()
+    backend = KernelAbstractions.get_backend(DevArray(zeros(Float32, 1)))
+    lanes(fmt, K, nu) = min(A.mv_lanes(fmt, K, nu, backend), A.tiling(A.chunks_per_block(fmt) * (K ÷ block_elems(fmt)), backend)[1])
+
+    # The new defaults, and the old ones for the shapes and formats they exclude.
+    @test lanes(fmt, 768, 1) == lanes(fmt, 768, 10) == 8
+    @test lanes(fmt, 3072, 1) == lanes(fmt, 1024, 10) == 32
+    @test lanes(Q8_0Format(), 768, 1) == 32
+    @test lanes(Q4KFormat(), 3072, 1) == 8 && lanes(Q4KFormat(), 3072, 10) == 32
+    @test A.rows_per_segment(fmt, 768, 4096, 10, backend) == A.rows_per_segment(fmt, 3072, 4, 1, backend) == 2
+    @test A.rows_per_segment(fmt, 3072, 12288, 1, backend) == A.rows_per_segment(fmt, 3072, 4097, 1, backend) == 1
+    @test A.rows_per_segment(Q8_0Format(), 3072, 4096, 1, backend) == 1
+    @test A.rw_workgroup(fmt) == 64 && A.workgroup(fmt) == 256
+    @test A.rw_workgroup(Q8_0Format()) == A.workgroup(Q8_0Format()) == 256
+    @test A.rw_workgroup(Q4KFormat()) == A.workgroup(Q4KFormat())
+    # At Nano's IQ3_S shapes (K, M, slots) the second row per lane leaves the segments per row,
+    # and so the summation order, as one row gives.
+    for (K, M, nu) in ((768, 4096, 10), (768, 3072, 1), (3072, 768, 1), (3072, 4, 1), (6144, 3072, 1), (12288, 3072, 1))
+        L = A.chunks_per_block(fmt) * (K ÷ block_elems(fmt))
+        Lp = lanes(fmt, K, nu)
+        target = Lp < 32 ? A.cols_split_lanes(fmt) : A.SPLIT_LANES
+        sk(R) = A.split_segments(M, R, nu, Lp, L, A.workgroup(fmt), target)
+        @test sk(A.rows_per_segment(fmt, K, M, nu, backend)) == sk(1)
+    end
+
+    # Each product is compared with the Float64 product of ggml's dequantized values `v`. A
+    # kernel term rounds at most four times relative to that value (the two scale products,
+    # `v` itself, the product with x), and a sum of K terms in any order K - 1 times, so
+    # |y - ref| <= γ(K + 4) Σ |v| |x|, γ(n) = n u / (1 - n u), u = eps(Float32) / 2. A routed
+    # output adds a product with the routing weight and one sum per slot: γ(K + 5 + nu).
+    γ(n) = n * (eps(Float32) / 2) / (1 - n * (eps(Float32) / 2))
+    be, bb = block_elems(fmt), block_bytes(fmt)
+    rng = MersenneTwister(2028)
+    function weights(ne, K, M)
+        raw = rand(rng, UInt8, ne * M * (K ÷ be) * bb)
+        for b in 0:(length(raw) ÷ bb - 1)
+            h = reinterpret(UInt16, Float16(0.5 + 0.5 * rand(rng)))
+            raw[b * bb + 1] = h % UInt8
+            raw[b * bb + 2] = (h >> 8) % UInt8
+        end
+        return raw
+    end
+    rowdot(raw, K, row, x) = (v = Float64.(ggml_row(raw, :IQ3_S, row * (K ÷ be) * bb, K, (K ÷ be) * bb)); (sum(v .* x), sum(abs.(v .* x))))
+
+    # 8 lanes, one segment, 3 chunks per lane (768→4096, 10 slots); 8 lanes, 2 segments, an odd
+    # row count; 32 lanes, 2 segments, 2 rows (3072→4); one row past 4096 rows.
+    for (K, M, nu, ne, xstride) in ((768, 4096, 10, 12, 0), (768, 37, 10, 12, 768), (3072, 4, 1, 1, 0), (3072, 4097, 1, 1, 0))
+        raw = weights(ne, K, M)
+        ids = Int32.(randperm(rng, ne)[1:nu] .- 1)
+        x = randn(rng, Float32, iszero(xstride) ? K : nu * K)
+        y = devzeros(Float32, M * nu)
+        matvec_gather!(fmt, y, DevArray(collect(reinterpret(A.weight_eltype(fmt), raw))), DevArray(x), DevArray(ids), K, M, xstride)
+        got = Array(y)
+        bad = 0
+        for s in 1:nu, r in 0:(M - 1)
+            ref, mag = rowdot(raw, K, Int(ids[s]) * M + r, Float64.(x[((s - 1) * xstride + 1):((s - 1) * xstride + K)]))
+            bad += abs(got[(s - 1) * M + r + 1] - ref) > γ(K + 4) * mag
+        end
+        @test iszero(bad)
+        iszero(bad) || @info "IQ3_S matvec outside the rounding bound" K M nu bad
+    end
+
+    # Routed: 64 threads, 2 segments of 32 lanes adding 10 slots.
+    K, M, nu, ne = 1024, 50, 10, 12
+    raw = weights(ne, K, M)
+    ids = Int32.(randperm(rng, ne)[1:nu] .- 1)
+    rw = rand(rng, Float32, nu)
+    x = randn(rng, Float32, nu * K)
+    yout = devzeros(Float32, M)
+    A.matvec_gather_routed!(fmt, devzeros(Float32, nu * M), yout, DevArray(collect(reinterpret(A.weight_eltype(fmt), raw))), DevArray(x), DevArray(ids), DevArray(rw), K, M, K)
+    got = Array(yout)
+    bad = count(0:(M - 1)) do r
+        terms = [rowdot(raw, K, Int(ids[s]) * M + r, Float64.(x[((s - 1) * K + 1):(s * K)])) for s in 1:nu]
+        ref = sum(rw[s] * terms[s][1] for s in 1:nu)
+        mag = sum(rw[s] * terms[s][2] for s in 1:nu)
+        abs(got[r + 1] - ref) > γ(K + 5 + nu) * mag
+    end
+    @test iszero(bad)
+end

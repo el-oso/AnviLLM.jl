@@ -185,11 +185,11 @@ rows_per_segment(fmt, K, M, nu, backend) = rows_per_segment(fmt, K, M, nu)
 # reduction width a lane reads the activations of a run of chunks while lanes on other rows
 # of its wavefront read the same lines, and it fetches each chunk only when it multiplies it,
 # leaving the registers to its `R` rows.
-mv_lanes(fmt, nu) = typemax(Int)
+mv_lanes(fmt, K, nu) = typemax(Int)
 mv2_lanes(fmt, nu) = typemax(Int)
-# The lanes on `backend`: `mv_lanes(fmt, nu)` and `mv2_lanes(fmt, nu)` unless the backend's
+# The lanes on `backend`: `mv_lanes(fmt, K, nu)` and `mv2_lanes(fmt, nu)` unless the backend's
 # extension defines a method.
-mv_lanes(fmt, nu, backend) = mv_lanes(fmt, nu)
+mv_lanes(fmt, K, nu, backend) = mv_lanes(fmt, K, nu)
 mv2_lanes(fmt, nu, backend) = mv2_lanes(fmt, nu)
 
 # Segments sharing each row (`mv_id!`'s `SK`): doubled while the launch would keep fewer
@@ -219,10 +219,12 @@ function launch_mv_id!(fmt, y::DenseVec{Float32}, w::DenseVec, x::DenseVec{Float
     backend = KernelAbstractions.get_backend(w)
     single_matvec!(fmt, y, w, x, ids, K, M, backend) && return nothing
     width, _ = tiling(L, backend)
-    Lphys = min(mv_lanes(fmt, nu, backend), width)
+    Lphys = min(mv_lanes(fmt, K, nu, backend), width)
     WG = workgroup(fmt)
     R = rows_per_segment(fmt, K, M, nu, backend)
     SK = split_segments(M, R, nu, Lphys, L, WG, Lphys < width ? cols_split_lanes(fmt) : SPLIT_LANES)
+    # `combine_segments!` stores `R` sums per segment in `WG` values of workgroup memory.
+    SK == 1 || R <= Lphys || throw(ArgumentError(lazy"$R rows per lane exceed the $Lphys lanes of a segment, with $SK segments per row"))
     nreps = cld(L, Lphys * SK)
     rows_per_wg = WG ÷ Lphys ÷ SK * R
     gx = padded_groups(cld(M, rows_per_wg), WG)
@@ -317,6 +319,11 @@ function launch_mv_id2!(fmt, y1::DenseVec{Float32}, y2::DenseVec{Float32}, w1::D
     return nothing
 end
 
+# Threads per workgroup of `mv_id_rw!`: `workgroup(fmt)` unless the format defines its own
+# (contracts.jl). It sets the number of segments a row's slots are spread over, and so the
+# order in which the slot sums are added.
+rw_workgroup(fmt) = workgroup(fmt)
+
 # Matvec with each slot's routing weight folded in and the slots summed into `yout`, in one
 # launch: a workgroup's `S = WG ÷ Lphys` segments share one row, segment `seg` taking slots
 # `seg`, `seg + S`, …, and their sums are added in workgroup memory in segment order. With
@@ -357,7 +364,7 @@ function launch_mv_id_rw!(fmt, ystage::DenseVec{Float32}, yout::DenseVec{Float32
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
     backend = KernelAbstractions.get_backend(w)
     Lphys, nreps = tiling(L, backend)
-    WG = workgroup(fmt)
+    WG = rw_workgroup(fmt)
     kern = mv_id_rw!(backend, WG)
     kern(yout, w, x, ids, rw, fmt, nu, Val(K), Val(M), Val(xstride), Val(Lphys), Val(nreps), Val(WG), backend; ndrange = padded_groups(M, WG) * WG)
     return nothing

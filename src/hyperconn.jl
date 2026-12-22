@@ -341,7 +341,7 @@ function hc_mv_geometry(w::QWeight, backend)
     fmt, K, M = w.fmt, w.K, w.M
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
     width, _ = tiling(L, backend)
-    Lphys = min(mv_lanes(fmt, 1, backend), width)
+    Lphys = min(mv_lanes(fmt, K, 1, backend), width)
     WG = workgroup(fmt)
     R = rows_per_segment(fmt, K, M, 1, backend)
     return (; Lphys, WG, R, SK = 1, nreps = cld(L, Lphys), PF = Lphys == width, gx = padded_groups(cld(M, WG ÷ Lphys * R), WG))
@@ -383,7 +383,7 @@ function hc_up!(x, h, b, mix::HCMix, prev, o)
     backend = get_backend(x)
     L = chunks_per_block(up.fmt) * (up.K ÷ block_elems(up.fmt))
     width, _ = tiling(L, backend)
-    Lphys = min(mv_lanes(up.fmt, 1, backend), width)
+    Lphys = min(mv_lanes(up.fmt, up.K, 1, backend), width)
     gx = padded_groups(cld(n, HC_UP_WG ÷ Lphys), HC_UP_WG)
     hc_up_kernel!(backend, HC_UP_WG)(
         h, x, something(o, b.hc_act), b.hc_gprev, b.hc_scale, mix.norm, b.hc_injn, b.hc_inj, b.hc_act, up.data, up.fmt, Val(!isnothing(prev)), Val(S), Val(n), Val(mix.ninject),
