@@ -319,7 +319,7 @@ end
 end
 
 @testitem "a trail rolls back the Householder delta net's state to any position of a chunk" setup = [Dev, HDNRef] begin
-    using AnviLLM, GGUFForge, Random
+    using AnviLLM, GGUFForge, KernelAbstractions, Random
 
     # The small shape in Float32 weights, and the model's shape with the weight formats of the Nano file (Q8_0) and a
     # superblock format (Q4_K), whose products split rows into segments by the number of columns.
@@ -337,9 +337,20 @@ end
         X = DevArray(vec(randn(rng, Float32, n, T)))
         run!(r, p) = AnviLLM.householder_mix!(DevArray(zeros(Float32, n * p)), d, r, view(X, 1:(n * p)), p)
 
+        # The rolled-back state and a fresh run of `p` tokens are compared bit for bit only where both do the same arithmetic
+        # on every column: the products take `COLS_MAX` columns per launch from the chunk's start (`hdn_project!`), so the
+        # runs differ only in the launch that holds column `p`, and there every projection must have the same schedule
+        # (`cols_schedule`) in both. A column's sums otherwise add in another order (src/quant/cols.jl).
+        backend = KernelAbstractions.get_backend(X)
+        launch(p, T) = min(AnviLLM.COLS_MAX, T - AnviLLM.COLS_MAX * fld(p - 1, AnviLLM.COLS_MAX))
+        schedules(p, T) = map(w -> AnviLLM.cols_schedule(w.fmt, w.K, w.M, launch(p, T), backend), (d.wq, d.wk, d.wv, d.wgate, d.walpha, d.wbeta, d.wo))
+        same = filter(p -> iszero(p) || schedules(p, T) == schedules(p, p), 0:(T - 1))
+        # Positions at the end of a launch always qualify.
+        @test issubset(0:AnviLLM.COLS_MAX:(T - 1), same)
+
         r = AnviLLM.grow_trail(AnviLLM.state_for(d, 0, nothing, DevArray), T)
         @test AnviLLM.trail_slots(r) == T
-        for p in 0:(T - 1)
+        for p in same
             # Every slot a chunk records is written by it: unwritten memory would fail the comparisons.
             fill!(r.conv_trail, NaN32)
             fill!(r.s_trail, NaN32)
@@ -776,11 +787,14 @@ end
     pre = st.pre
 
     rng = Xoshiro(7)
-    checked, total, last_moe = Ref(0), Ref(0), Ref{Any}(nothing)
+    checked, total, last_moe = zeros(Int, 2), zeros(Int, 2), Ref{Any}(nothing)
     # Small rows; and rows long enough that every dense product but the latent up projection and the shared down projection
-    # (at most 128 values) splits each row among segments.
-    for (n, d, F, trials) in ((32, 32, 64, 3), (4096, 64, 128, 1)), trial in 1:trials, T in 1:A.COLS_MAX
+    # (at most 128 values) splits each row among segments. The long rows' router is scaled down and their bias spread out:
+    # the logits' bound grows with the row, and the k-th and (k + 1)-th scores must still be more than twice it apart for
+    # the routing to be checked.
+    for (case, (n, d, F, trials)) in enumerate(((32, 32, 64, 3), (4096, 64, 128, 1))), trial in 1:trials, T in 1:A.COLS_MAX
         w = moe_weights(rng; n, d, F, E)
+        n > 1024 && (w = merge(w, (; router = w.router ./ 16, bias = 0.5f0 .* randn(rng, Float32, E))))
         # The dense weights as Nano stores them: the router in F32, the latent projections and the shared block in Q8_0.
         (down, Wdown), (lup, Wlup), (sup, Wsup), (sdown, Wsdown) = q8(w.down), q8(w.lup), q8(w.sup), q8(w.sdown)
         moe = A.LatentMoE(f32(w.router), DevArray(w.bias), down, qe(w.up), qe(w.dn), DevArray(w.rnorm), lup, A.ReluSqFFN(sup, sdown); k, scale)
@@ -816,13 +830,13 @@ end
             order = sortperm(score; rev = true)
             sel = sort(order[1:k] .- 1)
             got = ids[((t - 1) * k + 1):(t * k)]
-            total[] += 1
+            total[case] += 1
             # A score is within δ / 4 + 6u of the Float64 score (the sigmoid's slope is at most 1/4; its Float32
             # evaluation is allowed 4u, an empirical allowance (measured 1.5u on the CPU; a device's exp may differ); the
             # bias's addition one rounding), which is at most δ once δ >= 8u: the choice can differ only where the k-th and
             # (k + 1)-th scores are within 2δ.
             score[order[k]] - score[order[k + 1]] > 2 * max(δ, 8u) || continue
-            checked[] += 1
+            checked[case] += 1
             @test sort(Int.(got)) == sel
             # The weights p / Σp * scale, each p within ε = δ / 4 + 4u, and k + 3 roundings of the quotient.
             ε = δ / 4 + 4u
@@ -842,28 +856,31 @@ end
             @test Array(r) == acc[((t - 1) * d + 1):(t * d)]
         end
     end
-    # Most positions' choice is checked.
-    @test checked[] >= 0.9 * total[]
+    # Most positions' choice is checked, in each case.
+    @test all(checked .>= 0.9 .* total)
 
-    # The rows per lane of an F32 product change between 5 and 6 columns, and with them the order of a column's sums: the
-    # 11 columns of a chunk split 5 | 6 and 6 | 5 give each column's product from a launch of 5 and one of 6, each within
-    # the bound.
-    n = 4096
-    W = randn(rng, Float32, E, n) ./ sqrt(Float32(n))
+    # The rows per lane of an F32 product change between 5 and 6 columns, and with them, for some row counts, the segments
+    # per row and so the order of a column's sums. At such a row count the 11 columns of a chunk split 5 | 6 and 6 | 5
+    # give each column's product from a launch of 5 and one of 6: each within the bound, and not the same bits.
+    K = 4096
+    M = findfirst(M -> A.cols_schedule(A.F32Format(), K, M, 5, backend).SK != A.cols_schedule(A.F32Format(), K, M, 6, backend).SK, 1:2048)
+    @test !isnothing(M)
+    W = randn(rng, Float32, M, K) ./ sqrt(Float32(K))
     router = f32(W)
-    @test A.cols_schedule(router.fmt, n, E, 5, backend).R != A.cols_schedule(router.fmt, n, E, 6, backend).R
-    x = randn(rng, Float32, 11n)
-    for split in ((5, 6), (6, 5))
-        y = zeros(Float32, 11E)
+    x = randn(rng, Float32, 11K)
+    ys = map(((5, 6), (6, 5))) do split
+        y = zeros(Float32, 11M)
         c = 0
         for T in split
-            yT = DevArray(zeros(Float32, E * T))
-            A.chunk_products(pre, T)(yT, router, DevArray(x[(c * n + 1):((c + T) * n)]))
-            y[(c * E + 1):((c + T) * E)] = Array(yT)
+            yT = DevArray(zeros(Float32, M * T))
+            A.chunk_products(pre, T)(yT, router, DevArray(x[(c * K + 1):((c + T) * K)]))
+            y[(c * M + 1):((c + T) * M)] = Array(yT)
             c += T
         end
-        @test within(y, f64(W), x, n, E, 11)
+        @test within(y, f64(W), x, K, M, 11)
+        y
     end
+    @test ys[1] != ys[2]
 
     @test_throws "9 positions are not in 1:8" A.latent_moe!(DevArray(zeros(Float32, 9 * 32)), last_moe[], nothing, nothing, nothing, (;), eps, nothing, 9, nothing)
     release!(st)
