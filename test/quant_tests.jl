@@ -804,6 +804,46 @@ end
     end
 end
 
+@testitem "matmul! of 1 to 17 columns through mma_tile: each column within its Float16 parts' bound of the Float64 product, the rest of a strided y untouched" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM, Random
+
+    # Q8_0 weights of scale 2^-6: every value exact in Float16, so only the activations' parts
+    # round. One part leaves |x - x̂| <= u₁₆ |x|, two |x - hi - lo| <= u₁₆² |x| (u₁₆ = 2^-11); the
+    # parts' products are exact in Float32, and with two parts a column adds 2K of them. The
+    # sums allow twice the rounding of correctly rounded Float32 additions, for an accumulator
+    # that truncates: |y - W x| <= (u₁₆^P + 2γ(P K + 4)) Σ |w x|.
+    A = AnviLLM
+    @test A.has_mma_tile(DEV_BACKEND)
+    u, u16 = eps(Float32) / 2, eps(Float16) / 2
+    γ(n) = n * u / (1 - n * u)
+    rng = MersenneTwister(41)
+    for (K, M) in ((4096, 37), (320, 300))
+        q = rand(rng, Int8, K, M)
+        raw = UInt8[]
+        for r in 1:M, b in 0:(K ÷ 32 - 1)
+            append!(raw, reinterpret(UInt8, [Float16(1 / 64)]), reinterpret(UInt8, q[(32b + 1):(32b + 32), r]))
+        end
+        w = DevArray(raw)
+        Wd = Float64.(permutedims(q)) ./ 64
+        for T in 1:17, parts in (1, 2)
+            x = randn(rng, Float32, K * T)
+            ldy, yoff = M + 5, 3
+            y = DevArray(fill(NaN32, T * ldy + yoff))
+            A.matmul!(y, w, DevArray(x), Q8_0Format(), K, M; parts, ldy, yoff)
+            yh = Array(y)
+            bound = u16^parts + 2γ(parts * K + 4)
+            for t in 1:T
+                xt = Float64.(x[((t - 1) * K + 1):(t * K)])
+                got = yh[((t - 1) * ldy + yoff + 1):((t - 1) * ldy + yoff + M)]
+                @test all(abs.(got .- Wd * xt) .<= bound .* (abs.(Wd) * abs.(xt)))
+            end
+            written = falses(length(yh))
+            foreach(t -> written[((t - 1) * ldy + yoff + 1):((t - 1) * ldy + yoff + M)] .= true, 1:T)
+            @test all(isnan, yh[.!written])
+        end
+    end
+end
+
 # matmul_experts! takes mma_tile, which the Metal backend does not have.
 @testitem "matmul_experts!: equals matmul! per expert, gathered and in slot order (real GGUF)" tags = [:real_model] setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "metal" begin
     using AnviLLM, GGUFForge, Random
