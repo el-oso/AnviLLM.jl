@@ -118,6 +118,11 @@ kv_array(to_device, fmt::KVBlockFormat, hd, nrows) = BlockRows(fmt, kv_array(to_
 kv_array(to_device, fmt::KVFormat, hd, nrows) =
     throw(ArgumentError(lazy"$(typeof(fmt)) is not a cache format: caches hold F16Format, F32Format or one of $KVBlockFormat"))
 
+# The device bytes `kv_array` takes on `backend` for `nrows` rows of `hd` values in `fmt`.
+kv_array_bytes(backend, ::F16Format, hd, nrows) = cache_alloc_len(backend, Float16, hd * nrows) * sizeof(Float16)
+kv_array_bytes(backend, ::F32Format, hd, nrows) = cache_alloc_len(backend, Float32, hd * nrows) * sizeof(Float32)
+kv_array_bytes(backend, fmt::KVBlockFormat, hd, nrows) = cache_alloc_len(backend, UInt8, kv_row_bytes(fmt, hd) * nrows)
+
 # Where a cache array starts decides how fast `attention!` reads it on some devices (see the
 # AMD method); the default places nothing.
 cache_array(::KernelAbstractions.Backend, to_device, ::Type{T}, len) where {T} = to_device(zeros(T, len))

@@ -626,11 +626,13 @@ function launch_step!(g::StepGraphs, ::typeof(no_observe), st, m, pos)
     backend = get_backend(m.ids0)
     key = map(k -> grid_key(k, pos), g.keys)
     if isnothing(g.exec) || key != g.key
+        first_recording = isnothing(g.exec)
         launch_step!(st, m, pos, no_observe)
         # A recording that fails leaves the executable graph half updated: no key names it.
         g.key = map(_ -> -1, key)
         g.exec = record_step(() -> launch_step!(st, m, pos, no_observe), backend, m.offload, g.exec)
         g.key = key
+        first_recording && check_recording(g, backend, "the state's first recorded step")
     else
         counting(m) && throw(ArgumentError(COUNTING_NEEDS_NO_GRAPHS))
         replay_step!(g.exec, backend, m.offload, 1)
@@ -681,7 +683,8 @@ predicts_experts(::Val) = true
     load_model(f::GGUFForge.GGUFFile, to_device; warm = true, nctx = 4096, cache_k = F16Format(),
                cache_v = F16Format(),
                expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing,
-               trace_experts = false, expert_prefetch = 0, expert_predict = nothing, expert_mtp = false, rope = RopeScaling()) -> Model
+               trace_experts = false, expert_prefetch = 0, expert_predict = nothing, expert_mtp = false, draft_max = 1,
+               mtp_max = draft_max, chunk = 64, draft_vocab = nothing, rope = RopeScaling()) -> Model
 
 The model in GGUF file `f`, its weights moved to the device by `to_device` (e.g.
 `ROCArray`), built by the recipe registered for its `general.architecture`. Throws
@@ -702,7 +705,7 @@ With `expert_cache_mib`, the experts of a mixture-of-experts model (recipes `qwe
 memory, in the mapped file, and the device holds that many MiB of expert slots filled as tokens
 choose experts (src/offload.jl); the results are those of a model with every expert on the device.
 It needs Julia to run with at least two threads. With `trace_experts`, the offload records every
-expert a break demanded (`m.offload.trace`). With `expert_predict = true`, each layer starts uploading the
+expert a break demanded (`m.offload.trace`) and the times of each read from the disk tier (`offload_stats`). With `expert_predict = true`, each layer starts uploading the
 `expert_prefetch` experts its router ranks best for the next layer (at least the number the model
 routes to; 0: that number); with `expert_predict = false`, no layer predicts the next layer's experts or fetches them ahead.
 The default, `nothing`, is the recipe's choice: `nemochonk` does not predict, the other recipes do.
@@ -714,9 +717,18 @@ that the calibration's counts rank highest per byte fill `expert_static_mib` of 
 a miss needs them. `expert_cache_mib` still sizes the slots filled by use. Without a calibration, experts are ranked in
 layer and expert order. `expert_static_mib` needs one of the other two.
 
-With `expert_mtp`, the experts of the file's next-token-prediction block are one more layer of the offload (and of the tiers: the
-calibration, which does not count them, ranks them last), for the draft head [`load_draft_head`](@ref) loads on this model; without
-it, a head of a model with offloaded experts is refused where its experts would be read from the store.
+With `expert_mtp`, the experts of the file's next-token-prediction block are one more layer of the offload, for the draft head
+[`load_draft_head`](@ref) loads on this model; without it, a head of a model with offloaded experts is refused where its experts
+would be read from the store. They are one more layer of the tiers too, ranked per byte with the model's by the calibration's
+`head_counts` ([`record_expert_counts`](@ref) with a `head`); a calibration without them, or counted with other than
+`mtp_max` drafts per cycle (the head's chain, `Speculator`'s `mtp_max`), is an `ArgumentError`. What the
+head takes on the device ([`mtp_device_bytes`](@ref)) comes out of `expert_static_mib`, so that the device holds what it
+would without the head: its own tensors (with its rows of the output weight for a `draft_vocab`, the token ids
+[`load_draft_head`](@ref) takes as `vocab`), the buffers of a [`Speculator`](@ref) of up to `draft_max` drafts per cycle,
+its trail of the model's recurrent states, and the head's [`DraftState`](@ref) of `nctx` positions with prompt chunks of
+`chunk` and caches in `cache_k` and `cache_v`; the static tier gets the rest. An `expert_static_mib` above 0 that does not
+cover them is an `ArgumentError`; with 0, they are counted on top. What a first run allocates (compiled kernels, the
+runtime's own) is not known before it: the speculator checks the reserve after its warm-up.
 
 With `rope`, a [`RopeScaling`](@ref), the rotary embedding of every attention layer is scaled as llama.cpp's
 `--rope-scaling` and `--yarn-*` options do, over the file's own `rope.scaling` keys; a draft head must be loaded with the same.
@@ -726,7 +738,7 @@ function load_model(
         cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format(),
         expert_cache_mib::Union{Nothing, Integer} = nothing, expert_static_mib::Integer = 0, expert_host_mib::Integer = 0,
         expert_calibration::Union{Nothing, AbstractString} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0, expert_predict::Union{Nothing, Bool} = nothing,
-        expert_mtp::Bool = false,
+        expert_mtp::Bool = false, draft_max::Integer = 1, mtp_max::Integer = draft_max, chunk::Integer = 64, draft_vocab = nothing,
         rope::RopeScaling = NO_ROPE_SCALING,
     )
     arch = get(f.metadata, "general.architecture", nothing)
@@ -745,19 +757,23 @@ function load_model(
         counts = if isnothing(expert_calibration)
             zeros(Int, expert_shape(f; mtp = expert_mtp))
         else
-            read_calibration(expert_calibration, f; model_path = first(data_file_offset(f)))
+            read_calibration(expert_calibration, f; model_path = first(data_file_offset(f)), mtp = expert_mtp, nmax = expert_mtp ? mtp_max : nothing)
         end
-        # The calibration ranks the model's own layers; the experts of the head, which it did not see, rank last.
-        nextra = expert_mtp ? length(expert_layers(f; mtp = true)[1]) - size(counts, 1) : 0
-        nextra > 0 && (counts = vcat(counts, zeros(Int, nextra, size(counts, 2))))
+    end
+    static_bytes, head = if expert_mtp
+        npred = max(Int(expert_prefetch), Int(qwen35_key(f.metadata, "expert_used_count")))
+        static_beside_head(f, Int(expert_static_mib) << 20, backend; nmax = draft_max, nctx, chunk, cache_k, cache_v, npred, vocab = draft_vocab)
+    else
+        Int(expert_static_mib) << 20, nothing
     end
     # The slots the offload will allocate are known from the counts alone, before the host tier is read from the file.
     expert_bytes = isnothing(cache_bytes) ? nothing :
-        offload_device_bytes(f, cache_bytes, counts, Int(expert_static_mib) << 20, Int(expert_host_mib) << 20; mtp = expert_mtp)
-    check_fits(f, backend; expert_bytes)
+        offload_device_bytes(f, cache_bytes, counts, static_bytes, Int(expert_host_mib) << 20; mtp = expert_mtp)
+    # The file's size already counts the head's tensors.
+    check_fits(f, backend; expert_bytes, speculator = isnothing(head) ? 0 : head.vocab + head.buffers + head.trail + head.state)
     store = nothing
     if tiered
-        store = ExpertStore(f, counts; backend, vram_static_bytes = Int(expert_static_mib) << 20, host_bytes = Int(expert_host_mib) << 20, mtp = expert_mtp)
+        store = ExpertStore(f, counts; backend, vram_static_bytes = static_bytes, host_bytes = Int(expert_host_mib) << 20, mtp = expert_mtp)
     end
     offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch, predict = something(expert_predict, predicts_experts(Val(Symbol(arch)))), store, mtp = expert_mtp)
     loader = WeightLoader(to_device; deferred = warm, offload, rope)
@@ -779,6 +795,23 @@ function load_model(
         end
         rethrow()
     end
+end
+
+# The bytes left to the static tier when the draft head of `f` (`mtp_device_bytes` with `kwargs`) takes its bytes out of
+# `static_bytes`, and the head's bytes. With no static tier (`static_bytes` 0) the head's bytes are on top.
+function static_beside_head(f, static_bytes, backend; nmax, kwargs...)
+    nmax >= 1 || throw(ArgumentError(lazy"draft_max = $nmax must be positive"))
+    head = mtp_device_bytes(f, backend; nmax, kwargs...)
+    hb = sum(head)
+    mib(b) = cld(b, 1 << 20)
+    0 < static_bytes < hb && throw(
+        ArgumentError(
+            lazy"expert_static_mib = $(static_bytes >> 20) does not cover the draft head's $(mib(hb)) MiB (its tensors $(mib(head.weights)) MiB, " *
+                lazy"a speculator's buffers and its trail of $(nmax + 1) recurrent states $(mib(head.buffers + head.trail)) MiB, " *
+                lazy"its draft state $(mib(head.state)) MiB), which come out of it with expert_mtp",
+        ),
+    )
+    return max(static_bytes - hb, 0), head
 end
 
 # The warm step of `load_model`: runs one token step of a throwaway state beside the weight
@@ -898,19 +931,21 @@ reclaim_device_memory!(::KernelAbstractions.Backend) = nothing
 # after collecting garbage and reclaiming what the backend keeps. An allocation that fails at full device memory is
 # not safe to recover from on every driver. The file's size is an upper bound for the weights: a recipe may leave some
 # of its tensors out. With `expert_bytes` (`pool_bytes` of the offload: slots filled by use, slots held for good, spare
-# slots), the expert tensors are not counted: the device holds those slots in their place. `select(name)` selects the tensors
+# slots), the expert tensors are not counted: the device holds those slots in their place. `speculator` bytes (what a draft
+# head adds beyond the file's tensors: `mtp_device_bytes`) are counted too. `select(name)` selects the tensors
 # counted; `what` names them in the error.
-function check_fits(f::GGUFForge.GGUFFile, backend; expert_bytes = nothing, select = Returns(true), what = "the model's tensors")
+function check_fits(f::GGUFForge.GGUFFile, backend; expert_bytes = nothing, speculator = 0, select = Returns(true), what = "the model's tensors")
     # The per-layer token embedding table stays in host memory (`HCHost`).
     held(t) = t.name != "per_layer_token_embd.weight" && select(t.name) && (isnothing(expert_bytes) || !contains(t.name, "_exps.weight"))
     weights = sum(t -> held(t) ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos; init = 0)
     experts = something(expert_bytes, (lru = 0, static = 0, spare = 0))
-    need = weights + experts.lru + experts.static + experts.spare
+    need = weights + experts.lru + experts.static + experts.spare + speculator
     fits, free = fits_with_reserve(backend, need)
     fits && return nothing
     gib(x) = round(x / 2^30; digits = 2)
+    spec = iszero(speculator) ? "" : lazy", the draft head's state, vocabulary rows, a speculator's buffers and trail $(gib(speculator)) GiB"
     parts = isnothing(expert_bytes) ? "" :
-        lazy" (weights $(gib(weights)) GiB, expert slots filled by use $(gib(experts.lru)) GiB, static tier $(gib(experts.static)) GiB, spare slots $(gib(experts.spare)) GiB)"
+        lazy" (weights $(gib(weights)) GiB, expert slots filled by use $(gib(experts.lru)) GiB, static tier $(gib(experts.static)) GiB, spare slots $(gib(experts.spare)) GiB$spec)"
     error(lazy"$what take $(gib(need)) GiB$parts, before any state; $(gib(free)) GiB of device memory are free and $(gib(DEVICE_RESERVE)) GiB must stay free")
 end
 
@@ -927,6 +962,34 @@ function fits_with_reserve(backend, need)
     reclaim_device_memory!(backend)
     free = free_device_memory(backend)
     return (isnothing(free) || free - need >= DEVICE_RESERVE), free
+end
+
+# After the first recording into `g` (`StepGraphs` or `Recorded`), throws as `check_reserve` does, having dropped and
+# finalized the graph.
+function check_recording(g, backend, what)
+    try
+        check_reserve(backend, what)
+    catch
+        exec, g.exec, g.key = g.exec, nothing, map(_ -> -1, g.key)
+        # The reserve error is the one to report, whatever destroying the graph does.
+        try
+            finalize(exec)
+        catch
+        end
+        # A destroyed graph may give device memory back to the backend, where a later upload can land.
+        settle_frees!(backend)
+        rethrow()
+    end
+    return nothing
+end
+
+# Throws when less than `DEVICE_RESERVE` of the device memory is free now, `what` naming what has run: allocations
+# made by a run (compiled kernels, recorded launches, the runtime's own) are not known before it.
+function check_reserve(backend, what)
+    fits, free = fits_with_reserve(backend, 0)
+    fits && return nothing
+    gib(x) = round(x / 2^30; digits = 2)
+    error(lazy"after $what, $(gib(free)) GiB of device memory are free and $(gib(DEVICE_RESERVE)) GiB must stay free")
 end
 
 """

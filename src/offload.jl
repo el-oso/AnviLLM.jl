@@ -104,6 +104,9 @@ one (`cursor` in `rank`) only when it is used more than the expert there.
 After the `nslots` slots of the list come `nstatic` slots that hold one expert each for good: they are filled when the
 offload is made and are in no list, so no eviction, ranking or chunk logic touches them. The slot after them is a spare
 the device never looks up (`prime_pools!`).
+
+`last_key[s]` is the expert slot `s` held when it was last emptied, until the slot is filled again (-1: none), for the
+causes of misses (`OffloadStats`).
 """
 mutable struct ExpertPool{G, D}
     gu::G
@@ -125,6 +128,7 @@ mutable struct ExpertPool{G, D}
     ring::Int
     limbo::Vector{Tuple{Int32, Int32}}
     nstatic::Int
+    last_key::Vector{Int32}
 end
 
 function ExpertPool(gu, down, gu_bytes, down_bytes, nslots, nscratch; nstatic::Integer = 0)
@@ -135,7 +139,7 @@ function ExpertPool(gu, down, gu_bytes, down_bytes, nslots, nscratch; nstatic::I
     next[end] = 0
     return ExpertPool(
         gu, down, Int(gu_bytes), Int(down_bytes), Int(nslots), fill(Int32(-1), nslots), prev, next, Int32(1), Int32(nslots),
-        zeros(Int, nslots), zeros(Int8, nslots), fill(false, nslots), Int32.(1:nslots), Int(nscratch), nscratch + 1, 0, Tuple{Int32, Int32}[], Int(nstatic),
+        zeros(Int, nslots), zeros(Int8, nslots), fill(false, nslots), Int32.(1:nslots), Int(nscratch), nscratch + 1, 0, Tuple{Int32, Int32}[], Int(nstatic), fill(Int32(-1), nslots),
     )
 end
 
@@ -210,7 +214,8 @@ end
 
 # One expert's upload into `slot` of `pool`: `gate`, `up` and `down` are its bytes in host memory,
 # `key` the expert's index in the slot table. `staging` is the number of the staging buffer (`DiskReader`) the
-# bytes are in, which the copies' event releases, or 0.
+# bytes are in, which the copies' event releases, or 0. `t_submit` is when the expert was requested and `t_handoff` when
+# its bytes were ready in host memory (`time_ns`), `pread_ns` the time its read from the disk tier took (0: none).
 struct UploadRequest{P}
     pool::P
     slot::Int
@@ -223,9 +228,14 @@ struct UploadRequest{P}
     down_len::Int
     demand::Bool
     staging::Int
+    t_submit::Int
+    t_handoff::Int
+    pread_ns::Int
 end
-UploadRequest(pool, slot, key, gate, up, src_down, gate_len, up_len, down_len, demand) =
-    UploadRequest(pool, slot, key, gate, up, src_down, gate_len, up_len, down_len, demand, 0)
+function UploadRequest(pool, slot, key, gate, up, src_down, gate_len, up_len, down_len, demand)
+    t = Int(time_ns())
+    return UploadRequest(pool, slot, key, gate, up, src_down, gate_len, up_len, down_len, demand, 0, t, t, 0)
+end
 
 # The slot table: `tab[key + 1]` is the 0-based slot holding expert `key` once its upload has finished,
 # else -1; the device reads it in place. It lives in host memory so that the host is its only
@@ -257,7 +267,19 @@ const AHEAD_INFLIGHT = 2
 # the host's answer (`MAIL_SPINS`), so that a stalled upload is reported by the host first.
 const WAIT_NS = 15 * 10^9
 
-# The upload task's requests: `hi` for experts a break waits for, `lo` for those fetched ahead.
+# A read from the disk tier of expert `key`, `demand`ed or fetched ahead: the time it waited for the reader and a staging
+# buffer (`queue_ns`), the time its `pread`s took, and the time from then until its upload had finished; `total_ns`
+# from its request to then.
+const DiskReadTimes = @NamedTuple{key::Int, demand::Bool, queue_ns::Int, pread_ns::Int, upload_ns::Int, total_ns::Int}
+
+# The most `DiskReadTimes` records kept between resets of the statistics (48 MiB of them); the upload task fails at the
+# next read past it.
+const DISK_READS_MAX = 1 << 20
+
+# The upload task's requests: `hi` for experts a break waits for, `lo` for those fetched ahead. The upload task also
+# keeps, under `lock`, the time from each expert's bytes being ready in host memory to its upload finishing, summed in
+# `lat_ns[MISS_HOST or MISS_DISK, 1 (fetched ahead) or 2 (demanded)]`, and, when the offload traces (`reads` is not
+# `nothing`), the times of each read from the disk tier (`DiskReadTimes`).
 mutable struct Uploader
     lock::ReentrantLock
     cond::Threads.Condition
@@ -269,6 +291,8 @@ mutable struct Uploader
     task::Task
     tab::Vector{Int32}
     reader::Any
+    lat_ns::Matrix{Int}
+    reads::Union{Nothing, Vector{DiskReadTimes}}
 end
 
 take_queued!(u::Uploader, q) = (Threads.atomic_sub!(u.queued, 1); popfirst!(q))
@@ -311,12 +335,31 @@ end
 # Reports filled the slots of the oldest started uploads whose events have completed.
 function finish_done!(u::Uploader, backend, events, inflight, p::UploadProgress)
     while p.finished < p.issued && event_done(backend, events[p.finished % MAX_INFLIGHT + 1])
-        pool, s, key, stg = popfirst!(inflight)
+        pool, s, key, stg, demand, t_submit, t_handoff, pread_ns = popfirst!(inflight)
+        p.t = time_ns()
+        # Counted before the slot is reported filled, so that a full trace fails the task before a break can go on.
+        key >= 0 && note_latency!(u, key, stg > 0, demand, t_submit, t_handoff, pread_ns, Int(p.t))
         finish_slot!(u.tab, pool, s, key)
         stg > 0 && release_staging!(u.reader, stg)
         Threads.atomic_sub!(u.outstanding, 1)
         p.finished += 1
-        p.t = time_ns()
+    end
+    return nothing
+end
+
+# Counts the times of the upload of expert `key` that finished at `done`: its bytes came from the disk tier (`disk`) or
+# host memory.
+function note_latency!(u::Uploader, key::Integer, disk::Bool, demand::Bool, t_submit::Integer, t_handoff::Integer, pread_ns::Integer, done::Integer)
+    lock(u.lock)
+    try
+        u.lat_ns[disk ? MISS_DISK : MISS_HOST, demand ? 2 : 1] += done - t_handoff
+        if disk && !isnothing(u.reads)
+            length(u.reads) < DISK_READS_MAX ||
+                throw(ErrorException(lazy"the trace of disk-tier reads holds $DISK_READS_MAX records: reset the offload's statistics more often, or load without trace_experts"))
+            push!(u.reads, (; key = Int(key), demand, queue_ns = t_handoff - t_submit - pread_ns, pread_ns = Int(pread_ns), upload_ns = done - t_handoff, total_ns = done - t_submit))
+        end
+    finally
+        unlock(u.lock)
     end
     return nothing
 end
@@ -332,7 +375,7 @@ check_upload_progress(p::UploadProgress) =
 # failure they are left alone, since copies recorded before them may still be running.
 function upload_loop(u::Uploader, backend)
     events = [event_create(backend) for _ in 1:MAX_INFLIGHT]
-    inflight = Tuple{Any, Int, Int, Int}[]
+    inflight = Tuple{Any, Int, Int, Int, Bool, Int, Int, Int}[]
     p = UploadProgress(0, 0, time_ns())
     while true
         finish_done!(u, backend, events, inflight, p)
@@ -357,17 +400,17 @@ function upload_loop(u::Uploader, backend)
         event_record!(backend, events[p.issued % MAX_INFLIGHT + 1])
         p.issued == p.finished && (p.t = time_ns())
         p.issued += 1
-        push!(inflight, (pool, r.slot, r.key, r.staging))
+        push!(inflight, (pool, r.slot, r.key, r.staging, r.demand, r.t_submit, r.t_handoff, r.pread_ns))
     end
     foreach(ev -> event_destroy!(backend, ev), events)
     return nothing
 end
 
-function Uploader(backend, tab::Vector{Int32}; store = nothing)
+function Uploader(backend, tab::Vector{Int32}; store = nothing, trace::Bool = false)
     Threads.nthreads() >= 2 ||
         throw(ArgumentError("expert offload uploads on a second thread: start Julia with at least 2 threads (-t 2)"))
     lck = ReentrantLock()
-    u = Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing)
+    u = Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing, zeros(Int, 2, 2), trace ? DiskReadTimes[] : nothing)
     u.task = spawn_on_device(() -> upload_loop(u, backend), backend)
     isnothing(store) || (u.reader = DiskReader(u, store))
     return u
@@ -392,7 +435,8 @@ end
 
 # --- Reads of disk-tier experts ------------------------------------------------------------
 
-# One disk-tier expert's upload into `slot` of `pool`, its bytes still in the file (`src`, a `DiskSrc`).
+# One disk-tier expert's upload into `slot` of `pool`, its bytes still in the file (`src`, a `DiskSrc`), requested at
+# `t_submit` (`time_ns`).
 struct ReadRequest{P}
     pool::P
     slot::Int
@@ -402,6 +446,7 @@ struct ReadRequest{P}
     up_len::Int
     down_len::Int
     demand::Bool
+    t_submit::Int
 end
 
 # The task that reads disk-tier experts into the store's staging buffers and hands each to the uploader
@@ -469,9 +514,12 @@ function read_loop(rd::DiskReader, u::Uploader)
         r === :closed && break
         i = take_staging!(rd)
         buf = store.staging[i]
+        t0 = time_ns()
         read_expert!(store, r.src, r.gate_len, r.up_len, r.down_len, buf)
+        handoff = time_ns()
         p = pointer(buf)
-        enqueue!(u, UploadRequest(r.pool, r.slot, r.key, p, p + r.gate_len, p + r.gate_len + r.up_len, r.gate_len, r.up_len, r.down_len, r.demand, i), r.demand)
+        r_up = UploadRequest(r.pool, r.slot, r.key, p, p + r.gate_len, p + r.gate_len + r.up_len, r.gate_len, r.up_len, r.down_len, r.demand, i, r.t_submit, Int(handoff), Int(handoff - t0))
+        enqueue!(u, r_up, r.demand)
     end
     return nothing
 end
@@ -573,8 +621,30 @@ mutable struct OffloadStats
     static_hits::Int
     host_misses::Int
     disk_reads::Int
+    demand_host::Int
+    demand_disk::Int
+    miss_layer::Matrix{Int}   # layers × (MISS_HOST, MISS_DISK)
+    miss_cause::Matrix{Int}   # layers × (MISS_COLD … MISS_UNKNOWN_PRED)
+    late_prefetch::Int
+    reread::Int
+    idle_waits::Int
+    idle_ns::Int
+    wait_layer_ns::Vector{Int}
 end
-OffloadStats() = OffloadStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+OffloadStats(nlayers::Integer) = OffloadStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, zeros(Int, nlayers, 2), zeros(Int, nlayers, 6), 0, 0, 0, 0, zeros(Int, nlayers))
+
+# Columns of `miss_layer`: where a demanded upload reads its expert from.
+const MISS_HOST, MISS_DISK = 1, 2
+
+# Columns of `miss_cause`, the first that holds for a demanded upload: the expert was never in a slot (`COLD`); the
+# prediction the break's layer had, made for a step of one position, named it (`PRED_SKIPPED`); its slot was last emptied
+# by `take_slot!` or `refill!` and next filled by a prefetch (`PREFETCH`) or not (`LRU`); it was evicted by a prompt
+# chunk and the layer had a prediction that did not name it (`UNPREDICTED`) or had none (`UNKNOWN_PRED`).
+const MISS_COLD, MISS_PRED_SKIPPED, MISS_PREFETCH, MISS_LRU, MISS_UNPREDICTED, MISS_UNKNOWN_PRED = 1, 2, 3, 4, 5, 6
+
+# How an expert last left its slot (`ExpertOffload`'s `gone`): never, emptied by `take_slot!` or `refill!`, that slot
+# then filled by a prefetch, or evicted by a prompt chunk.
+const GONE_NEVER, GONE_LRU, GONE_PREFETCH, GONE_CHUNK = Int8(0), Int8(1), Int8(2), Int8(3)
 
 """
     ExpertOffload
@@ -594,6 +664,8 @@ recorded step, `recording` while one is recorded, `recorded_breaks` the number o
 `marked` whether a kernel has read the pools' arrays since a copy last was made into them
 (`prime_pools!`), `wait_base` the device's time in lookups when the statistics were last reset, `owner` the task that ran
 the last step, and `registered` the host ranges of the experts' tensors registered for device copies (`host_register!`).
+`gone[key + 1]` tells how expert `key` last left its slot (`GONE_NEVER`, ...), `was_read[key + 1]` whether it was ever read
+from the disk tier, and `positions` is the number of positions of the break being served; these outlive the statistics.
 """
 mutable struct ExpertOffload <: OffloadHost
     pools::Vector{ExpertPool}
@@ -633,6 +705,9 @@ mutable struct ExpertOffload <: OffloadHost
     store::Any
     plan::Any   # `(blocks, layers, ntrunk, predict)` as `build_offload` returns it, for the layers added later
     heads::Vector{ExpertLayer}   # the layers of draft heads, which a model's recorded steps do not run
+    gone::Vector{Int8}
+    was_read::Vector{Bool}
+    positions::Int
 end
 
 # Ends the upload task after its queued uploads and frees what the offload holds on the host and
@@ -704,7 +779,10 @@ function take_slot!(off::ExpertOffload, pool::ExpertPool, demand::Bool)
     v, filling = victim(pool, off.epoch)
     if iszero(v) && filling
         demand || return v
+        t = time_ns()
         wait_idle!(off.uploader)
+        off.stats.idle_waits += 1
+        off.stats.idle_ns += time_ns() - t
         v, filling = victim(pool, off.epoch)
     end
     if iszero(v)
@@ -716,12 +794,15 @@ function take_slot!(off::ExpertOffload, pool::ExpertPool, demand::Bool)
     return drop!(off, pool, v) ? v : Int32(0)
 end
 
-# Marks slot `v` of `pool` empty: its expert leaves the slot table and the host's maps.
+# Marks slot `v` of `pool` empty: its expert leaves the slot table and the host's maps, and is noted as emptied by
+# `take_slot!` or `refill!` (`fill_slot!` and `claim_chunk!` refine that).
 function empty_slot!(off::ExpertOffload, pool::ExpertPool, v::Integer)
     old = pool.key_of[v]
     table_set!(off.mail.tab, old, Int32(-1))
     off.slot_of[old + 1] = 0
     pool.key_of[v] = -1
+    off.gone[old + 1] = GONE_LRU
+    pool.last_key[v] = old
     return nothing
 end
 
@@ -812,6 +893,7 @@ function hit!(off::ExpertOffload, pool::ExpertPool, s::Integer, demand::Bool)
         pool.prefetched[s] = false
     end
     if slot_pending(pool, s)
+        off.stats.late_prefetch += 1
         promote!(off.uploader, pool, s)
         off.live || push!(off.waiting, (pool, Int(s)))
     end
@@ -825,6 +907,9 @@ function fill_slot!(off::ExpertOffload, layer::ExpertLayer, e::Integer, v::Integ
     pool = layer.pool
     key = layer.base + Int(e)
     pool.key_of[v] < 0 || empty_slot!(off, pool, v)
+    old = pool.last_key[v]
+    !demand && old >= 0 && iszero(off.slot_of[old + 1]) && off.gone[old + 1] == GONE_LRU && (off.gone[old + 1] = GONE_PREFETCH)
+    pool.last_key[v] = -1
     pool.key_of[v] = key
     off.slot_of[key + 1] = v
     pool.stamp[v] = off.epoch
@@ -840,6 +925,8 @@ end
 # the store's host tier or disk tier.
 function submit_expert!(off::ExpertOffload, layer::ExpertLayer, e::Integer, pool, v::Integer, key::Integer, demand::Bool)
     store = off.store
+    src = isnothing(store) ? nothing : source(store, layer.index + 1, e)
+    demand && note_miss!(off, layer, e, key, src isa DiskSrc)
     if isnothing(store)
         r = UploadRequest(
             pool, Int(v), key, pointer(layer.gate) + Int(e) * layer.gate_len, pointer(layer.up) + Int(e) * layer.up_len,
@@ -848,7 +935,6 @@ function submit_expert!(off::ExpertOffload, layer::ExpertLayer, e::Integer, pool
         submit!(off.uploader, r, demand)
         return nothing
     end
-    src = source(store, layer.index + 1, e)
     if src isa HostSrc
         off.stats.host_misses += 1
         p = src.ptr
@@ -856,8 +942,33 @@ function submit_expert!(off::ExpertOffload, layer::ExpertLayer, e::Integer, pool
         submit!(off.uploader, r, demand)
     else
         off.stats.disk_reads += 1
-        submit_read!(off.uploader, ReadRequest(pool, Int(v), key, src, layer.gate_len, layer.up_len, layer.down_len, demand), demand)
+        demand && off.was_read[key + 1] && (off.stats.reread += 1)
+        off.was_read[key + 1] = true
+        submit_read!(off.uploader, ReadRequest(pool, Int(v), key, src, layer.gate_len, layer.up_len, layer.down_len, demand, Int(time_ns())), demand)
     end
+    return nothing
+end
+
+# Counts a demanded upload of expert `e` of `layer` (`key`) by where it reads from and by its cause (`MISS_COLD`, ...).
+function note_miss!(off::ExpertOffload, layer::ExpertLayer, e::Integer, key::Integer, disk::Bool)
+    s = off.stats
+    row = layer.index + 1
+    disk ? (s.demand_disk += 1) : (s.demand_host += 1)
+    s.miss_layer[row, disk ? MISS_DISK : MISS_HOST] += 1
+    gone = off.gone[key + 1]
+    known = off.predicted_for == layer.index && isone(off.positions)
+    cause = if gone == GONE_NEVER
+        MISS_COLD
+    elseif known && any(j -> off.prev_pred[j] == e, 1:(layer.npred))
+        MISS_PRED_SKIPPED
+    elseif gone == GONE_PREFETCH
+        MISS_PREFETCH
+    elseif gone == GONE_LRU
+        MISS_LRU
+    else
+        known ? MISS_UNPREDICTED : MISS_UNKNOWN_PRED
+    end
+    s.miss_cause[row, cause] += 1
     return nothing
 end
 
@@ -942,7 +1053,9 @@ function claim_chunk!(off::ExpertOffload, layer::ExpertLayer, hids, n, e2s)
             v = next_scratch!(off, pool)
             off.stats.streamed += 1
         end
+        old = pool.key_of[v]
         e2s[e + 1] = fill_slot!(off, layer, e, v, true, resident) - 1
+        old >= 0 && (off.gone[old + 1] = GONE_CHUNK)
     end
     return nothing
 end
@@ -1089,6 +1202,7 @@ function start_break!(layer::ExpertLayer, buf, T::Integer)
     off.stats.sync_ns += time_ns() - t_sync
     off.epoch += 1
     off.stats.breaks += 1
+    off.positions = T
     isone(T) && note_prediction!(off, layer, hids)
     if T > COLS_MAX
         he2s = host_vector!(off, :he2s, off.E)
@@ -1113,7 +1227,9 @@ function finish_break!(layer::ExpertLayer, buf, T::Integer)
     off = layer.off::ExpertOffload
     t1 = time_ns()
     wait_slots!(off)
-    off.stats.wait_ns += time_ns() - t1
+    waited = time_ns() - t1
+    off.stats.wait_ns += waited
+    off.stats.wait_layer_ns[layer.index + 1] += waited
     n = off.k * T
     T > COLS_MAX ? copy_to_device_async!(buf.e2s, 0, pointer(off.he2s), 4 * off.E) : copy_to_device_async!(buf.sids, 0, pointer(off.hsids), 4n)
     predicts(layer, T) && prefetch_ahead!(off, layer, off.hpred, T)
@@ -1307,6 +1423,7 @@ function process_break!(layer::ExpertLayer, T::Integer)
     isnothing(off.fault) || off.fault(:serve, off.served)
     off.epoch += 1
     off.stats.breaks += 1
+    off.positions = T
     reclaim!(off, false)
     isone(T) && note_prediction!(off, layer, hids)
     pool = layer.pool
@@ -1430,7 +1547,7 @@ function warm_mailbox!(off::ExpertOffload, to_device)
     fill!(mail.host, 0)
     off.served = 0
     off.predicted_for = -1
-    off.stats = OffloadStats()
+    off.stats = OffloadStats(size(off.stats.miss_layer, 1))
     off.wait_base = 0
     isnothing(off.trace) || empty!(off.trace)
     KernelAbstractions.synchronize(off.backend)
@@ -1715,10 +1832,11 @@ function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, t
     mail = Mailbox(backend, to_device, length(layers) * E)
     off = try
         ExpertOffload(
-            pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, mail.tab; store),
+            pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, mail.tab; store, trace),
             host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, 64), host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, E),
-            -1, zeros(Int32, 64), mail, 0, false, OffloadStats(), trace ? Int32[] : nothing, Int(prefetch), Any[],
+            -1, zeros(Int32, 64), mail, 0, false, OffloadStats(length(layers)), trace ? Int32[] : nothing, Int(prefetch), Any[],
             MAIL_SPINS, nothing, Threads.Atomic{Int}(0), false, backend, zeros(Int32, length(layers) * E), zeros(Int32, E), Int32[], false, 0, 0, true, nothing, registered, store, nothing, ExpertLayer[],
+            zeros(Int8, length(layers) * E), fill(false, length(layers) * E), 0,
         )
     catch
         foreach(p -> unregister_range!(backend, p), registered)
@@ -1789,16 +1907,38 @@ the host waited for uploads in direct breaks, plus the device spent in the looku
 wait for missing experts (`wait_ns`); the host waited for the device to reach a break (`sync_ns`); the
 host spent in the work of breaks, including waiting (`break_ns`). `streamed` counts the demanded
 experts of prompt chunks uploaded into a scratch ring rather than kept.
+
+The demanded uploads, each also counted in `demand_misses` (which further counts a miss a recorded step's device has gone
+past, given no slot), by where they read from (`demand_host`: host memory, the host tier or the mapped file;
+`demand_disk`: the disk tier), and per routed layer: `miss_layer[layer, MISS_HOST or MISS_DISK]` and
+`miss_cause[layer, MISS_COLD … MISS_UNKNOWN_PRED]` (see the constants). `late_prefetch` counts demanded experts whose slot
+was still being filled, `reread` demanded reads of disk-tier experts read before, and `idle_waits` and `idle_ns` the
+waits for every upload when the only slots a demanded expert could take were being filled.
+
+`wait_layer_ns[layer]` is the part of `wait_ns` the host waited in direct breaks of each routed layer. The upload task
+adds, as uploads finish: `lat_ns[MISS_HOST or MISS_DISK, 1 (fetched ahead) or 2 (demanded)]`, the nanoseconds from an
+expert's bytes being in host memory to its upload having finished, and, for a model loaded with `trace_experts`,
+`reads`, the times of each read from the disk tier (`DiskReadTimes`: waiting for the reader, its `pread`s, then the
+upload; else `nothing`), of which it keeps `DISK_READS_MAX` and fails past them. An upload requested before a reset and
+finished after it is counted after it.
 """
-function offload_stats(m::Model)
-    off = m.offload
+offload_stats(m::Model) = offload_stats(m.offload)
+function offload_stats(off::ExpertOffload)
     s = off.stats
-    return merge((; (f => getfield(s, f) for f in fieldnames(OffloadStats))...), (; wait_ns = s.wait_ns + 1000 * mod(device_wait_us(off) - off.wait_base, 1 << 32)))
+    u = off.uploader
+    lat_ns, reads = lock(() -> (copy(u.lat_ns), isnothing(u.reads) ? nothing : copy(u.reads)), u.lock)
+    return merge(
+        (; (f => copy(getfield(s, f)) for f in fieldnames(OffloadStats))...),
+        (; wait_ns = s.wait_ns + 1000 * mod(device_wait_us(off) - off.wait_base, 1 << 32), lat_ns, reads),
+    )
 end
 
-function reset_offload_stats!(m::Model)
-    m.offload.stats = OffloadStats()
-    m.offload.wait_base = device_wait_us(m.offload)
+reset_offload_stats!(m::Model) = reset_offload_stats!(m.offload)
+function reset_offload_stats!(off::ExpertOffload)
+    off.stats = OffloadStats(size(off.stats.miss_layer, 1))
+    off.wait_base = device_wait_us(off)
+    u = off.uploader
+    lock(() -> (fill!(u.lat_ns, 0); isnothing(u.reads) || empty!(u.reads)), u.lock)
     return nothing
 end
 
@@ -1834,6 +1974,7 @@ end
 @strict_exempt :typestable empty_slot! reason = "reads the mailbox, whose type depends on the backend"
 @strict_exempt :typestable published_break reason = "reads the mailbox, whose type depends on the backend"
 @strict_exempt :typestable device_wait_us reason = "reads the mailbox, whose type depends on the backend"
+@strict_exempt :typestable offload_stats reason = "reads the mailbox, whose type depends on the backend"
 @strict_exempt :typestable launch_wait! reason = "reads the mailbox, whose type depends on the backend"
 @strict_exempt :typestable offload_publish! reason = "reads the mailbox, whose type depends on the backend"
 @strict_exempt :typestable prime_pools! reason = "submits a request for each pool, of different array types"

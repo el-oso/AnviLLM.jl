@@ -24,6 +24,19 @@ function nemochonk_per_layer(md, key, n)
     return Int.(v)
 end
 
+# The spec of the delta net layers, from the file's metadata `md`.
+function nemochonk_hdn_spec(md)
+    key(k) = qwen35_key(md, k)
+    heads = Int(key("ssm.group_count"))
+    inner = Int(key("ssm.inner_size"))
+    iszero(inner % heads) || throw(ArgumentError(lazy"ssm.inner_size = $inner is not a multiple of ssm.group_count = $heads"))
+    Int(key("ssm.time_step_rank")) == heads || throw(ArgumentError("ssm.time_step_rank must equal ssm.group_count: the decay and the gates have one value per head"))
+    return HDNSpec(;
+        heads, dk = Int(key("ssm.state_size")), dv = inner ÷ heads, r = NANO_HOUSEHOLDER_COUNT, conv = Int(key("ssm.conv_kernel")),
+        eps_norm = Float32(key("attention.layer_norm_rms_epsilon")), decay_min = Float32(qwen35_key(md, "ssm.decay_min", 0.0f0)),
+    )
+end
+
 function nemochonk_parts(f::GGUFForge.GGUFFile, to_device; offload = offload_of(to_device))
     md = f.metadata
     key(k) = qwen35_key(md, k)
@@ -50,14 +63,7 @@ function nemochonk_parts(f::GGUFForge.GGUFFile, to_device; offload = offload_of(
     eps = Float32(key("attention.layer_norm_rms_epsilon"))
     ln_eps = Float32(key("attention.layer_norm_epsilon"))
 
-    heads = Int(key("ssm.group_count"))
-    inner = Int(key("ssm.inner_size"))
-    iszero(inner % heads) || throw(ArgumentError(lazy"ssm.inner_size = $inner is not a multiple of ssm.group_count = $heads"))
-    Int(key("ssm.time_step_rank")) == heads || throw(ArgumentError("ssm.time_step_rank must equal ssm.group_count: the decay and the gates have one value per head"))
-    hdn = HDNSpec(;
-        heads, dk = Int(key("ssm.state_size")), dv = inner ÷ heads, r = NANO_HOUSEHOLDER_COUNT, conv = Int(key("ssm.conv_kernel")),
-        eps_norm = eps, decay_min = Float32(qwen35_key(md, "ssm.decay_min", 0.0f0)),
-    )
+    hdn = nemochonk_hdn_spec(md)
     hd = Int(key("attention.key_length"))
     hd == Int(key("attention.value_length")) || throw(ArgumentError("attention.key_length and attention.value_length must be equal"))
     rope_base = Float32(key("rope.freq_base"))
@@ -212,6 +218,60 @@ function draft_recipe(::Val{:nemochonk}, f::GGUFForge.GGUFFile, to_device, targe
 end
 
 store_serves_head(::Val{:nemochonk}) = true
+
+function mtp_device_bytes(::Val{:nemochonk}, f::GGUFForge.GGUFFile, backend; nmax, nctx, chunk, cache_k, cache_v, npred, vocab)
+    md = f.metadata
+    nall = Int(qwen35_key(md, "block_count"))
+    nl = nall - Int(qwen35_key(md, "nextn_predict_layers", 0))
+    kv = nemochonk_per_layer(md, "attention.head_count_kv", nall)
+    n = Int(qwen35_key(md, "embedding_length"))
+    out_M = tensor_layout(f, "output.weight")[5]
+    # The head's block, without the experts the store holds; its embedding and output are the trunk's. Its reads and
+    # writes add the stream weight (one value) of four reads, the mix and weight (one value each) of two writes and the
+    # model its `ids0`.
+    own = "blk.$(nall - 1)."
+    weights = sum(t -> startswith(t.name, own) && !contains(t.name, "_exps.weight") ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos; init = 0)
+    weights += 4 * sizeof(Float32) + 2 * 2 * sizeof(Float32) + sizeof(Int32)
+    # With a draft vocabulary the head's output is a copy of its rows of the trunk's, and the ids go to the device.
+    vocab_bytes = isnothing(vocab) ? 0 : length(GGUFForge.raw_tensor_bytes(f, "output.weight")) ÷ out_M * length(vocab) + sizeof(Int32) * length(vocab)
+    # The trunk's output head reads one stream (`HCHead`), so a hidden state is `embedding_length` values.
+    buffers = speculator_buffer_bytes(out_M, n, nmax)
+    # A delta net layer is one where `head_count_kv` is 0.
+    trail = (nmax + 1) * sizeof(Float32) * sum(hdn_state_lengths(nemochonk_hdn_spec(md))) * count(iszero, view(kv, 1:nl))
+    state = nemochonk_draft_state_bytes(f, backend; nctx, chunk, cache_k, cache_v, npred, vocab)
+    return (; weights, vocab = vocab_bytes, buffers, trail, state)
+end
+
+# The device bytes of the `DraftState` of `f`'s head (`nctx` positions, prompt chunks of `chunk`, caches in `cache_k` and
+# `cache_v`) on `backend`, its experts in a store whose layers predict `npred` experts: the arrays `ModelState`,
+# `prefill_buffers` and `DraftState` allocate for the head's one attention and latent-MoE block of one stream.
+function nemochonk_draft_state_bytes(f::GGUFForge.GGUFFile, backend; nctx, chunk, cache_k, cache_v, npred, vocab)
+    md = f.metadata
+    key(k) = Int(qwen35_key(md, k))
+    L = key("block_count") - 1
+    p = "blk.$L."
+    w(name) = (l = tensor_layout(f, p * name); (fmt = l[3], K = l[4], M = l[5]))
+    n, hd, E, k, d = key("embedding_length"), key("attention.key_length"), key("expert_count"), key("expert_used_count"), key("moe_latent_size")
+    sp = AttentionSpec(hd, nemochonk_per_layer(md, "attention.head_count", L + 1)[L + 1], 1, 0, false, 0.0f0; rot = 0, vnorm = false)
+    idx = (heads = key("attention.indexer.head_count"), dim = key("attention.indexer.key_length"), top = key("attention.indexer.top_k"))
+    F = nemochonk_per_layer(md, "expert_feed_forward_length", L + 1)[L + 1]
+    router, ldown, lup, up, down, sup, sdown = w.(["ffn_gate_inp.weight", "ffn_latent_down.weight", "ffn_latent_up.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"])
+    vocab_M = isnothing(vocab) ? tensor_layout(f, "output.weight")[5] : length(vocab)
+    lengths(tokens) = (indexed_buffers(sp, n, idx, nctx; tokens), latent_moe_buffers(E, n, d, F, k, sup.M, npred; tokens))
+    step = foldl(merge_buffers, lengths(1); init = (y = 1, nc_h = n, nc_u = n, nc_shortcut = n))
+    pre = foldl(merge_buffers, lengths(chunk); init = (nc_h = n * chunk, nc_u = n * chunk, nc_shortcut = n * chunk))
+    named(b) = sum(s -> s isa Integer ? sizeof(Float32) * s : sizeof(s[1]) * s[2], values(b); init = 0)
+    caches = kv_array_bytes(backend, cache_k, hd, nctx) + kv_array_bytes(backend, cache_v, hd, nctx) +
+        kv_array_bytes(backend, cache_k, idx.dim, nctx)
+    model_state = named(step) + sizeof(Float32) * (3n + vocab_M + GREEDY_GROUPS) + sizeof(Int32) * (2 + GREEDY_GROUPS)
+    products = ((router, chunk, 2), (ldown, chunk, 1), (lup, chunk, 1), (up, k * chunk, 1), (down, k * chunk, 1), (sup, chunk, 1), (sdown, chunk, 1))
+    packed = maximum(((w, cols, parts),) -> matmul_scratch_length(w.fmt, w.K, cols; parts), products)
+    prefill = named(pre) + sizeof(Float32) * (3n * chunk + 2chunk) + sizeof(Float16) * packed + sizeof(Int32) * (2chunk + sum(expert_slots_lengths(E, k, chunk)))
+    eh = w("nextn.eh_proj.weight")
+    own = sizeof(Float32) * 6n * chunk + sizeof(Float16) * matmul_scratch_length(eh.fmt, eh.K, chunk; parts = 1) +
+        (isnothing(vocab) ? 0 : sizeof(Float32) * tensor_layout(f, "output.weight")[5])
+    return (caches + model_state + prefill + own)::Int
+end
 draft_experts_in_store(::Val{:nemochonk}, target) = target isa Model && !isnothing(target.offload)
 
 # --- A synthetic model -----------------------------------------------------------------------

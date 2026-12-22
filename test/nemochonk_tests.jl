@@ -987,12 +987,12 @@ end
     tab = fill(Int32(-1), 2E)
     lck = ReentrantLock()
     # An upload queue that nothing serves: every fill stays pending, and waiting for one would never return.
-    u = AnviLLM.Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing)
+    u = AnviLLM.Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing, zeros(Int, 2, 2), nothing)
     off = AnviLLM.ExpertOffload(
         AnviLLM.ExpertPool[pool], AnviLLM.ExpertLayer[], zeros(Int32, 2E), E, k, 0, u, Int32[], Int32[], Int32[], Int32[],
-        -1, zeros(Int32, 4), (; tab), 0, false, AnviLLM.OffloadStats(), nothing, 0, Any[],
+        -1, zeros(Int32, 4), (; tab), 0, false, AnviLLM.OffloadStats(2), nothing, 0, Any[],
         0, nothing, Threads.Atomic{Int}(0), false, nothing, zeros(Int32, 2E), zeros(Int32, E), Int32[], false, 0, 0, true, nothing, Ptr{UInt8}[], nothing,
-        (; predict = true), AnviLLM.ExpertLayer[],
+        (; predict = true), AnviLLM.ExpertLayer[], zeros(Int8, 2E), fill(false, 2E), 0,
     )
     bytes = zeros(UInt8, 16E)
     for i in 0:1
@@ -1007,7 +1007,7 @@ end
     hsids = zeros(Int32, k)
     AnviLLM.claim_slots!(off, layer, Int32[3, 5], hsids, k)
     demanded = Int.(hsids .+ 1)
-    off.stats = AnviLLM.OffloadStats()
+    off.stats = AnviLLM.OffloadStats(2)
     t = @elapsed AnviLLM.prefetch_ahead!(off, layer, Int32[0, 1, 2, 6], 1)
     s = off.stats
     @test s.prefetch_requested == 3 && s.prefetch_issued == 2 && s.prefetch_dropped == 1
@@ -1030,6 +1030,249 @@ end
     AnviLLM.cool!(pool, keep)
     AnviLLM.claim_slots!(off, nxt, Int32[4, 7], hsids, k)
     @test hsids[2] + 1 == keep
+end
+
+@testmodule FakeOffload begin
+    using AnviLLM, KernelAbstractions
+
+    export FakeSlots, fake_offload, close_fake!, demand!
+
+    # A backend whose copies to the "device" are host copies that have finished when they return, so that the offload's
+    # upload and read tasks run on the CPU.
+    struct FakeBackend <: KernelAbstractions.Backend end
+    struct FakeSlots <: AbstractVector{UInt8}
+        data::Vector{UInt8}
+    end
+    Base.size(s::FakeSlots) = size(s.data)
+    Base.getindex(s::FakeSlots, i::Int) = s.data[i]
+    AnviLLM.copy_to_device_async!(dst::FakeSlots, offset::Integer, src::Ptr, nbytes::Integer) =
+        (GC.@preserve dst unsafe_copyto!(pointer(dst.data) + offset, Ptr{UInt8}(src), nbytes); nothing)
+    AnviLLM.event_create(::FakeBackend) = nothing
+    AnviLLM.event_record!(::FakeBackend, ev) = nothing
+    AnviLLM.event_done(::FakeBackend, ev) = true
+    AnviLLM.event_destroy!(::FakeBackend, ev) = nothing
+
+    # An offload of `L` routed layers of `E` experts (`len` bytes each of gate, up and down), `k` chosen per position and
+    # `npred` predicted, sharing one pool of `nslots` slots; each layer but the last predicts the next. With `tier`
+    # (`L × E`, `TIER_HOST` or `TIER_DISK`), the experts are read from a store: the host tier's from host memory, the disk
+    # tier's from a file. With `trace`, the upload task keeps the times of each read from the disk tier.
+    function fake_offload(; E = 8, k = 1, npred = 2, nslots = 8, L = 2, len = 16, tier = nothing, trace = false)
+        nkeys = L * E
+        mail = AnviLLM.Mailbox(zeros(Int32, AnviLLM.MAIL_WORDS), nothing, UInt32[0, 0], fill(Int32(-1), nkeys), nothing)
+        store = nothing
+        if !isnothing(tier)
+            path, io = mktemp()
+            write(io, rand(UInt8, 3 * len * nkeys))
+            close(io)
+            at = [(l - 1) * 3 * len * E for l in 1:L]
+            host_at = fill(-1, L, E)
+            nhost = 0
+            for l in 1:L, e in 1:E
+                tier[l, e] == AnviLLM.TIER_HOST || continue
+                host_at[l, e] = nhost
+                nhost += 3 * len
+            end
+            lens = fill(len, L)
+            store = AnviLLM.ExpertStore(
+                FakeBackend(), path, open(path), at, at .+ len * E, at .+ 2 * len * E, lens, lens, lens, tier, host_at,
+                zeros(UInt8, nhost), [zeros(UInt8, 3 * len) for _ in 1:2], false,
+            )
+        end
+        u = AnviLLM.Uploader(FakeBackend(), mail.tab; store, trace)
+        pool = AnviLLM.ExpertPool(FakeSlots(zeros(UInt8, 2 * len * (nslots + 1))), FakeSlots(zeros(UInt8, len * (nslots + 1))), 2 * len, len, nslots, 1)
+        off = AnviLLM.ExpertOffload(
+            AnviLLM.ExpertPool[pool], AnviLLM.ExpertLayer[], zeros(Int32, nkeys), E, k, 0, u, zeros(Int32, 64), zeros(Int32, 64),
+            zeros(Int32, 64), zeros(Int32, E), -1, zeros(Int32, npred), mail, 0, false, AnviLLM.OffloadStats(L), nothing, npred, Any[],
+            0, nothing, Threads.Atomic{Int}(0), false, FakeBackend(), zeros(Int32, nkeys), zeros(Int32, E), Int32[], false, 0, 0,
+            false, nothing, Ptr{UInt8}[], store, (; predict = true), AnviLLM.ExpertLayer[], zeros(Int8, nkeys), fill(false, nkeys), 0,
+        )
+        bytes = rand(UInt8, len * E)
+        for i in 0:(L - 1)
+            push!(off.layers, AnviLLM.ExpertLayer(off, i, i * E, pool, bytes, bytes, bytes, len, len, len, nothing, nothing, nothing, nothing, npred))
+            i < L - 1 && (off.layers[end].has_next = true)
+        end
+        return off
+    end
+
+    function close_fake!(off)
+        AnviLLM.close_uploader!(off.uploader)
+        isnothing(off.store) || (close(off.store.io); rm(off.store.path))
+        return nothing
+    end
+
+    # A direct break of one position of `layer` that chooses the experts `ids` and, for a layer that predicts, predicts
+    # `pred` for the next one: the host's part of `start_break!` after the read-back, then `finish_break!`.
+    function demand!(off, layer, ids; pred = Int32[])
+        length(pred) == (layer.has_next ? layer.npred : 0) || error("a layer that predicts needs its prediction, another none")
+        off.epoch += 1
+        off.stats.breaks += 1
+        off.positions = 1
+        AnviLLM.note_prediction!(off, layer, ids)
+        n = length(ids)
+        AnviLLM.claim_slots!(off, layer, ids, off.hsids, n)
+        copyto!(off.hpred, pred)
+        AnviLLM.finish_break!(layer, (; sids = FakeSlots(zeros(UInt8, 4n))), 1)
+        return nothing
+    end
+end
+
+@testitem "the offload counts demanded uploads by tier, layer and cause, and the causes outlive a reset of the statistics" setup = [FakeOffload] begin
+    using AnviLLM
+
+    E = 8
+    H, D = AnviLLM.TIER_HOST, AnviLLM.TIER_DISK
+    # Layer 0's experts are in the host tier; layer 1's first half too, its second half on disk.
+    tier = [fill(H, 1, E); fill(H, 1, E ÷ 2) fill(D, 1, E ÷ 2)]
+    off = fake_offload(; E, tier)
+    l0, l1 = off.layers
+    pool = only(off.pools)
+    s() = off.stats
+    consistent() = s().demand_host + s().demand_disk == s().demand_misses && sum(s().miss_cause) == sum(s().miss_layer) == s().demand_misses
+    try
+        # Nothing was ever in a slot: every miss is cold. Each break of layer 0 fetches the first rank of its prediction
+        # ahead, from the host tier; layer 1 misses experts 4 and 5, on disk.
+        demand!(off, l0, Int32[0]; pred = Int32[2, 3])
+        demand!(off, l1, Int32[4])
+        demand!(off, l0, Int32[1]; pred = Int32[3, 2])
+        demand!(off, l1, Int32[5])
+        @test s().demand_misses == 4 && s().prefetch_issued == 2 && iszero(s().demand_hits)
+        @test s().miss_cause[:, AnviLLM.MISS_COLD] == [2, 2] && sum(s().miss_cause) == 4
+        @test s().miss_layer == [2 0; 0 2] && s().demand_disk == 2
+        @test iszero(s().reread)
+        @test consistent()
+        AnviLLM.wait_idle!(off.uploader)
+
+        # `refill!` empties every slot, and their experts are noted as gone that way.
+        resident = sort(filter(>=(0), pool.key_of))
+        @test resident == [0, 1, E + 2, E + 3, E + 4, E + 5]
+        off.epoch += 1
+        AnviLLM.refill!(off, pool)
+        AnviLLM.reclaim!(off, true)
+        @test all(<(0), pool.key_of) && sort(filter(>=(0), pool.last_key)) == resident
+        @test all(k -> off.gone[k + 1] == AnviLLM.GONE_LRU, resident)
+        # A prefetch of expert 1 of layer 1 then takes the least recently used of those slots: its expert is noted as
+        # gone for a prefetch.
+        v = first(AnviLLM.victim(pool, off.epoch))
+        taken = pool.last_key[v]
+        AnviLLM.prefetch_ahead!(off, l0, Int32[1, 0], 1)
+        @test pool.key_of[v] == E + 1 && pool.last_key[v] == -1
+        @test off.gone[taken + 1] == AnviLLM.GONE_PREFETCH
+        @test all(k -> off.gone[k + 1] == AnviLLM.GONE_LRU, setdiff(resident, taken))
+        AnviLLM.wait_idle!(off.uploader)
+
+        # A reset starts the counts again; the causes stay.
+        AnviLLM.reset_offload_stats!(off)
+        @test iszero(s().demand_misses) && iszero(s().miss_cause) && iszero(s().miss_layer)
+        # The expert the prefetch displaced. Layer 1's prediction does not name it, and layer 0 has none.
+        taken < E ? demand!(off, l0, Int32[taken]; pred = Int32[1, 0]) : demand!(off, l1, Int32[taken - E])
+        @test s().miss_cause[taken ÷ E + 1, AnviLLM.MISS_PREFETCH] == 1 && s().demand_misses == 1
+        # An expert of layer 0 that `refill!` emptied; the break predicts an expert of layer 1 that `refill!` emptied too,
+        # in the second rank, which is not fetched ahead.
+        lru = first(setdiff(0:1, taken))
+        skipped = taken == E + 4 ? 5 : 4
+        demand!(off, l0, Int32[lru]; pred = Int32[0, skipped])
+        @test s().miss_cause[1, AnviLLM.MISS_LRU] == 1
+        demand!(off, l1, Int32[skipped])
+        @test s().miss_cause[2, AnviLLM.MISS_PRED_SKIPPED] == 1
+        # Both disk-tier experts were read before the reset.
+        @test s().reread == 1 + (taken in (E + 4, E + 5))
+        @test s().demand_misses == 3 && consistent()
+        AnviLLM.wait_idle!(off.uploader)
+        # `offload_stats` returns copies of the counts.
+        @test offload_stats(off).miss_cause == s().miss_cause && offload_stats(off).miss_cause !== s().miss_cause
+    finally
+        close_fake!(off)
+    end
+end
+
+@testitem "a demanded expert whose prefetch is under way is counted late, and a wait for every upload is counted" setup = [FakeOffload] begin
+    using AnviLLM
+
+    off = fake_offload()
+    l0, l1 = off.layers
+    u = off.uploader
+    try
+        demand!(off, l0, Int32[0]; pred = Int32[2, 3])
+        AnviLLM.wait_idle!(u)
+        # The upload task waits for the lock the test holds, so the prefetch is pending when layer 1 demands it.
+        off.epoch += 1
+        lock(u.lock)
+        try
+            AnviLLM.prefetch_ahead!(off, l0, Int32[5, 6], 1)
+            off.epoch += 1
+            AnviLLM.claim_slots!(off, l1, Int32[5], off.hsids, 1)
+        finally
+            unlock(u.lock)
+        end
+        AnviLLM.wait_slots!(off)
+        @test off.stats.late_prefetch == 1 && off.stats.demand_hits == 1 && off.stats.demand_misses == 1
+        @test iszero(off.stats.idle_waits)
+        AnviLLM.wait_idle!(u)
+
+        # Every slot is being filled: a demanded expert waits for every upload once, then finds none free.
+        pool = only(off.pools)
+        pool.pending .= 1
+        off.epoch += 1
+        @test_throws "too few for the experts one step needs" AnviLLM.claim_slots!(off, l1, Int32[7], off.hsids, 1)
+        @test off.stats.idle_waits == 1 && off.stats.idle_ns >= 0
+        pool.pending .= 0
+    finally
+        close_fake!(off)
+    end
+end
+
+@testitem "each disk-tier read splits into waiting, pread and upload, and direct breaks' waits add up per layer" setup = [FakeOffload] begin
+    using AnviLLM
+
+    E = 8
+    H, D = AnviLLM.TIER_HOST, AnviLLM.TIER_DISK
+    tier = [fill(H, 1, E); fill(H, 1, E ÷ 2) fill(D, 1, E ÷ 2)]
+    off = fake_offload(; E, tier, trace = true)
+    l0, l1 = off.layers
+    try
+        for (a, b) in ((0, 4), (1, 5), (2, 6), (3, 7))
+            demand!(off, l0, Int32[a]; pred = Int32[2, 3])
+            demand!(off, l1, Int32[b])
+        end
+        AnviLLM.wait_idle!(off.uploader)
+        s = offload_stats(off)
+        @test s.demand_disk == 4 && length(s.reads) == 4
+        @test sort([r.key for r in s.reads]) == E .+ (4:7)
+        @test all(r -> r.demand && r.queue_ns >= 0 && r.pread_ns > 0 && r.upload_ns >= 0, s.reads)
+        @test all(r -> r.queue_ns + r.pread_ns + r.upload_ns == r.total_ns, s.reads)
+        @test s.lat_ns[AnviLLM.MISS_DISK, 2] == sum(r -> r.upload_ns, s.reads)
+        @test s.lat_ns[AnviLLM.MISS_HOST, 2] > 0 && s.lat_ns[AnviLLM.MISS_HOST, 1] > 0 && iszero(s.lat_ns[AnviLLM.MISS_DISK, 1])
+        # Every break here is direct: the per-layer waits are the whole wait.
+        @test sum(off.stats.wait_layer_ns) == off.stats.wait_ns > 0
+        @test all(>(0), off.stats.wait_layer_ns)
+        AnviLLM.reset_offload_stats!(off)
+        s = offload_stats(off)
+        @test isempty(s.reads) && iszero(s.lat_ns) && iszero(s.wait_layer_ns)
+        # A full trace fails the upload task at the next read from the disk tier, rather than growing.
+        pool = only(off.pools)
+        off.epoch += 1
+        AnviLLM.refill!(off, pool)
+        AnviLLM.reclaim!(off, true)
+        resize!(off.uploader.reads, AnviLLM.DISK_READS_MAX)
+        @test_throws "the trace of disk-tier reads holds" demand!(off, l1, Int32[4])
+    finally
+        close_fake!(off)
+    end
+
+    # Without tracing, the times are summed and no read is kept.
+    off = fake_offload(; E, tier)
+    l0, l1 = off.layers
+    try
+        demand!(off, l0, Int32[0]; pred = Int32[2, 3])
+        demand!(off, l1, Int32[4])
+        AnviLLM.wait_idle!(off.uploader)
+        s = offload_stats(off)
+        @test isnothing(s.reads) && s.demand_disk == 1 && s.lat_ns[AnviLLM.MISS_DISK, 2] > 0
+        AnviLLM.reset_offload_stats!(off)
+        @test isnothing(offload_stats(off).reads)
+    finally
+        close_fake!(off)
+    end
 end
 
 @testitem "on_disk tells the experts that are only in the store's file" begin
@@ -1410,6 +1653,173 @@ end
     release!(m)
 end
 
+@testitem "the draft head's expert counts are a calibration row that round-trips and ranks with the model's per byte" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    path = AnviLLM.nemochonk_synthetic(; mtp = true, seed = 21)
+    f = read_gguf(path)
+    m = load_model(f, DevArray; warm = false, nctx = 64)
+    head = load_draft_head(f, DevArray, m; shared = true)
+    hmoes = AnviLLM.moe_blocks(head.model)
+    k = first(hmoes).k
+    L, E = AnviLLM.calibration_shape(f)
+    prompts = [Int32.(mod.(7 .* (1:5) .+ 3, 500)), Int32.(mod.(13 .* (1:9) .+ 1, 500))]
+    ntok = 6
+    n = length(prompts) * ntok
+
+    plain = AnviLLM.record_expert_counts(m, prompts; tokens = ntok)
+    counts = AnviLLM.record_expert_counts(m, prompts; tokens = ntok, head)
+    @test size(counts) == (L + 1, E)
+    # The model's rows are those of a run without the head, and a run is repeatable.
+    @test counts[1:L, :] == plain
+    @test counts == AnviLLM.record_expert_counts(m, prompts; tokens = ntok, head)
+    @test all(b -> isnothing(b.counts[]), hmoes)
+    # With one draft per cycle the head runs between 1 and 2 rows per decoded token (a cycle that keeps `a` drafts decodes
+    # `a + 1` tokens and the next one runs `a + 2` rows), each choosing `k` experts; rounding each of the `E` entries moves
+    # the sum by at most E / 2.
+    @test k * n - E / 2 <= sum(counts[end, :]) <= 2k * n + E / 2
+
+    dir = mktempdir()
+    @test_throws "the draft head's counts need the nmax" AnviLLM.write_calibration(joinpath(dir, "x.toml"), f, counts)
+    @test_throws "there are none" AnviLLM.write_calibration(joinpath(dir, "x.toml"), f, plain; nmax = 1)
+    cal = AnviLLM.write_calibration(joinpath(dir, "head.experts.toml"), f, counts; nmax = 1)
+    @test AnviLLM.read_calibration(cal, f; model_path = path) == plain
+    @test AnviLLM.read_calibration(cal, f; model_path = path, mtp = true) == counts
+    @test AnviLLM.read_calibration(cal, f; model_path = path, mtp = true, nmax = 1) == counts
+    # The head's counts per generated token depend on the drafts per cycle they were counted with.
+    @test_throws "with 1 drafts per cycle, and the head drafts 2: record them again with nmax = 2" AnviLLM.read_calibration(cal, f; model_path = path, mtp = true, nmax = 2)
+    old = AnviLLM.write_calibration(joinpath(dir, "trunk.experts.toml"), f, plain)
+    @test AnviLLM.read_calibration(old, f; model_path = path) == plain
+    @test_throws "has no counts of the draft head's experts (head_counts)" AnviLLM.read_calibration(old, f; model_path = path, mtp = true)
+    @test_throws "or $(L + 1) × $E with its draft head's" AnviLLM.write_calibration(cal, f, vcat(counts, plain[1:1, :]); nmax = 1)
+    # A file without a head has no head rows to write or read.
+    fplain = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+    @test_throws "the file's routed layers are" AnviLLM.write_calibration(joinpath(dir, "x.toml"), fplain, zeros(Int, 4, 16))
+
+    # Ranked per byte across all layers: a head expert with one call outranks every trunk expert with none.
+    _, layers = AnviLLM.expert_layers(f; mtp = true)
+    bytes = [(length(l[1][1]) + length(l[2][1]) + length(l[3][1])) ÷ E for l in layers]
+    c = zeros(Int, L + 1, E)
+    c[end, 3] = 1
+    tier = AnviLLM.assign_tiers(c, bytes, bytes[end], 0)
+    @test tier[end, 3] == AnviLLM.TIER_STATIC && isone(count(==(AnviLLM.TIER_STATIC), tier))
+    @test AnviLLM.assign_tiers(c[1:L, :], bytes[1:L], bytes[end], 0)[1, 1] == AnviLLM.TIER_STATIC
+    foreach(release!, (head, m))
+end
+
+@testitem "with expert_mtp what the draft head takes on the device comes out of the static tier, as its arrays take it" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 21)
+    m = load_model(f, DevArray; warm = false, nctx = 64)
+    backend = AnviLLM.get_backend(m.ids0)
+    F16, F32, Q8 = F16Format(), F32Format(), AnviLLM.Q8_0Format()
+    st = ModelState(m, DevArray; nctx = 64, chunk = 8, graphs = false)
+    for nmax in 1:3
+        h = AnviLLM.mtp_device_bytes(f, backend; nmax, nctx = 64, chunk = 8, cache_k = F16, cache_v = F16, npred = 4)
+        # What the speculator's own fit check counts, from a state of the model.
+        @test h.trail == AnviLLM.trail_bytes((st.states, st.aux), nmax + 1)
+        @test h.buffers == AnviLLM.speculator_buffer_bytes(m.output.w.M, AnviLLM.hidden_width(m), nmax)
+    end
+    release!(st)
+
+    # The head with its experts behind an offload that predicts `npred` experts per layer: its `DraftState` sizes its
+    # buffers from `moe.offload.npred` alone.
+    function with_npred(head, npred)
+        s = only(only(only(head.model.kinds)))
+        b, x = s.block, s.block.ffn
+        moe = AnviLLM.LatentMoE(
+            x.router, x.bias, x.latent_down, x.up_exps, x.down_exps, x.routed_norm, x.latent_up, x.shared; x.k, x.scale, offload = (; npred),
+        )
+        nb = AnviLLM.NCBlock(b.mixer, moe; b.attn_read, b.moe_read, b.attn_write, b.ffn_read, b.ffn_write)
+        hm = head.model
+        model = AnviLLM.Model([(AnviLLM.Sublayer(nb, s.pre, s.post, s.scale),)]; hm.embed, embed_scale = 1, hm.output, hm.eps, hm.ids0, hm.streams)
+        return AnviLLM.DraftHead(model, head.enorm, head.hnorm, head.eh, head.vocab)
+    end
+    for vocab in (nothing, Int32.(0:3:300))
+        head = load_draft_head(f, DevArray, m; shared = true, vocab)
+        moe = only(AnviLLM.moe_blocks(head.model))
+        h = AnviLLM.mtp_device_bytes(f, backend; nmax = 2, nctx = 64, chunk = 8, cache_k = F16, cache_v = F16, npred = 4, vocab)
+        # The arrays the head allocated, its experts aside (the store serves them with `expert_mtp`).
+        @test h.weights + h.vocab == sum(sizeof, head.owned) - sizeof(moe.up_exps.data) - sizeof(moe.down_exps.data)
+        @test iszero(h.vocab) == isnothing(vocab)
+        hp = with_npred(head, 5)
+        for (nctx, chunk, cache_k) in ((64, 1, F16), (256, 8, F32), (3000, 8, Q8))
+            placed = Int[]
+            ds = AnviLLM.DraftState(hp, x -> (push!(placed, sizeof(x)); DevArray(x)); nctx, chunk, cache_k, cache_v = F16)
+            @test sum(placed) == AnviLLM.mtp_device_bytes(f, backend; nmax = 2, nctx, chunk, cache_k, cache_v = F16, npred = 5, vocab).state
+            release!(ds)
+        end
+        release!(head)
+    end
+    release!(m)
+
+    kw = (; nmax = 2, nctx = 64, chunk = 8, cache_k = F16, cache_v = F16, npred = 4)
+    h = AnviLLM.mtp_device_bytes(f, backend; kw...)
+    big = 1 + cld(sum(h), 1 << 20)
+    @test AnviLLM.static_beside_head(f, big << 20, backend; kw...) == ((big << 20) - sum(h), h)
+    @test iszero(first(AnviLLM.static_beside_head(f, 0, backend; kw...)))
+    @test_throws "does not cover the draft head's" AnviLLM.static_beside_head(f, 1 << 20, backend; kw..., nctx = 1 << 20)
+    @test_throws "draft_max = 0 must be positive" AnviLLM.static_beside_head(f, big << 20, backend; kw..., nmax = 0)
+end
+
+@testitem "a calibration with the draft head's counts places its counted experts in the static and host tiers" setup = [Dev] begin
+    using AnviLLM, GGUFForge, KernelAbstractions
+
+    # A backend whose pinned host memory is plain host memory, so that the store `load_model` builds runs on the CPU.
+    struct HostOnly <: KernelAbstractions.Backend end
+    AnviLLM.host_alloc(::HostOnly, ::Type{T}, n, coherent::Bool = false) where {T} = Vector{T}(undef, n)
+    AnviLLM.host_free(::HostOnly, ::Vector) = nothing
+
+    path = AnviLLM.nemochonk_synthetic(; mtp = true, seed = 21)
+    f = read_gguf(path)
+    L, E = AnviLLM.calibration_shape(f)
+    _, layers = AnviLLM.expert_layers(f; mtp = true)
+    bytes = [(length(l[1][1]) + length(l[2][1]) + length(l[3][1])) ÷ E for l in layers]
+    # Every trunk expert is called once; the head's experts 1 and 2 more often, the rest never.
+    counts = ones(Int, L + 1, E)
+    counts[end, :] .= 0
+    counts[end, 1:2] .= (5, 3)
+    cal = AnviLLM.write_calibration(joinpath(mktempdir(), "head.experts.toml"), f, counts; nmax = 2)
+    read = AnviLLM.read_calibration(cal, f; model_path = path, mtp = true, nmax = 2)
+    store = AnviLLM.ExpertStore(f, read; backend = HostOnly(), vram_static_bytes = bytes[end], host_bytes = bytes[end] + 2 * maximum(bytes), mtp = true)
+    try
+        tier = store.tier
+        @test size(tier) == (L + 1, E)
+        @test tier[end, 1] == AnviLLM.TIER_STATIC && isone(count(==(AnviLLM.TIER_STATIC), tier))
+        @test tier[end, 2] == AnviLLM.TIER_HOST
+        @test all(==(AnviLLM.TIER_DISK), tier[end, 3:end])
+    finally
+        AnviLLM.close_store!(store)
+    end
+end
+
+@testitem "a prompt chunk tallies the experts the same decode steps choose" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    m = load_model(AnviLLM.nemochonk_synthetic_gguf(; seed = 21), DevArray; warm = false, nctx = 64)
+    blocks = AnviLLM.moe_blocks(m)
+    toks = Int32.(mod.(13 .* (1:8) .+ 1, 500))
+    function tallies(run!)
+        st = ModelState(m, DevArray; nctx = 64, chunk = 8, graphs = false)
+        foreach(b -> AnviLLM.count_experts!(b, true), blocks)
+        try
+            run!(st)
+            return [AnviLLM.expert_counts(b) for b in blocks]
+        finally
+            foreach(b -> AnviLLM.count_experts!(b, false), blocks)
+            release!(st)
+        end
+    end
+    steps = tallies(st -> foreach(((p, t),) -> forward!(st, m, t, p - 1), pairs(toks)))
+    for T in (1, 3, 8)
+        chunks = tallies(st -> foreach(r -> prefill!(st, m, toks[r], first(r) - 1), Iterators.partition(eachindex(toks), T)))
+        @test chunks == steps
+    end
+    @test all(c -> sum(c) == first(blocks).k * length(toks), steps)
+    release!(m)
+end
+
 @testmodule TierSetup begin
     using AnviLLM
 
@@ -1684,9 +2094,10 @@ end
     const FREE = Ref(0)
     AnviLLM.free_device_memory(::Small) = FREE[]
 
-    # The host backend reports `HOSTFREE[]` bytes free while a test sets it (`nothing`: not known, as everywhere else).
-    const HOSTFREE = Ref{Union{Nothing, Int}}(nothing)
-    AnviLLM.free_device_memory(::typeof(KernelAbstractions.get_backend(zeros(1)))) = HOSTFREE[]
+    # The host backend reports `HOSTFREE[]` bytes free while a test sets it (`nothing`: not known, as everywhere else), or
+    # what `HOSTFREE[]()` returns at each reading when it is a function.
+    const HOSTFREE = Ref{Union{Nothing, Int, Function}}(nothing)
+    AnviLLM.free_device_memory(::typeof(KernelAbstractions.get_backend(zeros(1)))) = (h = HOSTFREE[]; h isa Function ? h() : h)
 
     function stub_device(placed)
         return x -> isempty(x) ? Handle{eltype(x)}() : (push!(placed, sizeof(x)); FREE[] -= sizeof(x); x)
@@ -1719,6 +2130,33 @@ end
             @test occursin(part, err.msg)
         end
         @test isempty(placed)   # refused before anything was uploaded
+    finally
+        FREE[] = 0
+    end
+end
+
+@testitem "a load with expert_mtp counts the speculator, and a static tier that cannot hold the draft head is refused" setup = [StubDevice] begin
+    using AnviLLM, GGUFForge
+
+    try
+        path = AnviLLM.nemochonk_synthetic(; seed = 21, mtp = true)
+        f = read_gguf(path)
+        L, E = AnviLLM.calibration_shape(f)
+        cal = AnviLLM.write_calibration(joinpath(mktempdir(), "stub.experts.toml"), f, reshape(collect(1:((L + 1) * E)), L + 1, E); nmax = 2)
+        kw = (expert_cache_mib = 64, expert_host_mib = 1, expert_calibration = cal, expert_mtp = true, draft_max = 2)
+        placed = Int[]
+        FREE[] = 1000
+        err = try
+            load_model(f, stub_device(placed); warm = false, nctx = 64, expert_static_mib = 16, kw...)
+        catch e
+            e
+        end
+        @test err isa ErrorException
+        @test occursin("static tier", err.msg) && occursin("the draft head's state, vocabulary rows, a speculator's buffers and trail", err.msg)
+        @test_throws "expert_static_mib = 1 does not cover the draft head's" load_model(f, stub_device(placed); warm = false, nctx = 64, expert_static_mib = 1, kw...)
+        # The calibration counted the head with two drafts per cycle; a head that drafts one is refused before anything is placed.
+        @test_throws "record them again with nmax = 1" load_model(f, stub_device(placed); warm = false, nctx = 64, expert_static_mib = 16, kw..., mtp_max = 1)
+        @test isempty(placed)
     finally
         FREE[] = 0
     end
@@ -1936,10 +2374,20 @@ end
         path = AnviLLM.write_synthetic_gguf(joinpath(mktempdir(), "tier.gguf"), f)
         fm = read_gguf(path)
         m = load_model(fm, DevArray; warm = false, nctx = 256)
-        counts = AnviLLM.record_expert_counts(m, [Int32.(mod.(7 .* (1:5) .+ 3, 500))]; tokens = 12)
+        # With `mtp` the calibration counts the head's experts too, and the head's bytes come out of the static tier: 1 MiB
+        # or a little more is left to the experts.
+        head = mtp ? load_draft_head(fm, DevArray, m; shared = true) : nothing
+        counts = AnviLLM.record_expert_counts(m, [Int32.(mod.(7 .* (1:5) .+ 3, 500))]; tokens = 12, head)
+        isnothing(head) || release!(head)
         release!(m)
-        cal = AnviLLM.write_calibration(joinpath(mktempdir(), "tier.experts.toml"), fm, counts)
-        tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal, expert_mtp = mtp, expert_predict = true)
+        cal = AnviLLM.write_calibration(joinpath(mktempdir(), "tier.experts.toml"), fm, counts; nmax = mtp ? 1 : nothing)
+        # What `load_model` takes out of the static tier with its defaults: one draft per cycle, prompt chunks of 64.
+        hb() = AnviLLM.mtp_device_bytes(
+            fm, AnviLLM.get_backend(DevArray(UInt8[])); nmax = 1, nctx = 256, chunk = 64, cache_k = F16Format(), cache_v = F16Format(),
+            npred = Int(fm.metadata["nemochonk.expert_used_count"]),
+        )
+        static = mtp ? 1 + cld(sum(hb()), 1 << 20) : 1
+        tiers = (expert_static_mib = static, expert_host_mib = 1, expert_calibration = cal, expert_mtp = mtp, expert_predict = true)
         mib = TierSetup.tiny_cache_mib(fm, DevArray; tiers...)
         return fm, load_model(fm, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, tiers...)
     end
@@ -2274,7 +2722,7 @@ end
     end
 end
 
-@testitem "a speculator whose buffers and trail would leave less than the reserve free is refused" setup = [StubDevice] begin
+@testitem "a speculator whose buffers and trail, or whose warm-up, would leave less than the reserve free is refused" setup = [StubDevice] begin
     using AnviLLM, GGUFForge
 
     f = AnviLLM.qwen4exp_synthetic(16; mtp = true)
@@ -2297,6 +2745,23 @@ end
         @test err isa ErrorException
         @test occursin("the speculator needs", err.msg) && occursin("logits and token rows", err.msg) && occursin("trail of 4 slots", err.msg)
         @test occursin("GiB must stay free", err.msg)
+        HOSTFREE[] = buffers + trail + AnviLLM.DEVICE_RESERVE
+        sp = Speculator(m, head, st, ds; nmax)
+        @test sp isa Speculator
+        release!(sp)
+        # The estimate fits, but the warm-up leaves less than the reserve free: the first reading is the estimate's, each
+        # later one a byte below the reserve.
+        readings = Ref(0)
+        HOSTFREE[] = () -> (readings[] += 1; isone(readings[]) ? buffers + trail + AnviLLM.DEVICE_RESERVE : AnviLLM.DEVICE_RESERVE - 1)
+        err = try
+            Speculator(m, head, st, ds; nmax)
+        catch e
+            e
+        end
+        @test err isa ErrorException
+        @test occursin("after the speculator's warm-up", err.msg) && occursin("GiB must stay free", err.msg)
+        @test readings[] == 3
+        # The state the refused speculator was made for still makes one.
         HOSTFREE[] = buffers + trail + AnviLLM.DEVICE_RESERVE
         sp = Speculator(m, head, st, ds; nmax)
         @test sp isa Speculator

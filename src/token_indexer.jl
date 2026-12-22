@@ -190,9 +190,12 @@ The scratch [`indexed_attention!`](@ref) needs for up to `tokens` positions per 
 buffers(ia::IndexedAttention, s::IndexedState; tokens::Int = 1, budget::Int = TI_SCORE_BUDGET) = indexed_buffers(ia, s.kv.nslots; tokens, budget)
 
 # `buffers` for a state of `nctx` positions.
-function indexed_buffers(ia::IndexedAttention, nctx::Int; tokens::Int = 1, budget::Int = TI_SCORE_BUDGET)
-    sp, i = spec(ia), ia.idx
-    n = first(ia.attn.proj).K
+indexed_buffers(ia::IndexedAttention, nctx::Int; tokens::Int = 1, budget::Int = TI_SCORE_BUDGET) =
+    indexed_buffers(spec(ia), first(ia.attn.proj).K, ia.idx, nctx; tokens, budget)
+
+# `buffers` of a layer of attention spec `sp` on inputs of `n` values with an indexer `i` (or anything with its `heads`,
+# `dim` and `top`).
+function indexed_buffers(sp::AttentionSpec, n::Integer, i, nctx::Integer; tokens::Integer = 1, budget::Integer = TI_SCORE_BUDGET)
     G = ti_group(nctx, tokens, budget)
     M = min(G, QSA_MULTI_T)
     parts = qsa_parts(G)

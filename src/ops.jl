@@ -408,10 +408,10 @@ end
 const SLOT_BATCH = 256
 
 ExpertSlots(to_device, E::Integer, k::Integer, chunk::Integer) =
-    ExpertSlots(
-    to_device(zeros(Int32, k * chunk)), to_device(zeros(Int32, k * chunk)),
-    to_device(zeros(Int32, 1 + 3 * slot_tiles(E, k * chunk, MM_TN_E_NARROW))), to_device(zeros(Int32, E * cld(k * chunk, SLOT_BATCH))), Int(E), Int(k), 0, MM_TN_E,
-)
+    ExpertSlots(map(n -> to_device(zeros(Int32, n)), expert_slots_lengths(E, k, chunk))..., Int(E), Int(k), 0, MM_TN_E)
+
+# The `Int32` lengths of `tok`, `slot`, `tiles` and `counts`.
+expert_slots_lengths(E, k, chunk) = (k * chunk, k * chunk, 1 + 3 * slot_tiles(E, k * chunk, MM_TN_E_NARROW), E * cld(k * chunk, SLOT_BATCH))
 
 # The most tiles `n` slots over `E` experts can need, `tn` slots to a tile.
 slot_tiles(E, n, tn) = min(E, n) + cld(n, tn)
