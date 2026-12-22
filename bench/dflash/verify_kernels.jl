@@ -70,7 +70,7 @@ fixed_tokens(vocab, n) = Int32.(mod.(7919 .* (1:n), vocab))
 # `each(depth, T, state, call)` for each. The states are made one at a time and released after use.
 function each_call(each, m, head, DevArray, graphs, states, depths, Ts)
     vocab = m.embed.M
-    tokens = DevArray(fixed_tokens(vocab, maximum(Ts)))
+    tokens = fixed_tokens(vocab, maximum(Ts))  # host ids: prefill! checks them on the host
     logits = DevArray(zeros(Float32, m.output.w.M * maximum(Ts)))
     fill_tokens = fixed_tokens(vocab, maximum(depths))
     for capture in unique(s == "capture" for s in states)
