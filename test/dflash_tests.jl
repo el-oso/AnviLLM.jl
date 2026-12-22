@@ -990,12 +990,12 @@ end
     layers = [0, 2, 3]
     ids = rand(Xoshiro(32), 0:(m.embed.M - 1), 29)
     ref = glimmer_layer_inputs(tf, ids, layers)
-    # Each captured value carries the Float32 rounding of the products before it. A dot product of `K` terms is within
-    # `K u Σ|wᵢ xᵢ|` (u = 2^-24) of the exact one; the sublayers before layer 3's input chain products of K = 256
-    # (q, k, v, gate), 128 (scores), at most 29 (the softmax's sum), 256 (output) and 256 + 512 (feed-forward):
-    # about 1440 u per layer, 3 layers, and `Σ|wᵢ xᵢ| / |Σ wᵢ xᵢ|` taken as at most 4: 3 × 1440 × 4 u ≈ 1.0e-3 of the
-    # stream's largest value. Two Float16 parts add 2^-22 per product term, inside that.
+    # The tolerance is an empirical margin, not a derived bound: on the CPU (chunk 5, Float32 products) the largest
+    # difference measured 2.7e-6 of the stream's largest value 9.8, and the margin leaves room for the Float16 tile
+    # parts of chunk 13. The error this test guards against is a wrong layer or column, which moves values by order
+    # one: the inputs of layers 1, 2, 3 in place of 0, 2, 3 differ from the reference by more than ten times `tol`.
     tol = 1.0e-3 * maximum(abs, ref)
+    @test maximum(abs, glimmer_layer_inputs(tf, ids, [1, 2, 3]) .- ref) > 10tol
     for chunk in (5, 13)
         if chunk > AnviLLM.COLS_MAX && !AnviLLM.has_chunk_matmul(DEV_BACKEND)
             @info "chunks of $chunk need has_chunk_matmul, which $DEV_BACKEND does not provide"
@@ -1065,6 +1065,7 @@ end
     using AnviLLM
     m = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 32)
     @test_throws "capture needs chunk > 0" ModelState(m, DevArray; nctx = 32, capture = [0])
+    @test_throws "chunk = -1 must not be negative" ModelState(m, DevArray; nctx = 32, chunk = -1, capture = [0])
     @test_throws "capture = [2, 0] must be ascending" ModelState(m, DevArray; nctx = 32, chunk = 4, capture = [2, 0])
     @test_throws "capture = [1, 1] must be ascending" ModelState(m, DevArray; nctx = 32, chunk = 4, capture = [1, 1])
     @test_throws "capture = [0, 5] names layers outside 0:4" ModelState(m, DevArray; nctx = 32, chunk = 4, capture = [0, 5])

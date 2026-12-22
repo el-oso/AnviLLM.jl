@@ -448,6 +448,7 @@ function build_state(
         chunk::Integer = 0, prefill_parts::Integer = 1, capture::AbstractVector{<:Integer} = Int[],
     )
     nctx > 0 || throw(ArgumentError(lazy"nctx = $nctx must be positive"))
+    chunk >= 0 || throw(ArgumentError(lazy"chunk = $chunk must not be negative"))
     if !isempty(capture)
         chunk > 0 || throw(ArgumentError("capture needs chunk > 0: layer inputs are captured on the chunk path only"))
         isone(m.streams) || throw(ArgumentError(lazy"capture needs a model with one residual stream, not $(m.streams)"))
@@ -456,7 +457,6 @@ function build_state(
         all(L -> 0 <= L < nlayers(m), capture) ||
             throw(ArgumentError(lazy"capture = $(repr(capture)) names layers outside 0:$(nlayers(m) - 1)"))
     end
-    chunk >= 0 || throw(ArgumentError(lazy"chunk = $chunk must not be negative"))
     prefill_parts in (1, 2) || throw(ArgumentError(lazy"prefill_parts must be 1 or 2, got $prefill_parts"))
     chunk <= COLS_MAX || has_chunk_matmul(get_backend(m.ids0)) ||
         throw(ArgumentError(lazy"chunk = $chunk needs has_chunk_matmul, which $(get_backend(m.ids0)) does not provide; without it a chunk holds at most $COLS_MAX positions"))
