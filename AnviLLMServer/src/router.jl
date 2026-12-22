@@ -356,7 +356,7 @@ of its override file, `error`, a problem with its override file reported when th
 is requested, the key and value cache formats, `draft_vocab`, the token id list the draft
 head is limited to (`nothing`: the whole vocabulary), the `context_shift`, `keep`, `expert_cache_mib`, `ctx_checkpoints`,
 `checkpoint_min_step` and `cache_ram_mib` settings, and the expert store options `expert_static_mib`, `expert_host_mib`
-and `expert_calibration`,  of [`Engine`](@ref).
+and `expert_calibration`, of [`Engine`](@ref), and the `draft_options` that go with a DFlash `draft`.
 """
 struct ModelEntry
     id::String
@@ -385,11 +385,13 @@ struct ModelEntry
     expert_static_mib::Int
     expert_host_mib::Int
     expert_calibration::Union{Nothing, String}
+    draft_options::NamedTuple           # `draft_min`, `draft_p_min` and `draft_sampling` of `Engine`, as the override file gives them
 end
 ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING, nothing, (;))
 ModelEntry(args::Vararg{Any, 18}) = ModelEntry(args..., nothing, (;))
 ModelEntry(args::Vararg{Any, 20}) = ModelEntry(args..., DEFAULT_CTX_CHECKPOINTS, DEFAULT_CHECKPOINT_MIN_STEP, DEFAULT_CACHE_RAM_MIB)
 ModelEntry(args::Vararg{Any, 23}) = ModelEntry(args..., 0, 0, nothing)
+ModelEntry(args::Vararg{Any, 26}) = ModelEntry(args..., (;))
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
@@ -479,7 +481,7 @@ end
 # The n-gram options of `AnviLLM.Lookup` by their llama.cpp flag names with underscores (`spec_ngram_mod_n_match`), and its cache files.
 const LOOKUP_INT_KEYS = Tuple(replace(n[3:end], '-' => '_') for n in LOOKUP_INT_FLAGS)
 const LOOKUP_FILE_KEYS = ("lookup_cache_static", "lookup_cache_dynamic")
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", ROPE_OVERRIDE_KEYS...)
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_min", "draft_p_min", "draft_sampling", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", ROPE_OVERRIDE_KEYS...)
 # The request fields an override file's `sampling` table sets, and those of them that are counts.
 const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty_last_n", "min_keep")
 const SAMPLING_KEYS = (
@@ -494,6 +496,8 @@ const SAMPLING_KEYS = (
 The settings in the override file `path`, read with the TOML standard library: `alias`
 (the model's id in the API; the file name stays an alias), `ctx`, `draft` (a GGUF file,
 relative to the override file's directory, or `false` for no drafting), `draft_max`,
+`draft_min` (an integer of at least 0), `draft_p_min` (a number from 0 to 1) and `draft_sampling` (`"greedy"` or `"probabilistic"`), as
+`--spec-draft-n-min`, `--spec-draft-p-min` and `--spec-draft-sampling` for a DFlash `draft`,
 `draft_vocab` (a token id list file for `AnviLLM.read_draft_vocab`, relative to the same
 directory), a `sampling` table of request defaults, `cache_type_k`/`cache_type_v` (names as
 [`cache_format`](@ref) takes them), and `context_shift` (a boolean) and `keep` (an integer of at
@@ -531,6 +535,12 @@ function read_override(path::AbstractString)
         elseif d !== false
             bad("draft must be a file name or false")
         end
+    end
+    haskey(t, "draft_min") && !(t["draft_min"] isa Integer && t["draft_min"] >= 0) && bad("draft_min must be a non-negative integer")
+    haskey(t, "draft_p_min") && !(t["draft_p_min"] isa Real && !(t["draft_p_min"] isa Bool) && 0 <= t["draft_p_min"] <= 1) && bad("draft_p_min must be a number from 0 to 1")
+    haskey(t, "draft_sampling") && !(t["draft_sampling"] in ("greedy", "probabilistic")) && bad("draft_sampling must be \"greedy\" or \"probabilistic\"")
+    for k in ("draft_min", "draft_p_min", "draft_sampling")
+        haskey(t, k) && get(t, "draft", nothing) === false && bad("$k needs a draft file")
     end
     for k in ("expert_static_mib", "expert_host_mib")
         haskey(t, k) && !(t[k] isa Integer && t[k] >= 0) && bad("$k must be a non-negative integer")
@@ -709,12 +719,20 @@ function discover_models!(
         lookup_options = (; (Symbol(k) => o[k] for k in (LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS...) if haskey(o, k))...)
         lookup_max = 0
         if !isnothing(spec_type)
-            types, mtp = AnviLLM.spec_types_from_names(spec_type)
-            if !mtp
+            types, mtp, dflash = AnviLLM.spec_types_from_names(spec_type)
+            kind = draft_kind(draft)
+            if (mtp || !isnothing(dflash)) && isnothing(draft)
+                err = something(err, "spec_type names $(mtp ? "draft-mtp" : "draft-dflash"), but $p has no draft $(mtp ? "head" : "file")")
+            elseif !(kind === :dflash ? !isnothing(dflash) : mtp)
                 draft = nothing
                 draft_max = 0
-            elseif isnothing(draft)
-                err = something(err, "spec_type names draft-mtp, but $p has no draft head")
+            else
+                try
+                    spec_lookup(spec_type, draft, (;))
+                catch e
+                    e isa ArgumentError || rethrow()
+                    err = something(err, e.msg)
+                end
             end
             if !isempty(types) && isnothing(err)
                 try
@@ -726,6 +744,8 @@ function discover_models!(
                 end
             end
         end
+        draft_max = clamp_draft_max(draft, draft_max)
+        draft_options = (; (Symbol(k) => (k == "draft_sampling" ? Symbol(o[k]) : o[k]) for k in ("draft_min", "draft_p_min", "draft_sampling") if haskey(o, k))...)
         cache_k = cache_format(get(o, "cache_type_k", cache_type_k))
         cache_v = cache_format(get(o, "cache_type_v", cache_type_v))
         expert_cache_mib = get(o, "expert_cache_mib", nothing)
@@ -762,7 +782,7 @@ function discover_models!(
                 trained, layout, sampling, err,
                 cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib, entry_rp, spec_type, lookup_options,
                 Int(get(o, "ctx_checkpoints", ctx_checkpoints)), Int(get(o, "checkpoint_min_step", checkpoint_min_step)), entry_cache_ram,
-                expert_static_mib, expert_host_mib, expert_calibration,
+                expert_static_mib, expert_host_mib, expert_calibration, draft_options,
             )
         )
         println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
@@ -946,6 +966,9 @@ function router_models_json(r::Router)
             args = Any[]
             isnothing(ctx) || append!(args, ["--ctx", string(ctx)])
             isnothing(e.draft) || append!(args, ["--draft", e.draft, "--draft-max", string(e.draft_max)])
+            for (key, flag) in ((:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_sampling, "--spec-draft-sampling"))
+                haskey(e.draft_options, key) && append!(args, [flag, string(e.draft_options[key])])
+            end
             isnothing(e.spec_type) || append!(args, ["--spec-type", e.spec_type])
             isnothing(e.expert_cache_mib) || append!(args, ["--expert-cache-mib", string(e.expert_cache_mib)])
             e.expert_static_mib > 0 && append!(args, ["--expert-static-mib", string(e.expert_static_mib)])
@@ -1012,13 +1035,13 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
     end
     lookup = nothing
     if !isnothing(e.spec_type)
-        types, _ = AnviLLM.spec_types_from_names(e.spec_type)
+        types, _, _ = AnviLLM.spec_types_from_names(e.spec_type)
         isempty(types) || (lookup = AnviLLM.Lookup(types; e.lookup_options...))
     end
     return Engine(
         e.path; ctx, chunk, alias = e.id, lookup, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
         e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.expert_static_mib, e.expert_host_mib, e.expert_calibration, e.rope,
-        e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib,
+        e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib, e.draft_options...,
     )
 end
 

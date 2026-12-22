@@ -108,9 +108,25 @@ The head's Q8_0 output product takes 2.13 ms per draft over the whole vocabulary
 over 32768 tokens (`bench/remeasure/kernel_times.jl`), and its weight shrinks from 1.35 GB
 to 0.18 GB.
 
+## The DFlash drafter
+
+Muse Glimmer drafts with a DFlash2 block drafter instead of a head: a small transformer that reads the model's hidden
+states at a few layers and proposes a block of tokens in one pass. Its file has `general.architecture = "dflash"`;
+Meta's `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` and Betelgeuse's `Muse-Glimmer-DFlash-mix.gguf` are such files. Only
+the DFLASH2 variant on the base backbone loads; a file of another variant is refused naming the variant. The drafter takes the model's embedding and
+output matrix, and computes what llama.cpp's DFLASH2 graph computes: no logit scale or soft-cap on its logits and
+no norm on the anchor embedding.
+
+A block holds `block_size` positions, the first being the last accepted token, so a step proposes at most
+`block_size - 1` tokens. As with a draft head, greedy replies are the model's own tokens wherever the verification
+chunk's logits equal the model's own steps; a chunk of more than 8 positions uses Float16 tile parts, so a divergence
+from plain decoding is possible at a near-tie.
+
 ## In the server
 
-`anvillm serve --draft FILE` decodes every reply this way; see [Server](server.md).
+
+`anvillm serve --draft FILE` decodes every reply this way; see [Server](server.md). A DFlash drafter file is
+selected by its architecture, or by `--spec-type draft-dflash` / `draft-dflash2`.
 
 ## Speed
 

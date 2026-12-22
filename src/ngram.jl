@@ -790,25 +790,31 @@ function close_drafter!(d::NgramCache)
 end
 
 """
-    spec_types_from_names(names) -> (lookup, mtp)
+    spec_types_from_names(names) -> (lookup, mtp, dflash)
 
 Splits the comma-separated `--spec-type` names of llama.cpp: the lookup types (see
-[`Lookup`](@ref)) and whether `draft-mtp` is among them. `none` is ignored; the other types
+[`Lookup`](@ref)), whether `draft-mtp` is among them, and the DFlash type among them
+(`nothing`, `:dflash` or `:dflash2`; `:dflash2` if both are named). `none` is ignored; the other types
 llama.cpp has throw `ArgumentError`.
 """
 function spec_types_from_names(names::AbstractString)
     lookup = String[]
     mtp = false
+    dflash = nothing
     for name in split(names, ',')
         name = strip(name)
         if name == "draft-mtp"
             mtp = true
+        elseif name == "draft-dflash2"
+            dflash = :dflash2
+        elseif name == "draft-dflash"
+            dflash === :dflash2 || (dflash = :dflash)
         elseif name in LOOKUP_TYPES
             name in lookup || push!(lookup, name)
         elseif name != "none"
-            known = ("draft-simple", "draft-eagle3", "draft-dflash", "draft-dspark")
+            known = ("draft-simple", "draft-eagle3", "draft-dspark")
             throw(ArgumentError(name in known ? lazy"speculative type $name is not supported" : lazy"unknown speculative type $(repr(name))"))
         end
     end
-    return lookup, mtp
+    return lookup, mtp, dflash
 end

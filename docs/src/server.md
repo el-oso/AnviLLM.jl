@@ -341,7 +341,7 @@ one model on the GPU at a time. `/v1/models` lists them all; a request loads the
 `model` field names, after the running request has finished and the loaded model has been
 freed (its state, draft head, weights and tokenizer). Requests run one at a time, as with
 one model. The log reports each load and unload with its time, context and the free device
-memory. `--ctx`, `--alias`, `--draft`, `--draft-max`, `--context-shift`, `--keep`, `--expert-cache-mib`, `--expert-static-mib`, `--expert-host-mib` and `--expert-calibration` apply to one model and are
+memory. `--ctx`, `--alias`, `--draft`, `--draft-max`, `--spec-draft-n-min`, `--spec-draft-p-min`, `--spec-draft-sampling`, `--context-shift`, `--keep`, `--expert-cache-mib`, `--expert-static-mib`, `--expert-host-mib` and `--expert-calibration` apply to one model and are
 rejected with `--models-dir`; the other options (`--host-budget-mib` among them) are the same, and `--cache-type-k` and
 `--cache-type-v` apply to every model whose override file does not set its own.
 
@@ -484,10 +484,19 @@ anvillm serve Qwen3.8-27B-pi-Q4_K_M.gguf --draft mtp-Qwen3.8-27B-pi-Q8_0.gguf --
 
 `--draft` names the GGUF file that holds the model's next-token-prediction block (see
 [speculative decoding](speculative.md); for Qwen3.8-27B it is a separate file) and
-`--draft-max` the proposals per step (default 2; 3 measured faster for Qwen3.8-27B, 1 for Ornith-1.5-35B-A3B, 2 for Qwen4-35B-A3B). Every
+`--draft-max` the proposals per step (default 2; also `--spec-draft-n-max`, and `-md`, `--spec-draft-model` and `--model-draft` for `--draft`; 3 measured faster for Qwen3.8-27B, 1 for Ornith-1.5-35B-A3B, 2 for Qwen4-35B-A3B). Every
 completion then decodes with it: both APIs, streaming or not, tool calls, stop strings,
 `max_tokens` and end-of-generation tokens behave as without it. The head and its cache take
 device memory, part of it a trail of `--draft-max` + 1 copies of the recurrent state.
+
+A `--draft` file of architecture `dflash` is a DFlash drafter (Muse Glimmer; see [speculative decoding](speculative.md)); it
+needs no `--spec-type`. `--spec-type draft-dflash` or `draft-dflash2` names it as llama.cpp does, `draft-dflash2` refusing a
+file that is not the DFLASH2 variant, naming the variant. `--draft-max` above the drafter's `block_size - 1` is clamped with a
+warning. Three options shape a drafter's block, and a draft head refuses them: `--spec-draft-n-min N` (default 0) drops a
+block's drafts when fewer than N come out, `--spec-draft-p-min P` (default 0; also `--draft-p-min`) stops the block before a
+token the drafter gives a probability below P, and `--spec-draft-sampling greedy|probabilistic` (default `greedy`) sets
+whether a block under sampling proposes its most likely tokens or draws them. An override file sets the same as
+`draft_min`, `draft_p_min` and `draft_sampling`.
 
 At temperature 0 the reply is the same tokens as without `--draft`. With sampling, the tokens
 are draws from the same distribution (the rejection rule of `Speculator`), but not the same

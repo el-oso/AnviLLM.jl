@@ -234,9 +234,12 @@ end
     @test_throws "min hits" AL.Lookup(["ngram-map-k4v"]; spec_ngram_map_k4v_min_hits = 0)
     @test_throws "unknown lookup type" AL.Lookup(["ngram-foo"])
 
-    @test AL.spec_types_from_names("ngram-mod,draft-mtp") == (["ngram-mod"], true)
-    @test AL.spec_types_from_names("none") == (String[], false)
-    @test AL.spec_types_from_names("ngram-map-k, ngram-map-k4v") == (["ngram-map-k", "ngram-map-k4v"], false)
+    @test AL.spec_types_from_names("ngram-mod,draft-mtp") == (["ngram-mod"], true, nothing)
+    @test AL.spec_types_from_names("draft-dflash") == (String[], false, :dflash)
+    @test AL.spec_types_from_names("draft-dflash,draft-dflash2")[3] === :dflash2
+    @test_throws "not supported" AL.spec_types_from_names("draft-dspark")
+    @test AL.spec_types_from_names("none") == (String[], false, nothing)
+    @test AL.spec_types_from_names("ngram-map-k, ngram-map-k4v") == (["ngram-map-k", "ngram-map-k4v"], false, nothing)
     @test_throws "not supported" AL.spec_types_from_names("draft-simple")
     @test_throws "unknown speculative type" AL.spec_types_from_names("ngram")
 end

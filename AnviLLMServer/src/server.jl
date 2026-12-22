@@ -422,16 +422,44 @@ const LOOKUP_INT_FLAGS = (
     "--spec-ngram-mod-n-match", "--spec-ngram-mod-n-min", "--spec-ngram-mod-n-max",
 )
 
-# The lookup drafters `spec_type` names (llama.cpp's `--spec-type`), `nothing` when it names none. `draft-mtp` and `draft`
-# go together; without `spec_type` the lookup options are not given.
+# The type of the draft file `draft`: `nothing` without one, `:dflash` for a file of architecture `dflash`, else `:mtp`
+# (a path that is not a file is taken for a draft head; loading it reports the problem).
+function draft_kind(draft)
+    isnothing(draft) && return nothing
+    isfile(draft) || return :mtp
+    return get(AnviLLM.read_split_gguf(draft).metadata, "general.architecture", nothing) == "dflash" ? :dflash : :mtp
+end
+
+# `draft_max` limited to the proposals a DFlash drafter's block holds: its `block_size` less the token the block starts from.
+# A larger value is clamped with a warning.
+function clamp_draft_max(draft, draft_max)
+    draft_kind(draft) === :dflash || return draft_max
+    block = Int(get(AnviLLM.read_split_gguf(draft).metadata, "dflash.block_size", 16))
+    draft_max < block && return draft_max
+    @warn "--draft-max $draft_max does not fit the DFlash drafter's block of $block; using $(block - 1)"
+    return block - 1
+end
+
+# The lookup drafters `spec_type` names (llama.cpp's `--spec-type`), `nothing` when it names none. The draft file's type
+# (`draft-mtp` for a draft head, `draft-dflash` or `draft-dflash2` for a DFlash drafter) goes with `draft`; without `spec_type`
+# the lookup options are not given and `draft` runs as its file's type.
 function spec_lookup(spec_type, draft, options)
     if isnothing(spec_type)
         isempty(options) || throw(ArgumentError("the n-gram options and lookup caches need spec_type"))
         return nothing
     end
-    types, mtp = AnviLLM.spec_types_from_names(spec_type)
+    types, mtp, dflash = AnviLLM.spec_types_from_names(spec_type)
+    kind = draft_kind(draft)
     mtp && isnothing(draft) && throw(ArgumentError("--spec-type draft-mtp needs --draft"))
-    !mtp && !isnothing(draft) && throw(ArgumentError("--draft is the draft-mtp type: add it to --spec-type"))
+    mtp && kind === :dflash && throw(ArgumentError("--spec-type draft-mtp needs an MTP head; $draft is a DFlash drafter"))
+    if !isnothing(dflash)
+        kind === :dflash || throw(ArgumentError("--spec-type draft-$dflash needs a --draft file of architecture dflash"))
+        if dflash === :dflash2
+            variant = AnviLLM.dflash_variant(AnviLLM.read_split_gguf(draft))
+            variant === :DFLASH2 || throw(ArgumentError("--spec-type draft-dflash2 needs a DFLASH2 drafter; $draft is the $variant variant"))
+        end
+    end
+    !mtp && isnothing(dflash) && !isnothing(draft) && throw(ArgumentError("--draft is the draft file's type ($(kind === :dflash ? "draft-dflash" : "draft-mtp")): add it to --spec-type"))
     isempty(types) && return nothing
     return AnviLLM.Lookup(types; options...)
 end
@@ -440,7 +468,8 @@ end
 """
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
-          ssl_key = nothing, draft = nothing, draft_max = 2, spec_type = nothing, lookup_options = (;), ui = nothing, watchdog = WATCHDOG,
+          ssl_key = nothing, draft = nothing, draft_max = 2, draft_min = 0, draft_p_min = 0.0, draft_sampling = :greedy,
+          spec_type = nothing, lookup_options = (;), ui = nothing, watchdog = WATCHDOG,
           cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0, expert_cache_mib = nothing,
           expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing, host_budget_mib = 16384,
           rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192,
@@ -482,7 +511,8 @@ With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.c
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
         chunk::Integer = 512, alias = nothing, api_key = nothing, api_key_file = nothing,
-        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2, spec_type::Union{Nothing, AbstractString} = nothing, lookup_options::NamedTuple = (;), ui = nothing, watchdog::Real = WATCHDOG,
+        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2,
+        draft_min::Integer = 0, draft_p_min::Real = 0.0, draft_sampling::Symbol = :greedy, spec_type::Union{Nothing, AbstractString} = nothing, lookup_options::NamedTuple = (;), ui = nothing, watchdog::Real = WATCHDOG,
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16",
         context_shift::Bool = false, keep::Integer = 0,
         expert_cache_mib::Union{Nothing, Integer} = nothing,
@@ -503,7 +533,8 @@ function serve(
     prefill_assistant || (defaults["prefill_assistant"] = false)
     reasoning_budget_defaults!(defaults, reasoning_budget, reasoning_budget_message)
     lookup = spec_lookup(spec_type, draft, lookup_options)
-    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
+    draft_max = clamp_draft_max(draft, draft_max)
+    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, draft_min, draft_p_min, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -573,7 +604,7 @@ model under DIR, one at a time: a request loads the model its "model" field name
 
 options:
   --models-dir DIR serve the models under DIR (not with MODEL.gguf, --ctx, --alias, --draft,
-                   --draft-max, --context-shift, --keep, --expert-cache-mib, --expert-static-mib,
+                   --draft-max, --spec-draft-n-min, --spec-draft-p-min, --spec-draft-sampling, --context-shift, --keep, --expert-cache-mib, --expert-static-mib,
                    --expert-host-mib, --expert-calibration; NAME.anvillm.toml beside NAME.gguf sets those per model)
   --host HOST      address to listen on (default 127.0.0.1)
   --port PORT      port to listen on (default 8080)
@@ -584,11 +615,17 @@ options:
   --api-key-file F read the key from file F (not with --api-key)
   --ssl-cert FILE  serve HTTPS with this PEM certificate chain (needs --ssl-key)
   --ssl-key FILE   the certificate's PEM private key (needs --ssl-cert)
-  --draft FILE     GGUF file with the model's next-token-prediction block: decode with it
-  --draft-max N    tokens proposed per step with --draft (default 2)
-  --spec-type T    comma-separated speculative types as llama.cpp: draft-mtp (the --draft head), ngram-simple,
+  --draft FILE     GGUF file to draft with: the model's next-token-prediction block, or a DFlash drafter
+                   (architecture dflash); also -md, --spec-draft-model, --model-draft
+  --draft-max N    tokens proposed per step with --draft (default 2); also --spec-draft-n-max. A DFlash
+                   drafter proposes at most its block size less one; more is clamped with a warning
+  --spec-draft-n-min N      a DFlash block's drafts are dropped below N (default 0)
+  --spec-draft-p-min P      a DFlash block's drafts stop before a token less likely than P (default 0; also --draft-p-min)
+  --spec-draft-sampling S   greedy or probabilistic: how a DFlash block is proposed under sampling (default greedy)
+  --spec-type T    comma-separated speculative types as llama.cpp: draft-mtp (the --draft head), draft-dflash or
+                   draft-dflash2 (the --draft DFlash drafter; draft-dflash2 needs a DFLASH2 file), ngram-simple,
                    ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache (drafts copied from the token history;
-                   tried before the head, which is optional). Without it --draft means draft-mtp
+                   tried before the drafter, which is optional). Without it --draft runs as its file's type
   --spec-ngram-simple-size-n N, --spec-ngram-simple-size-m N, --spec-ngram-simple-min-hits N,
   --spec-ngram-map-k-size-n/-size-m/-min-hits N, --spec-ngram-map-k4v-size-n/-size-m/-min-hits N
                    lookup n-gram, draft m-gram and minimum hits (defaults 12, 48, 1)
@@ -746,7 +783,7 @@ function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
     rope_args = Dict{Symbol, Any}()
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--draft-max" => :draft_max, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--expert-static-mib" => :expert_static_mib, "--expert-host-mib" => :expert_host_mib, "--expert-calibration" => :expert_calibration, "--host-budget-mib" => :host_budget_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--reasoning-budget" => :reasoning_budget, "--reasoning-budget-message" => :reasoning_budget_message, "--chat-template-kwargs" => :chat_template_kwargs, ROPE_FLAGS...)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--spec-draft-model" => :draft, "-md" => :draft, "--model-draft" => :draft, "--draft-max" => :draft_max, "--spec-draft-n-max" => :draft_max, "--spec-draft-n-min" => :draft_min, "--spec-draft-p-min" => :draft_p_min, "--draft-p-min" => :draft_p_min, "--spec-draft-sampling" => :draft_sampling, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--expert-static-mib" => :expert_static_mib, "--expert-host-mib" => :expert_host_mib, "--expert-calibration" => :expert_calibration, "--host-budget-mib" => :host_budget_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--reasoning-budget" => :reasoning_budget, "--reasoning-budget-message" => :reasoning_budget_message, "--chat-template-kwargs" => :chat_template_kwargs, ROPE_FLAGS...)
     numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib, :host_budget_mib)
     lookup_args = Dict{Symbol, Any}()
     # llama.cpp's n-gram flags: the keyword of `AnviLLM.Lookup` is the flag's name with underscores; the sizes are checked there.
@@ -762,7 +799,7 @@ function parse_serve_args(args)
         arg = args[i]
         first(split(arg, '=')) in ("-cmoe", "-ncmoe", "--cpu-moe", "--n-cpu-moe") &&
             throw(ArgumentError("$arg is not supported: it places whole layers' experts on the CPU, while the server offloads every layer's experts behind a device cache of a given size; use --expert-cache-mib N"))
-        if startswith(arg, "--") || first(split(arg, '=')) in ("-j", "-jf", "-lcs", "-lcd", "-ctxcp", "-cms", "-cram")
+        if startswith(arg, "--") || first(split(arg, '=')) in ("-j", "-jf", "-lcs", "-lcd", "-ctxcp", "-cms", "-cram", "-md")
             parts = split(arg, '='; limit = 2)
             name = parts[1]
             if name in ("--prefill-assistant", "--no-prefill-assistant")
@@ -806,6 +843,17 @@ function parse_serve_args(args)
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 0) && throw(ArgumentError("$name needs a non-negative integer, got \"$value\""))
                 options[key] = n
+            elseif key === :draft_min
+                n = tryparse(Int, value)
+                (isnothing(n) || n < 0) && throw(ArgumentError("$name needs an integer of at least 0, got \"$value\""))
+                options[key] = n
+            elseif key === :draft_p_min
+                x = tryparse(Float64, value)
+                (isnothing(x) || !(0 <= x <= 1)) && throw(ArgumentError("$name needs a number from 0 to 1, got \"$value\""))
+                options[key] = x
+            elseif key === :draft_sampling
+                value in ("greedy", "probabilistic") || throw(ArgumentError("$name needs greedy or probabilistic, got \"$value\""))
+                options[key] = Symbol(value)
             elseif key in (:ctx_checkpoints, :checkpoint_min_step)
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 0) && throw(ArgumentError("$name needs a non-negative integer, got \"$value\""))
@@ -835,7 +883,7 @@ function parse_serve_args(args)
         isnothing(path) || throw(ArgumentError("give a model file or --models-dir, not both"))
         # The default, as llama.cpp accepts it for any server.
         get(options, :context_shift, true) || delete!(options, :context_shift)
-        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:spec_type, "--spec-type"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"), (:expert_static_mib, "--expert-static-mib"), (:expert_host_mib, "--expert-host-mib"), (:expert_calibration, "--expert-calibration"))
+        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_sampling, "--spec-draft-sampling"), (:spec_type, "--spec-type"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"), (:expert_static_mib, "--expert-static-mib"), (:expert_host_mib, "--expert-host-mib"), (:expert_calibration, "--expert-calibration"))
             haskey(options, key) && throw(ArgumentError("$flag applies to one model; with --models-dir, set it in the model's .anvillm.toml file"))
         end
     else
@@ -877,7 +925,9 @@ function run_cli(args::Vector{String})
         isfile(path) || (println(stderr, "anvillm: no such file: $path"); return 1)
         draft = get(options, :draft, nothing)
         isnothing(draft) || isfile(draft) || (println(stderr, "anvillm: no such file: $draft"); return 1)
-        haskey(options, :draft_max) && isnothing(draft) && (println(stderr, "anvillm: --draft-max needs --draft"); return 2)
+        for (key, flag) in ((:draft_max, "--draft-max"), (:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_sampling, "--spec-draft-sampling"))
+            haskey(options, key) && isnothing(draft) && (println(stderr, "anvillm: $flag needs --draft"); return 2)
+        end
         println(stderr, "loading $path")
     else
         isdir(dir) || (println(stderr, "anvillm: no such directory: $dir"); return 1)

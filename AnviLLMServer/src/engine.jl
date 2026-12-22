@@ -130,7 +130,7 @@ function shift_unsupported(md, ctx, chunk)
 end
 
 """
-    Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2, lookup = nothing,
+    Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2, draft_min = 0, draft_p_min = 0.0, draft_sampling = :greedy, lookup = nothing,
            draft_vocab = nothing, defaults = Dict(), constraint = nothing, fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
            context_shift = false, keep = 0, expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0,
            expert_calibration = nothing, rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192)
@@ -144,7 +144,9 @@ follow the same distribution but not the same random stream. With `lookup`, an `
 copies from the token history when it has one (as long as the lookup's types make it, as in llama.cpp), and the block's proposals
 otherwise; without `draft` the lookup is the only source. A `draft` file of architecture `dflash` holds a DFlash drafter
 (`AnviLLM.load_dflash`): it drafts a block of `draft_max` tokens from the layer inputs the model captures as it runs, and
-the snapshots, checkpoints and cached prompts below hold its state with the model's.
+the snapshots, checkpoints and cached prompts below hold its state with the model's. `draft_min`, `draft_p_min` and `draft_sampling`
+(`:greedy` or `:probabilistic`) are the block's `n_min`, `p_min` and `draft_sampling` (see `AnviLLM.Speculator`); a draft head has none of them and `ArgumentError`
+refuses a value other than the default.
 With `draft_vocab`, the path of a
 token id list (`AnviLLM.read_draft_vocab`), the block scores and proposes only those tokens
 (`AnviLLM.load_draft_head`'s `vocab`); the model still checks every proposal. The chat template, tokenizer and reply format come from the
@@ -275,7 +277,8 @@ engine_expert_mtp(f, path, draft, expert_cache_mib) = !isnothing(expert_cache_mi
 
 function Engine(
         path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4,
-        draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2, lookup::Union{Nothing, AnviLLM.Lookup} = nothing, draft_vocab::Union{Nothing, AbstractString} = nothing,
+        draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2,
+        draft_min::Integer = 0, draft_p_min::Real = 0.0, draft_sampling::Symbol = :greedy, lookup::Union{Nothing, AnviLLM.Lookup} = nothing, draft_vocab::Union{Nothing, AbstractString} = nothing,
         defaults::AbstractDict = Dict{String, Any}(), constraint::Union{Nothing, Constraint} = nothing,
         fit_ctx = nothing, cache_k::AnviLLM.KVFormat = AnviLLM.F16Format(),
         cache_v::AnviLLM.KVFormat = AnviLLM.F16Format(), context_shift::Bool = false, keep::Integer = 0,
@@ -336,6 +339,8 @@ function Engine(
                 throw(ArgumentError(lazy"draft_max = $draft_max drafts and the last token do not fit the DFlash drafter's block of $(head.block_size); the most is $(head.block_size - 1)"))
             progress!(false)
         elseif !isnothing(draft)
+            (iszero(draft_min) && iszero(draft_p_min) && draft_sampling === :greedy) ||
+                throw(ArgumentError("draft_min, draft_p_min and draft_sampling apply to a DFlash drafter; $draft is a draft head"))
             vocab = isnothing(draft_vocab) ? nothing : AnviLLM.read_draft_vocab(draft_vocab)
             head = AnviLLM.load_draft_head(dfile, DEVICE[], model; shared = own, vocab, rope, rope_md = md)
             progress!(false)
@@ -358,7 +363,7 @@ function Engine(
             # The drafter's caches stay Float16 whatever the target's types, as llama.cpp's draft
             # cache types default to f16: the draft pass reads plain floats.
             ds = AnviLLM.DFlashState(head, model; ctx, chunk)
-            drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, block_max = draft_max, lookup), nspec)
+            drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, block_max = draft_max, n_min = draft_min, p_min = draft_p_min, draft_sampling, lookup), nspec)
         elseif !isnothing(head)
             ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
             drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, mtp_max = draft_max, lookup), nspec)
