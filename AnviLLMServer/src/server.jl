@@ -431,14 +431,17 @@ function draft_kind(draft)
 end
 
 # `draft_max` limited to the proposals a DFlash drafter's block holds: its `block_size` less the token the block starts from.
-# A larger value is clamped with a warning.
-function clamp_draft_max(draft, draft_max)
+# A larger value is clamped with a warning that names `origin`, where the value came from.
+function clamp_draft_max(draft, draft_max, origin = "--draft-max")
     draft_kind(draft) === :dflash || return draft_max
     block = Int(get(AnviLLM.read_split_gguf(draft).metadata, "dflash.block_size", 16))
     draft_max < block && return draft_max
-    @warn "--draft-max $draft_max does not fit the DFlash drafter's block of $block; using $(block - 1)"
+    @warn "$origin is $draft_max, which does not fit the DFlash drafter's block of $block; using $(block - 1)"
     return block - 1
 end
+
+# llama.cpp's `--spec-draft-n-max 0` turns speculation off: no draft file and no lookup, whatever the other options name.
+speculation_options(draft, draft_max, spec_type, lookup_options) = iszero(draft_max) ? (nothing, 1, nothing, (;)) : (draft, draft_max, spec_type, lookup_options)
 
 # The lookup drafters `spec_type` names (llama.cpp's `--spec-type`), `nothing` when it names none. The draft file's type
 # (`draft-mtp` for a draft head, `draft-dflash` or `draft-dflash2` for a DFlash drafter) goes with `draft`; without `spec_type`
@@ -454,10 +457,8 @@ function spec_lookup(spec_type, draft, options)
     mtp && kind === :dflash && throw(ArgumentError("--spec-type draft-mtp needs an MTP head; $draft is a DFlash drafter"))
     if !isnothing(dflash)
         kind === :dflash || throw(ArgumentError("--spec-type draft-$dflash needs a --draft file of architecture dflash"))
-        if dflash === :dflash2
-            variant = AnviLLM.dflash_variant(AnviLLM.read_split_gguf(draft))
-            variant === :DFLASH2 || throw(ArgumentError("--spec-type draft-dflash2 needs a DFLASH2 drafter; $draft is the $variant variant"))
-        end
+        variant = AnviLLM.dflash_variant(AnviLLM.read_split_gguf(draft))
+        variant === :DFLASH2 || throw(ArgumentError("--spec-type draft-$dflash needs a DFLASH2 drafter; $draft is the $variant variant"))
     end
     !mtp && isnothing(dflash) && !isnothing(draft) && throw(ArgumentError("--draft is the draft file's type ($(kind === :dflash ? "draft-dflash" : "draft-mtp")): add it to --spec-type"))
     isempty(types) && return nothing
@@ -532,8 +533,11 @@ function serve(
     defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
     prefill_assistant || (defaults["prefill_assistant"] = false)
     reasoning_budget_defaults!(defaults, reasoning_budget, reasoning_budget_message)
+    isnothing(draft) && (draft_min != 0 || draft_p_min != 0 || draft_sampling !== :greedy) &&
+        throw(ArgumentError("draft_min, draft_p_min and draft_sampling need a draft file"))
+    draft, draft_max, spec_type, lookup_options = speculation_options(draft, draft_max, spec_type, lookup_options)
     lookup = spec_lookup(spec_type, draft, lookup_options)
-    draft_max = clamp_draft_max(draft, draft_max)
+    draft_max = clamp_draft_max(draft, draft_max, "--draft-max (model $(basename(model_path)))")
     engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, draft_min, draft_p_min, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
@@ -617,13 +621,14 @@ options:
   --ssl-key FILE   the certificate's PEM private key (needs --ssl-cert)
   --draft FILE     GGUF file to draft with: the model's next-token-prediction block, or a DFlash drafter
                    (architecture dflash); also -md, --spec-draft-model, --model-draft
-  --draft-max N    tokens proposed per step with --draft (default 2); also --spec-draft-n-max. A DFlash
+  --draft-max N    tokens proposed per step with --draft (default 2); also --spec-draft-n-max, where 0 turns
+                   speculation off. A DFlash
                    drafter proposes at most its block size less one; more is clamped with a warning
   --spec-draft-n-min N      a DFlash block's drafts are dropped below N (default 0)
   --spec-draft-p-min P      a DFlash block's drafts stop before a token less likely than P (default 0; also --draft-p-min)
   --spec-draft-sampling S   greedy or probabilistic: how a DFlash block is proposed under sampling (default greedy)
   --spec-type T    comma-separated speculative types as llama.cpp: draft-mtp (the --draft head), draft-dflash or
-                   draft-dflash2 (the --draft DFlash drafter; draft-dflash2 needs a DFLASH2 file), ngram-simple,
+                   draft-dflash2 (the --draft DFlash drafter; only the DFLASH2 variant is supported), ngram-simple,
                    ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache (drafts copied from the token history;
                    tried before the drafter, which is optional). Without it --draft runs as its file's type
   --spec-ngram-simple-size-n N, --spec-ngram-simple-size-m N, --spec-ngram-simple-min-hits N,
@@ -843,6 +848,10 @@ function parse_serve_args(args)
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 0) && throw(ArgumentError("$name needs a non-negative integer, got \"$value\""))
                 options[key] = n
+            elseif key === :draft_max && name == "--spec-draft-n-max" # as in llama.cpp, 0 turns speculation off
+                n = tryparse(Int, value)
+                (isnothing(n) || n < 0) && throw(ArgumentError("$name needs an integer of at least 0, got \"$value\""))
+                options[key] = n
             elseif key === :draft_min
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 0) && throw(ArgumentError("$name needs an integer of at least 0, got \"$value\""))
@@ -926,7 +935,7 @@ function run_cli(args::Vector{String})
         draft = get(options, :draft, nothing)
         isnothing(draft) || isfile(draft) || (println(stderr, "anvillm: no such file: $draft"); return 1)
         for (key, flag) in ((:draft_max, "--draft-max"), (:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_sampling, "--spec-draft-sampling"))
-            haskey(options, key) && isnothing(draft) && (println(stderr, "anvillm: $flag needs --draft"); return 2)
+            haskey(options, key) && !(key === :draft_max && iszero(options[key])) && isnothing(draft) && (println(stderr, "anvillm: $flag needs --draft"); return 2)
         end
         println(stderr, "loading $path")
     else

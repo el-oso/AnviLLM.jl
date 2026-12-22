@@ -386,3 +386,64 @@ end
         foreach(AnviLLM.release!, (ds, st, head, m))
     end
 end
+
+@testitem "the router: a DFlash drafter's override file, spec_type, clamp and block options" setup = [DFlashEngine] begin
+    using AnviLLM, AnviLLMServer
+    import TOML
+    const S = AnviLLMServer
+    D = DFlashEngine
+    cpu = D.BACKEND == "cpu"
+
+    # A models directory holding the target as `m.gguf` and the override file `m.anvillm.toml`; the drafter stays outside it.
+    function entry(fs, override; log = devnull)
+        dir = mktempdir()
+        symlink(fs.target, joinpath(dir, "m.gguf"))
+        open(io -> TOML.print(io, Dict{String, Any}("ctx" => 256, override...)), joinpath(dir, "m.anvillm.toml"), "w")
+        return only(S.discover_models(dir; chunk = 8, log))
+    end
+
+    fs = D.files(mktempdir(); block = 4)
+    # A `draft` without `draft_max` proposes the CLI's default of 2 tokens, whatever the architecture's default is.
+    e = entry(fs, Dict("draft" => fs.drafter))
+    @test isnothing(e.error) && e.draft == fs.drafter && e.draft_max == 2
+    # `spec_type` names the drafter's type; without it the drafter is dropped, as a draft head is.
+    e = entry(fs, Dict("draft" => fs.drafter, "spec_type" => "draft-dflash"))
+    @test isnothing(e.error) && e.draft == fs.drafter && e.draft_max == 2
+    e = entry(fs, Dict("draft" => fs.drafter, "spec_type" => "ngram-simple"))
+    @test isnothing(e.error) && isnothing(e.draft)
+    e = entry(fs, Dict("draft" => false, "spec_type" => "draft-dflash"))
+    @test e.error == "spec_type names a DFlash drafter, but $(e.path) has no draft file (set draft in the override file)"
+    plain = D.files(mktempdir(); block = 4, selector = false)
+    # A drafter of another variant leaves its model out of the listing, naming the variant in the log.
+    log = IOBuffer()
+    dir = mktempdir()
+    symlink(fs.target, joinpath(dir, "m.gguf"))
+    open(io -> TOML.print(io, Dict{String, Any}("ctx" => 256, "draft" => plain.drafter)), joinpath(dir, "m.anvillm.toml"), "w")
+    @test isempty(S.discover_models(dir; chunk = 8, log))
+    @test occursin("the DFlash drafter is the DFLASH variant; only DFLASH2 is supported", String(take!(log)))
+
+    # A draft_max beyond the block is clamped at discovery, with a warning naming the setting and the model.
+    e = @test_logs (:warn, r"draft_max in the override file of model m is 10, which does not fit.*block of 4; using 3") entry(fs, Dict("draft" => fs.drafter, "draft_max" => 10))
+    @test e.draft_max == 3
+
+    # The block options reach the speculator; a draft head or no draft refuses them.
+    over = Dict("draft" => fs.drafter, "draft_min" => 1, "draft_p_min" => 0.5, "draft_sampling" => "probabilistic")
+    e = entry(fs, over)
+    @test e.draft_options == (; draft_min = 1, draft_p_min = 0.5, draft_sampling = :probabilistic)
+    engine = S.load_engine(e; chunk = 8, free = () -> 1 << 40)
+    try
+        sp = engine.draft.speculator
+        @test (sp.n_min, sp.p_min, sp.probabilistic) == (1, 0.5, true)
+    finally
+        close(engine)
+    end
+    e = entry(fs, Dict("draft" => fs.target, "draft_min" => 1))
+    @test occursin("apply to a DFlash drafter", e.error) && occursin("a draft head", e.error)
+    e = entry(fs, Dict("draft" => false, "draft_min" => 1))
+    @test occursin("draft_min needs a draft file", e.error)
+    # `--draft-max 0` turns speculation off, with the drafter and the lookup named or not.
+    @test S.speculation_options(fs.drafter, 0, "draft-dflash,ngram-simple", (; spec_ngram_simple_size_n = 3)) == (nothing, 1, nothing, (;))
+    @test S.speculation_options(fs.drafter, 2, "draft-dflash", (;)) == (fs.drafter, 2, "draft-dflash", (;))
+    @test_throws "need a draft file" S.Engine(fs.target; ctx = 256, chunk = 8, draft_p_min = 0.1, fit_ctx = () -> 256)
+    @test_throws "apply to a DFlash drafter" S.Engine(fs.target; ctx = 256, chunk = 8, draft = fs.target, draft_min = 1, fit_ctx = () -> 256)
+end

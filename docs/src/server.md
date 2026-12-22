@@ -490,8 +490,8 @@ completion then decodes with it: both APIs, streaming or not, tool calls, stop s
 device memory, part of it a trail of `--draft-max` + 1 copies of the recurrent state.
 
 A `--draft` file of architecture `dflash` is a DFlash drafter (Muse Glimmer; see [speculative decoding](speculative.md)); it
-needs no `--spec-type`. `--spec-type draft-dflash` or `draft-dflash2` names it as llama.cpp does, `draft-dflash2` refusing a
-file that is not the DFLASH2 variant, naming the variant. `--draft-max` above the drafter's `block_size - 1` is clamped with a
+needs no `--spec-type`. `--spec-type draft-dflash` or `draft-dflash2` names it as llama.cpp does, both refusing a
+file that is not the DFLASH2 variant, naming the variant. `--spec-draft-n-max 0` turns speculation off. `--draft-max` above the drafter's `block_size - 1` is clamped with a
 warning. Three options shape a drafter's block, and a draft head refuses them: `--spec-draft-n-min N` (default 0) drops a
 block's drafts when fewer than N come out, `--spec-draft-p-min P` (default 0; also `--draft-p-min`) stops the block before a
 token the drafter gives a probability below P, and `--spec-draft-sampling greedy|probabilistic` (default `greedy`) sets
