@@ -337,11 +337,16 @@ end
     end
     logits = prefill!(st, m, toks)
     @test all(isfinite, Array(logits))
-    @test Array(logits) == Array(ref.logits)
+    # Chunk products round their activations to Float16 (relative 2^-11) before accumulating in
+    # Float32, which forward!'s columns do not; the margin is the one the nemochonk chunk test
+    # uses for one-part products, 2e-2 of the largest logit. A wrong position, mask or state
+    # moves the logits by that order of magnitude, not by a rounding.
+    tol = 2.0e-2
+    @test relmax(Array(logits), Array(ref.logits)) <= tol
     # The state continues as forward!'s does: same history, so the same next logits.
     forward!(st, m, Int32(5), length(toks))
     forward!(ref, m, Int32(5), length(toks))
-    @test Array(st.logits) == Array(ref.logits)
+    @test relmax(Array(st.logits), Array(ref.logits)) <= tol
     @test st.aux.tokens[1:length(toks)] == toks
     release!(st)
     release!(ref)
@@ -417,7 +422,10 @@ end
     ref = ModelState(m, DevArray; nctx = 256, chunk = 8)
     prefill!(ref, m, prompt)
     want = Int[]
+    margins = Float32[]    # top-2 gap of the logits that chose each token, over their largest
     for p in length(prompt):(length(prompt) + ntokens - 1)
+        lg = Array(ref.logits)
+        push!(margins, top2_margin(lg) / maximum(abs, lg))
         greedy!(ref)
         t = Int(only(Array(ref.row)))
         push!(want, t)
@@ -428,7 +436,10 @@ end
     ds = DraftState(head, DevArray; nctx = 256, chunk = 8)
     sp = Speculator(m, head, st, ds; nmax = 3)
     got = generate!(sp, prompt, ntokens)
-    @test got == want
+    # Verification runs chunk products, whose Float16 activation rounding (relative 2^-11) the
+    # single-token steps do not have: the tokens are plain decoding's up to a first position whose
+    # top-2 logit gap is within the 2e-2 margin of the chunk tests.
+    @test tokens_agree(got, want, margins, 2.0e-2)
     @test sp.drafted > 0 && sp.cycles > 0
     foreach(release!, (ref, st, ds, sp, head, m))
 end
@@ -550,7 +561,7 @@ end
             forward!(ref, m, t, p - 1)
         end
         @test all(isfinite, logits)
-        @test logits == Array(ref.logits)
+        @test relmax(logits, Array(ref.logits)) <= 2.0e-2    # one-part chunk products, as above
         release!(st)
     end
     release!(ref)
@@ -701,7 +712,8 @@ end
                 lf, xf = step!(fused, true, tok, pos)
                 lp, xp = step!(plain, false, tok, pos)
                 all(isfinite, lf) && all(isfinite, xf) || error("non-finite values at position $pos")
-                same &= argmax(lf) == argmax(lp)
+                # The launches may choose differently only where the logits are closer than their difference.
+                same &= argmax(lf) == argmax(lp) || top2_margin(lp) <= 2 * 1.0e-5 * maximum(abs, lp)
                 worst_x = max(worst_x, maximum(abs.(xf .- xp)) / maximum(abs, xp))
                 worst_l = max(worst_l, maximum(abs.(lf .- lp)) / maximum(abs, lp))
                 tok = Int32(argmax(lp) - 1)
@@ -869,7 +881,7 @@ end
     for (p, t) in enumerate(toks)
         forward!(ref, m, t, p - 1)
     end
-    @test Array(prefill!(st, m, toks)) == Array(ref.logits)
+    @test relmax(Array(prefill!(st, m, toks)), Array(ref.logits)) <= 2.0e-2    # one-part chunk products
     @test_throws "scratch needs" AnviLLM.attention!(
         DevArray(zeros(Float32, 128)), DevArray(zeros(Float32, 128)), DevArray(zeros(Float32, 128 * 1024)), DevArray(zeros(Float32, 128 * 1024)),
         DevArray(zeros(Float32, 8)), 0, 700, 128, 1, 1, 1024,
