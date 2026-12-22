@@ -1369,3 +1369,96 @@ end
         HOSTFREE[] = nothing
     end
 end
+
+# Plain greedy decoding of `ntokens` tokens after `prompt`, and the same through a speculator with the head `head`.
+@testmodule NanoSpec begin
+    using AnviLLM
+
+    export plain_decode, speculate
+
+    function plain_decode(m, DevArray, prompt, ntokens)
+        ref = ModelState(m, DevArray; nctx = 256, chunk = 8)
+        prefill!(ref, m, prompt)
+        want = Int[]
+        for p in length(prompt):(length(prompt) + ntokens - 1)
+            greedy!(ref)
+            t = Int(only(Array(ref.row)))
+            push!(want, t)
+            forward!(ref, m, Int32(t), p)
+        end
+        release!(ref)
+        return want
+    end
+
+    function speculate(m, head, DevArray, prompt, ntokens; nmax = 3)
+        st = ModelState(m, DevArray; nctx = 256, chunk = 8)
+        ds = DraftState(head, DevArray; nctx = 256, chunk = 8)
+        sp = Speculator(m, head, st, ds; nmax)
+        got = generate!(sp, prompt, ntokens)
+        stats = (; drafted = sp.drafted, accepted = sp.accepted, cycles = sp.cycles)
+        foreach(release!, (st, ds, sp))
+        return got, stats
+    end
+end
+
+@testitem "nemochonk's draft head speculates to the tokens plain greedy decoding gives" setup = [Dev, NanoSpec] begin
+    using AnviLLM, GGUFForge
+
+    # Random weights, so that the head proposes varied tokens and the target rejects some of them.
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 21)
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    head = load_draft_head(f, DevArray, m; shared = true)
+    @test head.model.streams == 1 && length(head.hnorm) == m.nembd
+    prompt = Int.(mod.(11 .* (1:30) .+ 5, 500))
+    ntokens = 24
+    want = plain_decode(m, DevArray, prompt, ntokens)
+    got, stats = speculate(m, head, DevArray, prompt, ntokens)
+    @test got == want
+    @test stats.drafted > 0 && stats.cycles > 0
+    @test stats.accepted < stats.drafted
+    foreach(release!, (head, m))
+end
+
+@testitem "nemochonk speculation with the tiered store equals plain decoding bit for bit" setup = [Dev, TierSetup, NanoSpec] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 33, experts = 16)
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    counts = AnviLLM.record_expert_counts(m, [Int32.(mod.(7 .* (1:5) .+ 3, 500))]; tokens = 12)
+    release!(m)
+    cal = AnviLLM.write_calibration(joinpath(mktempdir(), "tier.experts.toml"), f, counts)
+    tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal)
+    mib = tiny_cache_mib(f, DevArray; tiers...)
+    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, tiers...)
+    head = load_draft_head(f, DevArray, m; shared = true)
+    prompt = Int.(mod.(11 .* (1:30) .+ 5, 500))
+    want = plain_decode(m, DevArray, prompt, 24)
+    got, stats = speculate(m, head, DevArray, prompt, 24)
+    @test got == want
+    @test stats.drafted > 0 && stats.accepted < stats.drafted
+    s = offload_stats(m)
+    @test s.host_misses + s.disk_reads > 0
+    foreach(release!, (head, m))
+end
+
+@testitem "nemochonk's draft head on rows equals the same rows in pieces and one step at a time" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 21)
+    m = load_model(f, DevArray; warm = false, nctx = 64)
+    head = load_draft_head(f, DevArray, m; shared = true)
+    @test AnviLLM.hidden_width(m) == AnviLLM.hidden_width(head.model) == m.nembd
+    ds = DraftState(head, DevArray; nctx = 64, chunk = 8)
+    n = m.nembd
+    h = Float32.(sin.(0.37 .* (1:(3n))))
+    rows = Array(AnviLLM.draft_rows!(ds, head, [5, 9, 17], h, 0))
+    hidden = Array(AnviLLM.last_hidden(ds, head, 3))
+    @test all(isfinite, rows) && maximum(abs, rows) > 0
+    AnviLLM.draft_rows!(ds, head, [5, 9], h, 0)
+    pieces = Array(AnviLLM.draft_rows!(ds, head, [17], view(h, (2n + 1):(3n)), 2))
+    @test pieces == rows
+    step = Array(AnviLLM.draft_step!(ds, head, view(h, (2n + 1):(3n)), 2; token = 17))
+    @test maximum(abs, step .- rows) <= 1.0e-5 * maximum(abs, rows)
+    @test maximum(abs, Array(AnviLLM.step_hidden(ds.st, head.model)) .- hidden) <= 1.0e-5 * maximum(abs, hidden)
+    foreach(release!, (ds, head, m))
+end

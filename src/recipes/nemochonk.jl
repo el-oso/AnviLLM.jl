@@ -90,13 +90,22 @@ function nemochonk_parts(f::GGUFForge.GGUFFile, to_device)
         return IndexedAttention(attn, idx)
     end
 
-    # The FFN of block `L` and the `NCBlock` keywords of its reads and write.
-    function ffn(L, p)
+    # The reads and writes of the next-token-prediction head's block: one stream of weight 1 and a plain residual,
+    # `x + u`; the block has no `hc_*` tensors.
+    plain_read(norm) = HCRead(to_device(ones(Float32, 1)), v32(norm), eps)
+    plain_write() = HCWrite(to_device(ones(Float32, 1, 1)), to_device(ones(Float32, 1)))
+
+    # The FFN of block `L` and the `NCBlock` keywords of its reads and write; with `draft`, those of the head's block.
+    function ffn(L, p, draft)
         has_moe = haskey(f.index, p * "ffn_up_exps.weight")
         (eff[L + 1] > 0) == has_moe || throw(ArgumentError("block $L has expert_feed_forward_length $(eff[L + 1]) and $(has_moe ? "has" : "lacks") ffn_up_exps.weight"))
         has_moe && ff[L + 1] > 0 && throw(ArgumentError(lazy"block $L has both feed_forward_length $(ff[L + 1]) and experts"))
         ff[L + 1] > 0 || has_moe || return (nothing, (;))
-        reads = (; ffn_read = HCRead(v32(p * "hc_ffn_read.weight"), v32(p * "ffn_norm.weight"), eps), ffn_write = HCWrite(mix(p * "hc_ffn_mix.weight", S), v32(p * "hc_ffn_write.weight")))
+        reads = if draft
+            (; ffn_read = plain_read(p * "ffn_norm.weight"), ffn_write = plain_write())
+        else
+            (; ffn_read = HCRead(v32(p * "hc_ffn_read.weight"), v32(p * "ffn_norm.weight"), eps), ffn_write = HCWrite(mix(p * "hc_ffn_mix.weight", S), v32(p * "hc_ffn_write.weight")))
+        end
         if !has_moe
             block = ReluSqFFN(q(p * "ffn_up.weight"), q(p * "ffn_down.weight"))
             block.up.M == ff[L + 1] || throw(ArgumentError(lazy"block $L: ffn_up.weight has $(block.up.M) rows; feed_forward_length is $(ff[L + 1])"))
@@ -121,18 +130,19 @@ function nemochonk_parts(f::GGUFForge.GGUFFile, to_device)
         block.router.M == Int(key("expert_count")) || throw(ArgumentError("block $L has $(block.router.M) experts; expert_count is $(key("expert_count"))"))
         latent_size(block) == Int(key("moe_latent_size")) || throw(ArgumentError("block $L has latents of $(latent_size(block)) values; moe_latent_size is $(key("moe_latent_size"))"))
         block.up_exps.M == eff[L + 1] || throw(ArgumentError(lazy"block $L: ffn_up_exps.weight has $(block.up_exps.M) rows per expert; expert_feed_forward_length is $(eff[L + 1])"))
-        return (block, merge(reads, (; moe_read = HCRead(v32(p * "hc_moe_read.weight"), v32(p * "ffn_pre_exp_norm.weight"), eps))))
+        moe_read = draft ? plain_read(p * "ffn_pre_exp_norm.weight") : HCRead(v32(p * "hc_moe_read.weight"), v32(p * "ffn_pre_exp_norm.weight"), eps)
+        return (block, merge(reads, (; moe_read)))
     end
 
-    function layer(L)
+    function layer(L; draft = false)
         p = "blk.$L."
-        attn_read = HCRead(v32(p * "hc_attn_read.weight"), v32(p * "attn_norm.weight"), eps)
-        attn_write = HCWrite(mix(p * "hc_attn_mix.weight", S), v32(p * "hc_attn_write.weight"))
+        attn_read = draft ? plain_read(p * "attn_norm.weight") : HCRead(v32(p * "hc_attn_read.weight"), v32(p * "attn_norm.weight"), eps)
+        attn_write = draft ? plain_write() : HCWrite(mix(p * "hc_attn_mix.weight", S), v32(p * "hc_attn_write.weight"))
         m = mixer(L, p)
-        block, rest = ffn(L, p)
+        block, rest = ffn(L, p, draft)
         return (Sublayer(NCBlock(m, block; attn_read, attn_write, rest...), (), nothing, 1.0f0),)
     end
-    return (; key, q, v32, S, nall, nl, eps, layer, used)
+    return (; key, q, v32, S, nall, nl, nextn, eps, layer, used)
 end
 
 function recipe(::Val{:nemochonk}, f::GGUFForge.GGUFFile, to_device)
@@ -151,6 +161,30 @@ function recipe(::Val{:nemochonk}, f::GGUFForge.GGUFFile, to_device)
         layers; embed = embd, embed_scale = 1, output = OutputHead(out, head, 0.0f0), eps, ids0 = to_device(Int32[0]), streams = S,
         offload = isnothing(offload) ? nothing : first(offload),
     )
+end
+
+# The next-token-prediction head of file `f` (the tensors `blk.<block_count - 1>.*`), after llama.cpp's `build_mtp` in
+# `src/models/nemochonk.cpp`. Its block is a layer of one stream with plain reads and writes (`rmsnorm(x) .* norm` and
+# `x + u`) run on `eh_proj * [rmsnorm(embed(t)) .* enorm; rmsnorm(h) .* hnorm]`, where `h` is the trunk's output after
+# its stream read and `output_norm`; the router of the experts reads `x` as it enters the block. The output head's norm
+# is `nextn.shared_head_norm`. `token_embd.weight` and `output.weight` are those of `target` when the file is `shared`
+# with it, else the file's own. The head's experts are always on the device.
+function draft_recipe(::Val{:nemochonk}, f::GGUFForge.GGUFFile, to_device, target, shared, vocab)
+    (; q, v32, nextn, eps, layer) = nemochonk_parts(f, to_device)
+    isone(nextn) || throw(ArgumentError(lazy"the file has nextn_predict_layers = $nextn; the draft head needs exactly 1"))
+    L = Int(qwen35_key(f.metadata, "block_count")) - 1
+    p = "blk.$L."
+    out = if !shared && haskey(f.index, "output.weight")
+        isnothing(vocab) ? q("output.weight") : output_rows(f, "output.weight", vocab, to_device)
+    else
+        w = from_target(target, :output).w
+        isnothing(vocab) ? w : output_rows(w, vocab, to_device)
+    end
+    embd = !shared && haskey(f.index, "token_embd.weight") ? q("token_embd.weight") : on_device(from_target(target, :embed), to_device)
+    norm = HCHead(HCRead(to_device(ones(Float32, 1)), v32(p * "nextn.shared_head_norm.weight"), eps))
+    head = Model([layer(L; draft = true)]; embed = embd, embed_scale = 1, output = OutputHead(out, norm, 0.0f0), eps, ids0 = to_device(Int32[0]), streams = 1)
+    ids = isnothing(vocab) ? nothing : to_device(vocab)
+    return DraftHead(head, v32(p * "nextn.enorm.weight"), v32(p * "nextn.hnorm.weight"), q(p * "nextn.eh_proj.weight"), ids)
 end
 
 # --- A synthetic model -----------------------------------------------------------------------

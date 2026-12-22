@@ -148,14 +148,15 @@ function release!(ds::DraftState)
 end
 
 # The width of the hidden state a draft head reads at each position: the target's normalized
-# output for a model with one residual stream, else the residual streams after the last layer,
-# before the output mixer.
-hidden_width(m::Model) = m.streams * m.nembd
+# output for a model with one residual stream or whose output head reads its streams itself
+# (`HCHead`), else the residual streams after the last layer, before the output mixer.
+reads_streams(m::Model) = m.streams > 1 && !(m.output.pre isa HCHead)
+hidden_width(m::Model) = reads_streams(m) ? m.streams * m.nembd : m.nembd
 
 # The hidden states of the `T` positions of the latest chunk `st` ran (`pre.x` holds the streams
 # after the last layer, `pre.h` the normalized output), and of its latest step.
-chunk_hidden(st::ModelState, m::Model, T::Integer) = m.streams == 1 ? view(st.pre.h, 1:(m.nembd * T)) : view(st.pre.x, 1:(hidden_width(m) * T))
-step_hidden(st::ModelState, m::Model) = m.streams == 1 ? view(st.h, 1:m.nembd) : view(st.x, 1:hidden_width(m))
+chunk_hidden(st::ModelState, m::Model, T::Integer) = reads_streams(m) ? view(st.pre.x, 1:(hidden_width(m) * T)) : view(st.pre.h, 1:(m.nembd * T))
+step_hidden(st::ModelState, m::Model) = reads_streams(m) ? view(st.x, 1:hidden_width(m)) : view(st.h, 1:m.nembd)
 
 # The residual streams entering the head's layer for tokens `rows` (device ids) and the hidden
 # states `h` before them (`hidden_width` values per token), into `x`: each stream is `eh` on the
