@@ -341,6 +341,8 @@ end
         # on every column: the products take `COLS_MAX` columns per launch from the chunk's start (`hdn_project!`), so the
         # runs differ only in the launch that holds column `p`, and there every projection must have the same schedule
         # (`cols_schedule`) in both. A column's sums otherwise add in another order (src/quant/cols.jl).
+        # Equal schedules give equal bits only while the code compiled for each column count (`Val(T)`) does the same operations
+        # on a column, e.g. contracts the same multiply-adds; the comparison assumes it.
         backend = KernelAbstractions.get_backend(X)
         launch(p, T) = min(AnviLLM.COLS_MAX, T - AnviLLM.COLS_MAX * fld(p - 1, AnviLLM.COLS_MAX))
         schedules(p, T) = map(w -> AnviLLM.cols_schedule(w.fmt, w.K, w.M, launch(p, T), backend), (d.wq, d.wk, d.wv, d.wgate, d.walpha, d.wbeta, d.wo))
@@ -791,7 +793,8 @@ end
     # Small rows; and rows long enough that every dense product but the latent up projection and the shared down projection
     # (at most 128 values) splits each row among segments. The long rows' router is scaled down and their bias spread out:
     # the logits' bound grows with the row, and the k-th and (k + 1)-th scores must still be more than twice it apart for
-    # the routing to be checked.
+    # the routing to be checked. Its choice then follows mostly the bias (logits near 0.1 against a bias spread of 0.5), so the
+    # small case is the one whose routing catches a column mixed up in the logits.
     for (case, (n, d, F, trials)) in enumerate(((32, 32, 64, 3), (4096, 64, 128, 1))), trial in 1:trials, T in 1:A.COLS_MAX
         w = moe_weights(rng; n, d, F, E)
         n > 1024 && (w = merge(w, (; router = w.router ./ 16, bias = 0.5f0 .* randn(rng, Float32, E))))
