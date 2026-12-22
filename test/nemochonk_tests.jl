@@ -733,15 +733,16 @@ end
 end
 
 @testitem "latent_moe! over 1 to COLS_MAX positions: each dense product within rounding of a Float64 product, the routing a Float64 routing's where the scores' gap allows" setup = [Dev, NanoRef] begin
-    using AnviLLM, Random
+    using AnviLLM, GGUFForge, KernelAbstractions, Random
 
     A = AnviLLM
-    n, d, F, E, k, scale, eps = 32, 32, 64, 12, 4, 3.16f0, 1.0f-5
+    E, k, scale, eps = 12, 4, 3.16f0, 1.0f-5
     u = Base.eps(Float32) / 2
     # A term of a product rounds at most four times relative to the Float64 product of the weight's dequantized value
     # with the input, and a sum of K terms in any order K - 1 times: |y - ref| <= γ(K + 4) Σ |w x|.
     γ(n) = n * u / (1 - n * u)
     f64(x) = Float64.(x)
+    backend = KernelAbstractions.get_backend(DevArray(zeros(Float32, 1)))
 
     # Q8_0 rows of `m` (`rows × cols`) and their dequantized values, scale `max |v| / 127` per block of 32.
     function q8(m)
@@ -760,6 +761,7 @@ end
     end
     f32(m) = A.QWeight(DevArray(vec(permutedims(m))), A.F32Format(), size(m, 2), size(m, 1))
     qe(ms) = A.QWeight(DevArray(reduce(vcat, [vec(permutedims(m)) for m in ms])), A.F32Format(), size(first(ms), 2), size(first(ms), 1))
+    segments(w, T) = A.cols_schedule(w.fmt, w.K, w.M, T, backend).SK
 
     # Each product, column by column, against the Float64 product of `W` with the input the kernel had.
     within(got, W, x, K, M, T; extra = zeros(M * T)) = all(1:T) do t
@@ -768,20 +770,26 @@ end
         all(abs.(got[((t - 1) * M + 1):(t * M)] .- (W * xt .+ e)) .<= γ(K + 4 + !iszero(e)) .* (abs.(W) * abs.(xt) .+ abs.(e)))
     end
 
+    # The products of a prompt chunk, through the state's own `chunk_matmul!`.
+    m = load_model(read_gguf(A.nemochonk_synthetic(; seed = 5)), DevArray; warm = false, nctx = 64)
+    st = ModelState(m, DevArray; nctx = 64, chunk = A.COLS_MAX)
+    pre = st.pre
+
     rng = Xoshiro(7)
     checked, total, last_moe = Ref(0), Ref(0), Ref{Any}(nothing)
-    for trial in 1:3, T in 1:A.COLS_MAX
+    # Small rows; and rows long enough that every dense product but the latent up projection and the shared down projection
+    # (at most 128 values) splits each row among segments.
+    for (n, d, F, trials) in ((32, 32, 64, 3), (4096, 64, 128, 1)), trial in 1:trials, T in 1:A.COLS_MAX
         w = moe_weights(rng; n, d, F, E)
         # The dense weights as Nano stores them: the router in F32, the latent projections and the shared block in Q8_0.
         (down, Wdown), (lup, Wlup), (sup, Wsup), (sdown, Wsdown) = q8(w.down), q8(w.lup), q8(w.sup), q8(w.sdown)
         moe = A.LatentMoE(f32(w.router), DevArray(w.bias), down, qe(w.up), qe(w.dn), DevArray(w.rnorm), lup, A.ReluSqFFN(sup, sdown); k, scale)
         last_moe[] = moe
+        n > 1024 && @test all(wt -> segments(wt, T) > 1, (moe.router, down, sup))
         buf = map(len -> len isa Tuple ? DevArray(zeros(len...)) : DevArray(zeros(Float32, len)), A.buffers(moe, nothing; tokens = T))
         h, sc = randn(rng, Float32, n * T), randn(rng, Float32, n * T)
         out = DevArray(zeros(Float32, n * T))
-        # The products of a prompt chunk of at most COLS_MAX positions (`chunk_matmul!`).
-        mm!(y, w, x) = A.matvec_cols!(y, w, view(x, 1:(w.K * T)), T)
-        A.latent_moe!(out, moe, DevArray(h), DevArray(sc), nothing, buf, eps, DevArray(Int32[0]), T, mm!)
+        A.latent_moe!(out, moe, DevArray(h), DevArray(sc), nothing, buf, eps, DevArray(Int32[0]), T, A.chunk_products(pre, T))
         host(v, len) = Array(v)[1:len]
         logits, ids, rw = host(buf.lm_logits, E * T), host(buf.lm_ids, k * T), host(buf.lm_rw, k * T)
         latent, acc, shared, sact = host(buf.lm_latent, d * T), host(buf.lm_acc, d * T), host(buf.lm_shared, n * T), host(buf.lm_sact, F * T)
@@ -792,7 +800,8 @@ end
         @test within(shared, Wsdown, sact, F, n, T)
         @test within(Array(out), Wlup, acc, d, n, T; extra = f64(shared))
         # The activations: `relusq_clamp` changes by at most 32 max(tanh sech²) = 64 / (3√3) < 12.32 times the change of its
-        # argument, and its Float32 evaluation is within 8u of the exact value (4.1u on a sweep of 2e6 points).
+        # argument. Its Float32 evaluation is allowed 8u of the exact value, an empirical allowance (measured 4.1u on the
+        # CPU over 2e6 points; a device's tanh may differ).
         @test all(1:T) do t
             ht = f64(h[((t - 1) * n + 1):(t * n)])
             ref = relusq64.(Wsup * ht)
@@ -808,9 +817,10 @@ end
             sel = sort(order[1:k] .- 1)
             got = ids[((t - 1) * k + 1):(t * k)]
             total[] += 1
-            # A score is within δ / 4 + 6u of the Float64 score (the sigmoid's slope is at most 1/4, its Float32
-            # evaluation within 4u, the bias's addition one rounding), which is at most δ once δ >= 8u: the choice can
-            # differ only where the k-th and (k + 1)-th scores are within 2δ.
+            # A score is within δ / 4 + 6u of the Float64 score (the sigmoid's slope is at most 1/4; its Float32
+            # evaluation is allowed 4u, an empirical allowance (measured 1.5u on the CPU; a device's exp may differ); the
+            # bias's addition one rounding), which is at most δ once δ >= 8u: the choice can differ only where the k-th and
+            # (k + 1)-th scores are within 2δ.
             score[order[k]] - score[order[k + 1]] > 2 * max(δ, 8u) || continue
             checked[] += 1
             @test sort(Int.(got)) == sel
@@ -834,7 +844,30 @@ end
     end
     # Most positions' choice is checked.
     @test checked[] >= 0.9 * total[]
-    @test_throws "9 positions are not in 1:8" A.latent_moe!(DevArray(zeros(Float32, 9n)), last_moe[], nothing, nothing, nothing, (;), eps, nothing, 9, nothing)
+
+    # The rows per lane of an F32 product change between 5 and 6 columns, and with them the order of a column's sums: the
+    # 11 columns of a chunk split 5 | 6 and 6 | 5 give each column's product from a launch of 5 and one of 6, each within
+    # the bound.
+    n = 4096
+    W = randn(rng, Float32, E, n) ./ sqrt(Float32(n))
+    router = f32(W)
+    @test A.cols_schedule(router.fmt, n, E, 5, backend).R != A.cols_schedule(router.fmt, n, E, 6, backend).R
+    x = randn(rng, Float32, 11n)
+    for split in ((5, 6), (6, 5))
+        y = zeros(Float32, 11E)
+        c = 0
+        for T in split
+            yT = DevArray(zeros(Float32, E * T))
+            A.chunk_products(pre, T)(yT, router, DevArray(x[(c * n + 1):((c + T) * n)]))
+            y[(c * E + 1):((c + T) * E)] = Array(yT)
+            c += T
+        end
+        @test within(y, f64(W), x, n, E, 11)
+    end
+
+    @test_throws "9 positions are not in 1:8" A.latent_moe!(DevArray(zeros(Float32, 9 * 32)), last_moe[], nothing, nothing, nothing, (;), eps, nothing, 9, nothing)
+    release!(st)
+    release!(m)
 end
 
 
@@ -992,9 +1025,13 @@ end
         end
         return nothing
     end
+    # The calls among `names` in source order, a dense product `mm!(y, moe.w, x)` as `:w`.
     function calls_in_order!(out, e, names)
         e isa Expr || return out
-        e.head === :call && e.args[1] in names && push!(out, e.args[1])
+        if e.head === :call && e.args[1] in names
+            p = e.args[1] === :mm! ? e.args[3] : nothing
+            push!(out, Meta.isexpr(p, :.) && p.args[1] === :moe ? p.args[2].value : e.args[1])
+        end
         foreach(a -> calls_in_order!(out, a, names), e.args)
         return out
     end
@@ -1004,7 +1041,9 @@ end
     src = Meta.parseall(read(joinpath(pkgdir(AnviLLM), "src", "latent_moe.jl"), String))
     def = find_def(src, :latent_moe!)
     @test !isnothing(def)
-    @test calls_in_order!(Symbol[], def, (:offload_publish!, :predict_next!, :offload_break!)) == [:offload_publish!, :predict_next!, :offload_break!]
+    # The router before the publication; the latent projection and the shared block between the prediction and the wait.
+    names = (:mm!, :offload_publish!, :predict_next!, :relusq_ffn!, :offload_break!)
+    @test calls_in_order!(Symbol[], def, names) == [:router, :offload_publish!, :predict_next!, :latent_down, :relusq_ffn!, :offload_break!, :latent_up]
     # The break reads the prediction from `lm_pred`, never from the ids the layer chose.
     @test has_expr(def, field(:(buf.lm_pred)))
     @test !has_expr(def, field(:(buf.lm_ids)))
