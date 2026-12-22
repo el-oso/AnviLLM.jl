@@ -338,7 +338,7 @@ end
         run!(r, p) = AnviLLM.householder_mix!(DevArray(zeros(Float32, n * p)), d, r, view(X, 1:(n * p)), p)
 
         # The rolled-back state and a fresh run of `p` tokens are compared bit for bit only where both do the same arithmetic
-        # on every column: the products take `COLS_MAX` columns per launch from the chunk's start (`hdn_project!`), so the
+        # on every column: the products take `COLS_MAX` columns per launch from the chunk's start (`cols_project!`), so the
         # runs differ only in the launch that holds column `p`, and there every projection must have the same schedule
         # (`cols_schedule`) in both. A column's sums otherwise add in another order (src/quant/cols.jl).
         # Equal schedules give equal bits only while the code compiled for each column count (`Val(T)`) does the same operations

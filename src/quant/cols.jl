@@ -9,6 +9,11 @@
 # products, so the sums differ from its by float rounding.
 
 const COLS_MAX = 8
+# Chunks of up to `SHORT_MAX` positions (a speculative verification block) take `prefill!`'s short route:
+# recorded and replayed launches, `attention!` `COLS_MAX` positions per launch, and every position's
+# logits by `cols_project!`. Their other products take `matmul!` beyond `COLS_MAX` positions, or
+# `cols_project!` on a backend without `has_chunk_matmul`.
+const SHORT_MAX = 16
 # Lanes sharing a row, at most the reduction width. A Q4_K or Q5_K chunk spans 64 contiguous
 # activations and a Q8_0 chunk 32, so each lane of a row reads activations from a cache line
 # of its own; with few lanes per row, the lanes of a wavefront (on other rows) read the same
@@ -156,5 +161,18 @@ function matvec_cols!(y::DenseVec{Float32}, w::QWeight, x::DenseVec{Float32}, T:
     nreps = cld(L, Lphys * SK)
     groups = padded_groups(cld(M, WG ÷ Lphys ÷ SK * R), WG)
     mv_cols!(backend, WG)(y, w.data, x, fmt, Int(ldy), Int(yoff), Val(K), Val(M), Val(Int(T)), Val(Lphys), Val(nreps), Val(WG), Val(R), Val(SK), backend; ndrange = groups * WG)
+    return y
+end
+
+# `y[(t - 1) * ldy + yoff + r] = (W x_t)[r]` for any number `T` of columns of `x`, `COLS_MAX` columns
+# per `matvec_cols!` launch from the first. A column's sum order depends on its launch's column count only
+# through `cols_rows` (rows per lane, which sets the row segments); for the formats whose `cols_rows` is
+# constant (Q4_K, Q5_K, Q8_0) a column's product equals the one a launch of fewer columns gives it, bit for
+# bit. For other formats they may differ in the last bits.
+function cols_project!(y, w::QWeight, x, T; ldy = w.M, yoff = 0)
+    for t0 in 0:COLS_MAX:(T - 1)
+        nc = min(COLS_MAX, T - t0)
+        matvec_cols!(view(y, (t0 * ldy + 1):length(y)), w, view(x, (t0 * w.K + 1):((t0 + nc) * w.K)), nc; ldy, yoff)
+    end
     return y
 end

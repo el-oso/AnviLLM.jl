@@ -164,19 +164,6 @@ end
     store_strided!(state, sb, s, Val(IC * DV))
 end
 
-# `y[(t - 1) * ldy + yoff + r] = (W x_t)[r]` for the `T` columns of `x`, `COLS_MAX` columns per
-# launch. A column's sum order depends on the launch's column count only through `cols_rows`
-# (rows per lane, which sets the row segments); for the formats whose `cols_rows` is constant
-# (Q4_K, Q5_K, Q8_0) a column's products, and so a chunk's state after `j` tokens, equal those of
-# a chunk of `j` tokens bit for bit. For other formats they may differ in the last bits.
-function hdn_project!(y, w::QWeight, x, T; ldy, yoff)
-    for t0 in 0:COLS_MAX:(T - 1)
-        nc = min(COLS_MAX, T - t0)
-        matvec_cols!(view(y, (t0 * ldy + 1):length(y)), w, view(x, (t0 * w.K + 1):((t0 + nc) * w.K)), nc; ldy, yoff)
-    end
-    return y
-end
-
 """
     householder_mix!(y, d::HouseholderDeltaNet, r::RecurrentState, x, T; trail = T > 1, work) -> y
 
@@ -200,7 +187,7 @@ function householder_mix!(y::DenseVec{Float32}, d::HouseholderDeltaNet, r::Recur
     ldy = off.rows
     p = view(work.hdn_proj, 1:(ldy * T))
     for (w, o) in ((d.wq, off.q), (d.wk, off.k), (d.wv, off.v), (d.wgate, off.gate), (d.walpha, off.alpha), (d.wbeta, off.beta))
-        hdn_project!(p, w, x, T; ldy, yoff = o)
+        cols_project!(p, w, x, T; ldy, yoff = o)
     end
     nqk = H * DK * (1 + R)
     qk = view(work.hdn_qk, 1:(nqk * T))
@@ -225,7 +212,7 @@ function householder_mix!(y::DenseVec{Float32}, d::HouseholderDeltaNet, r::Recur
     )
     rmsnorm!(att, att, nothing, S.eps_norm, DV)
     reshape(att, H * DV, T) .*= d.norm
-    hdn_project!(y, d.wo, att, T; ldy = d.wo.M, yoff = 0)
+    cols_project!(y, d.wo, att, T; ldy = d.wo.M, yoff = 0)
     return y
 end
 

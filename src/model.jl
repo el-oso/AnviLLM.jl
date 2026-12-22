@@ -282,16 +282,16 @@ the step's logits contain NaN and the next `forward!` throws.
 With `graphs` (the default on a backend with `has_graphs`, such as AMDGPU, unless
 `persistent`), `forward!` records each step's launches once and replays them while the
 blocks' `grid_key`s stay the same (for attention, every 64 positions), with the same
-results as launching them; `prefill!` does the same for each chunk of up to `COLS_MAX`
-positions, by its size.
+results as launching them; `prefill!` does the same for each chunk of up to `SHORT_MAX`
+positions (`COLS_MAX` with offloaded experts), by its size.
 
 With `chunk > 0`, the state can also run prompts `chunk` positions at a time ([`prefill!`](@ref)):
 it holds buffers for a chunk, and each sliding window's cache holds `window + chunk - 1`
 positions. The chunk's matrix products take `prefill_parts` `Float16` parts of each value
 (1 or 2, see `matmul!`). Models with blocks that have no chunk path throw `ArgumentError`, as
-does a `chunk` above `COLS_MAX` on a backend without `has_chunk_matmul` (products of a
-whole chunk). Without `mma_tile`, such a chunk attends up to `COLS_MAX` positions per launch
-of `attention!`.
+does a `chunk` above `SHORT_MAX` on a backend without `has_chunk_matmul` (products of a
+whole chunk). A chunk of up to `SHORT_MAX` positions, and without `mma_tile` any chunk,
+attends up to `COLS_MAX` positions per launch of `attention!`.
 
 One part rounds each weight and activation to 11 significant bits; two keep about 22, and a
 prompt takes 1.7–2.4 times as long (gemma-4-31B, gemma-4-26B-A4B, Qwen3.8-27B; DESIGN.md,
@@ -348,7 +348,7 @@ end
 Recorded{H, N}() where {H, N} = Recorded{H, N}(ntuple(_ -> -1, Val(N)), nothing)
 
 # A state's recorded launches: the step at a position whose grid keys (`keys`, the model's
-# distinct `grid_keys`) gave `key`, and in `chunks[T]` a chunk of `T <= COLS_MAX` positions,
+# distinct `grid_keys`) gave `key`, and in `chunks[T]` a chunk of `T <= SHORT_MAX` positions,
 # keyed by whether it forms the last position's logits and its last position's grid keys.
 mutable struct StepGraphs{H, K <: Tuple, N, C}
     keys::K
@@ -358,7 +358,7 @@ mutable struct StepGraphs{H, K <: Tuple, N, C}
 end
 StepGraphs{H}(keys::Tuple) where {H} =
     StepGraphs{H, typeof(keys), length(keys), Recorded{H, length(keys) + 1}}(
-    keys, ntuple(_ -> -1, length(keys)), nothing, [Recorded{H, length(keys) + 1}() for _ in 1:COLS_MAX],
+    keys, ntuple(_ -> -1, length(keys)), nothing, [Recorded{H, length(keys) + 1}() for _ in 1:SHORT_MAX],
 )
 
 function StepGraphs(m::Model, backend)
@@ -445,8 +445,8 @@ function build_state(
     nctx > 0 || throw(ArgumentError(lazy"nctx = $nctx must be positive"))
     chunk >= 0 || throw(ArgumentError(lazy"chunk = $chunk must not be negative"))
     prefill_parts in (1, 2) || throw(ArgumentError(lazy"prefill_parts must be 1 or 2, got $prefill_parts"))
-    chunk <= COLS_MAX || has_chunk_matmul(get_backend(m.ids0)) ||
-        throw(ArgumentError(lazy"chunk = $chunk needs has_chunk_matmul, which $(get_backend(m.ids0)) does not provide; without it a chunk holds at most $COLS_MAX positions"))
+    chunk <= SHORT_MAX || has_chunk_matmul(get_backend(m.ids0)) ||
+        throw(ArgumentError(lazy"chunk = $chunk needs has_chunk_matmul, which $(get_backend(m.ids0)) does not provide; without it a chunk holds at most $SHORT_MAX positions"))
     persistent && !has_grid_sync(get_backend(m.ids0)) &&
         throw(ArgumentError(lazy"persistent = true needs device-scope atomics, which $(get_backend(m.ids0)) does not provide"))
     graphs && persistent &&

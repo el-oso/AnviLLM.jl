@@ -280,7 +280,7 @@ end
 
 Whether `matmul!` on `backend` multiplies all of its columns together, through `mma_tile`
 or through the backend's own `packed_matmul!`, rather than one matvec per column. Prompt
-chunks of more than `COLS_MAX` positions need it.
+chunks of more than `SHORT_MAX` positions need it.
 """
 has_chunk_matmul(backend) = mma_products(backend)
 

@@ -1631,12 +1631,56 @@ end
     @test isnothing(AnviLLM.check_fits(f, SmallDevice()))
 end
 
-@testitem "ModelState refuses a chunk above COLS_MAX on a backend without has_chunk_matmul" begin
+@testitem "ModelState refuses a chunk above SHORT_MAX on a backend without has_chunk_matmul" begin
     using AnviLLM
 
     m = load_model(first(AnviLLM.synthetic_ggufs(Val(:qwen35))), Array; warm = false)
     @test_throws "chunk = 64 needs has_chunk_matmul" ModelState(m, Array; nctx = 128, chunk = 64)
-    @test ModelState(m, Array; nctx = 128, chunk = AnviLLM.COLS_MAX).pre.chunk == AnviLLM.COLS_MAX
+    @test_throws "chunk = $(AnviLLM.SHORT_MAX + 1) needs has_chunk_matmul" ModelState(m, Array; nctx = 128, chunk = AnviLLM.SHORT_MAX + 1)
+    @test ModelState(m, Array; nctx = 128, chunk = AnviLLM.SHORT_MAX).pre.chunk == AnviLLM.SHORT_MAX
+end
+
+@testitem "prefill! chunks of up to SHORT_MAX positions replay their recorded launches with the direct launches' logits" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM, Random
+
+    # muse-glimmer's synthetic layers with random weights: scales of about 1e-3 keep the logits
+    # inside the softcap's range (about ±15 of 20).
+    g = first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer"))))
+    rng = MersenneTwister(3)
+    scales = Dict(:Q4_0 => (0,), :Q4_K => (0, 2), :Q5_K => (0, 2), :Q6_K => (208,), :Q8_0 => (0,))
+    for info in g.tensor_infos
+        length(info.dims) == 2 || continue
+        raw, dtype, fmt = AnviLLM.tensor_layout(g, info.name)
+        haskey(scales, dtype) || continue
+        rand!(rng, raw)
+        bb = block_bytes(fmt)
+        for b in 0:(length(raw) ÷ bb - 1), off in scales[dtype]
+            h = reinterpret(UInt16, Float16(1.0e-3 * (0.5 + rand(rng))))
+            raw[b * bb + off + 1] = h % UInt8
+            raw[b * bb + off + 2] = (h >> 8) % UInt8
+        end
+    end
+    m = load_model(g, DevArray; warm = false, nctx = 256)
+    V = m.output.w.M
+    sg, sd = (ModelState(m, DevArray; nctx = 256, chunk = AnviLLM.SHORT_MAX, graphs) for graphs in (true, false))
+    @test !isnothing(sg.graphs) && isnothing(sd.graphs)
+    # Each size records, then replays at later positions; the positions cross 64, where the
+    # full-attention layers' grid keys change (a new recording), and the window of 64.
+    sizes = (16, 16, 12, 12, 9, 16, 12, 9, 16, 16)
+    differ = 0
+    for (T, p) in zip(sizes, cumsum((0, sizes[1:(end - 1)]...)))
+        toks = Int32.(rand(rng, 0:(V - 1), T))
+        lg, ld = devzeros(Float32, V * T), devzeros(Float32, V * T)
+        prefill!(sg, m, toks, p; logits = lg)
+        prefill!(sd, m, toks, p; logits = ld)
+        differ += Array(lg) != Array(ld) || Array(sg.logits) != Array(sd.logits)
+    end
+    @test iszero(differ)
+    @test count(c -> !isnothing(c.exec), sg.graphs.chunks) == 3
+    @test maximum(abs, Array(sd.logits)) > 1
+    release!(sg)
+    release!(sd)
+    release!(m)
 end
 
 @testitem "expert offload (Ornith-1.5-35B, real GGUF): prefill and decode logits equal the all-on-device model's bit for bit" tags = [:real_model] setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin

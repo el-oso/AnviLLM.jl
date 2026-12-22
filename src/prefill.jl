@@ -55,7 +55,7 @@ chunk_weights(a::Attention) = (a.proj..., a.wo)
 chunk_rows(g::GLU) = 2 * g.gate.M
 chunk_weights(g::GLU) = (g.gate, g.up, g.down)
 # The activations `act.(gate, up)` of a few tokens, formed apart for `matvec_cols!`.
-chunk_buffers(g::GLU, chunk) = (glu_act = g.down.K * min(chunk, COLS_MAX),)
+chunk_buffers(g::GLU, chunk) = (glu_act = g.down.K * min(chunk, SHORT_MAX),)
 
 # The router's products take two parts whatever the state's `parts`: they choose the experts.
 chunk_rows(::MoE) = 0
@@ -102,11 +102,11 @@ attention_specs(a::Attention) = (spec(a),)
 attention_specs(p::Parallel) = (attention_specs(p.a)..., attention_specs(p.b)...)
 
 # `chunk_attention!`'s staging buffers, for block caches read with one part by chunks that
-# take the chunk kernel (more than `COLS_MAX` positions): `STAGE_POSITIONS` positions of the
+# take the chunk kernel (more than `SHORT_MAX` positions): `STAGE_POSITIONS` positions of the
 # widest layer.
 function chunk_staging(blocks, chunk, parts, cache_k, cache_v)
     specs = [s for b in blocks for s in attention_specs(b)]
-    parts == 1 && chunk > COLS_MAX && !isempty(specs) && (cache_k isa KVBlockFormat || cache_v isa KVBlockFormat) || return (;)
+    parts == 1 && chunk > SHORT_MAX && !isempty(specs) && (cache_k isa KVBlockFormat || cache_v isa KVBlockFormat) || return (;)
     W = maximum(s -> s.hd * s.nkv, specs)
     acc = maximum(s -> chunk_acc_length(chunk, s.nh, s.hd), specs)
     return (stage_k = (Float16, STAGE_POSITIONS * W), stage_v = (Float16, STAGE_POSITIONS * W), stage_acc = acc)
@@ -137,8 +137,8 @@ head_packed(pre, chunk, parts) = 0
 
 # `y[t * ldy + yoff .+ (1:w.M)] = w * x[t * w.K .+ (1:w.K)]` for the chunk's `T` tokens.
 chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, x, T; ldy = w.M, yoff = 0) =
-if T <= COLS_MAX
-    matvec_cols!(y, w, view(x, 1:(w.K * T)), T; ldy, yoff)
+if T <= COLS_MAX || !has_chunk_matmul(get_backend(y))
+    cols_project!(y, w, view(x, 1:(w.K * T)), T; ldy, yoff)
 else
     matmul!(y, w.data, view(x, 1:(w.K * T)), w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff)
 end
@@ -152,10 +152,10 @@ end
 function chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, a::Gated, T; ldy = w.M, yoff = 0)
     x = view(a.x, 1:(w.K * T))
     u = view(a.u, 1:(w.K * T))
-    if T <= COLS_MAX
+    if T <= COLS_MAX || !has_chunk_matmul(get_backend(y))
         act = view(pre.buf.glu_act, 1:(w.K * T))
         act .= a.act.(x, u)
-        return matvec_cols!(y, w, act, T; ldy, yoff)
+        return cols_project!(y, w, act, T; ldy, yoff)
     end
     return matmul!(y, w.data, x, w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff, pair = (u, a.act))
 end
@@ -300,7 +300,7 @@ function chunk_dense_attention!(att, a::Attention, c::KVCache, st, m, p, T, y, R
     pre = st.pre
     s = spec(a)
     nq = s.hd * s.nh
-    if T > COLS_MAX && mma_products(get_backend(att))
+    if T > SHORT_MAX && mma_products(get_backend(att))
         staging = haskey(pre.buf, :stage_k) ? (k = pre.buf.stage_k, v = pre.buf.stage_v, acc = pre.buf.stage_acc) : nothing
         chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window, pre.parts, staging)
     else
@@ -392,7 +392,7 @@ function prefill_chunk!(st::ModelState, m::Model, tokens, p::Integer; logits = n
     copyto!(pre.rows, 1, Int32.(tokens), 1, T)
     view(pre.pos, 1:T) .= Int32(p):Int32(p + T - 1)
     # With a few positions' logits wanted, the product with every position's output gives the last one too.
-    head = isnothing(logits) || T > COLS_MAX
+    head = isnothing(logits) || T > SHORT_MAX
     before_chunk!(m.host, st, m, tokens, p)
     host_embed!(m.embed, chunk_embedding(st, m, T), tokens)
     stepping(() -> launch_chunk!(st.graphs, st, m, p, T, head), m.offload)
@@ -401,12 +401,14 @@ function prefill_chunk!(st::ModelState, m::Model, tokens, p::Integer; logits = n
 end
 
 # The chunk's launches once its token ids and positions are on the device: for up to
-# `COLS_MAX` positions in a state with `graphs`, recorded and replayed while the chunk's
+# `SHORT_MAX` positions in a state with `graphs`, recorded and replayed while the chunk's
 # size, `head` and its last position's grid keys stay the same (see `StepGraphs`); its
 # kernels read the positions from the device. A new recording follows a direct chunk.
+# With offloaded experts only chunks of up to `COLS_MAX` positions are recorded: a longer
+# chunk's breaks run on the host (`offload_break!`).
 launch_chunk!(::Nothing, st, m, p, T, head) = chunk_launches!(st, m, p, T, head)
 function launch_chunk!(g::StepGraphs, st, m, p, T, head)
-    T > COLS_MAX && return chunk_launches!(st, m, p, T, head)
+    (T > SHORT_MAX || T > COLS_MAX && !isnothing(m.offload)) && return chunk_launches!(st, m, p, T, head)
     backend = get_backend(m.ids0)
     c = g.chunks[T]
     key = (Int(head), map(k -> grid_key(k, p + T - 1), g.keys)...)
@@ -457,7 +459,7 @@ end
 # and every position's normalized output in `pre.h`, `n` values each.
 function prefill_layers!(st::ModelState, m::Model, p::Integer, T::Integer; logits = nothing)
     view(st.pre.pos, 1:T) .= Int32(p):Int32(p + T - 1)
-    head = isnothing(logits) || T > COLS_MAX
+    head = isnothing(logits) || T > SHORT_MAX
     chunk_layers!(st, m, p, T, head)
     isnothing(logits) || all_logits!(logits, st, m, T, head)
     return nothing
@@ -488,8 +490,8 @@ function all_logits!(logits, st::ModelState, m::Model, T::Integer, head::Bool)
     n = m.nembd
     V = m.output.w.M
     length(logits) >= V * T || throw(DimensionMismatch(lazy"logits has $(length(logits)) values, $T positions need $(V * T)"))
-    if T <= COLS_MAX
-        matvec_cols!(view(logits, 1:(T * V)), m.output.w, view(st.pre.h, 1:(T * n)), T)
+    if T <= SHORT_MAX
+        cols_project!(view(logits, 1:(T * V)), m.output.w, view(st.pre.h, 1:(T * n)), T)
     else
         for t in 1:(T - 1)
             matvec!(view(logits, ((t - 1) * V + 1):(t * V)), m.output.w, view(st.pre.h, ((t - 1) * n + 1):(t * n)), m.ids0)
