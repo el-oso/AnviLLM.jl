@@ -760,42 +760,44 @@ end
 @testitem "a drafter in Q2_K, Q4_0 and BF16 (Q4_0 convolutions and selector tables) drafts the reference block and lattice" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
     using AnviLLM
     # The formats of a mixed-quantization drafter file: Q2_K feed-forward weights, Q4_0 attention, fc, convolution
-    # projections and selector tables, a BF16 selector hidden matrix. Rank 32 is one Q4_0 block per table row.
+    # projections and selector tables, a BF16 selector hidden matrix. Rank 32 is one Q4_0 block per table row, rank 256 eight.
     types = (; attn = :Q4_0, ffn = :Q2_K, fc = :Q4_0, conv = :Q4_0, hidden = Symbol("Core.BFloat16"), tables = :Q4_0)
-    c = draft_case(DevArray; seed = 23, rank = 32, types)
-    @test (c.head.fc.fmt, c.head.layers[1].mats.up.fmt, c.head.layers[1].mats.q.fmt, c.head.layers[1].mats.attn_conv_proj.fmt) ==
-        (Q4_0Format(), AnviLLM.Q2KFormat(), Q4_0Format(), Q4_0Format())
-    @test (c.head.selector.hidden.fmt, c.head.selector.predecessor.fmt, c.head.rank) == (AnviLLM.BF16Format(), Q4_0Format(), 32)
-    n, anchor, pos0, k = 7, 302, c.pos0, c.head.topk
-    eps = Float64(c.head.eps)
-    X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
-    ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
-    hid = draft_block(X, pos0, ctx, c.ref, eps)
-    draft_block!(c.ds, c.head, anchor, pos0, n)
-    E = c.head.nembd
-    got = reshape(Array(c.ds.blk.h)[1:(E * (n + 1))], E, n + 1)
-    # The tolerances of the BF16 and K-quant drafter's items above.
-    @test got ≈ hid rtol = 5.0e-6 atol = 1.0e-6 * maximum(abs, hid)
-    V = c.target.output.w.M
-    logits = embedding_rows(c.tf, "output.weight", 0:(V - 1))' * hid
-    Wh = DFlashDraftFixture.weight(c.f, "selector_hidden.weight")
-    pred = embedding_rows(c.f, "selector_predecessor.weight", 0:(V - 1))
-    succ = embedding_rows(c.f, "selector_successor.weight", 0:(V - 1))
-    cand, score = selector_lattice(logits, hid, anchor, Wh, pred, succ, k)
-    lat = reshape(Array(c.ds.blk.lat)[1:((k + k^2) * n)], k + k^2, n)
-    mine = [Int.(lat[1:k, i]) for i in 1:n]
-    scale = maximum(maximum(abs, s) for s in score)
-    for i in 1:n
-        @test Set(mine[i]) == Set(cand[i])
-        for j in 1:k, cc in 1:k
-            jr = i == 1 ? 1 : findfirst(==(mine[i - 1][j]), cand[i - 1])
-            cr = findfirst(==(mine[i][cc]), cand[i])
-            @test lat[k + (j - 1) * k + cc, i] ≈ score[i][jr, cr] rtol = 1.0e-4 atol = 1.0e-5 * scale
+    for rank in (32, 256)
+        c = draft_case(DevArray; seed = 23, rank, types)
+        @test (c.head.fc.fmt, c.head.layers[1].mats.up.fmt, c.head.layers[1].mats.q.fmt, c.head.layers[1].mats.attn_conv_proj.fmt) ==
+            (Q4_0Format(), AnviLLM.Q2KFormat(), Q4_0Format(), Q4_0Format())
+        @test (c.head.selector.hidden.fmt, c.head.selector.predecessor.fmt, c.head.rank) == (AnviLLM.BF16Format(), Q4_0Format(), rank)
+        n, anchor, pos0, k = 7, 302, c.pos0, c.head.topk
+        eps = Float64(c.head.eps)
+        X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
+        ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
+        hid = draft_block(X, pos0, ctx, c.ref, eps)
+        draft_block!(c.ds, c.head, anchor, pos0, n)
+        E = c.head.nembd
+        got = reshape(Array(c.ds.blk.h)[1:(E * (n + 1))], E, n + 1)
+        # The tolerances of the BF16 and K-quant drafter's items above.
+        @test got ≈ hid rtol = 5.0e-6 atol = 1.0e-6 * maximum(abs, hid)
+        V = c.target.output.w.M
+        logits = embedding_rows(c.tf, "output.weight", 0:(V - 1))' * hid
+        Wh = DFlashDraftFixture.weight(c.f, "selector_hidden.weight")
+        pred = embedding_rows(c.f, "selector_predecessor.weight", 0:(V - 1))
+        succ = embedding_rows(c.f, "selector_successor.weight", 0:(V - 1))
+        cand, score = selector_lattice(logits, hid, anchor, Wh, pred, succ, k)
+        lat = reshape(Array(c.ds.blk.lat)[1:((k + k^2) * n)], k + k^2, n)
+        mine = [Int.(lat[1:k, i]) for i in 1:n]
+        scale = maximum(maximum(abs, s) for s in score)
+        for i in 1:n
+            @test Set(mine[i]) == Set(cand[i])
+            for j in 1:k, cc in 1:k
+                jr = i == 1 ? 1 : findfirst(==(mine[i - 1][j]), cand[i - 1])
+                cr = findfirst(==(mine[i][cc]), cand[i])
+                @test lat[k + (j - 1) * k + cc, i] ≈ score[i][jr, cr] rtol = 1.0e-4 atol = 1.0e-5 * scale
+            end
         end
+        release!(c.ds)
+        release!(c.head)
+        release!(c.target)
     end
-    release!(c.ds)
-    release!(c.head)
-    release!(c.target)
     # A quantized table whose rows are not whole blocks cannot be read by rows.
     f = AnviLLM.dflash_synthetic(; types)
     tf = first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer"))))

@@ -290,9 +290,9 @@ function Engine(
     draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))
     # The most tokens a step proposes: the head's chain, or the longest lookup draft that fits.
     nspec = isnothing(lookup) ? draft_max : max(isnothing(draft) ? 0 : draft_max, AnviLLM.lookup_limit(lookup))
-    nspec < chunk || throw(
+    isnothing(draft) && isnothing(lookup) || nspec < chunk || throw(
         ArgumentError(
-            isnothing(lookup) || nspec == draft_max ? lazy"draft_max = $draft_max must be less than chunk = $chunk" :
+            isnothing(lookup) || !isnothing(draft) && nspec == draft_max ? lazy"draft_max = $draft_max must be less than chunk = $chunk" :
                 lazy"the lookup's longest draft, $nspec tokens, must be less than chunk = $chunk",
         ),
     )

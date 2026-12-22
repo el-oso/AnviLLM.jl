@@ -110,14 +110,13 @@
     end
 
     # Two runs that put the same positions through chunks of other widths (each at most `COLS_MAX`) give each cell the
-    # same inputs, but `matvec_cols!` splits a product's sums by the number of columns. Their Float32 values then differ
-    # by rounding: at most 768 * 2^-24 (768 is the longest sum, fc's) for each of the three products in a row (fc, then k
-    # or v after the norms), about 1.4e-4 of the largest value, below a Float16 ulp, 2^-10. Rounding to the Float16 cells
-    # adds at most one ulp, so the cells agree within two ulps of the largest.
+    # same inputs, but `matvec_cols!` splits a product's sums by the number of columns, so their values may differ by
+    # rounding. The tolerances are empirical: the measured differences are 0 on the CPU, for cells and lattice alike.
+    # They allow two Float16 ulps of the largest cell, the cells' own rounding plus as much again, and the same relative
+    # difference in the lattice the block computes from those cells. The primary check is that both runs draft the same
+    # number of tokens.
     const CELL_TOL = 2 * eps(Float16)
-    # The lattice comes from the block's pass over those cells: 1e-5 of the largest score is empirical (the measured
-    # difference is 0 on the CPU).
-    const LAT_TOL = 1.0e-5
+    const LAT_TOL = 2 * eps(Float16)
 
     # Whether two views hold the same positions, cells within `CELL_TOL` of the largest of each other, and lattices
     # within `LAT_TOL`.
@@ -344,6 +343,10 @@ end
     @test_throws "draft_max = 4 drafts and the last token do not fit the DFlash drafter's block of 4; the most is 3" D.engine(D.files(mktempdir(); block = 4); ctx = 256, draft_max = 4)
     @test_throws "the lookup's longest draft, 8 tokens, must be less than chunk = 8" D.engine(fs; ctx = 256, lookup = AnviLLM.Lookup(["ngram-simple"]; spec_ngram_simple_size_n = 4, spec_ngram_simple_size_m = 8))
     @test_throws "draft_max = 8 must be less than chunk = 8" D.engine(fs; ctx = 256, draft_max = 8)
+    # Without a drafter or a lookup nothing drafts, so `draft_max` does not bound the chunk; a lookup alone is named as such.
+    close(S.Engine(fs.target; ctx = 256, chunk = 1, fit_ctx = () -> 256))
+    small = AnviLLM.Lookup(["ngram-simple"]; spec_ngram_simple_size_n = 2, spec_ngram_simple_size_m = 2)
+    @test_throws "the lookup's longest draft, 2 tokens, must be less than chunk = 2" S.Engine(fs.target; ctx = 256, chunk = 2, lookup = small, fit_ctx = () -> 256)
 end
 
 @testitem "memory_layout counts a dflash drafter's ring and tables" setup = [DFlashEngine] begin
