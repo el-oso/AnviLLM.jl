@@ -783,6 +783,9 @@ end
     off = (; layers = [layer(0), layer(1)], heads = [], plan = (; predict = false))
     AnviLLM.link_layers!(off)
     @test !any(l -> l.has_next, off.layers) && !AnviLLM.predicts(first(off.layers), 1)
+    # Unless `load_model` is told, a nemochonk model does not predict and the other recipes' models do.
+    @test !AnviLLM.predicts_experts(Val(:nemochonk))
+    @test all(a -> AnviLLM.predicts_experts(Val(a)), (:qwen35moe, :gemma4, :qwen4exp))
 end
 
 @testitem "the nemochonk trunk links its routed layers once all are built, and not without prediction" begin

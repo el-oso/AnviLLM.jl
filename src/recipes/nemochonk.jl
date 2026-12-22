@@ -154,6 +154,10 @@ function nemochonk_trunk(layer, nl, offload)
     return layers
 end
 
+# Prediction makes Nano's decode slower on the R9700, 41–42 tokens/s against 47–51 without: with it, the breaks
+# take about 3.5 ms more host time per token.
+predicts_experts(::Val{:nemochonk}) = false
+
 function recipe(::Val{:nemochonk}, f::GGUFForge.GGUFFile, to_device)
     (; q, v32, S, nall, nl, eps, layer, used) = nemochonk_parts(f, to_device)
     offload = offload_of(to_device)

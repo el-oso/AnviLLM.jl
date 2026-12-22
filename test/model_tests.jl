@@ -1676,7 +1676,7 @@ end
     expected = run(m)
     release!(m)
     # 3000 MiB hold about a fifth of the experts: the decode evicts and reloads throughout.
-    m = load_model(f, DevArray; nctx = 1024, expert_cache_mib = 3000, expert_prefetch = 12, expert_predict = true)
+    m = load_model(f, DevArray; nctx = 1024, expert_cache_mib = 3000, expert_prefetch = 12)
     got = run(m)
     s = offload_stats(m)
     @test got[2] == expected[2]
@@ -1787,7 +1787,7 @@ end
     expected = run(m)
     release!(m)
     @test expected[3] > 0 && expected[4] > 0
-    m = load_model(f, DevArray; nctx = 512, expert_cache_mib = 3000, expert_predict = true)
+    m = load_model(f, DevArray; nctx = 512, expert_cache_mib = 3000)
     got = run(m)
     s = offload_stats(m)
     @test got[2] == expected[2]
@@ -1805,7 +1805,7 @@ end
     using AnviLLM, GGUFForge, Random
 
     f = read_gguf(joinpath(MODELS, "Ornith-1.5-35B-Q4_K_M.gguf"))
-    m = load_model(f, DevArray; nctx = 256, expert_cache_mib = 6000, expert_predict = true)
+    m = load_model(f, DevArray; nctx = 256, expert_cache_mib = 6000)
     off = m.offload
     ctr() = Int(Array(off.mail.ctr)[1])
 
