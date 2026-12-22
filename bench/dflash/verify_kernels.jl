@@ -12,10 +12,10 @@
 # Both states are made with `graphs = false`, so every kernel passes through the launch hook of cycle_breakdown.jl.
 # Output, from 3 warm calls and then 20 profiled calls with an event pair around every launch:
 #
-#   DEPTH n
+#   DEPTH n                                        before the VERIFY lines of that depth; each profile prints when taken
 #   VERIFY T state label launches device_µs        per call, one line per kernel label
 #   TOTAL T state launches device_µs               the sum over the labels
-#   DIFF T state - forward label launches device_µs   `prefill` and `capture` minus `forward`, per label (launches
+#   DIFF depth T state - forward label launches device_µs   `prefill` and `capture` minus `forward`, per label (launches
 #                                                  and µs of the call minus those of `forward`), largest |µs| first
 #   WALL depth T state graphs_µs                   median wall µs of 20 calls on a state made with graphs (3 warm
 #                                                  calls first); only on a backend with graphs
@@ -40,12 +40,13 @@ function profile_calls(f, backend, n)
             f()
         end
         KA.synchronize(backend)
+        d, c = take_events!(backend)
+        return Dict(l => (c[l] / n, d[l] / n) for l in keys(d))
     finally
         COUNT[] = false
         PROF[] = false
+        empty!(EVENTS)
     end
-    d, c = take_events!(backend)
-    return Dict(l => (c[l] / n, d[l] / n) for l in keys(d))
 end
 
 # The call of `state` at position `pos` with `T` chunk positions.
@@ -59,12 +60,19 @@ function make_state(m, DevArray, head, capture; nctx, graphs)
     return ModelState(m, DevArray; nctx, chunk, graphs, capture = capture ? head.target_layers : Int[])
 end
 
+# Whether `ModelState` takes a `capture` keyword.
+has_capture() = hasmethod(AnviLLM.build_state, Tuple{AnviLLM.Model, Any}, (:capture,))
+
+# Fixed token ids below `vocab`: the same on every run.
+fixed_tokens(vocab, n) = Int32.(mod.(7919 .* (1:n), vocab))
+
 # Runs `states` ("forward" and "prefill" on a state without capture, "capture" on one with) at every depth and T, calling
 # `each(depth, T, state, call)` for each. The states are made one at a time and released after use.
 function each_call(each, m, head, DevArray, graphs, states, depths, Ts)
-    tokens = DevArray(Int32.(rand(0:(m.embed.M - 1), maximum(Ts))))
+    vocab = m.embed.M
+    tokens = DevArray(fixed_tokens(vocab, maximum(Ts)))
     logits = DevArray(zeros(Float32, m.output.w.M * maximum(Ts)))
-    fill_tokens = rand(Int32(0):Int32(m.embed.M - 1), maximum(depths))
+    fill_tokens = fixed_tokens(vocab, maximum(depths))
     for capture in unique(s == "capture" for s in states)
         st = make_state(m, DevArray, head, capture; nctx = maximum(depths) + maximum(Ts) + 16, graphs)
         try
@@ -88,29 +96,31 @@ function label_diff(a, b)
     return sort!(rows; by = r -> -abs(r[3]))
 end
 
+function print_profile(T, state, p)
+    for (l, (n, us)) in sort!(collect(p); by = x -> -x[2][2])
+        @printf("VERIFY %d %s %s %.1f %.1f\n", T, state, replace(l, ' ' => '@'), n, us)
+    end
+    @printf("TOTAL %d %s %.1f %.1f\n", T, state, sum(first, values(p); init = 0.0), sum(x -> x[2], values(p); init = 0.0))
+    return flush(stdout)
+end
+
 function run_verify(m, head, DevArray; depths = DEPTHS, Ts = VERIFY_T)
     backend = KA.get_backend(m.ids0)
-    states = ("forward", "prefill", "capture")
+    states = has_capture() ? ("forward", "prefill", "capture") : ("forward", "prefill")
+    has_capture() || println("SKIP capture: ModelState has no capture keyword")
     profiles = Dict{Tuple{Int, Int, String}, Dict{String, Tuple{Float64, Float64}}}()
+    shown = Ref(0)
     each_call(m, head, DevArray, false, states, depths, Ts) do depth, T, state, call
-        profiles[(depth, T, state)] = profile_calls(call, backend, VERIFY_PROFILED)
+        shown[] == depth || (println("DEPTH ", depth); shown[] = depth)
+        p = profiles[(depth, T, state)] = profile_calls(call, backend, VERIFY_PROFILED)
+        print_profile(T, state, p)
     end
-    for depth in depths
-        println("DEPTH ", depth)
-        for T in Ts, state in states
-            p = profiles[(depth, T, state)]
-            for (l, (n, us)) in sort!(collect(p); by = x -> -x[2][2])
-                @printf("VERIFY %d %s %s %.1f %.1f\n", T, state, replace(l, ' ' => '@'), n, us)
-            end
-            @printf("TOTAL %d %s %.1f %.1f\n", T, state, sum(first, values(p); init = 0.0), sum(x -> x[2], values(p); init = 0.0))
+    for depth in depths, T in Ts, state in filter(!=("forward"), states)
+        for (l, n, us) in label_diff(profiles[(depth, T, state)], profiles[(depth, T, "forward")])
+            @printf("DIFF %d %d %s - forward %s %.1f %.1f\n", depth, T, state, replace(l, ' ' => '@'), n, us)
         end
-        for T in Ts, state in ("prefill", "capture")
-            for (l, n, us) in label_diff(profiles[(depth, T, state)], profiles[(depth, T, "forward")])
-                @printf("DIFF %d %s - forward %s %.1f %.1f\n", T, state, replace(l, ' ' => '@'), n, us)
-            end
-        end
-        flush(stdout)
     end
+    flush(stdout)
     AnviLLM.has_graphs(backend) || return nothing
     each_call(m, head, DevArray, true, states, depths, Ts) do depth, T, state, call
         @printf("WALL %d %d %s %.1f\n", depth, T, state, time_us(call, backend; warm = VERIFY_WARM, reps = VERIFY_PROFILED))
@@ -126,6 +136,8 @@ function main(target, drafter)
     AMDGPU.synchronize()
     report("after loading the drafter")
     run_verify(m, head, ROCArray)
+    release!(head)
+    release!(m)
     return nothing
 end
 
