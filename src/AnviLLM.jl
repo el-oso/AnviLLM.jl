@@ -1,5 +1,6 @@
 module AnviLLM
 
+using Adapt: Adapt
 using KernelAbstractions
 using KernelAbstractions: @kernel, @index, @localmem, @synchronize
 using GGUFForge

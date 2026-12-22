@@ -357,20 +357,20 @@ rows_per_segment(::Union{Q4KFormat, Q5KFormat}, K, M, nu) = nu == 1 ? 2 : 1
 # Qwen3.8-27B's 5120→17408 pair 166 against 167 and 169.
 mv2_lanes(::Q4KFormat, nu) = nu == 1 ? 16 : typemax(Int)
 
-function matvec_gather!(fmt::AbstractQuantFormat, y::DenseVector, w::DenseVector, x::DenseVector, ids::DenseVector, K, M, xstride)
+function matvec_gather!(fmt::AbstractQuantFormat, y::DenseVec, w::DenseVec, x::DenseVec, ids::DenseVec, K, M, xstride)
     check_weight_eltype(fmt, w)
     launch_mv_id!(fmt, y, w, x, ids, K, M, xstride)
     return nothing
 end
 
-function matvec_gather_routed!(fmt::AbstractQuantFormat, ystage::DenseVector, yout::DenseVector, w::DenseVector, x::DenseVector, ids::DenseVector, rw::DenseVector, K, M, xstride)
+function matvec_gather_routed!(fmt::AbstractQuantFormat, ystage::DenseVec, yout::DenseVec, w::DenseVec, x::DenseVec, ids::DenseVec, rw::DenseVec, K, M, xstride)
     check_weight_eltype(fmt, w)
     launch_mv_id_rw!(fmt, ystage, yout, w, x, ids, rw, K, M, xstride)
     return nothing
 end
 
 # Gate+up fusion: two weight matrices of the same format sharing one activation load.
-function matvec_gather2!(fmt::AbstractQuantFormat, y1::DenseVector, y2::DenseVector, w1::DenseVector, w2::DenseVector, x::DenseVector, ids::DenseVector, K, M, xstride)
+function matvec_gather2!(fmt::AbstractQuantFormat, y1::DenseVec, y2::DenseVec, w1::DenseVec, w2::DenseVec, x::DenseVec, ids::DenseVec, K, M, xstride)
     check_weight_eltype(fmt, w1, w2)
     launch_mv_id2!(fmt, y1, y2, w1, w2, x, ids, K, M, xstride)
     return nothing
@@ -414,7 +414,7 @@ end
 # see the "AbstractQuantFormat contract" testitem in test/quant_tests.jl for what was
 # actually checked.
 #
-# Array arguments are `DenseVector`, not `AbstractVector`: every kernel reads its weights
+# Array arguments are `DenseVec`, not `AbstractVector`: every kernel reads its weights
 # and activations through raw `pointer` arithmetic that assumes contiguous storage starting
 # at index 1. `DenseArray` is the Base type that makes that promise (`Array`, `ROCArray`,
 # `CuArray`); a view, an `OffsetArray` or a `ReinterpretArray` is rejected at dispatch rather
@@ -422,10 +422,10 @@ end
 @strict_contract AbstractQuantFormat "A GGUF quantization format AnviLLM can dispatch a kernel for." begin
     block_elems(::Self)::Int => "values per quantization block"
     block_bytes(::Self)::Int => "bytes per quantization block"
-    matvec_gather!(::Self, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::Integer, ::Integer, ::Integer)::Nothing => "y[:, slot] := W[ids[slot]]' * x, for every slot"
-    matvec_gather_routed!(::Self, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::Integer, ::Integer, ::Integer)::Nothing => "as matvec_gather!, each slot prescaled by a routing weight and summed across slots into yout"
+    matvec_gather!(::Self, ::DenseVec, ::DenseVec, ::DenseVec, ::DenseVec, ::Integer, ::Integer, ::Integer)::Nothing => "y[:, slot] := W[ids[slot]]' * x, for every slot"
+    matvec_gather_routed!(::Self, ::DenseVec, ::DenseVec, ::DenseVec, ::DenseVec, ::DenseVec, ::DenseVec, ::Integer, ::Integer, ::Integer)::Nothing => "as matvec_gather!, each slot prescaled by a routing weight and summed across slots into yout"
     :optional
-    matvec_gather2!(::Self, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::DenseVector, ::Integer, ::Integer, ::Integer)::Nothing => "matvec_gather! for two same-format weight matrices sharing one activation load"
+    matvec_gather2!(::Self, ::DenseVec, ::DenseVec, ::DenseVec, ::DenseVec, ::DenseVec, ::DenseVec, ::Integer, ::Integer, ::Integer)::Nothing => "matvec_gather! for two same-format weight matrices sharing one activation load"
 end
 
 @verify Q4KFormat

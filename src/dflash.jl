@@ -234,7 +234,7 @@ Rows `rows` (0-based) of the BF16 table `w` (`UInt32` words of two values, rows 
 as `Float32`s, to `out[(i - 1) * r + 1 : i * r]`. Throws `ArgumentError` for a row outside the
 table or an `out` that is too short.
 """
-function bf16_rows!(out::DenseVector{Float32}, w::DenseVector{UInt32}, rows::DenseVector{<:Integer}, r::Integer)
+function bf16_rows!(out::DenseVec{Float32}, w::DenseVec{UInt32}, rows::DenseVec{<:Integer}, r::Integer)
     r > 0 || throw(ArgumentError(lazy"rows of $r values"))
     nrows = 2 * length(w) ÷ r
     length(out) >= length(rows) * r || throw(ArgumentError(lazy"out has $(length(out)) values but $(length(rows)) rows of $r need $(length(rows) * r)"))
@@ -347,16 +347,11 @@ inputs at `head.target_layers`, concatenated in that order, of each position. Ea
 through `fc` and the encoder norm; every layer's `attn_k` and `attn_v` then read the result with
 no layer norm or convolution, the keys are normed per head and rotated at their own position, and
 the values are stored as they are. All `T` columns are multiplied at once. `T` must be at most
-`ds.chunk` and `pos + T` at most `ds.ctx`; a `T` below `ds.chunk` hands views of the state's
-buffers to the ops, which a backend whose arrays are not `DenseVector`s when viewed (the CPU)
-does not accept.
+`ds.chunk` and `pos + T` at most `ds.ctx`.
 """
-function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVector{Float32}, pos::Integer, T::Integer)
+function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVec{Float32}, pos::Integer, T::Integer)
     0 < T <= ds.chunk || throw(ArgumentError(lazy"T = $T must be in 1:$(ds.chunk)"))
     0 <= pos && pos + T <= ds.ctx || throw(ArgumentError(lazy"positions $pos:$(pos + T - 1) are not within the state's $(ds.ctx) positions"))
-    # The ops take whole arrays: a partial chunk needs views of the buffers to be `DenseVector`s.
-    T == ds.chunk || view(ds.g, 1:(head.nembd * T)) isa DenseVector ||
-        throw(ArgumentError(lazy"T = $T is below the state's chunk of $(ds.chunk), and the backend $(get_backend(ds.g)) injects whole chunks only"))
     length(feats) == T * head.fc.K || throw(DimensionMismatch(lazy"feats has $(length(feats)) values, not $T columns of $(head.fc.K)"))
     E, nk, hd = head.nembd, head.nkv * head.headdim, head.headdim
     g = prefix(ds.g, E * T)
@@ -581,7 +576,7 @@ The `k` largest values of each of the `length(logits) ÷ V` columns of `V` logit
 the values to `vals` (`k` per column, largest first, the lower id first among equal values). Any `V`, unlike
 [`route_topk!`](@ref), which takes at most 1024.
 """
-function topk_rows!(ids::DenseVector{Int32}, vals::DenseVector{Float32}, logits::DenseVector{Float32}, V::Integer, k::Integer)
+function topk_rows!(ids::DenseVec{Int32}, vals::DenseVec{Float32}, logits::DenseVec{Float32}, V::Integer, k::Integer)
     V > 0 && iszero(length(logits) % V) || throw(ArgumentError(lazy"length(logits) = $(length(logits)) is not a multiple of V = $V"))
     n = length(logits) ÷ V
     1 <= k <= V || throw(ArgumentError(lazy"cannot select $k of $V values"))
@@ -633,8 +628,6 @@ predecessor `j` at `head.topk + j * head.topk + c`, 0-based) are computed on the
 record `ds.slot_pos[layer][p % nslots + 1]` is `p` after `inject!` wrote `p` there, the number of the later position that took the
 slot, or `-1` for a slot never injected or taken by a block's own cell. Otherwise the call throws before launching anything (a zero or
 overwritten cell would be attended as a key, not skipped). A layer without a window needs `0` to `pos0 - 1`.
-A block shorter than `head.block_size` hands views of the state's buffers to the
-ops, which a backend whose arrays are not `DenseVector`s when viewed (the CPU) does not accept.
 """
 function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::Integer, n::Integer)
     T = n + 1
@@ -642,10 +635,8 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
         throw(ArgumentError(lazy"a block of $T positions (the anchor and $n masks) does not fit the drafter's block size of $(head.block_size)"))
     0 <= pos0 && pos0 + T <= ds.ctx || throw(ArgumentError(lazy"positions $pos0:$(pos0 + n) are not within the state's $(ds.ctx) positions"))
     0 <= anchor < head.embed.M || throw(ArgumentError(lazy"the anchor token $anchor is outside the vocabulary 0:$(head.embed.M - 1)"))
-    T == head.block_size || view(ds.blk.x, 1:(head.nembd * T)) isa DenseVector ||
-        throw(ArgumentError(lazy"a block of $T positions is below the drafter's block size of $(head.block_size), and the backend $(get_backend(ds.g)) drafts whole blocks only"))
     for (L, c) in zip(head.layers, ds.caches)
-        c.k isa DenseVector{<:AbstractFloat} && c.v isa DenseVector{<:AbstractFloat} ||
+        c.k isa DenseVec{<:AbstractFloat} && c.v isa DenseVec{<:AbstractFloat} ||
             throw(ArgumentError("the drafter's key and value caches must hold plain floats to be read by the block attention"))
         reach = iszero(L.window) ? pos0 + T : min(L.window + n, pos0 + T)
         reach <= c.nslots || throw(ArgumentError(lazy"a ring of $(c.nslots) slots cannot hold the $reach positions a block of $T at $pos0 attends"))

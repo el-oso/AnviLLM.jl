@@ -887,3 +887,23 @@ end
     AnviLLM.launch_mv_id2!(Q4KFormat(), g, g, w1, w2, x, ids, K, M, 0, (a, b) -> a * b)
     @test Array(g) == Array(y1) .* Array(y2)
 end
+
+@testitem "ops write only inside a contiguous view, and a strided view is refused" setup = [Dev] begin
+    using AnviLLM
+    x = DevArray(rand(Float32, 64))
+    out = devzeros(Float32, 64)
+    rmsnorm!(view(out, 17:32), view(x, 5:20), nothing, 1.0f-6, 16)
+    got = Array(out)
+    xs = Array(x)[5:20]
+    @test got[17:32] ≈ xs ./ sqrt(sum(abs2, xs) / 16 + 1.0f-6)
+    @test all(iszero, got[1:16]) && all(iszero, got[33:64])
+    @test_throws MethodError rmsnorm!(view(out, 1:2:32), view(x, 1:16), nothing, 1.0f-6, 16)
+end
+
+@testitem "the KernelAbstractions POCL names the view adaptor extends exist" begin
+    using AnviLLM, KernelAbstractions
+    @test isdefined(KernelAbstractions.POCL, :KernelAdaptor)
+    @test isdefined(KernelAbstractions.POCL, :CLDeviceArray)
+    @test isdefined(KernelAbstractions.POCL.AS, :CrossWorkgroup)
+    @test hasmethod(AnviLLM.Adapt.adapt_structure, Tuple{KernelAbstractions.POCL.KernelAdaptor, AnviLLM.ArrayView{Float32}})
+end

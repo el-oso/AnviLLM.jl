@@ -315,9 +315,9 @@ holds the activations converted for the tile multiplies. Without it each call al
 frees one, and calls [`settle_frees!`](@ref) after freeing it.
 """
 function matmul!(
-        y::DenseVector{Float32}, w::DenseVector, x::DenseVector{Float32}, fmt::AbstractQuantFormat, K::Integer, M::Integer;
-        parts::Integer = 2, packed::Union{Nothing, DenseVector{Float16}} = nothing, ldy::Integer = M, yoff::Integer = 0,
-        pair::Union{Nothing, Tuple{DenseVector{Float32}, Any}} = nothing,
+        y::DenseVec{Float32}, w::DenseVec, x::DenseVec{Float32}, fmt::AbstractQuantFormat, K::Integer, M::Integer;
+        parts::Integer = 2, packed::Union{Nothing, DenseVec{Float16}} = nothing, ldy::Integer = M, yoff::Integer = 0,
+        pair::Union{Nothing, Tuple{DenseVec{Float32}, Any}} = nothing,
     )
     nsb, rem = divrem(K, block_elems(fmt))
     K > 0 && iszero(rem) || throw(ArgumentError(lazy"K = $K is not a positive multiple of $(block_elems(fmt))"))
@@ -371,8 +371,8 @@ projection, and the activations are `act.(gate, up)`.
 `packed` holds at least `matmul_scratch_length(fmt, K, S; parts)` values. Needs `mma_tile`.
 """
 function matmul_experts!(
-        y::DenseVector{Float32}, w::DenseVector, x::DenseVector{Float32}, fmt::AbstractQuantFormat, K::Integer, M::Integer,
-        slots::ExpertSlots; gather::Bool = false, glu = nothing, parts::Integer = 2, packed::DenseVector{Float16},
+        y::DenseVec{Float32}, w::DenseVec, x::DenseVec{Float32}, fmt::AbstractQuantFormat, K::Integer, M::Integer,
+        slots::ExpertSlots; gather::Bool = false, glu = nothing, parts::Integer = 2, packed::DenseVec{Float16},
     )
     S = slots.n
     K > 0 && iszero(K % block_elems(fmt)) || throw(ArgumentError(lazy"K = $K is not a positive multiple of $(block_elems(fmt))"))

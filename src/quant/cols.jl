@@ -130,7 +130,7 @@ end
 `y[(t - 1) * ldy + yoff + r] = (W x_t)[r]` for the `T <= COLS_MAX` activation vectors
 `x_t = x[(t - 1) * w.K .+ (1:w.K)]`: the products `matvec!` gives, up to float rounding.
 """
-function matvec_cols!(y::DenseVector{Float32}, w::QWeight, x::DenseVector{Float32}, T::Integer; ldy::Integer = w.M, yoff::Integer = 0)
+function matvec_cols!(y::DenseVec{Float32}, w::QWeight, x::DenseVec{Float32}, T::Integer; ldy::Integer = w.M, yoff::Integer = 0)
     (; fmt, K, M) = w
     0 < T <= COLS_MAX || throw(ArgumentError(lazy"$T columns are not in 1:$COLS_MAX"))
     ldy >= M && yoff >= 0 && length(y) >= (T - 1) * ldy + yoff + M ||

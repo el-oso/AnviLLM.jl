@@ -188,7 +188,7 @@ the L2 norms of queries and keys, the gates, the `r` updates per token in one ke
 the output times `silu(wgate x)`, the per-head RMS norm times `norm`, and `wo`.
 `work` holds the arrays of [`hdn_buffers`](@ref) (a model state's `buf` does, and [`hdn_work`](@ref) allocates them); without it each call allocates its own.
 """
-function householder_mix!(y::DenseVector{Float32}, d::HouseholderDeltaNet, r::RecurrentState, x::DenseVector{Float32}, T::Integer; trail::Bool = T > 1, work = hdn_work(d, x, T))
+function householder_mix!(y::DenseVec{Float32}, d::HouseholderDeltaNet, r::RecurrentState, x::DenseVec{Float32}, T::Integer; trail::Bool = T > 1, work = hdn_work(d, x, T))
     S = spec(d)
     H, DK, DV, R = S.heads, S.dk, S.dv, S.r
     n = d.wq.K

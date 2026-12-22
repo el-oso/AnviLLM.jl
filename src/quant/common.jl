@@ -1,3 +1,22 @@
+# A contiguous, one-based 1-D view of an `Array`: the `SubArray` that `view(a, range)` gives on
+# the CPU. A view of a device array is itself a device array, so it needs no entry here.
+const ArrayView{T} = SubArray{T, 1, <:Array, <:Tuple{Union{UnitRange{Int}, Base.OneTo{Int}}}, true}
+
+# A dense vector, or a contiguous view of an `Array`. The kernels read through raw `pointer`
+# arithmetic that assumes contiguous storage starting at index 1.
+const DenseVec{T} = Union{DenseVector{T}, ArrayView{T}}
+
+# Extends KernelAbstractions' internal POCL adaptor so that a contiguous view of an `Array`
+# reaches a CPU kernel as a device vector over the view's own elements, as the `Array` itself
+# does; Adapt's default wraps the parent's device array in a `SubArray`, which the kernel
+# compiler cannot lower. Depends on non-public KernelAbstractions names (`POCL.KernelAdaptor`,
+# `POCL.CLDeviceArray`, `POCL.AS`), present in KernelAbstractions 0.10.1 through 0.10.9.
+function Adapt.adapt_structure(::KernelAbstractions.POCL.KernelAdaptor, v::ArrayView{T}) where {T}
+    isbitstype(T) || throw(ArgumentError(lazy"a view of an Array of $T cannot be passed to a CPU kernel"))
+    ptr = reinterpret(Core.LLVMPtr{T, KernelAbstractions.POCL.AS.CrossWorkgroup}, pointer(v))
+    return KernelAbstractions.POCL.CLDeviceArray{T, 1, KernelAbstractions.POCL.AS.CrossWorkgroup}(size(v), ptr)
+end
+
 # The widest cross-lane reduction group this package assumes without any vendor-specific
 # knowledge of a GPU's real subgroup/wavefront width. A backend extension (e.g.
 # `ext/AnviLLMAMDGPUExt.jl`, which activates only once that vendor's package is loaded —
@@ -185,7 +204,7 @@ function split_segments(M, R, nu, Lphys, L, WG, target = SPLIT_LANES)
     return sk
 end
 
-# The launch wrappers take `DenseVector`s: the kernels read `w` and `x` through raw
+# The launch wrappers take `DenseVec`s: the kernels read `w` and `x` through raw
 # `pointer` arithmetic that assumes contiguous, 1-based storage, which is what `DenseArray`
 # promises (`ROCArray`, `CuArray`, `Array`) and what a view or offset-axes wrapper does not.
 # single_matvec!(fmt, y, w, x, ids, K, M, backend) -> Bool: a backend's own kernel for
@@ -193,7 +212,7 @@ end
 # where it has none for these arguments.
 single_matvec!(fmt, y, w, x, ids, K, M, backend) = false
 
-function launch_mv_id!(fmt, y::DenseVector{Float32}, w::DenseVector, x::DenseVector{Float32}, ids::DenseVector{<:Integer}, K, M, xstride)
+function launch_mv_id!(fmt, y::DenseVec{Float32}, w::DenseVec, x::DenseVec{Float32}, ids::DenseVec{<:Integer}, K, M, xstride)
     nu = length(ids)
     check_matvec_args(K, M, xstride, nu, length(w) * sizeof(eltype(w)), block_bytes(fmt), block_elems(fmt), length(x), length(y))
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
@@ -271,7 +290,7 @@ end
 # arguments.
 pair_matvec!(fmt, y1, y2, w1, w2, x, ids, K, M, epi, halves, backend) = false
 
-function launch_mv_id2!(fmt, y1::DenseVector{Float32}, y2::DenseVector{Float32}, w1::DenseVector, w2::DenseVector, x::DenseVector{Float32}, ids::DenseVector{<:Integer}, K, M, xstride, epi = nothing, halves::Val = Val(false))
+function launch_mv_id2!(fmt, y1::DenseVec{Float32}, y2::DenseVec{Float32}, w1::DenseVec, w2::DenseVec, x::DenseVec{Float32}, ids::DenseVec{<:Integer}, K, M, xstride, epi = nothing, halves::Val = Val(false))
     nu = length(ids)
     check_matvec_args(K, M, xstride, nu, length(w1) * sizeof(eltype(w1)), block_bytes(fmt), block_elems(fmt), length(x), length(y1))
     length(w2) == length(w1) ||
@@ -331,7 +350,7 @@ end
     end
 end
 
-function launch_mv_id_rw!(fmt, ystage::DenseVector{Float32}, yout::DenseVector{Float32}, w::DenseVector, x::DenseVector{Float32}, ids::DenseVector{<:Integer}, rw::DenseVector{Float32}, K, M, xstride)
+function launch_mv_id_rw!(fmt, ystage::DenseVec{Float32}, yout::DenseVec{Float32}, w::DenseVec, x::DenseVec{Float32}, ids::DenseVec{<:Integer}, rw::DenseVec{Float32}, K, M, xstride)
     nu = length(ids)
     check_matvec_args(K, M, xstride, nu, length(w) * sizeof(eltype(w)), block_bytes(fmt), block_elems(fmt), length(x), length(ystage))
     check_routed_args(nu, M, length(rw), length(ystage), length(yout))

@@ -4,6 +4,7 @@ version = "0.1.0"
 authors = ["el_oso <15278831+el-oso@users.noreply.github.com>"]
 
 [deps]
+Adapt = "79e6a3ab-5dfb-504d-930d-738a2a938a0e"
 GGUFForge = "89730939-f9c1-4f5e-8c07-c188a4890faa"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
 Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
@@ -26,6 +27,7 @@ AnviLLMMetalExt = "Metal"
 
 [compat]
 AMDGPU = "2.13"
+Adapt = "4"
 GGUFForge = "0.1"
 KernelAbstractions = "0.10.1"
 Libdl = "1"

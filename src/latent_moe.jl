@@ -92,7 +92,7 @@ largest `p .+ bias` (0-based ids into `ids`, largest first, the lower expert amo
 `n < length(logits)`, `logits` holds columns of `n` experts' logits, routed each on its own, and `ids` and `rw` hold `k`
 values per column.
 """
-function route_sigmoid_topk!(ids::DenseVector{Int32}, rw::DenseVector{Float32}, logits::DenseVector{Float32}, bias::DenseVector{Float32}, scale::Real; n::Integer = length(logits))
+function route_sigmoid_topk!(ids::DenseVec{Int32}, rw::DenseVec{Float32}, logits::DenseVec{Float32}, bias::DenseVec{Float32}, scale::Real; n::Integer = length(logits))
     E = Int(n)
     T, rem = divrem(length(logits), E)
     E > 0 && iszero(rem) || throw(ArgumentError(lazy"length(logits) = $(length(logits)) is not a multiple of n = $E"))

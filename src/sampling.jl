@@ -471,13 +471,13 @@ function Sampler(params::SamplingParams, logits::AbstractVector; seed::Integer, 
 end
 
 # Writes the 0-based token `t` to `out[1]`.
-function store_token!(out::DenseVector{<:Integer}, t::Integer)
+function store_token!(out::DenseVec{<:Integer}, t::Integer)
     copyto!(out, 1, eltype(out)[t], 1, 1)
     return out
 end
 
 # Draws with the host chain over the device logits.
-function host_sample!(out, logits::DenseVector{Float32}, s::Sampler, history)
+function host_sample!(out, logits::DenseVec{Float32}, s::Sampler, history)
     ch = s.host
     copyto!(s.hostbuf, logits)
     ch.history = collect(Int32, history)
@@ -492,7 +492,7 @@ end
 
 # Draws with the host chain when the device search cannot sort the cut (more than `SAMPLE_CAP`
 # logits with equal keys); the logits already hold the bias and the penalties.
-function tie_draw!(out, logits::DenseVector{Float32}, s::Sampler)
+function tie_draw!(out, logits::DenseVec{Float32}, s::Sampler)
     ch = s.fallback[]
     if isnothing(ch)
         ch = s.fallback[] = SamplerChain(without_adjustments(s.params), length(logits); seed = s.seed)
@@ -522,7 +522,7 @@ end
 
 # Adds the `logit_bias` to `logits`, then applies the penalties for `history`: the logits
 # change in place, as llama.cpp's chain changes its candidates.
-function adjust_logits!(s::Sampler, logits::DenseVector{Float32}, history)
+function adjust_logits!(s::Sampler, logits::DenseVec{Float32}, history)
     p = s.params
     backend = get_backend(logits)
     V = length(logits)
@@ -557,7 +557,7 @@ cut falls among more than $SAMPLE_CAP logits with equal keys (distances from the
 to within 2^-26). A configuration the device does not run ([`needs_chain`](@ref)) draws on the
 host from a copy of `logits`, which it does not change.
 """
-function sample!(out::DenseVector{<:Integer}, logits::DenseVector{Float32}, s::Sampler, history = ())
+function sample!(out::DenseVec{<:Integer}, logits::DenseVec{Float32}, s::Sampler, history = ())
     isempty(logits) && throw(ArgumentError("no logits"))
     step = s.step
     s.step += 1
@@ -573,7 +573,7 @@ sample!(st::ModelState, s::Sampler, history = ()) = sample!(st.row, st.logits, s
 # The search for the cut of top-k and top-p, for a temperature above zero: returns whether
 # a cut applies and min-p's threshold (a logit difference). The largest logit's index is
 # left in `s.maxi`.
-function sample_filter!(s::Sampler, logits::DenseVector{Float32}; top_k = s.params.top_k)
+function sample_filter!(s::Sampler, logits::DenseVec{Float32}; top_k = s.params.top_k)
     p = s.params
     backend = get_backend(logits)
     V = length(logits)
@@ -601,7 +601,7 @@ function sample_filter!(s::Sampler, logits::DenseVector{Float32}; top_k = s.para
 end
 
 # The Gumbel-max draw over the kept logits.
-function draw!(out, logits::DenseVector{Float32}, s::Sampler, use_cut, minp_log, step; inv_temp = 1 / s.params.temperature)
+function draw!(out, logits::DenseVec{Float32}, s::Sampler, use_cut, minp_log, step; inv_temp = 1 / s.params.temperature)
     backend = get_backend(logits)
     wg = 256
     sample_gumbel_kernel!(backend, wg)(
@@ -668,7 +668,7 @@ the probability is on the largest logit (the first among equals). Does not advan
 sampler's random stream. `allowed` is the number of tokens that are not `-Inf` in `logits`, when some were removed with
 [`apply_token_mask!`](@ref) (see [`resample!`](@ref)).
 """
-function sample_probs!(probs::DenseVector{Float32}, logits::DenseVector{Float32}, s::Sampler, history = (); allowed::Integer = typemax(Int))
+function sample_probs!(probs::DenseVec{Float32}, logits::DenseVec{Float32}, s::Sampler, history = (); allowed::Integer = typemax(Int))
     isempty(logits) && throw(ArgumentError("no logits"))
     length(probs) == length(logits) || throw(DimensionMismatch(lazy"probs has $(length(probs)) values, logits $(length(logits))"))
     isnothing(s.host) || throw(ArgumentError("sample_probs! is not defined for a sampler that runs on the host"))
@@ -713,7 +713,7 @@ Sets to `-Inf` the logits of the tokens that the bitset in the `UInt32` device v
 `mask` does not allow, the `cld(length(logits), 32)` words after the first `offset`: token `id`
 (0-based) is allowed when bit `id & 31` of `mask[offset + (id >> 5) + 1]` is set.
 """
-function apply_token_mask!(logits::AbstractVector{Float32}, mask::DenseVector{UInt32}, offset::Integer = 0)
+function apply_token_mask!(logits::AbstractVector{Float32}, mask::DenseVec{UInt32}, offset::Integer = 0)
     0 <= offset && offset + cld(length(logits), 32) <= length(mask) ||
         throw(DimensionMismatch(lazy"the $(cld(length(logits), 32)) words of a mask after offset $offset do not fit in the $(length(mask)) words of mask"))
     token_mask_kernel!(get_backend(logits), 256)(logits, mask, offset; ndrange = length(logits))
@@ -738,7 +738,7 @@ end
 Sets to 0 the probabilities of the tokens that the bitset `mask` at `offset` does not allow
 (as [`apply_token_mask!`](@ref) does for logits); `probs` is not renormalized.
 """
-function mask_probabilities!(probs::AbstractVector{Float32}, mask::DenseVector{UInt32}, offset::Integer = 0)
+function mask_probabilities!(probs::AbstractVector{Float32}, mask::DenseVec{UInt32}, offset::Integer = 0)
     0 <= offset && offset + cld(length(probs), 32) <= length(mask) ||
         throw(DimensionMismatch(lazy"the $(cld(length(probs), 32)) words of a mask after offset $offset do not fit in the $(length(mask)) words of mask"))
     probability_mask_kernel!(get_backend(probs), 256)(probs, mask, offset; ndrange = length(probs))
@@ -756,7 +756,7 @@ not applied again: `sample!` already changed `logits` with them. `allowed`, the 
 the bitset allows, lets top-k keep them all when there are no more than `top_k`.
 """
 function resample!(
-        out::DenseVector{<:Integer}, logits::DenseVector{Float32}, s::Sampler, mask::DenseVector{UInt32}, offset::Integer = 0,
+        out::DenseVec{<:Integer}, logits::DenseVec{Float32}, s::Sampler, mask::DenseVec{UInt32}, offset::Integer = 0,
         allowed::Integer = typemax(Int),
     )
     s.step > 0 || throw(ArgumentError("resample! needs a sample! before it"))

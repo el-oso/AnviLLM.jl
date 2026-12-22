@@ -459,8 +459,9 @@ end
     @test [c.nslots for c in ds.caches] == [window + chunk - 1, ctx]
     # Three whole chunks at positions 3..26: the sliding ring (13 slots) wraps in the second and third.
     p0 = 3
-    feats = randn(rng, Float32, head.fc.K, 3chunk)
-    expected = inject_kv(Float64.(feats), p0:(p0 + 3chunk - 1), ref, Float64(head.eps))
+    npart = 5
+    feats = randn(rng, Float32, head.fc.K, 3chunk + npart)
+    expected = inject_kv(Float64.(feats), p0:(p0 + 3chunk + npart - 1), ref, Float64(head.eps))
     cells(c, a) = reshape(Array(a), hd, nkv, c.nslots)
     for ic in 0:2
         cols = (ic * chunk + 1):((ic + 1) * chunk)
@@ -485,10 +486,17 @@ end
     used = [(p0 + j) % c.nslots + 1 for j in 0:(chunk - 1)]
     free = setdiff(1:c.nslots, used)
     @test !isempty(free) && all(iszero, cells(c, c.k)[:, :, free]) && all(iszero, cells(c, c.v)[:, :, free])
-    # A partial chunk is refused on a backend whose views are not dense vectors.
-    if !(view(ds.g, 1:2) isa DenseVector)
-        @test_throws "injects whole chunks only" inject!(ds, head, DevArray(vec(feats[:, 1:(chunk - 1)])), p0, chunk - 1)
+    # A partial chunk of `npart < chunk` positions after the whole ones writes the reference K/V as well.
+    cols = (3chunk + 1):(3chunk + npart)
+    inject!(ds, head, DevArray(vec(feats[:, cols])), p0 + 3chunk, npart)
+    for (il, c) in enumerate(ds.caches), j in cols
+        slot = (p0 + j - 1) % c.nslots + 1
+        @test cells(c, c.k)[:, :, slot] ≈ expected[il].K[:, :, j] rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected[il].K)
+        @test cells(c, c.v)[:, :, slot] ≈ expected[il].V[:, :, j] rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected[il].V)
     end
+    # The non-sliding layer's slots past the injected positions are still zero.
+    c = ds.caches[2]
+    @test all(iszero, cells(c, c.k)[:, :, (last + npart + 2):end]) && all(iszero, cells(c, c.v)[:, :, (last + npart + 2):end])
     release!(ds)
     release!(ds2)
     release!(head)
@@ -610,8 +618,8 @@ end
 
 @testitem "block hidden rows equal the reference at pos0 >= window" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
     using AnviLLM
-    # A block of 8 and a short one of 3, whose rows rely more on the injected context.
-    for (block, n) in ((8, 7), (3, 2))
+    # A block of 8, a block of 8 drafted for fewer positions, and a short one of 3, whose rows rely more on the injected context.
+    for (block, n) in ((8, 7), (8, 4), (3, 2))
         c = draft_case(DevArray; block)
         anchor, pos0 = 300, c.pos0
         @test pos0 >= c.head.layers[1].window
@@ -621,13 +629,13 @@ end
         ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
         expected = draft_block(X, pos0, ctx, c.ref, eps)
         draft_block!(c.ds, c.head, anchor, pos0, n)
-        got = reshape(Array(c.ds.blk.h), E, n + 1)
+        got = reshape(Array(c.ds.blk.h)[1:(E * (n + 1))], E, n + 1)
         scale = maximum(abs, expected)
         @test got ≈ expected rtol = 5.0e-6 atol = 1.0e-6 * scale
         # A window one position wider or narrower moves the rows of the full block by far more than the tolerance
         # (observed 1.4e-4 and 1.7e-4 of the largest value, against a tolerance of 5e-6).
         for dw in (-1, 1)
-            block == 8 || continue
+            n == 7 || continue
             shifted = merge(c.ref, (; layers = [merge(L, (; window = L.window + dw)) for L in c.ref.layers]))
             other = draft_block(X, pos0, ctx, shifted, eps)
             @test maximum(abs, other - expected) > 10 * 5.0e-6 * scale
@@ -640,79 +648,85 @@ end
 
 @testitem "candidates equal the reference as sets by token id, and the lattice scores equal it" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
     using AnviLLM
-    c = draft_case(DevArray; seed = 22)
-    anchor, n, pos0 = 301, 7, c.pos0
-    k = c.head.topk
-    eps = Float64(c.head.eps)
-    X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
-    ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
-    hid = draft_block(X, pos0, ctx, c.ref, eps)
-    logits = embedding_rows(c.tf, "output.weight", 0:(c.target.output.w.M - 1))' * hid
-    rank = c.head.rank
-    Wh = DFlashDraftFixture.weight(c.f, "selector_hidden.weight")
-    pred = embedding_rows(c.f, "selector_predecessor.weight", 0:(c.target.output.w.M - 1))
-    succ = embedding_rows(c.f, "selector_successor.weight", 0:(c.target.output.w.M - 1))
-    cand, score = selector_lattice(logits, hid, anchor, Wh, pred, succ, k)
-    draft_block!(c.ds, c.head, anchor, pos0, n)
-    lat = reshape(Array(c.ds.blk.lat), k + k^2, n)
-    mine = [Int.(lat[1:k, i]) for i in 1:n]
-    @test Int.(Array(c.ds.blk.cand)) == reduce(vcat, mine)
-    scale = maximum(maximum(abs, s) for s in score)
-    for i in 1:n
-        @test Set(mine[i]) == Set(cand[i])
-        for j in 1:k, cc in 1:k
-            jr = i == 1 ? 1 : findfirst(==(mine[i - 1][j]), cand[i - 1])
-            cr = findfirst(==(mine[i][cc]), cand[i])
-            @test lat[k + (j - 1) * k + cc, i] ≈ score[i][jr, cr] rtol = 1.0e-4 atol = 1.0e-5 * scale
+    # Blocks of the drafter's full size and a shorter one.
+    for n in (7, 4)
+        c = draft_case(DevArray; seed = 22)
+        anchor, pos0 = 301, c.pos0
+        k = c.head.topk
+        eps = Float64(c.head.eps)
+        X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
+        ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
+        hid = draft_block(X, pos0, ctx, c.ref, eps)
+        logits = embedding_rows(c.tf, "output.weight", 0:(c.target.output.w.M - 1))' * hid
+        rank = c.head.rank
+        Wh = DFlashDraftFixture.weight(c.f, "selector_hidden.weight")
+        pred = embedding_rows(c.f, "selector_predecessor.weight", 0:(c.target.output.w.M - 1))
+        succ = embedding_rows(c.f, "selector_successor.weight", 0:(c.target.output.w.M - 1))
+        cand, score = selector_lattice(logits, hid, anchor, Wh, pred, succ, k)
+        draft_block!(c.ds, c.head, anchor, pos0, n)
+        lat = reshape(Array(c.ds.blk.lat)[1:((k + k^2) * n)], k + k^2, n)
+        mine = [Int.(lat[1:k, i]) for i in 1:n]
+        @test Int.(Array(c.ds.blk.cand))[1:(k * n)] == reduce(vcat, mine)
+        scale = maximum(maximum(abs, s) for s in score)
+        for i in 1:n
+            @test Set(mine[i]) == Set(cand[i])
+            for j in 1:k, cc in 1:k
+                jr = i == 1 ? 1 : findfirst(==(mine[i - 1][j]), cand[i - 1])
+                cr = findfirst(==(mine[i][cc]), cand[i])
+                @test lat[k + (j - 1) * k + cc, i] ≈ score[i][jr, cr] rtol = 1.0e-4 atol = 1.0e-5 * scale
+            end
         end
+        release!(c.ds)
+        release!(c.head)
+        release!(c.target)
     end
-    release!(c.ds)
-    release!(c.head)
-    release!(c.target)
 end
 
 @testitem "the walk, including p_min stopping, equals the reference walk" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
     using AnviLLM
-    c = draft_case(DevArray; seed = 23)
-    anchor, n, pos0 = 302, 7, c.pos0
-    k = c.head.topk
-    eps = Float64(c.head.eps)
-    X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
-    ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
-    hid = draft_block(X, pos0, ctx, c.ref, eps)
-    V = c.target.output.w.M
-    logits = embedding_rows(c.tf, "output.weight", 0:(V - 1))' * hid
-    Wh = DFlashDraftFixture.weight(c.f, "selector_hidden.weight")
-    cand, score = selector_lattice(
-        logits, hid, anchor, Wh, embedding_rows(c.f, "selector_predecessor.weight", 0:(V - 1)), embedding_rows(c.f, "selector_successor.weight", 0:(V - 1)), k,
-    )
-    draft_block!(c.ds, c.head, anchor, pos0, n)
-    drafts = zeros(Int, n)
-    @test select_drafts!(drafts, c.ds, n) == n
-    @test drafts == walk_drafts(cand, score)
-    # The probability of each step of the chain; a `p_min` just above the smallest stops before that step.
-    probs = Float64[]
-    let pred = 1
-        for i in 1:n
-            s = score[i][pred, :]
-            best = argmax(s)
-            push!(probs, 1 / sum(exp.(s .- s[best])))
-            pred = best
+    # Blocks of the drafter's full size and a shorter one.
+    for n in (7, 4)
+        c = draft_case(DevArray; seed = 23)
+        anchor, pos0 = 302, c.pos0
+        k = c.head.topk
+        eps = Float64(c.head.eps)
+        X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
+        ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
+        hid = draft_block(X, pos0, ctx, c.ref, eps)
+        V = c.target.output.w.M
+        logits = embedding_rows(c.tf, "output.weight", 0:(V - 1))' * hid
+        Wh = DFlashDraftFixture.weight(c.f, "selector_hidden.weight")
+        cand, score = selector_lattice(
+            logits, hid, anchor, Wh, embedding_rows(c.f, "selector_predecessor.weight", 0:(V - 1)), embedding_rows(c.f, "selector_successor.weight", 0:(V - 1)), k,
+        )
+        draft_block!(c.ds, c.head, anchor, pos0, n)
+        drafts = zeros(Int, n)
+        @test select_drafts!(drafts, c.ds, n) == n
+        @test drafts == walk_drafts(cand, score)
+        # The probability of each step of the chain; a `p_min` just above the smallest stops before that step.
+        probs = Float64[]
+        let pred = 1
+            for i in 1:n
+                s = score[i][pred, :]
+                best = argmax(s)
+                push!(probs, 1 / sum(exp.(s .- s[best])))
+                pred = best
+            end
         end
+        order = sortperm(probs)
+        s = order[1]
+        p_min = (probs[s] + probs[order[2]]) / 2
+        @test probs[order[2]] - probs[s] > 1.0e-3
+        fill!(drafts, 0)
+        @test select_drafts!(drafts, c.ds, n; p_min) == s - 1
+        @test drafts[1:(s - 1)] == walk_drafts(cand, score; p_min)
+        @test walk_drafts(cand, score; p_min) == walk_drafts(cand, score)[1:(s - 1)]
+        @test select_drafts!(drafts, c.ds, n; p_min = 1.01) == 0
+        @test_throws "drafts holds 3 values" select_drafts!(zeros(Int, 3), c.ds, n)
+        release!(c.ds)
+        release!(c.head)
+        release!(c.target)
     end
-    order = sortperm(probs)
-    s = order[1]
-    p_min = (probs[s] + probs[order[2]]) / 2
-    @test probs[order[2]] - probs[s] > 1.0e-3
-    fill!(drafts, 0)
-    @test select_drafts!(drafts, c.ds, n; p_min) == s - 1
-    @test drafts[1:(s - 1)] == walk_drafts(cand, score; p_min)
-    @test walk_drafts(cand, score; p_min) == walk_drafts(cand, score)[1:(s - 1)]
-    @test select_drafts!(drafts, c.ds, n; p_min = 1.01) == 0
-    @test_throws "drafts holds 3 values" select_drafts!(zeros(Int, 3), c.ds, n)
-    release!(c.ds)
-    release!(c.head)
-    release!(c.target)
 end
 
 @testitem "draft_block! does not read cells above pos0 + n" setup = [Dev, DFlashRef, DFlashDraftFixture] begin

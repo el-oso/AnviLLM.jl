@@ -53,7 +53,7 @@ end
 BlockRows(fmt::KVBlockFormat, data::AbstractVector{UInt8}) = BlockRows{typeof(fmt), typeof(data)}(fmt, data)
 
 # A cache argument of the kernels: plain values or block rows.
-const KVRows = Union{DenseVector{<:AbstractFloat}, BlockRows{<:KVBlockFormat, <:DenseVector{UInt8}}}
+const KVRows = Union{DenseVec{<:AbstractFloat}, BlockRows{<:KVBlockFormat, <:DenseVec{UInt8}}}
 
 # Values a cache array holds.
 cache_length(c::AbstractVector) = length(c)

@@ -62,7 +62,7 @@ dequantized, to `out[(i - 1) * K + 1 : i * K]`, for every `i`: an embedding look
 row's values come out in the same order and rounding as ggml's `dequantize_row_*`. Throws
 `ArgumentError` when a row index is outside `w` or `out` is too short.
 """
-function dequant_rows!(fmt::AbstractQuantFormat, out::DenseVector{Float32}, w::DenseVector, rows::DenseVector{<:Integer}, K::Integer)
+function dequant_rows!(fmt::AbstractQuantFormat, out::DenseVec{Float32}, w::DenseVec, rows::DenseVec{<:Integer}, K::Integer)
     nsb, rem = divrem(K, block_elems(fmt))
     K > 0 && iszero(rem) || throw(ArgumentError(lazy"K = $K is not a positive multiple of $(block_elems(fmt))"))
     nrows = sizeof(w) ÷ (nsb * block_bytes(fmt))
@@ -127,7 +127,7 @@ without the weight when `isnothing(weight)`; with `gate`, also `.* act.(gate)`. 
 `x`. With `gate_cols = (ld, off, G)`, the gate of the groups is not laid out like `x` but in
 columns of `ld` values, `G` groups per column, the first after `off`.
 """
-function rmsnorm!(y::DenseVector{Float32}, x::DenseVector{Float32}, weight, eps::Real, n::Integer; gate = nothing, act = identity, gate_cols = nothing)
+function rmsnorm!(y::DenseVec{Float32}, x::DenseVec{Float32}, weight, eps::Real, n::Integer; gate = nothing, act = identity, gate_cols = nothing)
     n > 0 && iszero(length(x) % n) || throw(ArgumentError(lazy"length(x) = $(length(x)) is not a multiple of n = $n"))
     length(y) == length(x) || throw(DimensionMismatch(lazy"y has $(length(y)) values, x $(length(x))"))
     isnothing(weight) || length(weight) == n || throw(DimensionMismatch(lazy"weight has $(length(weight)) values, n = $n"))
@@ -225,7 +225,7 @@ With a tuple of weights `w2`, `h` holds one normalized copy per weight, one afte
 With `n < length(x)`, `x` and `o` hold `T = length(x) ÷ n` columns of `n` values, each
 normalized on its own, and `h` holds the copies one after another, each `T` columns long.
 """
-function residual_norm!(x::DenseVector{Float32}, h::DenseVector{Float32}, o::DenseVector{Float32}, w1, w2, scale::Real, eps::Real; n::Integer = length(x), post_eps::Real = eps)
+function residual_norm!(x::DenseVec{Float32}, h::DenseVec{Float32}, o::DenseVec{Float32}, w1, w2, scale::Real, eps::Real; n::Integer = length(x), post_eps::Real = eps)
     w2s = w2 isa Tuple ? w2 : (w2,)
     T, rem = divrem(length(x), n)
     n > 0 && iszero(rem) || throw(ArgumentError(lazy"length(x) = $(length(x)) is not a multiple of n = $n"))
@@ -236,7 +236,7 @@ end
 # `residual_norm!(x, h, o, w1, w2, scale, eps; n, post_eps)` with `o` the sublayer output
 # `norm_add!(o, a, wa, b, wb, eps; n, gate)` would write, formed within the same launch (`o`
 # itself is not written).
-function residual_norm_add!(x::DenseVector{Float32}, h::DenseVector{Float32}, a::DenseVector{Float32}, wa, b::DenseVector{Float32}, wb, w1, w2, scale::Real, eps::Real; n::Integer = length(x), gate = nothing, post_eps::Real = eps)
+function residual_norm_add!(x::DenseVec{Float32}, h::DenseVec{Float32}, a::DenseVec{Float32}, wa, b::DenseVec{Float32}, wb, w1, w2, scale::Real, eps::Real; n::Integer = length(x), gate = nothing, post_eps::Real = eps)
     w2s = w2 isa Tuple ? w2 : (w2,)
     T = check_branches(x, a, wa, b, wb, gate, n)
     return launch_residual_norm!(x, h, (a, wa, b, wb, gate), w1, w2s, scale, post_eps, eps, T, n)
@@ -292,7 +292,7 @@ unnormalized. With `n < length(o)`, the vectors hold columns of `n` values, each
 on its own. With `gate` (one logit per column), column `t`'s first term is also multiplied
 by `sigmoid(gate[t + 1])`.
 """
-function norm_add!(o::DenseVector{Float32}, a::DenseVector{Float32}, wa, b::DenseVector{Float32}, wb, eps::Real; n::Integer = length(o), gate = nothing)
+function norm_add!(o::DenseVec{Float32}, a::DenseVec{Float32}, wa, b::DenseVec{Float32}, wb, eps::Real; n::Integer = length(o), gate = nothing)
     T = check_branches(o, a, wa, b, wb, gate, n)
     backend = get_backend(o)
     W = default_reduction_width(backend)
@@ -366,7 +366,7 @@ ids into `ids`, largest first), and their softmax weights renormalized over thos
 columns of `n` experts' logits, routed each on its own, and `ids` and `rw` hold `k` values
 per column.
 """
-function route_topk!(ids::DenseVector{Int32}, rw::DenseVector{Float32}, logits::DenseVector{Float32}, escale; n::Integer = length(logits))
+function route_topk!(ids::DenseVec{Int32}, rw::DenseVec{Float32}, logits::DenseVec{Float32}, escale; n::Integer = length(logits))
     E = Int(n)
     T, rem = divrem(length(logits), E)
     E > 0 && iszero(rem) || throw(ArgumentError(lazy"length(logits) = $(length(logits)) is not a multiple of n = $E"))
@@ -515,7 +515,7 @@ Groups the assignments of `T` tokens to `k` of `E` experts each, `ids[t * k + j 
 `j`-th expert (0-based) of token `t` (as `route_topk!` writes them), into the vectors of
 `s`; returns them as the `ExpertSlots` of those `n = k * T` slots.
 """
-function expert_slots!(s::ExpertSlots, ids::DenseVector{Int32}, E::Integer, k::Integer, T::Integer)
+function expert_slots!(s::ExpertSlots, ids::DenseVec{Int32}, E::Integer, k::Integer, T::Integer)
     n = k * T
     tn = expert_tn(E, n)
     n <= length(s.slot) && 1 + 3 * slot_tiles(E, n, tn) <= length(s.tiles) && E * cld(n, SLOT_BATCH) <= length(s.counts) ||
@@ -544,7 +544,7 @@ end
 Renumbers the experts of `s`'s tiles: tile expert `e` becomes `e2s[e + 1]`, for weights that
 hold the experts in another order (the slots of an expert cache).
 """
-function remap_tiles!(s::ExpertSlots, e2s::DenseVector{Int32})
+function remap_tiles!(s::ExpertSlots, e2s::DenseVec{Int32})
     length(e2s) >= s.E || throw(DimensionMismatch(lazy"e2s has $(length(e2s)) values for $(s.E) experts"))
     remap_tiles_kernel!(get_backend(s.tiles), 64)(s.tiles, e2s; ndrange = max_tiles(s))
     return s
@@ -570,7 +570,7 @@ Each token's weighted sum of its experts' outputs: `out[t * N .+ (1:N)] = Σⱼ 
 over the token's assignments `a = t * k + j` (`j = 1:k`), where `ys` holds one output of `N`
 values per slot of `s`.
 """
-function moe_combine!(out::DenseVector{Float32}, ys::DenseVector{Float32}, rw::DenseVector{Float32}, s::ExpertSlots, N::Integer)
+function moe_combine!(out::DenseVec{Float32}, ys::DenseVec{Float32}, rw::DenseVec{Float32}, s::ExpertSlots, N::Integer)
     T = s.n ÷ s.k
     length(out) == N * T || throw(DimensionMismatch(lazy"out has $(length(out)) values, $T tokens of $N need $(N * T)"))
     length(ys) >= N * s.n && length(rw) >= s.n || throw(DimensionMismatch(lazy"ys and rw are too short for $(s.n) slots"))
@@ -608,7 +608,7 @@ Rotates, in place, each `hd`-value head of `x` (`nh` heads per position, positio
 values are multiplied by `mscale` (ggml's attention factor). [`rope_layer`](@ref) gives the `factors` and
 `mscale` of linear and YaRN scaling.
 """
-function rope_neox!(x::DenseVector{Float32}, positions::DenseVector{<:Integer}, base::Real, factors, hd::Integer, nh::Integer; mscale::Real = 1)
+function rope_neox!(x::DenseVec{Float32}, positions::DenseVec{<:Integer}, base::Real, factors, hd::Integer, nh::Integer; mscale::Real = 1)
     iseven(hd) || throw(ArgumentError(lazy"head size $hd is odd"))
     length(x) == hd * nh * length(positions) ||
         throw(DimensionMismatch(lazy"x has $(length(x)) values, not hd * nh * positions = $(hd * nh * length(positions))"))
@@ -741,8 +741,8 @@ are rounded to it) or [`BlockRows`](@ref) (each row quantized as `quantize_kv_ro
 a block holding a non-finite value reads back as NaN); position `p` is in slot `p % ns`.
 """
 function attn_heads!(
-        q::DenseVector{Float32}, k::DenseVector{Float32}, v::DenseVector{Float32}, kcache::KVRows, vcache::KVRows,
-        qw, kw, factors, positions::DenseVector{<:Integer}, base::Real, eps::Real, hd::Integer, nh::Integer, nkv::Integer;
+        q::DenseVec{Float32}, k::DenseVec{Float32}, v::DenseVec{Float32}, kcache::KVRows, vcache::KVRows,
+        qw, kw, factors, positions::DenseVec{<:Integer}, base::Real, eps::Real, hd::Integer, nh::Integer, nkv::Integer;
         rot::Integer = hd, vnorm::Bool = true, qscale::Real = 1, mscale::Real = 1
     )
     iseven(hd) || throw(ArgumentError(lazy"head size $hd is odd"))
@@ -771,8 +771,8 @@ token `t`'s queries, keys and values starting after `y[t * R + qo]`, `y[t * R + 
 to the caches, except where a later token of the chunk takes the same slot.
 """
 function attn_heads!(
-        y::DenseVector{Float32}, R::Integer, qo::Integer, ko::Integer, vo::Integer, kcache::KVRows, vcache::KVRows,
-        qw, kw, factors, positions::DenseVector{<:Integer}, base::Real, eps::Real, hd::Integer, nh::Integer, nkv::Integer;
+        y::DenseVec{Float32}, R::Integer, qo::Integer, ko::Integer, vo::Integer, kcache::KVRows, vcache::KVRows,
+        qw, kw, factors, positions::DenseVec{<:Integer}, base::Real, eps::Real, hd::Integer, nh::Integer, nkv::Integer;
         rot::Integer = hd, vnorm::Bool = true, qscale::Real = 1, mscale::Real = 1
     )
     T = length(positions)
@@ -871,7 +871,7 @@ Writes the 0-based index of the largest of `logits` (the first, on ties) to `out
 device: the next token of greedy decoding, without copying the logits to the host.
 `bestv` (`Float32`) and `besti` (`Int32`) are scratch of `GREEDY_GROUPS` values each.
 """
-function greedy!(out::DenseVector{<:Integer}, logits::DenseVector{Float32}, bestv::DenseVector{Float32}, besti::DenseVector{Int32})
+function greedy!(out::DenseVec{<:Integer}, logits::DenseVec{Float32}, bestv::DenseVec{Float32}, besti::DenseVec{Int32})
     isempty(logits) && throw(ArgumentError("no logits"))
     length(bestv) >= GREEDY_GROUPS && length(besti) >= GREEDY_GROUPS ||
         throw(DimensionMismatch(lazy"bestv and besti need $GREEDY_GROUPS values each"))
@@ -2307,8 +2307,8 @@ Otherwise the tokens are attended one after another, or on a backend with
 backend with `direct_attention` go to its `attention_direct!`, which needs no `scratch`.
 """
 function attention!(
-        out::DenseVector{Float32}, q::DenseVector{Float32}, kcache::KVRows, vcache::KVRows,
-        scratch::DenseVector{Float32}, first::Integer, last::Integer, hd::Integer, nh::Integer, nkv::Integer, ns::Integer;
+        out::DenseVec{Float32}, q::DenseVec{Float32}, kcache::KVRows, vcache::KVRows,
+        scratch::DenseVec{Float32}, first::Integer, last::Integer, hd::Integer, nh::Integer, nkv::Integer, ns::Integer;
         last_from = nothing, window::Integer = 0, groups = nothing, tokens::Integer = 1, qstride::Integer = hd * nh,
     )
     check_cache_rows(kcache, hd)
@@ -2709,7 +2709,7 @@ R9700, 512 tokens at 130000 positions with q4_0 caches take 32 ms this way (`S` 
 against 114 read directly, and 29 with `Float16` caches of the same values.
 """
 function chunk_attention!(
-        out::DenseVector{Float32}, y::DenseVector{Float32}, R::Integer, qo::Integer, kcache::KVRows, vcache::KVRows,
+        out::DenseVec{Float32}, y::DenseVec{Float32}, R::Integer, qo::Integer, kcache::KVRows, vcache::KVRows,
         p0::Integer, hd::Integer, nh::Integer, nkv::Integer; window::Integer = 0, parts::Integer = 2, staging = nothing,
     )
     parts in (1, 2) || throw(ArgumentError(lazy"parts must be 1 or 2, got $parts"))
@@ -2805,7 +2805,7 @@ One position of a depthwise causal convolution of width `kw` over `C = length(x)
 previous ones in `state` (`(kw - 1) × C`, oldest first) and `x`; `state` then drops the
 oldest and keeps `x`. `w` holds each channel's `kw` taps contiguously, oldest first.
 """
-function conv_step!(y::DenseVector{Float32}, x::DenseVector{Float32}, state::DenseVector{Float32}, w::DenseVector{Float32}, kw::Integer, act)
+function conv_step!(y::DenseVec{Float32}, x::DenseVec{Float32}, state::DenseVec{Float32}, w::DenseVec{Float32}, kw::Integer, act)
     C = length(x)
     kw >= 2 || throw(ArgumentError(lazy"convolution width $kw must be at least 2"))
     length(y) == C && length(state) == (kw - 1) * C && length(w) == kw * C ||
@@ -2836,7 +2836,7 @@ end
 Each consecutive group of `n` values of `x` divided by `max(norm, eps)` (as ggml's
 `l2_norm`). `y` may be `x`.
 """
-function l2norm!(y::DenseVector{Float32}, x::DenseVector{Float32}, eps::Real, n::Integer)
+function l2norm!(y::DenseVec{Float32}, x::DenseVec{Float32}, eps::Real, n::Integer)
     n > 0 && iszero(length(x) % n) || throw(ArgumentError(lazy"length(x) = $(length(x)) is not a multiple of n = $n"))
     length(y) == length(x) || throw(DimensionMismatch(lazy"y has $(length(y)) values, x $(length(x))"))
     backend = get_backend(x)
@@ -2911,8 +2911,8 @@ are taken as given (normalized by the caller). `state` holds the heads one after
 each key-major (`S[i, j]` at `(i - 1) * dv + j`).
 """
 function delta_step!(
-        o::DenseVector{Float32}, state::DenseVector{Float32}, q::DenseVector{Float32}, k::DenseVector{Float32}, v::DenseVector{Float32},
-        alpha::DenseVector{Float32}, beta::DenseVector{Float32}, dt_bias::DenseVector{Float32}, a::DenseVector{Float32},
+        o::DenseVec{Float32}, state::DenseVec{Float32}, q::DenseVec{Float32}, k::DenseVec{Float32}, v::DenseVec{Float32},
+        alpha::DenseVec{Float32}, beta::DenseVec{Float32}, dt_bias::DenseVec{Float32}, a::DenseVec{Float32},
         nk::Integer, nv::Integer, dk::Integer, dv::Integer
     )
     iszero(nv % nk) || throw(ArgumentError(lazy"$nv value heads do not share $nk key heads evenly"))
@@ -2981,8 +2981,8 @@ slot), slot `j` receives the state after the first `j` positions, for each of it
 `min(T, slots)` slots.
 """
 function conv_chunk!(
-        yqk::DenseVector{Float32}, yv::DenseVector{Float32}, x::DenseVector{Float32}, state::DenseVector{Float32}, w::DenseVector{Float32},
-        kw::Integer, act, T::Integer; ldx::Integer, nqk::Integer, trail::DenseVector{Float32} = state,
+        yqk::DenseVec{Float32}, yv::DenseVec{Float32}, x::DenseVec{Float32}, state::DenseVec{Float32}, w::DenseVec{Float32},
+        kw::Integer, act, T::Integer; ldx::Integer, nqk::Integer, trail::DenseVec{Float32} = state,
     )
     kw >= 2 || throw(ArgumentError(lazy"convolution width $kw must be at least 2"))
     C, rem = divrem(length(state), kw - 1)
@@ -3082,10 +3082,10 @@ converted `alpha` and `beta` (without it each call allocates one). On a backend 
 (`has_lane_xor`) it runs `delta_step!` once per position.
 """
 function delta_chunk!(
-        o::DenseVector{Float32}, state::DenseVector{Float32}, qk::DenseVector{Float32}, v::DenseVector{Float32}, y::DenseVector{Float32},
-        T::Integer, ldy::Integer, ao::Integer, bo::Integer, dt_bias::DenseVector{Float32}, a::DenseVector{Float32},
-        nk::Integer, nv::Integer, dk::Integer, dv::Integer; trail::DenseVector{Float32} = state,
-        gates::Union{Nothing, DenseVector{Float32}} = nothing,
+        o::DenseVec{Float32}, state::DenseVec{Float32}, qk::DenseVec{Float32}, v::DenseVec{Float32}, y::DenseVec{Float32},
+        T::Integer, ldy::Integer, ao::Integer, bo::Integer, dt_bias::DenseVec{Float32}, a::DenseVec{Float32},
+        nk::Integer, nv::Integer, dk::Integer, dv::Integer; trail::DenseVec{Float32} = state,
+        gates::Union{Nothing, DenseVec{Float32}} = nothing,
     )
     iszero(nv % nk) || throw(ArgumentError(lazy"$nv value heads do not share $nk key heads evenly"))
     length(qk) >= T * 2nk * dk && length(v) >= T * nv * dv && length(o) >= T * nv * dv ||
