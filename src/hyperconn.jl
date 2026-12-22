@@ -219,11 +219,12 @@ end
 # Each stream's norm scale from its sum of squares `sums[s]`, and its values in `xl` scaled by it and by `wn`; the first
 # workgroup also records the scales and the join's factors.
 @inline function scale_streams!(xl, staged::NTuple{S}, scales, gprev, injp, sums, eps, tid, first_group, ::Val{N}, ::Val{WG}, ::Val{Pend}) where {S, N, WG, Pend}
-    T = cld(N, WG)
+    # The width is a `Val` built outside the closure: the POCL compiler does not resolve `Val(T)` of a captured local.
+    Tv = Val(cld(N, WG))
     ntuple(Val(S)) do s
         scale = 1.0f0 / sqrt(sums[s] / N + eps)
         ws = staged[s][2]
-        ntuple(Val(T)) do j
+        ntuple(Tv) do j
             i = (j - 1) * WG + tid
             k = (s - 1) * N + i + 1
             i < N && (xl[k] = xl[k] * scale * ws[j])
