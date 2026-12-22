@@ -861,7 +861,9 @@ end
             @test all(isnan, yh[.!written])
             if T <= 16
                 yw = DevArray(fill(NaN32, T * ldy + yoff))
-                @test Array(wide!(yw, w, DevArray(x), K, M, T, parts, ldy, yoff)) == yh
+                ywh = Array(wide!(yw, w, DevArray(x), K, M, T, parts, ldy, yoff))
+                @test reinterpret(UInt32, ywh[written]) == reinterpret(UInt32, yh[written])
+                @test all(isnan, ywh[.!written])
             end
         end
     end
