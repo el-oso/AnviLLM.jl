@@ -1,0 +1,89 @@
+@testmodule FewRef begin
+    export q4k_random, few_activations, q4k_decode, few_bound, few_emulate, few_case
+    using AnviLLM, LinearAlgebra, Random
+    include(joinpath(pkgdir(AnviLLM), "test", "few_ref.jl"))
+
+    # Random Q4_K weights of `M` rows, 16 columns of activations, and each variant's Float64
+    # product and bound for those columns (a column's bound does not depend on `T`).
+    function few_case(seed, K, M)
+        rng = Xoshiro(seed)
+        w = q4k_random(rng, M, K)
+        x = few_activations(rng, K, 16)
+        dec = q4k_decode(w, 1:M, K)
+        return w, x, Dict(v => few_bound(v, dec, x) for v in (Val(:int8), Val(:f16x2)))
+    end
+end
+
+@testsnippet FewGPU begin
+    using AnviLLM, Printf
+    # `matmul_few!` against the Float64 product for every shape and column count: every output
+    # within the variant's bound, the bound not vacuous (some output reaches 1% of it), and the
+    # values of `y` between the strided columns untouched.
+    function few_gpu_check(variant)
+        for (i, (K, M)) in enumerate(((6656, 4096), (4096, 6656), (33280, 512), (6656, 200)))
+            w, x, refs = few_case(i, K, M)
+            y64, bound = refs[variant]
+            wq = AnviLLM.QWeight(DevArray(w), AnviLLM.Q4KFormat(), K, M)
+            for T in (3, 4, 8, 9, 15, 16)
+                ldy, yoff = M + 5, 3
+                yd = DevArray(fill(NaN32, (T - 1) * ldy + yoff + M + 2))
+                xd = DevArray(vec(x[:, 1:T]))
+                scratch = variant === Val(:int8) ? DevArray(zeros(Int8, AnviLLM.few_scratch_length(wq, T, variant))) : nothing
+                AnviLLM.matmul_few!(yd, wq, xd, T, variant; ldy, yoff, scratch)
+                yh = Array(yd)
+                y = reduce(hcat, (yh[(t * ldy + yoff + 1):(t * ldy + yoff + M)] for t in 0:(T - 1)))
+                err = abs.(y .- y64[:, 1:T])
+                b = bound[:, 1:T]
+                @printf("%s K = %d M = %d T = %d: max err %.3g, max err/bound %.3g\n", variant, K, M, T, maximum(err), maximum(err ./ b))
+                @test all(err .<= b)
+                @test maximum(err ./ b) >= 0.01
+                outside = trues(length(yh))
+                for t in 0:(T - 1)
+                    outside[(t * ldy + yoff + 1):(t * ldy + yoff + M)] .= false
+                end
+                @test all(isnan, yh[outside])
+            end
+        end
+        return nothing
+    end
+end
+
+@testitem "matmul_few! (int8) is within its derived bound of the Float64 product, Q4_K" setup = [Dev, FewRef, FewGPU] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    @test AnviLLM.has_few(DEV_BACKEND, AnviLLM.Q4KFormat())
+    few_gpu_check(Val(:int8))
+end
+
+@testitem "matmul_few! (f16x2) is within its derived bound of the Float64 product, Q4_K" setup = [Dev, FewRef, FewGPU] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    @test AnviLLM.has_few(DEV_BACKEND, AnviLLM.Q4KFormat())
+    few_gpu_check(Val(:f16x2))
+end
+
+@testitem "matmul_few! refuses a format or T outside its range, with the numbers" begin
+    using AnviLLM
+    K, M = 512, 32
+    w = AnviLLM.QWeight(zeros(UInt32, M * (K ÷ 256) * 36), AnviLLM.Q4KFormat(), K, M)
+    y, x = zeros(Float32, 16M), zeros(Float32, 17K)
+    @test_throws "T = 2 is outside the few-column range 3:16" AnviLLM.matmul_few!(y, w, x, 2, Val(:f16x2); scratch = nothing)
+    @test_throws "T = 17 is outside the few-column range 3:16" AnviLLM.matmul_few!(y, w, x, 17, Val(:f16x2); scratch = nothing)
+    w8 = AnviLLM.QWeight(zeros(UInt8, M * (K ÷ 32) * 34), AnviLLM.Q8_0Format(), K, M)
+    @test_throws "matmul_few! has no kernel for Q8_0Format" AnviLLM.matmul_few!(y, w8, x, 4, Val(:f16x2); scratch = nothing)
+    @test_throws "unknown few-column variant Val{:f32}()" AnviLLM.matmul_few!(y, w, x, 4, Val(:f32); scratch = nothing)
+    @test !AnviLLM.has_few(AnviLLM.KernelAbstractions.CPU(), AnviLLM.Q4KFormat())
+    @test_throws "matmul_few! needs has_few, which $(nameof(typeof(AnviLLM.KernelAbstractions.CPU()))) does not provide for Q4KFormat" AnviLLM.matmul_few!(y, w, x, 4, Val(:int8); scratch = zeros(Int8, 2 * AnviLLM.FEW_UNIT_BYTES))
+    @test AnviLLM.few_scratch_length(w, 4, Val(:int8)) == 2 * AnviLLM.FEW_UNIT_BYTES
+    @test iszero(AnviLLM.few_scratch_length(w, 4, Val(:f16x2)))
+end
+
+@testitem "matmul_few!'s lanes, emulated on the host, are within each variant's bound" setup = [FewRef] begin
+    # The kernel's per-lane functions with a host tile multiply: K = 1280 gives the wavefronts
+    # 2, 1, 1 and 1 units, M = 20 a partial second workgroup.
+    K, M = 1280, 20
+    w, x, refs = few_case(7, K, M)
+    for v in (Val(:int8), Val(:f16x2)), T in (3, 8, 9, 16)
+        y = few_emulate(v, w, x[:, 1:T], M)
+        y64, bound = refs[v]
+        err = abs.(y .- y64[:, 1:T])
+        @test all(err .<= bound[:, 1:T])
+        @test maximum(err ./ bound[:, 1:T]) >= 0.01
+    end
+end

@@ -214,6 +214,26 @@ AnviLLM.has_mma_tile(::ROCBackend) = startswith(AMDGPU.HIP.gcn_arch(AMDGPU.devic
     return map(v -> v.value, d.data)
 end
 
+# gfx12's `v_wmma_i32_16x16x16_iu8`, A signed and B unsigned, in `mma_tile`'s lane layout.
+AnviLLM.has_mma_tile_i8(::ROCBackend) = startswith(AMDGPU.HIP.gcn_arch(AMDGPU.device()), "gfx12")
+
+const WMMA_IU8_IR = """
+declare <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v2i32(i1 immarg, <2 x i32>, i1 immarg, <2 x i32>, <8 x i32>, i1 immarg)
+define <8 x i32> @entry(<2 x i32> %a, <2 x i32> %b, <8 x i32> %c) #0 {
+  %d = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8.v8i32.v2i32(i1 true, <2 x i32> %a, i1 false, <2 x i32> %b, <8 x i32> %c, i1 false)
+  ret <8 x i32> %d
+}
+attributes #0 = { alwaysinline }
+"""
+
+@inline function AnviLLM.mma_tile_i8(a::NTuple{2, UInt32}, b::NTuple{2, UInt32}, c::NTuple{8, Int32}, ::ROCBackend)
+    d = Base.llvmcall(
+        (WMMA_IU8_IR, "entry"), NTuple{8, VecElement{Int32}}, Tuple{NTuple{2, VecElement{UInt32}}, NTuple{2, VecElement{UInt32}}, NTuple{8, VecElement{Int32}}},
+        map(VecElement, a), map(VecElement, b), map(VecElement, c),
+    )
+    return map(v -> v.value, d)
+end
+
 # The mma attention kernel reads a key as 32 bytes from each of 16 rows `nkv * hd * sizeof(T)`
 # apart. With 512-byte head slices (hd = 256 in Float16) it takes up to 1.5 times as long when
 # an array starts at a multiple of 512 bytes, and not when it starts 256 bytes past one;
