@@ -3012,8 +3012,13 @@ end
     return pairwise_sum(ntuple(i -> t[i], Val(h))) + pairwise_sum(ntuple(i -> t[h + i], Val(N - h)))
 end
 # The sum of the products of `s` and `x` as a chain of `muladd`s, which the backend may fuse.
+# Generated: a recursion over `Base.tail` stops folding past 32 elements and leaves IR quadratic
+# in the length, which GPUCompiler cannot compile in reasonable time.
 @inline fma_dot(acc, ::Tuple{}, ::Tuple{}) = acc
-@inline fma_dot(acc, s::Tuple, x::Tuple) = fma_dot(muladd(first(s), first(x), acc), Base.tail(s), Base.tail(x))
+@generated function fma_dot(acc, s::NTuple{N, Any}, x::NTuple{N, Any}) where {N}
+    body = [:(acc = muladd(s[$i], x[$i], acc)) for i in 1:N]
+    return Expr(:block, Expr(:meta, :inline), body..., :acc)
+end
 # Unchecked: the reads are `R` values `stride` apart from a base inside the arrays, whose
 # lengths `delta_chunk!` checks against the positions, heads and rows it covers.
 @inline rows_at(x, off, ::Val{N}) where {N} = ntuple(i -> @inbounds(x[off + i]), Val(N))

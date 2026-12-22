@@ -253,6 +253,71 @@ end
     end
 end
 
+@testitem "fma_dot equals a left-to-right muladd loop bit for bit, for any tuple length" begin
+    using AnviLLM, Random
+
+    # Eighths of small integers: every product and partial sum is exact, so a backend that fuses
+    # some `muladd`s and not others (it may) still gives the loop's bits.
+    rng = Xoshiro(7)
+    for N in (0, 1, 33, 128)
+        s = ntuple(_ -> Float32(rand(rng, -8:8)) / 8, N)
+        x = ntuple(_ -> Float32(rand(rng, -8:8)) / 8, N)
+        want = 0.0f0
+        for i in 1:N
+            want = muladd(s[i], x[i], want)
+        end
+        @test AnviLLM.fma_dot(0.0f0, s, x) === want
+    end
+end
+
+@testitem "the Householder chunk kernel at dk = 128 equals a Float64 transcription" setup = [Dev] begin
+    using AnviLLM, Random
+
+    H, DK, DV, R, T = 1, 128, 4, 3, 2
+    rng = Xoshiro(11)
+    backend = DEV_BACKEND
+    W = AnviLLM.default_reduction_width(backend)
+    ic = AnviLLM.has_lane_xor(backend) ? min(W, nextpow(2, cld(DK, 16))) : 1
+    jb = gcd(DV, 256 ÷ ic)
+    state = 0.1f0 .* randn(rng, Float32, H * DK * DV)
+    qk = 0.1f0 .* randn(rng, Float32, H * DK * (1 + R) * T)
+    v = randn(rng, Float32, R * H * DV * T)
+    gates = 0.5f0 .+ 0.5f0 .* rand(rng, Float32, (R + 1) * H * T)
+    ldy = 2 * H * DV
+    y = randn(rng, Float32, ldy * T)
+
+    # Per column j of head h: decay, R updates S += k (β (v - Sᵀk))ᵀ, then Sᵀq / sqrt(dk) * silu(gate).
+    silu(a) = a / (1 + exp(-a))
+    want_o = zeros(Float64, H * DV * T)
+    want_s = Float64.(state)
+    for h in 0:(H - 1), j in 1:DV
+        s = [Float64(state[h * DK * DV + j + i * DV]) for i in 0:(DK - 1)]
+        for t in 0:(T - 1)
+            qo = t * H * DK * (1 + R) + h * DK
+            s .*= gates[t * H + h + 1]
+            for u in 0:(R - 1)
+                k = Float64.(qk[(qo + H * DK * (1 + u) + 1):(qo + H * DK * (1 + u) + DK)])
+                d = (v[(t * R + u) * H * DV + h * DV + j] - sum(s .* k)) * gates[T * H + (t * R + u) * H + h + 1]
+                s .+= k .* d
+            end
+            q = Float64.(qk[(qo + 1):(qo + DK)])
+            want_o[t * H * DV + h * DV + j] = sum(s .* q) / sqrt(DK) * silu(Float64(y[t * ldy + h * DV + j]))
+        end
+        for i in 0:(DK - 1)
+            want_s[h * DK * DV + j + i * DV] = s[i + 1]
+        end
+    end
+
+    o = DevArray(zeros(Float32, H * DV * T))
+    st = DevArray(state)
+    AnviLLM.hdn_chunk_kernel!(backend, jb * ic)(
+        o, st, st, 0, DevArray(qk), DevArray(v), DevArray(gates), DevArray(y), ldy, 0, T, Val(H), Val(DK), Val(DV), Val(R), Val(jb), Val(ic), Val(false), backend;
+        ndrange = H * DV * ic
+    )
+    @test maximum(abs, Array(o) .- want_o) ≤ 1.0e-4 * maximum(abs, want_o)
+    @test maximum(abs, Array(st) .- want_s) ≤ 1.0e-4 * maximum(abs, want_s)
+end
+
 @testitem "a trail rolls back the Householder delta net's state to any position of a chunk" setup = [Dev, HDNRef] begin
     using AnviLLM, GGUFForge, Random
 
