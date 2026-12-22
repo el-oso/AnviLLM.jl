@@ -1140,7 +1140,7 @@ end
 
 # A synthetic target that is a bigram over 15 tokens and a drafter whose selector encodes it.
 @testmodule DFlashSpecFixture begin
-    export rigged_pair, tokens_agree, top2_margin, plain_greedy
+    export rigged_pair, plain_greedy
     using AnviLLM, GGUFForge, Random
 
     bf16(x) = UInt16(reinterpret(UInt32, Float32(x)) >> 16)
@@ -1219,19 +1219,6 @@ end
     function top2_margin(v)
         i = argmax(v)
         return v[i] - maximum(v[j] for j in eachindex(v) if j != i)
-    end
-
-    # Greedy token sequences from two paths whose logits each lie within `tol` (relative to the largest logit) of
-    # the exact ones. The tokens differ legitimately only where the reference logits' top-2 gap, `margins[i]` over
-    # the largest logit, is at most `2tol`: each path may be `tol` off in opposite directions. The first `min_agree`
-    # tokens must agree whatever their gaps. Past a legitimate difference the sequences are different texts and are
-    # not compared.
-    function tokens_agree(got, want, margins, tol; min_agree)
-        length(got) == length(want) || return false
-        min_agree <= length(want) || throw(ArgumentError("min_agree = $min_agree exceeds the $(length(want)) tokens"))
-        got[1:min_agree] == want[1:min_agree] || return false
-        i = findfirst(i -> got[i] != want[i], eachindex(want))
-        return isnothing(i) || margins[i] <= 2tol
     end
 end
 
