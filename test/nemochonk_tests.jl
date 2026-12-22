@@ -1280,17 +1280,34 @@ end
     @test hash_run(m, DevArray; graphs = false) == expected
     @test offload_stats(m).disk_reads > 0
 
-    # A prediction of experts that are only in the file and in no slot fetches none of them ahead.
+    # A prediction of experts that are only in the file and in no slot fetches none of them ahead, while the same
+    # prediction of host-tier experts in no slot does. The idle offload's slots of a layer with both are emptied first.
     off = m.offload
-    layer, nxt = off.layers[1], off.layers[2]
+    AnviLLM.wait_idle!(off.uploader)
     AnviLLM.reclaim!(off, true)
-    absent = [Int32(e) for e in 0:(off.E - 1) if AnviLLM.on_disk(off.store, nxt.index + 1, e) && iszero(off.slot_of[nxt.base + e + 1])]
-    @test !isempty(absent)
+    tiers_of(l) = [off.store.tier[l.index + 1, e + 1] for e in 0:(off.E - 1)]
+    i = findlast(l -> AnviLLM.TIER_DISK in tiers_of(l) && AnviLLM.TIER_HOST in tiers_of(l), off.layers)
+    @test !isnothing(i) && i > 1
+    layer, nxt = off.layers[i - 1], off.layers[i]
+    @test layer.has_next
+    function absent(t)
+        es = Int32[e for e in 0:(off.E - 1) if off.store.tier[nxt.index + 1, e + 1] == t]
+        for e in es
+            slot = off.slot_of[nxt.base + e + 1]
+            0 < slot <= nxt.pool.nslots && AnviLLM.empty_slot!(off, nxt.pool, slot)
+        end
+        @test all(e -> iszero(off.slot_of[nxt.base + e + 1]), es)
+        return [es[mod1(j, length(es))] for j in 1:(layer.npred)]
+    end
     reset_offload_stats!(m)
-    AnviLLM.prefetch_ahead!(off, layer, [absent[mod1(j, length(absent))] for j in 1:(layer.npred)], 1)
+    AnviLLM.prefetch_ahead!(off, layer, absent(AnviLLM.TIER_DISK), 1)
     AnviLLM.wait_idle!(off.uploader)
     s = offload_stats(m)
     @test s.prefetch_requested == 0 && s.disk_reads == 0
+    reset_offload_stats!(m)
+    AnviLLM.prefetch_ahead!(off, layer, absent(AnviLLM.TIER_HOST), 1)
+    AnviLLM.wait_idle!(off.uploader)
+    @test offload_stats(m).prefetch_requested > 0
     release!(m)
 
     # Without a calibration the experts are ranked in layer order; the host tier alone changes no result.
