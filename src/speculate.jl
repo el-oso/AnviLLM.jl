@@ -54,9 +54,10 @@ mutable struct Speculator{M <: Model, H, S <: ModelState, D, V, I}
     lookup_cycles::Int   # cycles that checked a lookup draft
     lookup_drafted::Int
     lookup_accepted::Int
-    n_min::Int       # a drafter's draft shorter than this (at most the cycle's `nmax`) is dropped
+    n_min::Int       # a DFlash walk shorter than this (at most the block's drafts) is dropped
     p_min::Float64   # a DFlash walk stops before a token less likely than this
     probabilistic::Bool   # a DFlash draft is sampled from the selector's scores, not walked greedily
+    prefilled::Bool  # `st.logits` are those of the last position `prefill_prompt!` ran
 end
 
 function Speculator(m::Model, head::Union{Nothing, DraftHead}, st::ModelState, ds::Union{Nothing, DraftState}; nmax::Integer = 2, mtp_max::Integer = isnothing(head) ? 0 : nmax, lookup::Union{Nothing, Lookup} = nothing, sampling::Union{Nothing, SamplingParams} = nothing, seed::Integer = 0)
@@ -75,7 +76,7 @@ function Speculator(m::Model, head::Union{Nothing, DraftHead}, st::ModelState, d
     enable_trail!(st, nmax + 1)
     sp = Speculator(
         m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, hw * (nmax + 1)), z(Float32, hw),
-        z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(mtp_max), 0, 0, 0, 0, 0.0, false,
+        z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(mtp_max), 0, 0, 0, 0, 0.0, false, false,
     )
     return configure!(warm_chunks!(sp), sampling, seed)
 end
@@ -215,6 +216,7 @@ end
 # left as the output at the last position.
 function prefill_prompt!(sp::Speculator, tokens::AbstractVector{<:Integer}, pos::Integer)
     prefill!(sp.st, sp.m, tokens, pos; on_chunk = drafter_on_chunk(sp, sp.head, tokens, pos))
+    sp.prefilled = true
     return nothing
 end
 
@@ -248,9 +250,13 @@ end
 Starts decoding after `prompt`, which the target and the draft head have run (the target's
 state and the head's cache hold all of it, `sp.pending` is the target's output at its last
 position); returns the first token the target chooses, among those a `constraint` allows. `cycle!` continues.
+The prompt's last position must have been run by [`prefill_prompt!`](@ref) since the last `settle!` or
+`first_token!`, which reads the logits it left; otherwise it throws.
 """
 function first_token!(sp::Speculator, prompt::AbstractVector{<:Integer}; constraint = nothing)
     st = sp.st
+    sp.prefilled || throw(ArgumentError("first_token! needs the prompt's last position run by prefill_prompt! since the last settle! or first_token!: the target's logits are those of another position"))
+    sp.prefilled = false
     isnothing(sp.rejection) ? (add_bias!(sp, st.logits); greedy!(st)) : sample!(st.row, st.logits, sp.rejection.target, prompt)
     first_token = Int(only(Array(st.row)))
     if !isnothing(constraint)
@@ -292,6 +298,7 @@ function settle!(sp::Speculator, len::Integer)
     first_row <= len <= sp.n || throw(ArgumentError(lazy"cannot settle at $len tokens: the last cycle ran $first_row to $(sp.n)"))
     k = len - first_row
     len < sp.n && rollback!(sp.st, k)
+    sp.prefilled = false
     drafter_settle!(sp, sp.head, first_row, k)
     return nothing
 end

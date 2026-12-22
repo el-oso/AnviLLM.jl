@@ -1114,7 +1114,7 @@ end
     # The synthetic drafter with top-k 15 and zero layers: every row of its block is the mask's embedding, so its
     # candidates are `C` (all with the same logit) in every row. Its selector's gate is 1 in each of the 16 ranks,
     # the predecessor row of `C[d]` is `e_d` and successor `f(C[d])` has 4 in rank `d`: the score of `f(c)` after
-    # `c` is 4 above the others, except after `wrong`, whose successors all score equally.
+    # `c` is 4 above the others, except after `wrong`, where `f(f(wrong))` has it instead.
     function rigged_drafter(C, f; wrong = nothing)
         df = AnviLLM.dflash_synthetic()
         df.metadata["dflash.selector_top_k"] = UInt32(length(C))
@@ -1124,21 +1124,20 @@ end
         H[16, :] .= bf16(1 / 16)
         for (d, c) in enumerate(C)
             P[d, c + 1] = bf16(1)
-            c == wrong || (S[d, f[c] + 1] = bf16(4))
+            S[d, (c == wrong ? f[f[c]] : f[c]) + 1] = bf16(4)
         end
         return df
     end
 
     # The target, the drafter, the 15 tokens `C`, the bigram `f` and the cycle `cyc` it runs through (`f(cyc[i]) = cyc[i + 1]`).
-    # With `wrong`, the drafter's selector does not know `f` after the first token of `cyc` whose successor is not the
-    # lowest id of `C` (the candidate the walk then takes).
+    # With `wrong`, the drafter's selector proposes `cyc[6]` after `cyc[4]`, where the target takes `cyc[5]`.
     function rigged_pair(DevArray; seed = 1, nctx = 256, wrong = false)
         rng = Xoshiro(seed)
         C = randperm(rng, 500)[1:15] .- 1
         cyc = shuffle(rng, C)
         f = Dict(cyc[i] => cyc[mod1(i + 1, 15)] for i in 1:15)
         m = load_model(rigged_target(C, f), DevArray; warm = false, nctx)
-        bad = wrong ? cyc[findfirst(c -> f[c] != minimum(C), cyc)] : nothing
+        bad = wrong ? cyc[4] : nothing
         head = load_dflash(rigged_drafter(C, f; wrong = bad), DevArray, m)
         return (; m, head, C, f, cyc)
     end
@@ -1182,6 +1181,8 @@ end
 
 @testitem "greedy DFlash speculation gives the target-alone tokens for 200 tokens with drafts accepted" setup = [Dev, DFlashSpecFixture] begin
     using AnviLLM
+    # The drafter's layers are zero, so its drafts come from the selector tables alone: this checks the speculator's
+    # plumbing (injection, block, walk, verification), not drafts that depend on the injected context.
     for wrong in (false, true)
         r = rigged_pair(DevArray; nctx = 256, wrong)
         prompt = [r.cyc[3], r.cyc[9]]
@@ -1207,7 +1208,7 @@ end
         if !wrong
             @test sp.drafted > 0 && sp.accepted == sp.drafted
         else
-            # After the token the drafter does not know, its choice is the first candidate, not the target's: some drafts are kept, some not.
+            # After `cyc[4]` the drafter proposes another token than the target's: some drafts are kept, some not.
             @test 0 < sp.accepted < sp.drafted
         end
         foreach(release!, (sp, st, ds))
@@ -1231,8 +1232,8 @@ end
 @testitem "drafts after a rejection equal those of a fresh state injected with only the committed positions" setup = [Dev, DFlashDraftFixture, DFlashSpecFixture] begin
     using AnviLLM, Random
     # The rigged bigram target with a drafter of random weights, a sliding layer and a full one: its drafts are
-    # rejected at once, and its lattice depends on the injected context. A lookup proposes from the prompt's
-    # "y x f(x) f(f(x))" and then wrong tokens, so a cycle keeps part of its draft.
+    # rejected at once, and its cells and lattice depend on the injected context. A lookup proposes from the
+    # prompt's "y x f(x) f(f(x))" and then wrong tokens, so a cycle keeps part of its draft.
     r = rigged_pair(DevArray; nctx = 256)
     df = AnviLLM.dflash_synthetic(; sliding = (true, false))
     randomize!(df, Xoshiro(5), [i.name for i in df.tensor_infos])
@@ -1245,61 +1246,55 @@ end
     st = ModelState(r.m, DevArray; nctx = 256, chunk = 8, capture = head.target_layers)
     ds = DFlashState(head, r.m; ctx = 256, chunk = 8)
     sp = Speculator(r.m, head, st, ds; nmax, lookup)
+    # The fresh state gets the committed positions only, each from the same target inputs, at the same positions
+    # and in calls of the same widths as the speculator's state got them: the prompt's chunks from a fresh target
+    # state that runs the prompt in the same chunks, and each cycle's kept columns of the check's capture. The same
+    # kernels on the same inputs give the same bits, so the cells are compared bit for bit.
     fst = ModelState(r.m, DevArray; nctx = 256, chunk = 8, capture = head.target_layers)
     fds = DFlashState(head, r.m; ctx = 256, chunk = 8)
-    k = head.topk
-    row = k + k * k
-    scores(lat) = reduce(vcat, (lat[(i * row + k + 1):((i + 1) * row)] for i in 0:(nmax - 1)))
-    # A fresh state injected with `tokens` (the committed ones), and its block after them.
-    function fresh(tokens, anchor)
-        reset!(fst)
-        truncate_injected!(fds, 0)
-        prefill!(fst, r.m, tokens; on_chunk = (s, c) -> inject!(fds, head, AnviLLM.captured_columns(s, head, length(c)), first(c) - 1, length(c)))
-        draft_block!(fds, head, anchor, length(tokens), nmax)
-        drafts = zeros(Int, nmax)
-        return drafts[1:select_drafts!(drafts, fds, nmax)], Array(fds.blk.lat)
-    end
-    # Walks of lattices within `tol` of each other may differ only where a step's best two scores are within `2tol`.
-    function walk_gaps(lat, drafts)
-        pred = 0
-        gaps = Float64[]
-        for i in 0:(length(drafts) - 1)
-            s = lat[(i * row + k + pred * k + 1):(i * row + k + pred * k + k)]
-            push!(gaps, top2_margin(s))
-            pred = argmax(s) - 1
+    prefill!(fst, r.m, prompt; on_chunk = (s, c) -> inject!(fds, head, AnviLLM.captured_columns(s, head, length(c)), first(c) - 1, length(c)))
+    E = head.nkv * head.headdim
+    # Positions of `0:n-1` whose cells differ between the two states, each layer's held by the speculator's ring.
+    function differing(n)
+        bad = Tuple{Int, Int}[]
+        for (l, (a, b)) in enumerate(zip(ds.caches, fds.caches))
+            Ka, Va, Kb, Vb = Array(a.k), Array(a.v), Array(b.k), Array(b.v)
+            for p in 0:(n - 1)
+                s = p % a.nslots
+                ds.slot_pos[l][s + 1] == p || continue
+                cells = (s * E + 1):((s + 1) * E)
+                fds.slot_pos[l][s + 1] == p && view(Ka, cells) == view(Kb, cells) && view(Va, cells) == view(Vb, cells) || push!(bad, (l, p))
+            end
         end
-        return gaps
+        return bad
     end
     AnviLLM.start!(sp, prompt)
     kept = Int[]
     for _ in 1:12
-        d0, a0 = sp.drafted, sp.accepted
+        n0, d0, a0 = sp.n, sp.drafted, sp.accepted
         AnviLLM.cycle!(sp)
         nd, a = sp.drafted - d0, sp.accepted - a0
-        a < nd || continue
-        push!(kept, a)
-        drafts = AnviLLM.drafter_propose!(sp, head, nmax)
-        got = Array(ds.blk.lat)
-        want_drafts, want = fresh(sp.history[1:sp.n], sp.rows[end])
-        # Each position's cells come from the same target inputs through the same kernels in both states, the
-        # positions only falling in other chunks; the tolerance is an empirical margin (measured difference: 0 on
-        # the CPU). Replacing either of the last two committed tokens moves the scores by more than ten times it.
-        tol = 1.0e-5 * maximum(abs, scores(want))
-        @test maximum(abs, scores(got) .- scores(want)) <= tol
-        @test got[1:k] == want[1:k]
-        i = findfirst(j -> drafts[j] != want_drafts[j], 1:min(length(drafts), length(want_drafts)))
-        @test (isnothing(i) && drafts == want_drafts) || walk_gaps(want, want_drafts)[something(i, 1)] <= 2tol
-        if length(kept) == 1
-            for back in 1:2
-                tokens = sp.history[1:sp.n]
-                tokens[end - back + 1] = 505
-                @test maximum(abs, scores(last(fresh(tokens, sp.rows[end]))) .- scores(want)) > 10tol
-            end
+        inject!(fds, head, copy(AnviLLM.captured_columns(st, head, a + 1)), n0, a + 1)
+        a < nd && push!(kept, a)
+        @test isempty(differing(sp.n))
+        # Every cell the next block attends is held by the speculator's ring.
+        @test all(enumerate(zip(head.layers, ds.caches))) do (l, (L, c))
+            all(p -> ds.slot_pos[l][p % c.nslots + 1] == p, AnviLLM.first_position(sp.n, L.window):(sp.n - 1))
         end
+        drafts = AnviLLM.drafter_propose!(sp, head, nmax)
+        draft_block!(fds, head, sp.rows[end], sp.n, nmax)
+        want = zeros(Int, nmax)
+        @test drafts == want[1:select_drafts!(want, fds, nmax)]
+        @test Array(ds.blk.lat) == Array(fds.blk.lat)
     end
     # Both a whole rejection and a partial keep were compared.
     @test 0 in kept
     @test any(>(0), kept)
+    # One wrong value in the cell of position 0, the farthest back, in the full layer, is found.
+    v = Array(fds.caches[2].v)
+    v[1] = nextfloat(v[1])
+    copyto!(fds.caches[2].v, v)
+    @test differing(sp.n) == [(2, 0)]
     foreach(release!, (sp, st, ds, fst, fds))
     release!(head)
     release!(r.head)
@@ -1384,6 +1379,25 @@ end
     @test agrees(p[2], second_token)
     pk = sum(min.(p[1], qfull))
     @test abs(kept1[] / N - pk) < 5 * sqrt(pk * (1 - pk) / N)
+    # At a very low temperature, a draw past the running sum (rounding) takes the best candidate, never one whose
+    # probability is zero. Candidates in the lattice's order: seven of weight 1e-16, the best (the lowest id), seven
+    # of weight zero (the highest ids). The sum in that order exceeds 1 while the running sum by id stays at 1, so
+    # a uniform number just below 1 lands past the running sum.
+    T = 0.01
+    ids = [11:17; 10; 18:24]
+    s = Float32[fill(T * log(1.0e-16), 7); 0; fill(-100, 7)]
+    w = exp.((Float64.(s) .- maximum(s)) ./ T)
+    u = prevfloat(1.0)
+    @test u * sum(w) > foldl(+, w[sortperm(ids)])
+    @test iszero(Float32(w[end] / sum(w)))
+    low = zeros(Float32, row)
+    low[1:k] .= ids
+    low[(k + 1):(2k)] .= s
+    copyto!(ds.blk.lat, 1, DevArray(low), 1, row)
+    ds.last_n[] = 1
+    @test sample_drafts!(drafts, probs, ds, 1, T, Returns(u)) == 1
+    @test drafts[1] == 10
+    @test probs[8, 1] > 0
     release!(ds)
     release!(r.head)
     release!(r.m)
@@ -1410,6 +1424,19 @@ end
     # Every position was injected once kept, and no cell past the context was recorded.
     @test ds.valid[] == nctx
     @test maximum(maximum, ds.slot_pos) == nctx - 1
+    release!(sp)
+    # With n_min = 7 the whole walk is compared with it before it is cut to the cycle's nmax of 3: a full block's
+    # walk gives 3 drafts, a shorter one at the end of the context none.
+    sp = Speculator(r.m, r.head, st, ds; nmax, n_min = 7)
+    AnviLLM.start!(sp, [r.cyc[2], r.cyc[5]])
+    ended = Tuple{Int, Int}[]
+    while sp.n < nctx
+        n0, d0 = sp.n, sp.drafted
+        AnviLLM.cycle!(sp; nmax = 3)
+        push!(ended, (n0, sp.drafted - d0))
+    end
+    @test all(((n0, nd),) -> nd == (nctx - 1 - n0 >= nmax ? 3 : 0), ended)
+    @test any(((n0, nd),) -> 0 < nctx - 1 - n0 < nmax, ended)
     foreach(release!, (sp, st, ds))
     release!(r.head)
     release!(r.m)
@@ -1439,6 +1466,8 @@ end
     AnviLLM.settle!(sp, len)
     @test ds.valid[] == len
     @test maximum(maximum, ds.slot_pos) == len - 1
+    # The target's logits are not those of position `len - 1`: decoding cannot start before a prompt chunk runs.
+    @test_throws "first_token! needs the prompt's last position run by prefill_prompt!" AnviLLM.first_token!(sp, sp.history[1:len])
     # The engine's next turn: the last token chosen runs as a prompt chunk from `len`, and decoding goes on.
     AnviLLM.prefill_prompt!(sp, sp.history[(len + 1):(len + 1)], len)
     @test ds.valid[] == len + 1

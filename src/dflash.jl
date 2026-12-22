@@ -799,10 +799,10 @@ function sample_drafts!(drafts::AbstractVector{<:Integer}, probs::AbstractMatrix
         p_min > 0 && 1 / total < p_min && break
         ids = view(lat, (i * row + 1):(i * row + k))
         target = uniform() * total
-        # The last candidate by id when rounding leaves the target past the sum.
+        # The best candidate, whose probability is not zero, when rounding leaves the target past the running sum.
         order = sortperm(ids)
         acc = 0.0
-        pick = last(order)
+        pick = argmax(s)
         for c in order
             acc += w[c]
             if acc > target
@@ -830,8 +830,8 @@ runs is injected into `ds`: each prompt chunk whole, and of a cycle's check only
 
 A cycle drafts with one block of `nmax` masks after the last token (fewer only where the block
 would pass the end of the target's context) and takes at most the cycle's `nmax` of the
-walk's tokens. The walk stops before a token less likely than `p_min`; a draft shorter than
-`n_min` (or the cycle's `nmax`, if smaller) is dropped. Under sampling (see
+walk's tokens. The walk stops before a token less likely than `p_min`; a walk shorter than
+`n_min` (or `head.block_size - 1`, if smaller) is dropped before the draft is cut to the cycle's `nmax`. Under sampling (see
 [`configure!`](@ref)), a draft walked greedily (`draft_sampling = :greedy`) is checked as a
 lookup draft is, each token proposed with certainty; with `draft_sampling = :probabilistic` the
 walk draws each token from the selector's scores at the sampling temperature, and that sparse
@@ -863,7 +863,7 @@ function Speculator(
     enable_trail!(st, nmax + 1)
     sp = Speculator(
         m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, 0), z(Float32, 0), z(Int32, nmax + 1), z(Int32, max(nmax, 1)),
-        Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(nmax), 0, 0, 0, Int(n_min), Float64(p_min), draft_sampling === :probabilistic,
+        Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(nmax), 0, 0, 0, Int(n_min), Float64(p_min), draft_sampling === :probabilistic, false,
     )
     return configure!(warm_chunks!(sp), sampling, seed)
 end
@@ -934,8 +934,9 @@ function drafter_propose!(sp::Speculator, head::DFlashHead, nmax)
     else
         count = select_drafts!(drafts, ds, n; sp.p_min)
     end
+    # As llama.cpp: the whole walk against `n_min` (at most the block's drafts), then the cycle's limit.
+    count < min(sp.n_min, head.block_size - 1) && (count = 0)
     count = min(count, nmax)
-    count < min(sp.n_min, nmax) && (count = 0)
     resize!(drafts, count)
     isnothing(r) && return drafts
     if sampled
