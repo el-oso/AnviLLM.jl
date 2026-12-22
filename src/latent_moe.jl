@@ -165,7 +165,7 @@ function buffers(moe::LatentMoE, ::Nothing; tokens::Integer = 1)
     )
     isnothing(moe.offload) && return base
     np = moe.offload.npred * min(tokens, COLS_MAX)
-    return merge(base, (lm_sids = (Int32, k * tokens), lm_e2s = (Int32, E), lm_pred = (Int32, np), lm_pred_rw = np))
+    return merge(base, (lm_sids = (Int32, k * tokens), lm_e2s = (Int32, E), lm_pred = (Int32, np), lm_pred_rw = np, lm_pred_x = n))
 end
 
 buffers(f::ReluSqFFN, ::Nothing; tokens::Integer = 1) = (lm_sact = f.up.M * tokens,)
@@ -193,13 +193,17 @@ function latent_moe_column!(out, moe::LatentMoE, h, shortcut, buf, eps, ids0)
     return out
 end
 
-# The experts the next routed layer's router (`router`, its sigmoid scores' `bias` and `scale`) chooses for each of the
-# first `P` positions of `x` (`n` values each), `npred` of them per position into `pred` and their weights into `pred_rw`;
-# `logits` holds one position's scores.
-function predict_next!(pred, pred_rw, logits, router, bias, scale, x, n, npred, P, ids0)
+# The experts the next routed layer chooses, predicted for each of the first `P` positions from the residual streams `x`
+# that enter this layer's FFN (`S * n` values per position, `S` the streams of `read`): the next layer's own read of the
+# streams (`read`, its stream weights and norm) into `xn`, then its router (`router`, its sigmoid scores' `bias` and
+# `scale`), `npred` experts per position into `pred`. `pred_rw` receives their weights, which only `route_sigmoid_topk!`
+# needs: what is fetched ahead depends on the choice alone. `logits` holds one position's scores.
+function predict_next!(pred, pred_rw, logits, xn, read, router, bias, scale, x, n, npred, P, ids0)
+    w = nstreams(read) * n
     for t in 1:P
         r = ((t - 1) * npred + 1):(t * npred)
-        matvec!(logits, router, view(x, ((t - 1) * n + 1):(t * n)), ids0)
+        read!(xn, read, view(x, ((t - 1) * w + 1):(t * w)), n)
+        matvec!(logits, router, xn, ids0)
         route_sigmoid_topk!(view(pred, r), view(pred_rw, r), logits, bias, scale)
     end
     return pred
@@ -209,9 +213,9 @@ end
 # computes it: the routers first, then the break (src/offload.jl), which leaves the slots of the chosen experts in
 # `buf.lm_sids`, then each position's experts. What does not depend on the experts (the latent vectors and the
 # shared block) is computed between the point the break publishes the ids and the wait for the experts. A layer followed by
-# another routed layer (`predicts`) also applies that layer's router to `shortcut` there, and the break fetches the
-# experts it ranks best ahead (`buf.lm_pred`).
-function latent_moe_offloaded!(out, moe::LatentMoE, h, shortcut, buf, eps, ids0, T)
+# another routed layer (`predicts`) also predicts that layer's experts there from the residual streams `x` (`predict_next!`),
+# and the break fetches those it ranks best ahead (`buf.lm_pred`).
+function latent_moe_offloaded!(out, moe::LatentMoE, h, shortcut, x, buf, eps, ids0, T)
     E, n, d, F, k = moe.router.M, moe.router.K, latent_size(moe), moe.up_exps.M, moe.k
     cols(v, w, t) = view(v, ((t - 1) * w + 1):(t * w))
     logits = view(buf.lm_logits, 1:E)
@@ -222,7 +226,10 @@ function latent_moe_offloaded!(out, moe::LatentMoE, h, shortcut, buf, eps, ids0,
     ob = (; ids = buf.lm_ids, sids = buf.lm_sids, pred = buf.lm_pred, e2s = buf.lm_e2s)
     layer = moe.offload
     offload_publish!(layer, ob, T)
-    predicts(layer, T) && predict_next!(buf.lm_pred, buf.lm_pred_rw, logits, layer.next_router, layer.next_bias, layer.next_escale, shortcut, n, layer.npred, predicted_positions(layer, T), ids0)
+    predicts(layer, T) && predict_next!(
+        buf.lm_pred, buf.lm_pred_rw, logits, view(buf.lm_pred_x, 1:n), layer.next_prenorm, layer.next_router, layer.next_bias, layer.next_escale,
+        x, n, layer.npred, predicted_positions(layer, T), ids0,
+    )
     for t in 1:T
         matvec!(cols(buf.lm_latent, d, t), moe.latent_down, cols(shortcut, n, t), ids0)
         relusq_ffn!(cols(buf.lm_shared, n, t), moe.shared, cols(h, n, t), view(buf.lm_sact, 1:(moe.shared.up.M)), (y, w, x) -> matvec!(y, w, x, ids0))

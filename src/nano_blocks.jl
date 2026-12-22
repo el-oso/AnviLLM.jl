@@ -21,7 +21,7 @@ function nc_ffn!(u, f::LatentMoE, h, shortcut, st, m)
     if isnothing(f.offload)
         latent_moe_column!(u, f, h, shortcut, st.buf, m.eps, m.ids0)
     else
-        latent_moe_offloaded!(u, f, h, shortcut, st.buf, m.eps, m.ids0, 1)
+        latent_moe_offloaded!(u, f, h, shortcut, st.x, st.buf, m.eps, m.ids0, 1)
     end
     if !isnothing(f.counts[])
         isnothing(st.graphs) || throw(ArgumentError(COUNTING_NEEDS_NO_GRAPHS))
@@ -141,7 +141,7 @@ function chunk_latent_moe!(out, moe::LatentMoE, h, shortcut, st, m, T)
         throw(ArgumentError("prompt chunks of more than $COLS_MAX positions with offloaded experts need the tile multiplies"))
     end
     if T <= COLS_MAX || !mma_products(get_backend(out))
-        isnothing(moe.offload) || return latent_moe_offloaded!(out, moe, h, shortcut, b, m.eps, m.ids0, T)
+        isnothing(moe.offload) || return latent_moe_offloaded!(out, moe, h, shortcut, pre.x, b, m.eps, m.ids0, T)
         for t in 0:(T - 1)
             col = (t * n + 1):((t + 1) * n)
             latent_moe_column!(view(out, col), moe, view(h, col), view(shortcut, col), b, m.eps, m.ids0)

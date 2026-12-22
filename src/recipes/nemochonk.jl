@@ -116,12 +116,13 @@ function nemochonk_parts(f::GGUFForge.GGUFFile, to_device; offload = offload_of(
         bias = v32(p * "exp_probs_b.bias")
         k = Int(key("expert_used_count"))
         scale = Float32(key("expert_weights_scale"))
+        moe_read = draft ? plain_read(p * "ffn_pre_exp_norm.weight") : HCRead(v32(p * "hc_moe_read.weight"), v32(p * "ffn_pre_exp_norm.weight"), eps)
         layer, up_exps, down_exps = if isnothing(offload)
             nothing, q(p * "ffn_up_exps.weight"), q(p * "ffn_down_exps.weight")
         else
             tensor(p * "ffn_up_exps.weight")
             tensor(p * "ffn_down_exps.weight")
-            expert_layer!(first(offload), last(offload), L, router, nothing, scale, k; bias)
+            expert_layer!(first(offload), last(offload), L, router, moe_read, scale, k; bias)
         end
         block = LatentMoE(
             router, bias, q(p * "ffn_latent_down.weight"), up_exps, down_exps,
@@ -131,7 +132,6 @@ function nemochonk_parts(f::GGUFForge.GGUFFile, to_device; offload = offload_of(
         block.router.M == Int(key("expert_count")) || throw(ArgumentError("block $L has $(block.router.M) experts; expert_count is $(key("expert_count"))"))
         latent_size(block) == Int(key("moe_latent_size")) || throw(ArgumentError("block $L has latents of $(latent_size(block)) values; moe_latent_size is $(key("moe_latent_size"))"))
         block.up_exps.M == eff[L + 1] || throw(ArgumentError(lazy"block $L: ffn_up_exps.weight has $(block.up_exps.M) rows per expert; expert_feed_forward_length is $(eff[L + 1])"))
-        moe_read = draft ? plain_read(p * "ffn_pre_exp_norm.weight") : HCRead(v32(p * "hc_moe_read.weight"), v32(p * "ffn_pre_exp_norm.weight"), eps)
         return (block, merge(reads, (; moe_read)))
     end
 
@@ -146,11 +146,18 @@ function nemochonk_parts(f::GGUFForge.GGUFFile, to_device; offload = offload_of(
     return (; key, q, v32, S, nall, nl, nextn, eps, layer, used, kv, eff)
 end
 
+# The trunk's layers, `layer(L)` for blocks `0:(nl - 1)`, with each routed layer of `offload` (an `(offload, plan)` pair, or
+# `nothing`) linked to the next as `link_layers!` does once all of them are added.
+function nemochonk_trunk(layer, nl, offload)
+    layers = map(layer, 0:(nl - 1))
+    isnothing(offload) || link_layers!(first(offload))
+    return layers
+end
+
 function recipe(::Val{:nemochonk}, f::GGUFForge.GGUFFile, to_device)
     (; q, v32, S, nall, nl, eps, layer, used) = nemochonk_parts(f, to_device)
-    layers = map(layer, 0:(nl - 1))
     offload = offload_of(to_device)
-    isnothing(offload) || link_layers!(first(offload))
+    layers = nemochonk_trunk(layer, nl, offload)
     embd = q("token_embd.weight")
     out = q("output.weight")
     embd.K == out.K && embd.M == out.M || throw(ArgumentError(lazy"token_embd.weight is $(embd.M) × $(embd.K), output.weight $(out.M) × $(out.K)"))

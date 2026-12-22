@@ -631,7 +631,7 @@ mutable struct ExpertOffload <: OffloadHost
     owner::Any
     registered::Vector{Ptr{UInt8}}
     store::Any
-    plan::Any   # `(blocks, layers, ntrunk)` as `build_offload` returns it, for the layers added later
+    plan::Any   # `(blocks, layers, ntrunk, predict)` as `build_offload` returns it, for the layers added later
     heads::Vector{ExpertLayer}   # the layers of draft heads, which a model's recorded steps do not run
 end
 
@@ -698,16 +698,17 @@ end
 
 # The slot an expert to be uploaded goes to, or 0. While the device runs, an expert is never
 # evicted from under it (`drop!`), and a prefetch takes only an empty slot, so that it never has
-# to wait for the device.
+# to wait for the device. A prefetch never waits for uploads either: with every slot asked for by
+# the current break or being filled, it gets none.
 function take_slot!(off::ExpertOffload, pool::ExpertPool, demand::Bool)
     v, filling = victim(pool, off.epoch)
     if iszero(v) && filling
-        off.live && !demand && return v
+        demand || return v
         wait_idle!(off.uploader)
         v, filling = victim(pool, off.epoch)
     end
     if iszero(v)
-        off.live && !demand && return v
+        demand || return v
         throw(ArgumentError(lazy"the expert cache holds $(pool.nslots) slots, too few for the experts one step needs"))
     end
     (!off.live || pool.key_of[v] < 0) && return v
@@ -995,9 +996,17 @@ end
 # Gives each of the `n` experts `hids` of `layer` a slot (`hsids`, 0-based). An expert that
 # several positions chose is acquired once, for the first of them (`off.tally[e + 1]` holds its
 # slot, 1-based, from then on).
+# The experts already in slots are marked as asked for first, so that
+# a miss never evicts one that a later position of the break uses (`process_break!` does the same).
 function claim_slots!(off::ExpertOffload, layer::ExpertLayer, hids, hsids, n)
     tally = off.tally
     fill!(tally, 0)
+    for i in 1:n
+        e = hids[i]
+        0 <= e < off.E || throw(ArgumentError(lazy"the device chose expert $e of 0:$(off.E - 1)"))
+        s = off.slot_of[layer.base + e + 1]
+        0 < s <= layer.pool.nslots && (layer.pool.stamp[s] = off.epoch)
+    end
     for i in 1:n
         e = hids[i]
         0 <= e < off.E || throw(ArgumentError(lazy"the device chose expert $e of 0:$(off.E - 1)"))
@@ -1476,9 +1485,10 @@ end
 
 # --- Setting up --------------------------------------------------------------------------
 
-# Links each routed layer of the model (`off.layers`) to the next, which it predicts; the last one and a draft head's
-# layers (`off.heads`) predict nothing.
+# Links each routed layer of the model (`off.layers`) to the next, which it predicts, when the offload predicts
+# (`off.plan.predict`); the last one and a draft head's layers (`off.heads`) predict nothing.
 function link_layers!(off)
+    off.plan.predict || return off
     for (a, b) in zip(off.layers, Iterators.drop(off.layers, 1))
         (typeof(a.router), typeof(a.prenorm), typeof(a.escale), typeof(a.bias)) == (typeof(b.router), typeof(b.prenorm), typeof(b.escale), typeof(b.bias)) || throw(ArgumentError("consecutive offloaded layers differ in the types of their routers or norms"))
         a.next_router = b.router
@@ -1564,13 +1574,13 @@ function expert_shape(f::GGUFForge.GGUFFile; mtp::Bool = false)
 end
 
 """
-    ExpertOffload(f, to_device, cache_bytes; trace = false, prefetch = 0, store = nothing, mtp = false) -> (offload, plan)
+    ExpertOffload(f, to_device, cache_bytes; trace = false, prefetch = 0, predict = true, store = nothing, mtp = false) -> (offload, plan)
 
 The offload of the experts of GGUF file `f` (layers `blk.L.ffn_{gate,up,down}_exps.weight`, or `ffn_gate_up_exps.weight` and `ffn_down_exps.weight`,
 or `ffn_up_exps.weight` and `ffn_down_exps.weight`)
 with `cache_bytes` of device slots, shared among the layers whose experts have the same
 formats and sizes: each such class first gets the slots one prompt chunk needs, and the rest of the cache is split in proportion to the classes' layer counts. Each layer predicts the `prefetch` best experts of the next (at
-least the number it routes to; `0`: that number). `plan` lists each routed block and its tensors and pool,
+least the number it routes to; `0`: that number), once the recipe links the layers (`link_layers!`), and only with `predict`. `plan` lists each routed block and its tensors and pool,
 for `expert_layer!`.
 
 With an [`ExpertStore`](@ref) `store`, whose layers are the routed ones, the experts are read from it and not
@@ -1580,9 +1590,9 @@ served from its host tier or read from the file. The offload owns the store and 
 With `mtp`, the experts of the file's next-token-prediction block are one more routed layer after the model's own (the store's layers include it
 too): its pool class, tiers and slots are those of the other layers, and a draft head adds its layer to the offload with `expert_layer!`.
 """
-function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; trace::Bool = false, prefetch::Integer = 0, store = nothing, mtp::Bool = false)
+function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; trace::Bool = false, prefetch::Integer = 0, predict::Bool = true, store = nothing, mtp::Bool = false)
     return try
-        build_offload(f, to_device, cache_bytes, trace, prefetch, store, mtp)
+        build_offload(f, to_device, cache_bytes, trace, prefetch, predict, store, mtp)
     catch
         isnothing(store) || close_store!(store)
         rethrow()
@@ -1638,7 +1648,7 @@ function offload_device_bytes(f::GGUFForge.GGUFFile, cache_bytes::Integer, count
     return pool_bytes(pool_plan(layers, E, cache_bytes, tier))
 end
 
-function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, trace::Bool, prefetch::Integer, store, mtp::Bool)
+function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, trace::Bool, prefetch::Integer, predict::Bool, store, mtp::Bool)
     backend = get_backend(to_device(UInt8[]))
     blocks, layers = expert_layers(f; mtp)
     isnothing(store) || size(store.tier, 1) == length(layers) ||
@@ -1689,7 +1699,7 @@ function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, t
         host_free(backend, mail.tab)
         rethrow()
     end
-    plan = (; blocks, layers, ntrunk = mtp ? length(expert_layers(f)[1]) : length(blocks))
+    plan = (; blocks, layers, ntrunk = mtp ? length(expert_layers(f)[1]) : length(blocks), predict)
     off.plan = plan
     if !isnothing(store)
         try

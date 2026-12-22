@@ -732,27 +732,35 @@ end
     @test Array(buf.lm_rw) ≈ sort(p; rev = true)[1:k] ./ 6.103515625e-5 .* scale rtol = 1.0e-4
 end
 
-@testitem "predict_next! gives each position's experts of largest sigmoid score plus bias under the next layer's router" setup = [Dev, NanoRef] begin
+@testitem "predict_next! reads the streams with the next layer's read and gives its router's experts of largest sigmoid score plus bias" setup = [Dev, NanoRef] begin
     using AnviLLM, Random
 
-    n, E, npred, P, T = 32, 12, 6, 3, 4
+    n, S, E, npred, P, T, scale, eps = 32, 3, 12, 6, 3, 4, 3.16f0, 1.0f-5
     rng = Xoshiro(41)
-    router = randn(rng, Float32, E, n)
+    router = randn(rng, Float32, E, n) ./ sqrt(Float32(n))
     bias = 0.05f0 .* randn(rng, Float32, E)
-    x = randn(rng, Float32, n * T)
+    w, norm = 0.4f0 .+ 0.1f0 .* randn(rng, Float32, S), 1 .+ 0.2f0 .* randn(rng, Float32, n)
+    x = randn(rng, Float32, S * n * T)
+    read = AnviLLM.HCRead(DevArray(w), DevArray(norm), eps)
     qr = AnviLLM.QWeight(DevArray(vec(permutedims(router))), AnviLLM.F32Format(), n, E)
     pred = DevArray(fill(Int32(-7), npred * T))
     pred_rw = DevArray(zeros(Float32, npred * T))
-    logits = DevArray(zeros(Float32, E))
-    AnviLLM.predict_next!(pred, pred_rw, logits, qr, DevArray(bias), 3.16f0, DevArray(x), n, npred, P, DevArray(Int32[0]))
-    got = Array(pred)
+    logits, xn = DevArray(zeros(Float32, E)), DevArray(zeros(Float32, n))
+    predict(P) = AnviLLM.predict_next!(pred, pred_rw, logits, xn, read, qr, DevArray(bias), scale, DevArray(x), n, npred, P, DevArray(Int32[0]))
+    predict(P)
+    got, got_rw = Array(pred), Array(pred_rw)
     for t in 1:P
-        s = sigmoid64.(Float64.(router) * Float64.(x[((t - 1) * n + 1):(t * n)])) .+ Float64.(bias)
-        @test got[((t - 1) * npred + 1):(t * npred)] == sortperm(s; rev = true)[1:npred] .- 1
+        streams = reshape(Float64.(x[((t - 1) * S * n + 1):(t * S * n)]), n, S)
+        p = sigmoid64.(Float64.(router) * rms64(streams * Float64.(w), Float64.(norm), Float64(eps)))
+        best = sortperm(p .+ Float64.(bias); rev = true)[1:npred]
+        r = ((t - 1) * npred + 1):(t * npred)
+        @test got[r] == best .- 1
+        # The weights `route_sigmoid_topk!` gives, though only the choice is fetched ahead.
+        @test got_rw[r] ≈ p[best] ./ sum(p[best]) .* scale rtol = 1.0e-4
     end
     # Positions past `P` are not predicted.
     @test all(==(-7), got[(P * npred + 1):end])
-    AnviLLM.predict_next!(pred, pred_rw, logits, qr, DevArray(bias), 3.16f0, DevArray(x), n, npred, 0, DevArray(Int32[0]))
+    predict(0)
     @test Array(pred) == got
 end
 
@@ -761,16 +769,98 @@ end
 
     struct NoHost <: AnviLLM.OffloadHost end
     pool = AnviLLM.ExpertPool(UInt8[], UInt8[], 1, 1, 2, 1)
-    layer(i; bias = Float32[i]) = AnviLLM.ExpertLayer(NoHost(), i, 16i, pool, UInt8[], UInt8[], UInt8[], 0, 0, 0, Float32[i, i], nothing, Float32(i), bias, 4)
-    off = (; layers = [layer(0), layer(1), layer(2)], heads = [layer(3)])
+    layer(i; bias = Float32[i]) = AnviLLM.ExpertLayer(NoHost(), i, 16i, pool, UInt8[], UInt8[], UInt8[], 0, 0, 0, Float32[i, i], Float32[i], Float32(i), bias, 4)
+    off = (; layers = [layer(0), layer(1), layer(2)], heads = [layer(3)], plan = (; predict = true))
     AnviLLM.link_layers!(off)
     for (a, b) in zip(off.layers, off.layers[2:end])
         @test a.has_next
-        @test a.next_router === b.router && a.next_bias === b.bias && a.next_escale === b.escale && isnothing(a.next_prenorm)
+        @test a.next_router === b.router && a.next_bias === b.bias && a.next_escale === b.escale && a.next_prenorm === b.prenorm
     end
     @test !last(off.layers).has_next && !only(off.heads).has_next
     @test AnviLLM.predicted_positions(last(off.layers), 1) == 0 && !AnviLLM.predicts(only(off.heads), 1)
-    @test_throws "differ in the types" AnviLLM.link_layers!((; layers = [layer(0), layer(1; bias = nothing)], heads = []))
+    @test_throws "differ in the types" AnviLLM.link_layers!((; layers = [layer(0), layer(1; bias = nothing)], heads = [], plan = (; predict = true)))
+    # An offload that does not predict links nothing.
+    off = (; layers = [layer(0), layer(1)], heads = [], plan = (; predict = false))
+    AnviLLM.link_layers!(off)
+    @test !any(l -> l.has_next, off.layers) && !AnviLLM.predicts(first(off.layers), 1)
+end
+
+@testitem "the nemochonk trunk links its routed layers once all are built, and not without prediction" begin
+    using AnviLLM
+
+    struct NoHost <: AnviLLM.OffloadHost end
+    pool = AnviLLM.ExpertPool(UInt8[], UInt8[], 1, 1, 2, 1)
+    for predict in (true, false)
+        off = (; layers = AnviLLM.ExpertLayer[], heads = AnviLLM.ExpertLayer[], plan = (; predict))
+        # Blocks 0-2 have no experts; 3-5 are routed, as in the synthetic file.
+        function block(L)
+            if L >= 3
+                l = AnviLLM.ExpertLayer(NoHost(), L - 3, 16(L - 3), pool, UInt8[], UInt8[], UInt8[], 0, 0, 0, Float32[L], Float32[L], Float32(L), Float32[L], 4)
+                push!(off.layers, l)
+                @test !l.has_next
+            end
+            return L
+        end
+        @test AnviLLM.nemochonk_trunk(block, 6, (off, nothing)) == 0:5
+        @test [l.has_next for l in off.layers] == (predict ? [true, true, false] : [false, false, false])
+        predict && @test off.layers[1].next_router === off.layers[2].router
+    end
+    @test AnviLLM.nemochonk_trunk(identity, 2, nothing) == [0, 1]
+end
+
+@testitem "a direct break's prefetch neither evicts the break's experts or pending fills, nor waits, at the smallest pool" begin
+    using AnviLLM
+
+    E, k, nslots = 8, 2, 4
+    struct NoDevice <: AbstractVector{UInt8} end
+    Base.size(::NoDevice) = (0,)
+    pool = AnviLLM.ExpertPool(NoDevice(), NoDevice(), 16, 16, nslots, 1)
+    tab = fill(Int32(-1), 2E)
+    lck = ReentrantLock()
+    # An upload queue that nothing serves: every fill stays pending, and waiting for one would never return.
+    u = AnviLLM.Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing)
+    off = AnviLLM.ExpertOffload(
+        AnviLLM.ExpertPool[pool], AnviLLM.ExpertLayer[], zeros(Int32, 2E), E, k, 0, u, Int32[], Int32[], Int32[], Int32[],
+        -1, zeros(Int32, 4), (; tab), 0, false, AnviLLM.OffloadStats(), nothing, 0, Any[],
+        0, nothing, Threads.Atomic{Int}(0), false, nothing, zeros(Int32, 2E), zeros(Int32, E), Int32[], false, 0, 0, true, nothing, Ptr{UInt8}[], nothing,
+        (; predict = true), AnviLLM.ExpertLayer[],
+    )
+    bytes = zeros(UInt8, 16E)
+    for i in 0:1
+        push!(off.layers, AnviLLM.ExpertLayer(off, i, i * E, pool, bytes, bytes, bytes, 16, 0, 16, nothing, nothing, nothing, nothing, 4))
+    end
+    off.layers[1].has_next = true
+    layer, nxt = off.layers
+    @test !off.live
+    # Layer 0's break demands experts 3 and 5, which take two slots; the prediction for layer 1 has 3 ranks fetched ahead
+    # and finds two slots left.
+    off.epoch += 1
+    hsids = zeros(Int32, k)
+    AnviLLM.claim_slots!(off, layer, Int32[3, 5], hsids, k)
+    demanded = Int.(hsids .+ 1)
+    off.stats = AnviLLM.OffloadStats()
+    t = @elapsed AnviLLM.prefetch_ahead!(off, layer, Int32[0, 1, 2, 6], 1)
+    s = off.stats
+    @test s.prefetch_requested == 3 && s.prefetch_issued == 2 && s.prefetch_dropped == 1
+    @test t < 1
+    @test pool.key_of[demanded] == [3, 5]
+    @test sort(pool.key_of[setdiff(1:nslots, demanded)]) == [E + 0, E + 1]
+    @test all(==(1), pool.pending)
+    @test all(==(off.epoch), pool.stamp)
+    # The next break: layer 1 demands a predicted expert, a hit on its pending fill; an expert of layer 0 that is in a slot
+    # stays there although an earlier position's miss needs a slot.
+    off.epoch += 1
+    pool.pending .= 0
+    AnviLLM.claim_slots!(off, nxt, Int32[1, 7], hsids, k)
+    @test pool.key_of[hsids[1] + 1] == E + 1
+    @test off.stats.demand_hits == 1 && off.stats.demand_misses == 1
+    off.epoch += 1
+    pool.pending .= 0
+    keep = findfirst(==(E + 7), pool.key_of)
+    # The slot that keeps expert 7 is the least recently used: without the break's marks, the miss of expert 4 would take it.
+    AnviLLM.cool!(pool, keep)
+    AnviLLM.claim_slots!(off, nxt, Int32[4, 7], hsids, k)
+    @test hsids[2] + 1 == keep
 end
 
 @testitem "on_disk tells the experts that are only in the store's file" begin
@@ -1192,6 +1282,15 @@ end
         @test s.predicted > 0 && s.predicted_right > 0
         @test s.prefetch_issued > 0
     end
+    release!(m)
+
+    # Without prediction no layer predicts or fetches ahead, and the logits are the same.
+    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, expert_predict = false)
+    @test !any(l -> l.has_next, m.offload.layers)
+    reset_offload_stats!(m)
+    @test hash_run(m, DevArray; graphs = true) == expected
+    s = offload_stats(m)
+    @test s.predicted == 0 && s.prefetch_requested == 0 && s.prefetch_issued == 0
     release!(m)
 end
 
