@@ -224,7 +224,7 @@ end
     end
 
     """
-        product_bound(route, tb, dec, backend, T, xv) -> e
+        product_bound(route, tb, dec, backend, xv) -> e
 
     A bound on the distance of the device's `Float32` product `W * xv` on `route` from the Float64 product, with exactly `xv`
     (`K × T`) as the activations. `tb` is `weight_tables` of the weight; `dec` its `q4k_decode` for `:few`.
@@ -245,7 +245,7 @@ end
         elseif A.has_mma_tile(backend) && A.default_reduction_width(backend) == 32
             return tile_bound(tb, xv)
         elseif A.has_chunk_matmul(backend)
-            throw(ArgumentError("no bound for `packed_matmul!` of 1000 4 24 27 30 44 46 110 122 134 135 994 1000nameof(typeof(backend)))"))
+            throw(ArgumentError("no bound for `packed_matmul!` of $(nameof(typeof(backend)))"))
         end
         # `matmul!` without `mma_tile` runs `launch_mv_id!` with the columns as slots.
         return gather_bound(tb, A.mv_schedule(fmt, K, M, T, backend), xv)
@@ -949,6 +949,7 @@ end
     for types in typesets
         c = draft_case(DevArray; block = 16, chunk = 16, pos0 = 32, types, seed = 31)
         backend = get_backend(c.ds.g)
+        mma = AnviLLM.has_mma_tile(backend) && AnviLLM.default_reduction_width(backend) == 32
         @test all(L -> L.gate != L.up, c.ref.layers)
         L1 = c.head.layers[1].mats
         products = [(string(s), getproperty(L1, s), c.ref.layers[1][s], "blk.0.$(names[s]).weight") for s in keys(names)]
@@ -974,6 +975,9 @@ end
                 )
                 for route in (:tile, :cols, :few)
                     AnviLLM.route_available(route, qw, T, backend) || continue
+                    # Without `mma_tile`, a backend with `has_chunk_matmul` runs `:tile` as its own `packed_matmul!`, whose
+                    # matrix operation has no documented order of operations: no bound exists for that path.
+                    route === :tile && !mma && AnviLLM.has_chunk_matmul(backend) && continue
                     y = DevArray(zeros(Float32, M * T))
                     pair = gated ? (DevArray(vec(u)), AnviLLM.silu_glu) : nothing
                     AnviLLM.dflash_product!(y, qw, DevArray(vec(x)), T, scratch; pair, prefer = route)
