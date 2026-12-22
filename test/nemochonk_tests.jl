@@ -1736,3 +1736,28 @@ end
     @test_throws "load it with expert_mtp = true" load_draft_head(fm, DevArray, m; shared = true)
     release!(m)
 end
+
+@testitem "releasing a shared draft head frees none of what its target uses" setup = [Dev] begin
+    using AnviLLM
+
+    # `release!` frees the arrays listed in `owned`: the ones the head allocated, never the embedding or output head it shares.
+    for f in (AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 21), AnviLLM.qwen4exp_synthetic(16; mtp = true))
+        m = load_model(f, Array; warm = false, nctx = 64)
+        head = load_draft_head(f, Array, m; shared = true)
+        @test head.model.embed === m.embed && head.model.output.w === m.output.w
+        @test !isempty(head.owned)
+        target = Set{UInt}()
+        function arrays!(x)
+            x isa AbstractArray && isbitstype(eltype(x)) && return push!(target, objectid(x))
+            (isbits(x) || x isa Union{Module, Type, Function, AbstractString, Symbol}) && return nothing
+            x isa AbstractArray ? foreach(arrays!, x) : foreach(i -> isdefined(x, i) && arrays!(getfield(x, i)), 1:nfields(x))
+            return nothing
+        end
+        arrays!(m.embed); arrays!(m.output.w)
+        @test all(a -> objectid(a) ∉ target, head.owned)
+        # The embedding's array is the target's, not a copy the head made.
+        @test head.model.embed.data === m.embed.data
+        release!(head)
+        release!(m)
+    end
+end

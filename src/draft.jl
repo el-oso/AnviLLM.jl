@@ -12,7 +12,9 @@ residual stream entering the layer is `eh * [rmsnorm(embed(t)) .* enorm; rmsnorm
 (`eh` takes `2n` values). The layer's output through the head gives the logits for position
 `p + 1`; its normalized output is the `h` of the next draft. With `vocab`, a device vector of
 sorted 0-based token ids, the output head holds only those tokens' rows, one per id in that
-order, and the head scores no other token. Built by [`load_draft_head`](@ref).
+order, and the head scores no other token. Built by [`load_draft_head`](@ref), which records in `owned` the
+device arrays it allocated for the head: [`release!`](@ref) frees those and nothing the head shares with its target.
+A head built by hand has `owned = nothing`, and `release!` frees every array reachable from it.
 """
 struct DraftHead{M <: Model, V, E <: QWeight, I}
     model::M
@@ -20,8 +22,9 @@ struct DraftHead{M <: Model, V, E <: QWeight, I}
     hnorm::V
     eh::E
     vocab::I
+    owned::Union{Nothing, Vector{Any}}
 end
-DraftHead(model, enorm, hnorm, eh) = DraftHead(model, enorm, hnorm, eh, nothing)
+DraftHead(model, enorm, hnorm, eh, vocab = nothing) = DraftHead(model, enorm, hnorm, eh, vocab, nothing)
 
 """
     load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; shared = false, vocab = nothing, rope = RopeScaling(), rope_md = nothing) -> DraftHead
@@ -67,7 +70,8 @@ function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; sha
     )
     loader = WeightLoader(to_device; rope, rope_md)
     try
-        return draft_recipe(Val(Symbol(arch)), f, loader, target, shared, ids)
+        h = draft_recipe(Val(Symbol(arch)), f, loader, target, shared, ids)
+        return DraftHead(h.model, h.enorm, h.hnorm, h.eh, h.vocab, loader.allocated)
     catch
         # What the recipe allocated before it failed. Arrays shared with `target` are not the loader's.
         foreach(free_arrays!, loader.allocated)
@@ -170,11 +174,17 @@ end
 """
     release!(head::DraftHead) -> nothing
 
-Frees the device memory of the head's weights now, including any it took from its target
-model; neither may be used afterwards. A head whose experts are a layer of its target's offload gives the layer up, so
+Frees the device memory of the head's weights now. What it shares with its target model (the embedding, the output head, the
+slots of the experts in the target's offload) stays the target's, which the head does not outlive. A head whose experts are a layer of its target's offload gives the layer up, so
 another head can be loaded.
 """
 function release!(head::DraftHead)
+    if !isnothing(head.owned)
+        foreach(free_arrays!, head.owned)
+        foreach(b -> b.offload isa ExpertLayer && filter!(!=(b.offload), b.offload.off.heads), moe_blocks(head.model))
+        settle_frees!(get_backend(head.eh.data))
+        return nothing
+    end
     seen = IdSet{Any}()
     # The slots of the head's experts belong to the target's offload, which frees them with the target.
     for b in moe_blocks(head.model)
