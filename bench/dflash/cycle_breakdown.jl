@@ -2,7 +2,7 @@
 #
 #   julia -t 4 --project=AnviLLMServer bench/dflash/cycle_breakdown.jl TARGET DRAFTER
 #
-# Settings come from the environment (common.jl): the first DRAFT_MAX value (3), PROMPTS (the first two), NTOKENS (256).
+# Settings come from the environment (common.jl): each DRAFT_MAX value (3, 7, 15), PROMPTS (the first two), NTOKENS (256).
 # Per prompt, from the same `start!`:
 #
 #   pass 1  `cycle!` as the engine runs it, unsynchronized: ms per cycle, tokens per cycle, the first three cycles'
@@ -291,7 +291,6 @@ end
 
 function main(target, drafter)
     println("pathof(AnviLLM) = ", pathof(AnviLLM))
-    d = first(DRAFT_MAX)
     dir = target_dir(target)
     f0 = read_gguf(target)
     tok = GGUFTokenizer(f0)
@@ -302,15 +301,19 @@ function main(target, drafter)
     st = ModelState(m, ROCArray; nctx, chunk = 512, capture = head.target_layers)
     ds = DFlashState(head, m; ctx = nctx, chunk = 512)
     bare = ModelState(m, ROCArray; nctx = maximum(p -> length(ids[p]), ALL_PROMPTS) + 64, chunk = 512, graphs = false)
-    sp = Speculator(m, head, st, ds; nmax = d)
     report("after loading the target, the drafter and the states")
     names = haskey(ENV, "PROMPTS") ? PROMPTS : ALL_PROMPTS[1:2]
-    for p in names
-        breakdown(sp, tok, p, ids[p], d, NTOKENS)
+    for d in DRAFT_MAX
+        println("DRAFT_MAX = $d")
+        sp = Speculator(m, head, st, ds; nmax = d)
+        for p in names
+            breakdown(sp, tok, p, ids[p], d, NTOKENS)
+        end
+        plain_reference(sp, bare, ids[first(names)], d + 1, 64)
+        release!(sp)
     end
-    plain_reference(sp, bare, ids[first(names)], d + 1, 64)
     report("at the end")
-    foreach(release!, (sp, bare, ds, st, head, m))
+    foreach(release!, (bare, ds, st, head, m))
     return nothing
 end
 
