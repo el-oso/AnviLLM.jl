@@ -12,6 +12,7 @@
 #   run         every prompt: prefill, then NTOKENS (512) greedy tokens with the recorded steps; one line of timings and counters per prompt
 #
 # Tier sizes (MiB) come from the environment: STATIC_MIB, CACHE_MIB, HOST_MIB; CAL=1 reads the calibration file beside MODEL.
+# PREDICT=0 loads the model without next-layer expert prediction (`expert_predict = false`).
 # The memory counters are those of the cgroup the process runs in.
 # Prompts are rendered through the model's chat template (thinking on, generation prompt added) and tokenized as the server
 # does, with BOS; `agree` feeds the BOS-less sequence llama.cpp's prompts are, so both implementations see identical ids.
@@ -56,12 +57,13 @@ end
 function load(path)
     cal = get(ENV, "CAL", "0") == "1" ? string(first(splitext(path)), ".experts.toml") : nothing
     mib(k, d) = parse(Int, get(ENV, k, string(d)))
+    predict = parse(Bool, get(ENV, "PREDICT", "1"))
     f = read_gguf(path)
-    println("Threads.nthreads() = ", Threads.nthreads(), "; static ", mib("STATIC_MIB", 0), " MiB, cache ", mib("CACHE_MIB", 4096), " MiB, host ", mib("HOST_MIB", 0), " MiB, calibration ", cal)
+    println("Threads.nthreads() = ", Threads.nthreads(), "; static ", mib("STATIC_MIB", 0), " MiB, cache ", mib("CACHE_MIB", 4096), " MiB, host ", mib("HOST_MIB", 0), " MiB, calibration ", cal, ", prediction ", predict)
     t0 = time()
     m = load_model(
         f, ROCArray; nctx = 9000, expert_cache_mib = mib("CACHE_MIB", 4096), expert_static_mib = mib("STATIC_MIB", 0),
-        expert_host_mib = mib("HOST_MIB", 0), expert_calibration = cal,
+        expert_host_mib = mib("HOST_MIB", 0), expert_calibration = cal, expert_predict = predict,
     )
     AMDGPU.synchronize()
     @printf("load %.1f s\n", time() - t0)
