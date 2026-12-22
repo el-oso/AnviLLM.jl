@@ -36,8 +36,10 @@ function llama_ids(path, text, parse_special)
     close(io)
     flags = parse_special ? `--parse-special` : ``
     cmd = addenv(`$LLAMA_TOKENIZE -m $path -f $file --no-escape --ids $flags`, "LD_LIBRARY_PATH" => dirname(LLAMA_TOKENIZE))
-    out = read(pipeline(cmd; stderr = devnull), String)
-    rm(file)
+    proc = run(pipeline(ignorestatus(cmd); stdout = file * ".out", stderr = file * ".err"))
+    out, err = read(file * ".out", String), read(file * ".err", String)
+    foreach(rm, (file, file * ".out", file * ".err"))
+    iszero(proc.exitcode) || error("llama-tokenize exited with $(proc.exitcode): ", last(split(err, '\n'; keepempty = false), 5))
     return Int32.(parse.(Int, split(strip(strip(out), ['[', ']']), ", ")))
 end
 
