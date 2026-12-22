@@ -80,6 +80,7 @@ function Speculator(m::Model, head::Union{Nothing, DraftHead}, st::ModelState, d
         check_reserve(get_backend(st.x), "the speculator's warm-up")
     catch
         release!(sp)
+        settle_frees!(get_backend(st.x))
         rethrow()
     end
     return configure!(sp, sampling, seed)

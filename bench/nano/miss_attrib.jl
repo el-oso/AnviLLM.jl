@@ -17,7 +17,9 @@
 #   trace.csv  the demanded experts of each pass, as counts per layer and expert.
 # Free device memory, after collecting garbage and reclaiming what the backend keeps, is printed after the load, after the
 # first state, after a recorded step (a state with `graphs = true`, stepped once and released), and after the speculator
-# and its first cycle, with the least of them less `DEVICE_RESERVE` (spendable) and GPUActive from /proc/meminfo.
+# and its first cycle, with the least of them less `DEVICE_RESERVE` (spendable) and GPUActive from /proc/meminfo. A recorded
+# step or speculator refused for leaving less than the reserve free is printed with the free memory after it, and the run
+# goes on without it.
 #
 # Expected run time, from speed.log: load 112-158 s, the four prefills about 95 s, the decode passes about 30 s, about
 # 10 s for the recorded step's compile and run; with MTP=1 the draft head, the speculator's 1K prefill and warm-up and
@@ -40,6 +42,13 @@ function gpu_active_kib()
         startswith(line, "GPUActive:") && return parse(Int, split(line)[2])
     end
     return -1
+end
+
+# Prints a refusal for leaving less than `DEVICE_RESERVE` free (`AnviLLM.check_reserve`), so the run goes on to report the
+# free memory; rethrows any other error.
+function refused(e, what)
+    e isa ErrorException && occursin("GiB must stay free", e.msg) || rethrow()
+    return sayf("%s refused: %s", what, e.msg)
 end
 
 const FREE = Int[]
@@ -176,12 +185,18 @@ function main(path)
             if first_state
                 # One recorded step, for the device memory its graph takes.
                 g = ModelState(m, ROCArray; nctx = ctx + 16, chunk = 512, graphs = true)
-                prefill!(g, m, text[1:ctx], 0)
-                greedy!(g)
-                forward!(g, m, ctx)
-                AMDGPU.synchronize()
-                free_gib("after a recorded step")
-                release!(g)
+                try
+                    prefill!(g, m, text[1:ctx], 0)
+                    greedy!(g)
+                    forward!(g, m, ctx)
+                    AMDGPU.synchronize()
+                    free_gib("after a recorded step")
+                catch e
+                    refused(e, "the recorded step")
+                    free_gib("after the refused recorded step")
+                finally
+                    release!(g)
+                end
                 first_state = false
             end
         end
@@ -190,21 +205,32 @@ function main(path)
             nctx = 1024 + 2 * PASSES * N + 16
             st = ModelState(m, ROCArray; nctx, chunk = 512, graphs = false)
             ds = AnviLLM.DraftState(head, ROCArray; nctx, chunk = 512)
-            sp = AnviLLM.Speculator(m, head, st, ds; nmax = 1)
-            AnviLLM.start!(sp, text)
-            AnviLLM.cycle!(sp; nmax = 1)
-            AMDGPU.synchronize()
-            free_gib("after the speculator and its first cycle")
-            c0 = sp.cycles
-            passes(io, "cycle1", m, () -> length(AnviLLM.cycle!(sp; nmax = 1)))
-            sayf("cycle1: %d cycles, accepted %d of %d drafted", sp.cycles - c0, sp.accepted, sp.drafted)
-            foreach(release!, (sp, ds, st, head))
+            sp = try
+                AnviLLM.Speculator(m, head, st, ds; nmax = 1)
+            catch e
+                refused(e, "the speculator")
+                free_gib("after the refused speculator")
+                nothing
+            end
+            if !isnothing(sp)
+                AnviLLM.start!(sp, text)
+                AnviLLM.cycle!(sp; nmax = 1)
+                AMDGPU.synchronize()
+                free_gib("after the speculator and its first cycle")
+                c0 = sp.cycles
+                passes(io, "cycle1", m, () -> length(AnviLLM.cycle!(sp; nmax = 1)))
+                sayf("cycle1: %d cycles, accepted %d of %d drafted", sp.cycles - c0, sp.accepted, sp.drafted)
+                release!(sp)
+            end
+            foreach(release!, (ds, st, head))
         end
     finally
         foreach(close, io)
+        if !isempty(FREE)
+            spendable = minimum(FREE) - AnviLLM.DEVICE_RESERVE
+            sayf("least free device memory %.2f GiB; spendable above the reserve %.2f GiB", minimum(FREE) / 2^30, spendable / 2^30)
+        end
     end
-    spendable = minimum(FREE) - AnviLLM.DEVICE_RESERVE
-    sayf("least free device memory %.2f GiB; spendable above the reserve %.2f GiB", minimum(FREE) / 2^30, spendable / 2^30)
     return release!(m)
 end
 

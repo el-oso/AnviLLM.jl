@@ -933,7 +933,13 @@ function check_recording(g, backend, what)
         check_reserve(backend, what)
     catch
         exec, g.exec, g.key = g.exec, nothing, map(_ -> -1, g.key)
-        finalize(exec)
+        # The reserve error is the one to report, whatever destroying the graph does.
+        try
+            finalize(exec)
+        catch
+        end
+        # A destroyed graph may give device memory back to the backend, where a later upload can land.
+        settle_frees!(backend)
         rethrow()
     end
     return nothing
