@@ -52,12 +52,18 @@
         return v[i] - maximum(v[j] for j in eachindex(v) if j != i)
     end
 
-    # Greedy token sequences from two paths whose logits differ by rounding agree up to the first
-    # position at which the reference logits' top-2 gap is at most `tol`; `margins[i]` is that gap
-    # for `want[i]`. Past such a position the two sequences are different texts.
-    function tokens_agree(got, want, margins, tol)
+    # Greedy token sequences from two paths whose logits each lie within `tol` (relative to the
+    # largest logit) of the exact ones. The tokens differ legitimately only where the reference
+    # logits' top-2 gap, `margins[i]` over the largest logit, is at most `2tol`: each path may be
+    # `tol` off in opposite directions. The first `min_agree` tokens must agree whatever their
+    # gaps, so a path that is wrong from the first token is not excused by a small gap there;
+    # callers choose `min_agree` within the prefix whose gaps exceed `2tol`. Past a legitimate
+    # difference the sequences are different texts and are not compared.
+    function tokens_agree(got, want, margins, tol; min_agree)
         length(got) == length(want) || return false
+        min_agree <= length(want) || throw(ArgumentError("min_agree = $min_agree exceeds the $(length(want)) tokens"))
+        got[1:min_agree] == want[1:min_agree] || return false
         i = findfirst(i -> got[i] != want[i], eachindex(want))
-        return isnothing(i) || margins[i] <= tol
+        return isnothing(i) || margins[i] <= 2tol
     end
 end
