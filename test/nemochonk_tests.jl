@@ -1015,12 +1015,16 @@ end
     @test all(isfinite, want) && maximum(abs, want) > 0
     recurrent_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.RecurrentState]
     indexed_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.IndexedState]
-    # One-part chunk products round to Float16 once more than forward!'s float32 columns do.
-    for (parts, tol) in ((1, 2.0e-2), (2, 2.0e-3)), chunk in (8, 16, 70)
+    # One-part chunk products round to Float16 once more than forward!'s float32 columns do. On the CPU backend a chunk
+    # of at most COLS_MAX = 8 runs `matvec_cols!` in Float32 whatever the parts: at most 2.4e-6 of the largest value
+    # (logits, states and caches, one or two parts), margin 1e-4; other backends keep the parts' margins.
+    cpu = DEV_BACKEND isa AnviLLM.KernelAbstractions.CPU
+    for (parts, ptol) in ((1, 2.0e-2), (2, 2.0e-3)), chunk in (8, 16, 70)
         if chunk > AnviLLM.COLS_MAX && !AnviLLM.has_chunk_matmul(DEV_BACKEND)
             @test_skip "a chunk of $chunk needs has_chunk_matmul, which $DEV_BACKEND does not provide"
             continue
         end
+        tol = cpu && chunk <= AnviLLM.COLS_MAX ? 1.0e-4 : ptol
         st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = parts, cache_k = F32Format(), cache_v = F32Format())
         logits = prefill!(st, m, toks)
         got = Array(logits)
@@ -1099,8 +1103,10 @@ end
     st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
     prefill!(st, m, toks[1:40], 0)
     fresh = Array(prefill!(st, m, toks[41:70], 40))
+    @test maximum(abs, fresh) > 0.1
     forward!(st, m, toks[71], 70)
     fresh_next = Array(st.logits)
+    @test maximum(abs, fresh_next) > 0.1
     reset!(st)
     prefill!(st, m, toks[1:40], 0)
     snap = snapshot(st)

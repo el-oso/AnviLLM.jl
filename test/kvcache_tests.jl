@@ -145,7 +145,7 @@ end
 
     fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat(), F8E4M3Format())
     # On the CPU backend (pocl_standalone_jll 7.2.3, KernelAbstractions 0.10.10) `attn_heads_kernel!` crashes when keys and
-    # values share a block format with a scale (all of these but FP8); Q8_0 keys with Q4_0 values run. POCL miscompiles a
+    # values share a block format with a scale (all of these but FP8); Q8_0 keys with Q4_0 values run. POCL crashes on a
     # kernel that quantizes a block (scale, codes, then the NaN scale of a non-finite block) after workgroup barriers in
     # two branches; every access there is in bounds and bounds-checked, and POCL kernels throw a `BoundsError` on an
     # out-of-bounds store. Those formats are skipped there.

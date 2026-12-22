@@ -369,7 +369,7 @@ end
     # positions check that path against a file whose `top_k` never selects, for each cache format; the chunk and
     # `forward!` comparison above, over 80 positions, covers sparse selection.
     # On the CPU backend (pocl_standalone_jll 7.2.3, KernelAbstractions 0.10.10) `attn_heads_kernel!` crashes with
-    # Q8_0 or Q4_0 caches for both keys and values. POCL miscompiles a kernel that quantizes a block (scale, codes,
+    # Q8_0 or Q4_0 caches for both keys and values. POCL crashes on a kernel that quantizes a block (scale, codes,
     # then the NaN scale of a non-finite block) after workgroup barriers in two branches; every access there is in
     # bounds and bounds-checked, and POCL kernels throw a `BoundsError` on an out-of-bounds store. Those formats are
     # skipped there.
@@ -404,18 +404,23 @@ end
     release!(sparse)
 end
 
-@testitem "a trail rolls back qwen4exp's recurrent and per-layer embedding state to any position of a chunk" setup = [Dev] begin
-    using AnviLLM, GGUFForge
+@testitem "a trail rolls back qwen4exp's recurrent and per-layer embedding state to any position of a chunk" setup = [Dev, RandomQwen4] begin
+    using AnviLLM, GGUFForge, Random
 
-    f = AnviLLM.qwen4exp_synthetic(16)
+    # Random weights: the zeros of the plain synthetic file make every logit zero.
+    f = randomize!(AnviLLM.qwen4exp_synthetic(16), Xoshiro(11))
     m = load_model(f, DevArray; warm = false, nctx = 256)
     toks = Int32.(mod.(7 .* (1:30) .+ 3, 500))
     # A chunk above COLS_MAX = 8 needs `has_chunk_matmul`; with 8 the 20-token prompt is three chunks, and the trail
-    # still follows the last 4-token one.
-    st = ModelState(m, DevArray; nctx = 256, chunk = AnviLLM.has_chunk_matmul(DEV_BACKEND) ? 16 : 8)
+    # still follows the last 4-token one. Chunks of 8 run `matvec_cols!` in Float32: at most 6.7e-6 of the largest
+    # logit from single-token steps (CPU backend), margin 1e-4. Chunks of 16 run Float16 tile parts: margin 2e-2, as
+    # in the chunk test above.
+    chunk = AnviLLM.has_chunk_matmul(DEV_BACKEND) ? 16 : 8
+    tol = chunk <= AnviLLM.COLS_MAX ? 1.0e-4 : 2.0e-2
+    st = ModelState(m, DevArray; nctx = 256, chunk)
     AnviLLM.enable_trail!(st, 4)
     prefill!(st, m, toks[1:20])
-    prefill!(st, m, toks[21:24])   # the trail's slots follow this chunk
+    prefill!(st, m, toks[21:24], 20)   # the trail's slots follow this chunk
     for j in 0:3
         AnviLLM.rollback!(st, j)
         ref = ModelState(m, DevArray; nctx = 256)
@@ -425,12 +430,13 @@ end
         # The state after 20 + j tokens continues as a state that ran them one by one.
         forward!(ref, m, toks[25], 20 + j)
         forward!(st, m, toks[25], 20 + j)
-        @test Array(st.logits) ≈ Array(ref.logits) rtol = 1.0e-5
+        @test maximum(abs, Array(ref.logits)) > 0.1
+        @test relmax(Array(st.logits), Array(ref.logits)) <= tol
         release!(ref)
         # Run the kept tokens again from the chunk's start so that the next slot is rolled back from the same chunk.
         reset!(st)
         prefill!(st, m, toks[1:20])
-        prefill!(st, m, toks[21:24])
+        prefill!(st, m, toks[21:24], 20)
     end
     @test_throws "no trail slot 4" AnviLLM.rollback!(st, 4)
     release!(st)
@@ -466,8 +472,8 @@ end
     sp = Speculator(m, head, st, ds; nmax = 3)
     got = generate!(sp, prompt, ntokens)
     # Verification runs at most nmax + 1 = 4 columns through `matvec_cols!` in Float32: logits within
-    # 2.0e-5 of the largest logit of single-token steps (measured on the CPU backend over chunks of
-    # 2 and 4 columns), margin 1e-4. The tokens are plain decoding's, except where the top-2 gap is
+    # 7.9e-6 of the largest logit of single-token steps (measured on the CPU backend over chunks of 2 and
+    # 4 columns from positions 48 to 68), margin 1e-4. The tokens are plain decoding's, except where the top-2 gap is
     # within twice that margin; all 24 gaps exceed 3.9e-3, so all tokens must agree.
     @test maximum(abs, Array(ref.logits)) > 0.1
     @test tokens_agree(got, want, margins, 1.0e-4; min_agree = 24)
@@ -598,6 +604,39 @@ end
         @test relmax(logits, Array(ref.logits)) <= 1.0e-4
         release!(st)
     end
+    release!(ref)
+    release!(m)
+end
+
+@testitem "qwen4exp's delta nets stay finite and chunk as forward! does when their states barely decay" setup = [Dev, RandomQwen4] begin
+    using AnviLLM, GGUFForge, Random
+
+    # `ssm_a` at the small-magnitude end of real files (about -7e-6, src/householder_dn.jl): each position keeps
+    # 0.99998 or more of a state, so the states carry the whole prompt.
+    f = randomize!(AnviLLM.qwen4exp_synthetic(16), Xoshiro(11))
+    for info in f.tensor_infos
+        endswith(info.name, "ssm_a") && (reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, info.name)) .= -1.0f-5)
+    end
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    recurrent_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.RecurrentState]
+    toks = Int32.(mod.(7 .* (1:80) .+ 3, 500))
+    ref = ModelState(m, DevArray; nctx = 256)
+    largest = Ref(0.0f0)
+    for (p, t) in enumerate(toks)
+        forward!(ref, m, t, p - 1)
+        largest[] = max(largest[], maximum(r -> maximum(abs, Array(r.s)), recurrent_states(ref)))
+    end
+    want = Array(ref.logits)
+    @test all(isfinite, want) && maximum(abs, want) > 0.1
+    # Without decay the delta rule's update `S (I - β k kᵀ) + β k vᵀ` (unit keys, 0 < β < 1) grows a state at most
+    # linearly: 4.2 is the largest value measured on the CPU backend over the 80 positions. A state that grows
+    # geometrically, as with `ssm_a = +1`, passes 1e3 within about six positions.
+    @test largest[] < 1.0e3
+    # A chunk of 8 columns runs `matvec_cols!` in Float32: 4.0e-6 of the largest logit measured on the CPU backend;
+    # margin 1e-4 as in the chunk test above.
+    st = ModelState(m, DevArray; nctx = 256, chunk = 8)
+    @test relmax(Array(prefill!(st, m, toks)), want) <= 1.0e-4
+    release!(st)
     release!(ref)
     release!(m)
 end
