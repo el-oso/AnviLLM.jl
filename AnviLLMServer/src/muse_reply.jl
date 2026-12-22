@@ -1,23 +1,27 @@
 # The Muse Glimmer reply format (`MuseReply`), parsed by the same grammar llama.cpp uses for it
-# (`common_chat_params_init_muse_glimmer`, common/chat.cpp).
+# (`muse_dialect::init`, common/parsers/muse.cpp).
 #
 # An assistant turn is a run of messages, each `<|start|>assistant to=RECIPIENT<|message|>TEXT`
-# closed by `<|eom|>` (more messages follow) or `<|eot|>` (end of turn). The generation prompt
-# is `<|start|>assistant`; the model continues with
+# closed by `<|eom|>` (more messages follow) or `<|eot|>` (end of turn, a stop token that the
+# reply text does not hold). The generation prompt is `<|start|>assistant`; the model continues with
 #
-#   ( to=self<|message|>REASONING<|eom|><|start|>assistant)*     reasoning, any number of times
-#   ( to=user)?<|message|>CONTENT                                 the answer, up to <|eot|> or <|eom|>
-#   <|eom|><|start|>assistant to=NAME<|message|>CALLS             further calls after an answer
+#   ( to=self<|message|>REASONING<|eom|><|start|>assistant)*      reasoning, and
+#   ( to=commentary<|message|>CONTENT<|eom|><|start|>assistant)*  user-visible updates, in any order
+#   ( to=user)?<|message|>CONTENT                                  the answer, up to <|eom|>
+#   <|eom|><|start|>assistant to=NAME<|message|>CALLS              further calls after an answer
 #
-# or, instead of an answer, calls: `to=NAME<|message|><atem:function_calls>` followed by
+# or, instead of an answer, calls: ` to=NAME<|message|><atem:function_calls>` followed by
 # `<atem:invoke name="NAME">`, one `<atem:parameter name="KEY">VALUE</atem:parameter>` per
 # argument, `</atem:invoke>` and `</atem:function_calls>`. A string-typed parameter's value is the
 # literal text; any other is JSON. Several calls are separated by `<|eom|><|start|>assistant`.
+# Commentary is content: it is joined to the answer.
 #
 # The grammar is a small PEG interpreter (`peg_*`) with llama.cpp's three outcomes (match, no
 # match, input ends before a decision) so that a text cut anywhere parses to what llama.cpp's
 # streaming parser reports. Text that matches neither the answer nor a call of one of the
-# request's tools does not parse: it raises an error, as llama-server does.
+# request's tools does not parse: it raises an error, as llama-server does. With a vocabulary,
+# llama.cpp matches `<|start|>`, `<|message|>` and `<|eom|>` by their special-token ids; this parser
+# sees the text alone and matches their text.
 
 struct MuseReply <: ReplyFormat end
 
@@ -121,9 +125,10 @@ function peg_space(s, i)
     return peg_ok(skip_space(s, i))
 end
 
-# Up to the first of `delims` (not consumed). A trailing piece of the text that could still
-# become a delimiter ends the match as well; without either the text ends inside the match.
-function peg_until(delims...)
+# Up to the first of `delims` (not consumed). Unless the text is `final`, a trailing piece of it
+# that could still become a delimiter ends the match as well; without either the text ends inside
+# the match.
+function peg_until(delims...; final = false)
     return function (s, i)
         n = ncodeunits(s)
         hit = nothing
@@ -132,7 +137,7 @@ function peg_until(delims...)
             !isnothing(r) && (isnothing(hit) || first(r) < hit) && (hit = first(r))
         end
         isnothing(hit) || return peg_ok(hit)
-        keep = partial_suffix(slice(s, i, n), delims)
+        keep = final ? 0 : partial_suffix(slice(s, i, n), delims)
         return keep > 0 ? peg_ok(n - keep + 1) : peg_more(n + 1)
     end
 end
@@ -278,58 +283,57 @@ const MUSE_START = peg_lit("<|start|>assistant")
 const MUSE_CLOSE_PARAM = peg_atomic(peg_tag(:arg_close, peg_lit("</atem:parameter>")))
 
 # One parameter: `<atem:parameter name="KEY">VALUE</atem:parameter>`.
-function muse_parameter(key, string_valued)
+function muse_parameter(key, string_valued, final)
     open = peg_atomic(
         peg_tag(
             :arg_open, peg_seq(peg_lit("<atem:parameter name=\""), peg_atomic(peg_tag(:arg_name, peg_lit(key))), peg_lit("\">"))
         )
     )
-    value = string_valued ? peg_tag(:arg_string, peg_until("</atem:parameter>")) : peg_tag(:arg_value, json_value)
+    value = string_valued ? peg_tag(:arg_string, peg_until("</atem:parameter>"; final)) : peg_tag(:arg_value, json_value)
     return peg_tag(:arg, peg_seq(open, value, MUSE_CLOSE_PARAM))
 end
 
-# One call to the tool `name`: ` to=RECIPIENT<|message|><atem:function_calls>` and the invocation.
-function muse_call(name, schema)
+# One call to the tool `name`: the message `<|start|>assistant to=NAME<|message|>` and the invocation.
+function muse_call(name, schema, final)
     props = schema isa AbstractDict ? get(schema, "properties", nothing) : nothing
     args = peg_eps
     if props isa AbstractDict && !isempty(props)
-        choices = [muse_parameter(String(k), schema_resolves_to_string(v, schema)) for (k, v) in props]
+        choices = [muse_parameter(String(k), schema_resolves_to_string(v, schema), final) for (k, v) in props]
         args = peg_star(peg_seq(peg_choice(choices...), peg_space))
     end
     open = peg_atomic(
-        peg_tag(
-            :tool_open, peg_seq(
-                peg_lit(" to="), peg_until("<|message|>"), peg_lit("<|message|><atem:function_calls>"), peg_space,
-                peg_lit("<atem:invoke name=\""), peg_atomic(peg_tag(:tool_name, peg_lit(name))), peg_lit("\">"), peg_space,
-            )
-        )
+        peg_tag(:tool_open, peg_seq(peg_lit("<|start|>assistant to="), peg_atomic(peg_tag(:tool_name, peg_lit(name))), peg_lit("<|message|>")))
     )
+    invoke = peg_seq(peg_lit("<atem:function_calls>"), peg_space, peg_lit("<atem:invoke name=\"" * name * "\">"), peg_space)
     close = peg_atomic(peg_tag(:tool_close, peg_seq(peg_lit("</atem:invoke>"), peg_space, peg_lit("</atem:function_calls>"))))
-    return peg_tag(:tool, peg_seq(open, peg_space, peg_tag(:tool_args, args), peg_space, close))
+    return peg_tag(:tool, peg_seq(open, invoke, peg_space, peg_tag(:tool_args, args), peg_space, close))
 end
 
-function muse_grammar(tools::AbstractDict)
-    analysis = peg_seq(peg_lit(" to=self<|message|>"), peg_tag(:reasoning, peg_until("<|eom|>")), peg_lit("<|eom|>"))
-    thoughts = peg_star(peg_seq(MUSE_START, analysis))
-    answer = peg_seq(
-        peg_opt(peg_lit(" to=user")), peg_lit("<|message|>"), peg_tag(:content, peg_until("<|eot|>", "<|eom|>")),
-    )
-    isempty(tools) && return peg_seq(thoughts, MUSE_START, answer)
-    call = peg_choice((muse_call(String(name), schema) for (name, schema) in tools)...)
-    calls = peg_seq(call, peg_star(peg_seq(peg_lit("<|eom|>"), MUSE_START, call)))
-    trailing = peg_opt(peg_seq(peg_lit("<|eom|>"), MUSE_START, calls))
-    return peg_seq(thoughts, MUSE_START, peg_choice(calls, peg_seq(answer, trailing)))
+# `final`: the text is the whole reply, not a prefix of a streamed one.
+function muse_grammar(tools::AbstractDict, final::Bool)
+    analysis = peg_seq(peg_lit(" to=self<|message|>"), peg_tag(:reasoning, peg_until("<|eom|>"; final)), peg_lit("<|eom|>"))
+    # A commentary message is content the user sees before the answer or between calls.
+    preamble = peg_seq(peg_lit(" to=commentary<|message|>"), peg_tag(:content, peg_until("<|eom|>"; final)), peg_lit("<|eom|>"))
+    asides = peg_star(peg_seq(MUSE_START, peg_choice(analysis, preamble)))
+    answer = peg_seq(peg_opt(peg_lit(" to=user")), peg_lit("<|message|>"), peg_tag(:content, peg_until("<|eom|>"; final)))
+    isempty(tools) && return peg_seq(asides, MUSE_START, answer)
+    call = peg_choice((muse_call(String(name), schema, final) for (name, schema) in tools)...)
+    calls = peg_seq(call, peg_star(peg_seq(peg_lit("<|eom|>"), call)))
+    trailing = peg_opt(peg_seq(peg_lit("<|eom|>"), calls))
+    return peg_seq(asides, peg_choice(calls, peg_seq(MUSE_START, answer, trailing)))
 end
 
-# The grammar of the latest tool set; a request keeps the same `tools` object throughout.
+# The grammars (for a streamed prefix and for the whole reply) of the latest tool set; a request
+# keeps the same `tools` object throughout.
 const MUSE_GRAMMAR_CACHE = Ref{Any}((nothing, nothing))
 
-function cached_muse_grammar(tools)
-    cached_tools, grammar = MUSE_GRAMMAR_CACHE[]
-    cached_tools === tools && return grammar
-    grammar = muse_grammar(tools)
-    MUSE_GRAMMAR_CACHE[] = (tools, grammar)
-    return grammar
+function cached_muse_grammar(tools, final::Bool)
+    cached_tools, grammars = MUSE_GRAMMAR_CACHE[]
+    if cached_tools !== tools
+        grammars = (muse_grammar(tools, false), muse_grammar(tools, true))
+        MUSE_GRAMMAR_CACHE[] = (tools, grammars)
+    end
+    return grammars[final ? 2 : 1]
 end
 
 # --- from the matched nodes to a reply ----------------------------------------------------------
@@ -421,7 +425,7 @@ end
 
 function parse_reply(::MuseReply, genprompt, text, tools, partial)
     s = genprompt * text
-    r = cached_muse_grammar(tools)(s, 1)
+    r = cached_muse_grammar(tools, !partial)(s, 1)
     if r.status === :fail
         unparsed = slice(s, 1, min(ncodeunits(s), 200))
         throw(ApiError(500, "server_error", "The model produced output that does not match the expected Muse Glimmer format: " * repr(unparsed)))

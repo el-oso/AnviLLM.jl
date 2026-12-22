@@ -1,5 +1,5 @@
 # Regenerates cases.json: raw Muse Glimmer reply texts with the message llama.cpp's parser
-# (common_chat_peg_parse for the template in models/templates/muse-glimmer.jinja) makes of each.
+# (common_chat_peg_parse for the template in models/templates/muse-glimmer-1.5.jinja) makes of each.
 #
 #   julia --project=AnviLLMServer/test AnviLLMServer/test/muse_replies/generate.jl ORACLE TEMPLATE
 #
@@ -27,6 +27,15 @@ const TOOLS = [
     ),
     tool("ping", Dict()),
 ]
+
+# The tools of llama.cpp's tests/test-chat.cpp.
+const ARG = Dict("type" => "integer", "description" => "The arg.")
+const SPECIAL_TOOLS = [
+    tool("special_function", Dict("arg1" => ARG)),
+    tool("special_function_with_opt", Dict("arg1" => ARG, "arg2" => Dict("type" => "integer", "description" => "The optional arg."))),
+]
+const CALL_SPECIAL = "<atem:function_calls>\n<atem:invoke name=\"special_function\">\n<atem:parameter name=\"arg1\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+const CALL_SPECIAL_OPT = "<atem:function_calls>\n<atem:invoke name=\"special_function_with_opt\">\n<atem:parameter name=\"arg1\">1</atem:parameter>\n<atem:parameter name=\"arg2\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
 
 const THINK = " to=self<|message|>The user wants the weather.<|eom|><|start|>assistant"
 
@@ -58,6 +67,20 @@ const CASES = [
     ("invalid JSON value", " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"days\">three</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", TOOLS, "auto", false),
     ("text before any message", "Hello there", TOOLS, "auto", false),
     ("recipient other than user", " to=somebody<|message|>Hi", [], "auto", false),
+    ("call to a recipient other than the tool", " to=run<|message|>" * CALL_WEATHER, TOOLS, "auto", false),
+    # Commentary is content the user sees; it may come before or among reasoning messages.
+    ("commentary then answer", " to=commentary<|message|>Hello, world!\nWhat's up?<|eom|><|start|>assistant to=user<|message|>Done!", [], "auto", false),
+    ("commentary then call", " to=commentary<|message|>Let me look that up.<|eom|><|start|>assistant to=get_weather<|message|>" * CALL_WEATHER, TOOLS, "auto", true),
+    ("reasoning, commentary, answer", " to=self<|message|>Thinking.<|eom|><|start|>assistant to=commentary<|message|>Working on it.<|eom|><|start|>assistant to=user<|message|>Hello!", TOOLS, "auto", true),
+    ("commentary between reasoning", " to=self<|message|>One.<|eom|><|start|>assistant to=commentary<|message|>Still here.<|eom|><|start|>assistant to=self<|message|>Two.<|eom|><|start|>assistant to=ping<|message|>" * CALL_NOARGS, TOOLS, "auto", false),
+    ("commentary after a call", " to=ping<|message|>" * CALL_NOARGS * "<|eom|><|start|>assistant to=commentary<|message|>Done.", TOOLS, "auto", false),
+    ("unterminated commentary", " to=commentary<|message|>Let me", TOOLS, "auto", false),
+    # The Muse Glimmer 1.5 cases of llama.cpp's tests/test-chat.cpp.
+    ("test-chat: reasoning then answer", " to=self<|message|>I'm\nthinking<|eom|><|start|>assistant to=user<|message|>Hello, world!\nWhat's up?", [], "auto", false),
+    ("test-chat: reasoning, commentary, call", " to=self<|message|>I'm\nthinking<|eom|><|start|>assistant to=commentary<|message|>Let me look that up.<|eom|><|start|>assistant to=special_function<|message|>" * CALL_SPECIAL, SPECIAL_TOOLS[1:1], "auto", false),
+    ("test-chat: required call after reasoning", " to=self<|message|>I'm\nthinking<|eom|><|start|>assistant to=special_function<|message|>" * CALL_SPECIAL, SPECIAL_TOOLS[1:1], "required", false),
+    ("test-chat: parallel calls, one name a prefix of the other", " to=special_function<|message|>" * CALL_SPECIAL * "<|eom|><|start|>assistant to=special_function_with_opt<|message|>" * CALL_SPECIAL_OPT, SPECIAL_TOOLS, "auto", true),
+    ("test-chat: call with an optional argument", " to=special_function_with_opt<|message|>" * CALL_SPECIAL_OPT, SPECIAL_TOOLS, "auto", false),
 ]
 
 function run_oracle(oracle, template, lines)

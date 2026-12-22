@@ -12,7 +12,8 @@ function dflash_variant(f::GGUFForge.GGUFFile)
 end
 
 # Tensors and keys the DFLASH2 graph here has no code for; a file holding one would be run
-# without it.
+# without it. llama.cpp scales any matmul by a `NAME.scale` tensor next to `NAME.weight` and its
+# input by `NAME.input_scale`; `check_dflash` refuses every such tensor.
 const DFLASH_UNSUPPORTED_TENSORS = ("rope_freqs.weight", "fc_norm.weight", "token_embd_norm.weight", "token_embd.weight", "output.weight", "d2t")
 const DFLASH_UNSUPPORTED_LAYER_TENSORS = (
     "attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_output.bias", "attn_gate.weight", "post_attention_norm.weight",
@@ -105,6 +106,10 @@ function check_dflash(f::GGUFForge.GGUFFile, target::Model)
     nl = Int(key("block_count"))
     for name in DFLASH_UNSUPPORTED_TENSORS
         haskey(f.index, name) && throw(ArgumentError(lazy"the drafter has tensor $name, which is not supported"))
+    end
+    for name in keys(f.index)
+        (endswith(name, ".scale") || endswith(name, ".input_scale")) &&
+            throw(ArgumentError(lazy"the drafter has tensor $name, which is not supported"))
     end
     for L in 0:(nl - 1), s in DFLASH_UNSUPPORTED_LAYER_TENSORS
         haskey(f.index, "blk.$L.$s") && throw(ArgumentError(lazy"the drafter has tensor blk.$L.$s, which is not supported"))

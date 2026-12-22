@@ -4,6 +4,9 @@
 #
 #   julia --project=AnviLLMServer/test AnviLLMServer/test/chat_templates/generate.jl [template ...]
 #
+# Templates in FILE_TEMPLATES are rendered by a program linked against llama.cpp instead (see
+# generate_offline), with no server and no model.
+#
 # The template text is read from the GGUF file that carries it (or from content_templates/ for
 # the synthetic templates named in CONTENT_TEMPLATES) and handed to llama-server
 # with --chat-template-file, so the model that hosts the server only has to share the
@@ -95,8 +98,35 @@ end
 # probe distinguishes; they render the content_* requests only, hosted on the Ornith model.
 const CONTENT_TEMPLATES = ["typed_only", "string_only", "string_or_parts", "string_and_typed"]
 
+# Templates kept as files next to this script and rendered without a server or a model: the
+# program built from render_oracle.cpp (path in RENDER_ORACLE) applies each request as
+# /apply-template does, with an empty BOS. template name => (template file, request directories)
+const FILE_TEMPLATES = ["glimmer15" => ("muse-glimmer-1.5.jinja", ["requests", "muse_requests", "glimmer15_requests"])]
+
+function generate_offline(name, template_file, dirs)
+    oracle = get(ENV, "RENDER_ORACLE", "")
+    isempty(oracle) && error("set RENDER_ORACLE to the program built from render_oracle.cpp")
+    files = [(dir, file) for dir in dirs for file in sort(readdir(joinpath(HERE, dir))) if endswith(file, ".json")]
+    input = join((JSON.json(JSON.parsefile(joinpath(HERE, dir, file))) for (dir, file) in files), "\n") * "\n"
+    lines = split(chomp(read(pipeline(IOBuffer(input), `$oracle $(joinpath(HERE, template_file))`), String)), '\n')
+    length(lines) == length(files) || error("the oracle answered $(length(lines)) of $(length(files)) requests")
+    outdir = joinpath(HERE, "expected", name)
+    mkpath(outdir)
+    for ((dir, file), line) in zip(files, lines)
+        r = JSON.parse(line)
+        # A request llama.cpp refuses is recorded as `ERROR: <message>`.
+        prompt = haskey(r, "error") ? "ERROR: " * r["error"] : r["prompt"]
+        write(joinpath(outdir, replace(file, ".json" => ".txt")), prompt)
+        println(name, "/", file, ": ", ncodeunits(prompt), " bytes")
+    end
+    return
+end
+
 function main(args)
-    wanted = isempty(args) ? vcat(first.(TEMPLATES), CONTENT_TEMPLATES) : args
+    wanted = isempty(args) ? vcat(first.(TEMPLATES), CONTENT_TEMPLATES, first.(FILE_TEMPLATES)) : args
+    for (name, (file, dirs)) in FILE_TEMPLATES
+        name in wanted && generate_offline(name, file, dirs)
+    end
     for (name, (template_gguf, host_gguf)) in TEMPLATES
         name in wanted || continue
         template = read_gguf(joinpath(MODELS, template_gguf)).metadata["tokenizer.chat_template"]

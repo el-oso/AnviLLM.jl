@@ -530,20 +530,33 @@ end
 
 # --- Muse Glimmer ---------------------------------------------------------------------------
 
+# llama.cpp's `muse_dialect::init` (common/parsers/muse.cpp). The grammar is not lazy: every
+# message of the turn starts with a recipient, and the grammar allows only `self`, `commentary`,
+# `user` and the request's tools. Without a vocabulary, `p.token` is a literal. The nodes are added
+# in the order of llama.cpp's build with GCC, which evaluates the right operand of `+`, `<<` and `|`
+# and the last argument of a call first.
 function muse_tool_grammar(tools, choice::Symbol, parallel::Bool)
     a = GpArena()
-    start = gp_rule(a, "start", gp_literal(a, "<|start|>assistant"))
-    let x = gp_plus(a, gp_literal(a, " to=self<|message|>"), reasoning_node(a, gp_until(a, "<|eom|>")))
-        gp_rule(a, "analysis", gp_plus_lit(a, x, "<|eom|>"))
+    start_token = gp_literal(a, "<|start|>")
+    message = gp_literal(a, "<|message|>")
+    eom = gp_literal(a, "<|eom|>")
+    start = gp_rule(a, "start", gp_plus(a, start_token, gp_literal(a, "assistant")))
+    # `recipient + message + body + eom`
+    function aside_message(recipient, body)
+        body = body(a, gp_until_node(a, eom))
+        x = gp_plus(a, gp_literal(a, recipient), message)
+        return gp_plus(a, gp_plus(a, x, body), eom)
     end
+    gp_rule(a, "analysis", aside_message(" to=self", reasoning_node))
     analysis = gp_ref(a, "analysis")
+    preamble = gp_rule(a, "preamble", aside_message(" to=commentary", content_node))
+    aside = gp_rule(a, "aside", gp_or(a, analysis, preamble))
     recipient = gp_optional(a, gp_literal(a, " to=user"))
-    final_msg = let x = gp_plus_lit(a, recipient, "<|message|>")
-        gp_rule(a, "final", gp_plus(a, x, content_node(a, gp_until_one_of(a, ["<|eot|>", "<|eom|>"]))))
+    final_msg = let body = content_node(a, gp_until_node(a, eom))
+        gp_rule(a, "final", gp_plus(a, gp_plus(a, recipient, message), body))
     end
-    string_value = let
-        x = gp_plus(a, tool_arg_string_value(a, gp_until(a, "</atem:parameter>")), tool_arg_close(a, gp_literal(a, "</atem:parameter>")))
-        gp_ac(a, x, ["</atem:parameter>"])
+    string_value = let close = tool_arg_close(a, gp_literal(a, "</atem:parameter>"))
+        gp_through(a, tool_arg_string_value(a, gp_until_node(a, gp_literal(a, "</atem:parameter>"))), close)
     end
     tool_choice = gp_choice(a, Int[])
     for (i, fn) in tool_functions(tools)
@@ -554,54 +567,49 @@ function muse_tool_grammar(tools, choice::Symbol, parallel::Bool)
             if may_be_string(prop.schema)
                 value_parser = string_value
             else
+                close = tool_arg_close(a, gp_literal(a, "</atem:parameter>"))
                 schema = gp_schema(a, gp_json(a), "tool-$i-arg-$(j - 1)-schema", prop.schema)
-                value_parser = gp_plus(a, tool_arg_value(a, schema), tool_arg_close(a, gp_literal(a, "</atem:parameter>")))
+                value_parser = gp_plus(a, tool_arg_value(a, schema), close)
             end
-            open = gp_literal(a, "<atem:parameter name=\"")
-            x = gp_plus(a, open, tool_arg_name(a, gp_literal(a, prop.name)))
-            x = gp_plus_lit(a, x, "\">")
+            quote_close = gp_literal(a, "\">")
+            key = tool_arg_name(a, gp_literal(a, prop.name))
+            x = gp_plus(a, gp_plus(a, gp_literal(a, "<atem:parameter name=\""), key), quote_close)
             push!(arg_rules, tool_arg(a, gp_plus(a, tool_arg_open(a, x), value_parser)))
         end
         args = gp_eps(a)
         if !isempty(arg_rules)
-            c = gp_choice(a, arg_rules)
-            args = gp_zero_or_more(a, gp_plus(a, c, gp_space(a)))
+            sp = gp_space(a)
+            args = gp_zero_or_more(a, gp_plus(a, gp_choice(a, arg_rules), sp))
         end
-        x = gp_plus(a, gp_literal(a, " to="), gp_until(a, "<|message|>"))
-        x = gp_plus(a, x, gp_literal(a, "<|message|><atem:function_calls>"))
-        x = gp_plus(a, x, gp_space(a))
-        x = gp_plus(a, x, gp_literal(a, "<atem:invoke name=\""))
-        x = gp_plus(a, x, tool_name(a, gp_literal(a, name)))
-        x = gp_plus_lit(a, x, "\">")
-        x = gp_plus(a, x, gp_space(a))
-        open = tool_open(a, x)
-        t = gp_shift(a, open, tool_args(a, args))
-        close = tool_close(a, gp_plus(a, gp_plus(a, gp_literal(a, "</atem:invoke>"), gp_space(a)), gp_literal(a, "</atem:function_calls>")))
-        t = gp_shift(a, t, close)
-        tool_choice = gp_or(a, tool_choice, gp_rule(a, "tool-$i", tool_node(a, t)))
+        open = let n = tool_name(a, gp_literal(a, name))
+            x = gp_plus(a, start_token, gp_literal(a, "assistant to="))
+            tool_open(a, gp_plus(a, gp_plus(a, x, n), message))
+        end
+        close = let l = gp_literal(a, "</atem:function_calls>"), sp = gp_space(a)
+            tool_close(a, gp_plus(a, gp_plus(a, gp_literal(a, "</atem:invoke>"), sp), l))
+        end
+        targs = tool_args(a, args)
+        head = let sp2 = gp_space(a), inv = gp_literal(a, "<atem:invoke name=\"" * name * "\">"), sp = gp_space(a)
+            gp_plus(a, gp_plus(a, gp_plus(a, gp_literal(a, "<atem:function_calls>"), sp), inv), sp2)
+        end
+        body = gp_rule(a, "tool-$i", gp_shift(a, gp_shift(a, head, targs), close))
+        tool_choice = gp_or(a, tool_choice, gp_plus(a, open, body))
     end
-    tool_calls = if parallel
-        more = gp_zero_or_more(a, gp_plus(a, gp_plus(a, gp_literal(a, "<|eom|>"), start), tool_choice))
-        gp_trigger_rule(a, "tool-call", gp_plus(a, tool_choice, more))
+    more = parallel ? gp_zero_or_more(a, gp_plus(a, eom, tool_choice)) : gp_eps(a)
+    tool_calls = gp_rule(a, "tool-calls", gp_plus(a, tool_choice, more))
+    root = if choice === :required
+        # One reasoning message at most before the calls.
+        gp_plus(a, gp_optional(a, gp_plus(a, start, analysis)), tool_calls)
     else
-        gp_trigger_rule(a, "tool-call", tool_choice)
-    end
-    if choice === :required
-        thoughts = gp_zero_or_more(a, gp_plus(a, start, analysis))
-        root = gp_plus(a, gp_plus(a, thoughts, start), tool_calls)
-    else
-        trailing = gp_optional(a, gp_plus(a, gp_plus(a, gp_literal(a, "<|eom|>"), start), tool_calls))
-        thoughts = gp_zero_or_more(a, gp_plus(a, start, analysis))
-        answer = gp_or(a, tool_calls, gp_plus(a, final_msg, trailing))
-        root = gp_plus(a, gp_plus(a, thoughts, start), answer)
+        trailing = gp_optional(a, gp_plus(a, eom, tool_calls))
+        answer = gp_or(a, tool_calls, gp_plus(a, gp_plus(a, start, final_msg), trailing))
+        gp_plus(a, gp_zero_or_more(a, gp_plus(a, start, aside)), answer)
     end
     gp_build!(a, root)
-    lazy = choice === :auto
     return ToolGrammar(
-        gp_grammar(a, lazy), lazy,
-        Pair{Symbol, String}[:pattern => "(?:^|<\\|start\\|>assistant)( to=(?!self<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)"],
-        ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<atem:function_calls>", "<atem:invoke", "<atem:parameter", "</atem:parameter>", "</atem:invoke>", "</atem:function_calls>"],
-        "", String[],
+        gp_grammar(a, false), false, Pair{Symbol, String}[],
+        ["<|start|>", "<|message|>", "<|eom|>", "<atem:function_calls>", "<atem:invoke", "<atem:parameter", "</atem:parameter>", "</atem:invoke>", "</atem:function_calls>"],
+        thinking_tags(MuseReply())...,
     )
 end
 

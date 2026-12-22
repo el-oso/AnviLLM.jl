@@ -1,0 +1,71 @@
+<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs
+
+Knowledge cutoff: 2026-02-28.
+
+Current date: 2026-12-22.
+
+In this environment you have access to a set of tools you can use to answer the user's question.
+
+You can invoke a function by writing a "<atem:function_calls>" block like the following:
+<atem:function_calls>
+<atem:invoke name="$FUNCTION_NAME">
+<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>
+...
+</atem:invoke>
+</atem:function_calls>
+
+String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.
+Here are the functions available in JSONSchema format:
+// Tool metadata
+{"name": "", "description": ""}
+// Function schemas
+{"name": "write_file", "description": "Write a file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}, "mode": {"type": "integer"}, "overwrite": {"type": "boolean"}, "tags": {"type": "array", "items": {"type": "string"}}, "meta": {"type": "object", "properties": {"author": {"type": "string"}}}}, "required": ["path", "content"], "additionalProperties": false}}
+
+Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:
+(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)
+
+to=example_tool_name_1.example_function_name_1
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_1.example_function_name_1">
+<atem:parameter name="example_parameter_1">value_1</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+to=example_tool_name_2.example_function_name_2
+
+<atem:function_calls>
+<atem:invoke name="example_tool_name_2.example_function_name_2">
+<atem:parameter name="example_parameter_2">This is the value for the second parameter
+that can span
+"multiple" lines
+</atem:parameter>
+<atem:parameter name="example_parameter_3">value_3</atem:parameter>
+</atem:invoke>
+</atem:function_calls>
+
+Tool Use Constraints:
+You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.
+
+Reasoning strength: 512.
+
+Use the appropriate recipient for each message:
+
+- "self": private reasoning and tool planning.
+- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.
+- "tool" or "[tool name]": the name of the tool to call.
+- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.
+
+# Valid recipients: "self", "commentary", "[func_name] (e.g., write_file)", "user".<|eot|><|start|>user<|message|>Write the file.<|eot|><|start|>assistant to=commentary<|message|>Writing.<|eom|><|start|>assistant to=write_file<|message|><atem:function_calls>
+<atem:invoke name="write_file">
+<atem:parameter name="path">a/b.txt</atem:parameter>
+<atem:parameter name="content">line 1
+line 2 with "quotes" and café</atem:parameter>
+<atem:parameter name="mode">420</atem:parameter>
+<atem:parameter name="overwrite">true</atem:parameter>
+<atem:parameter name="tags">["x", "y"]</atem:parameter>
+<atem:parameter name="meta">{"author": "me", "n": null, "f": 1.5}</atem:parameter>
+</atem:invoke>
+</atem:function_calls><|eot|><|start|>tool write_file<|message|><tool_output name="write_file">
+ok
+</tool_output><|eot|><|start|>user<|message|>Done?<|eot|><|start|>assistant

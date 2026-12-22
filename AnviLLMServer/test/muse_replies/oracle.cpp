@@ -24,14 +24,15 @@ int main(int argc, char ** argv) {
         if (c.contains("tools") && !c["tools"].empty()) in.tools = common_chat_tools_parse_oaicompat(c["tools"]);
         in.parallel_tool_calls = true;
         in.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
-        if (c.value("tool_choice", "auto") == "none") in.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+        const std::string choice = c.value("tool_choice", "auto");
+        if (choice == "none") in.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+        if (choice == "required") in.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
         auto params = common_chat_templates_apply(tmpls.get(), in);
-        common_peg_arena arena; arena.load(params.parser);
         common_chat_parser_params pp(params);
         common_json out;
         try {
-            auto msg = common_chat_peg_parse(arena, c["text"].get<std::string>(), c.value("partial", false), pp);
-            out = common_chat_msgs_to_json_oaicompat({ msg }).at(0);
+            auto msg = common_chat_peg_parse(params.parser, common_chat_input(c["text"].get<std::string>()), c.value("partial", false), pp);
+            out = common_chat_msgs_to_json_oaicompat(std::vector<common_chat_msg>{ msg }).at(0);
             out.erase("role");
         } catch (const std::exception & e) {
             out = { {"error", e.what()} };

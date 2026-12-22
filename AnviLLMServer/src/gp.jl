@@ -70,6 +70,7 @@ end
 mutable struct GpAc <: GpNode # a child whose grammar matches up to and including a delimiter
     child::Int
     delimiters::Vector{String}
+    prefix::String # of the rule names: `ac` (`p.ac`) or `until` (`p.through`)
 end
 
 mutable struct GpArena
@@ -106,7 +107,18 @@ gp_ref(a, name::AbstractString) = gp_add!(a, GpRef(String(name)))
 gp_atomic(a, p::Int) = gp_add!(a, GpAtomic(p))
 gp_tag(a, tag::AbstractString, p::Int) = gp_add!(a, GpTag(p, String(tag)))
 gp_gbnf(a, p::Int, grammar::AbstractString) = gp_add!(a, GpGbnf(p, String(grammar)))
-gp_ac(a, p::Int, delimiters::AbstractVector{<:AbstractString}) = gp_add!(a, GpAc(p, String.(delimiters)))
+gp_ac(a, p::Int, delimiters::AbstractVector{<:AbstractString}) = gp_add!(a, GpAc(p, String.(delimiters), "ac"))
+# `p.until(delimiter)` and `p.through(content, delimiter)` for a `delimiter` node that is a literal,
+# possibly under tags and atomics.
+function gp_delimiter_text(a, id::Int)
+    n = gp_node(a, id)
+    while n isa Union{GpTag, GpAtomic}
+        n = gp_node(a, n.child)
+    end
+    return (n::GpLiteral).text
+end
+gp_until_node(a, delimiter::Int) = gp_add!(a, GpUntil([gp_delimiter_text(a, delimiter)]))
+gp_through(a, content::Int, delimiter::Int) = gp_add!(a, GpAc(content, [gp_delimiter_text(a, delimiter)], "until"))
 gp_schema(a, p::Int, name::AbstractString, node, raw = false) = gp_add!(a, GpSchema(p, String(name), node, raw))
 
 # Sequences and choices absorb the sequences and choices among their children.
@@ -519,7 +531,7 @@ function gp_grammar(a::GpArena, lazy::Bool)
         elseif n isa GpGbnf
             return n.grammar
         elseif n isa GpAc
-            return including_grammar!(c, "ac-$id", n.delimiters)
+            return including_grammar!(c, "$(n.prefix)-$id", n.delimiters)
         end
         error("unknown parser node ", typeof(n))
     end

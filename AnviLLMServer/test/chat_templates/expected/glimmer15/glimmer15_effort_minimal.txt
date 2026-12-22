@@ -1,0 +1,1 @@
+ERROR: reasoning_effort "minimal" is not supported by the chat template, supported levels: low, medium, high, xhigh

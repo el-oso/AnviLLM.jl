@@ -27,7 +27,7 @@ int main(int argc, char ** argv) {
             common_chat_msg user; user.role = "user"; user.content = "hi";
             in.messages = { user };
             if (c.contains("tools") && !c["tools"].empty()) in.tools = common_chat_tools_parse_oaicompat(c["tools"]);
-            in.tool_choice = common_chat_tool_choice_parse_oaicompat(c.value("tool_choice", std::string("auto")));
+            in.tool_choice = common_chat_tool_choice_parse_oaicompat(common_json(c.value("tool_choice", std::string("auto"))), in.tools);
             in.parallel_tool_calls = c.value("parallel_tool_calls", caps.at("supports_parallel_tool_calls").get<bool>());
             in.reasoning_format = c.value("reasoning_format", std::string("auto")) == "none" ? COMMON_REASONING_FORMAT_NONE : COMMON_REASONING_FORMAT_AUTO;
             in.enable_thinking = c.value("enable_thinking", true);

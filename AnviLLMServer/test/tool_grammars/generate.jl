@@ -7,6 +7,11 @@
 #
 # ORACLE is the program built from oracle.cpp (see the build line there); TEMPLATES_DIR is
 # llama.cpp's models/templates.
+#
+# The entries of cases.json come from two llama.cpp versions. The "muse" entries are from
+# 1e7cca68, whose Muse grammar is not lazy; the others are older, and 1e7cca68 makes other
+# grammars for them, which the server does not follow.
+# To refresh the "muse" entries alone, run this with 1e7cca68 and keep the other entries.
 
 using JSON
 

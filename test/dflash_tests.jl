@@ -322,6 +322,9 @@ end
     f.metadata["dflash.logit_scale"] = 0.2f0
     @test_throws "the key dflash.logit_scale, which is not supported" load_dflash(f, DevArray, target)
     @test_throws "has tensor d2t, which is not supported" load_dflash(syn(; extra = (("d2t", :Float32, [8]),)), DevArray, target)
+    @test_throws "has tensor fc.input_scale, which is not supported" load_dflash(syn(; extra = (("fc.input_scale", :Float32, [1]),)), DevArray, target)
+    @test_throws "has tensor fc.scale, which is not supported" load_dflash(syn(; extra = (("fc.scale", :Float32, [1]),)), DevArray, target)
+    @test_throws "has tensor blk.1.attn_q.input_scale, which is not supported" load_dflash(syn(; extra = (("blk.1.attn_q.input_scale", :Float32, [1]),)), DevArray, target)
     f = syn()
     f.metadata["dflash.rope.scaling.factor"] = 2.0f0
     @test_throws "the key dflash.rope.scaling.factor, which is not supported" load_dflash(f, DevArray, target)
