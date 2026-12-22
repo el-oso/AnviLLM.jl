@@ -1477,10 +1477,11 @@ end
     using AnviLLM: chunk_attention!
 
     rng = MersenneTwister(3)
-    # Columns normalized on their own, against a Float64 transcription column by column. A
-    # column's sum of squares over n values and its few single roundings bound the relative error
-    # at (n + 4) unit roundoffs, doubled here because eps(Float32) = 2u (measured on the CPU
-    # backend: 1.5e-7 against a bound of 6.4e-4).
+    # Columns normalized on their own, against a Float64 transcription column by column. The sum of
+    # squares of n values has relative error at most n unit roundoffs u (every term is positive);
+    # the square root halves it and six single roundings follow, so the relative error is at most
+    # (n / 2 + 6) u, here with u = eps(Float32) / 2 (measured on the CPU backend: 1.5e-7 against a
+    # bound of 3.2e-4; no Float16 enters this path, whose roundings would be of order 2^-11 = 4.9e-4).
     n, T = 5376, 37
     rms(v, eps) = v ./ sqrt(sum(abs2, v) / length(v) + eps)
     for nc in (1, 3)
@@ -1500,7 +1501,7 @@ end
                 hr[((j * T + t) * n + 1):((j * T + t + 1) * n)] = rms(xc, 1.0e-6) .* w2h[j + 1]
             end
         end
-        tol = (n + 4) * Base.eps(Float32)
+        tol = (n / 2 + 6) * Base.eps(Float32) / 2
         @test maximum(abs, Array(x) .- xr) <= tol * maximum(abs, xr)
         @test maximum(abs, Array(h) .- hr) <= tol * maximum(abs, hr)
     end
@@ -1508,7 +1509,8 @@ end
     # A chunk's heads prepared at once, against a Float64 transcription per position, including a
     # ring smaller than the chunk (only the last positions are cached). The normalization over hd
     # values, the rotation's two products and the Float32 angle pos * base^(-2i/rot), whose
-    # rounding is pos unit roundoffs, bound the relative error at (hd + 8 + pos) * eps(Float32); a
+    # rounding is pos unit roundoffs, bound the relative error at (hd + 8 + pos) * eps(Float32) (twice
+    # the unit-roundoff count, since eps(Float32) = 2u); a
     # Float16 cache adds one rounding of 2^-11 (measured on the CPU backend: 2.6e-4 with the
     # Float16 cache, at most 5.2e-6 for queries and 4.7e-7 with the Float32 one).
     for (hd, nh, nkv, rot, vak, ns, T, p0, KT) in ((256, 8, 4, 256, false, 64, 37, 100, Float16), (256, 8, 2, 64, true, 16, 37, 5, Float32))
@@ -1540,11 +1542,13 @@ end
             kr[slot] = reduce(vcat, [rope(rms(h, 1.0e-6) .* kwh, p) for h in heads(col[(ko + 1):(ko + nk)], nkv)])
             vr[slot] = reduce(vcat, [rms(h, 1.0e-6) for h in heads(col[((vak ? ko : vo) + 1):((vak ? ko : vo) + nk)], nkv)])
         end
-        tol = (hd + 8 + p0 + T) * Base.eps(Float32) + (KT === Float16 ? 2.0^-11 : 0.0)
-        near(a, b) = maximum(abs, Float64.(a) .- b) <= tol * maximum(abs, b)
-        @test near(vec(reshape(Array(y), R, T)[(qo + 1):(qo + nq), :]), qr)
-        @test near(Array(kc), kr)
-        @test near(Array(vc), vr)
+        # Queries are not cached; keys and values carry the cache's rounding.
+        tol_q = (hd + 8 + p0 + T) * Base.eps(Float32)
+        tol_c = tol_q + (KT === Float16 ? 2.0^-11 : 0.0)
+        near(a, b, tol) = maximum(abs, Float64.(a) .- b) <= tol * maximum(abs, b)
+        @test near(vec(reshape(Array(y), R, T)[(qo + 1):(qo + nq), :]), qr, tol_q)
+        @test near(Array(kc), kr, tol_c)
+        @test near(Array(vc), vr, tol_c)
     end
 
     # chunk_attention! takes mma_tile, which not every backend has.
