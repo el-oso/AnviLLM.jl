@@ -324,49 +324,65 @@ end
     end
 end
 
-@testitem "qwen4exp prompt chunks run every block kind and leave the state forward! would" setup = [Dev] begin
-    using AnviLLM, GGUFForge
+@testitem "qwen4exp prompt chunks run every block kind and leave the state forward! would" setup = [Dev, RandomQwen4] begin
+    using AnviLLM, GGUFForge, Random
 
-    f = AnviLLM.qwen4exp_synthetic(16)    # QSA past 19 positions
+    # Random weights: the zeros of the plain synthetic file make every logit zero. They stay finite
+    # for about 48 positions, so the prompt is 40 tokens.
+    f = randomize!(AnviLLM.qwen4exp_synthetic(16), Xoshiro(11))    # QSA past 19 positions
     m = load_model(f, DevArray; warm = false, nctx = 256)
-    toks = Int32.(mod.(7 .* (1:70) .+ 3, 500))
-    st = ModelState(m, DevArray; nctx = 256, chunk = 16)
+    toks = Int32.(mod.(7 .* (1:40) .+ 3, 500))
     ref = ModelState(m, DevArray; nctx = 256)
     for (p, t) in enumerate(toks)
         forward!(ref, m, t, p - 1)
     end
-    logits = prefill!(st, m, toks)
-    @test all(isfinite, Array(logits))
-    # Chunk products round their activations to Float16 (relative 2^-11) before accumulating in
-    # Float32, which forward!'s columns do not; the margin is the one the nemochonk chunk test
-    # uses for one-part products, 2e-2 of the largest logit. A wrong position, mask or state
-    # moves the logits by that order of magnitude, not by a rounding.
-    tol = 2.0e-2
-    @test relmax(Array(logits), Array(ref.logits)) <= tol
-    # The state continues as forward!'s does: same history, so the same next logits.
-    forward!(st, m, Int32(5), length(toks))
-    forward!(ref, m, Int32(5), length(toks))
-    @test relmax(Array(st.logits), Array(ref.logits)) <= tol
-    @test st.aux.tokens[1:length(toks)] == toks
-    release!(st)
+    @test maximum(abs, Array(ref.logits)) > 0.1
+    # A chunk of at most COLS_MAX = 8 columns runs `matvec_cols!` in Float32 and differs from
+    # forward!'s columns by summation order: at most 1.5e-5 of the largest logit here (CPU backend;
+    # 8.7e-6 for the prompt, 1.5e-5 for the next token); the margin is 1e-4. A chunk of 16 runs
+    # Float16 tile parts (activations rounded to relative 2^-11), up to 1.4e-2 with one part on
+    # real models (src/model.jl); its margin is 2e-2 and the case runs on a backend with
+    # `has_chunk_matmul` only. A wrong position, mask or state moves the logits by far more.
+    for chunk in (AnviLLM.has_chunk_matmul(DEV_BACKEND) ? (8, 16) : (8,))
+        tol = chunk <= 8 ? 1.0e-4 : 2.0e-2
+        st = ModelState(m, DevArray; nctx = 256, chunk)
+        logits = prefill!(st, m, toks)
+        @test all(isfinite, Array(logits))
+        @test relmax(Array(logits), Array(ref.logits)) <= tol
+        # The state continues as forward!'s does: same history, so the same next logits.
+        forward!(st, m, Int32(5), length(toks))
+        r2 = ModelState(m, DevArray; nctx = 256)
+        for (p, t) in enumerate(toks)
+            forward!(r2, m, t, p - 1)
+        end
+        forward!(r2, m, Int32(5), length(toks))
+        @test relmax(Array(st.logits), Array(r2.logits)) <= tol
+        @test st.aux.tokens[1:length(toks)] == toks
+        release!(st)
+        release!(r2)
+    end
     release!(ref)
     release!(m)
 
-    # Every block is chosen while a token has at most `top_k` of them (positions below 68 here; the first 64 are run), so sparse attention
-    # equals dense attention over the same caches, whatever their format.
-    dense = load_model(AnviLLM.qwen4exp_synthetic(4096), DevArray; warm = false, nctx = 256)
+    # Every block is chosen while a token has at most `top` of them, which holds for the first
+    # `dense_until` = 4 * (4 + 1) - 1 = 19 positions of this file (the scratch test below checks that
+    # number); there sparse attention equals dense attention over the same caches, whatever their
+    # format. Past them it selects blocks and differs by O(1) of the logits.
+    reach = 19
+    toks = toks[1:reach]
+    dense = load_model(randomize!(AnviLLM.qwen4exp_synthetic(4096), Xoshiro(11)), DevArray; warm = false, nctx = 256)
     sparse = load_model(f, DevArray; warm = false, nctx = 256)
-    for fmt in (F16Format(), Q8_0Format(), Q4_0Format()), chunk in (1, 16)
+    for fmt in (F16Format(), Q8_0Format(), Q4_0Format()), chunk in (1, 8)
         sd = ModelState(dense, DevArray; nctx = 256, chunk, cache_k = fmt, cache_v = fmt)
         ss = ModelState(sparse, DevArray; nctx = 256, chunk, cache_k = fmt, cache_v = fmt)
         if chunk == 1
-            for (p, t) in enumerate(toks[1:64])
+            for (p, t) in enumerate(toks)
                 forward!(sd, dense, t, p - 1)
                 forward!(ss, sparse, t, p - 1)
             end
         else
-            prefill!(sd, dense, toks[1:64])
-            prefill!(ss, sparse, toks[1:64])
+            prefill!(sd, dense, toks)
+            prefill!(ss, sparse, toks)
         end
         want, got = Array(sd.logits), Array(ss.logits)
         @test all(isfinite, got)
@@ -409,15 +425,16 @@ end
     release!(m)
 end
 
-@testitem "qwen4exp's draft head speculates to the tokens plain greedy decoding gives" setup = [Dev] begin
-    using AnviLLM, GGUFForge
+@testitem "qwen4exp's draft head speculates to the tokens plain greedy decoding gives" setup = [Dev, RandomQwen4] begin
+    using AnviLLM, GGUFForge, Random
 
-    f = AnviLLM.qwen4exp_synthetic(16; mtp = true)    # sparse attention past 19 positions
+    f = randomize!(AnviLLM.qwen4exp_synthetic(16; mtp = true), Xoshiro(11))    # sparse attention past 19 positions
     m = load_model(f, DevArray; warm = false, nctx = 256)
     head = load_draft_head(f, DevArray, m; shared = true)
     @test head.model.streams == 2 && length(head.hnorm) == 2 * m.nembd
-    prompt = Int.(mod.(11 .* (1:30) .+ 5, 500))
-    ntokens = 40
+    # Random weights stay finite for about 48 positions: 24 prompt tokens and 16 generated ones.
+    prompt = Int.(mod.(11 .* (1:24) .+ 5, 500))
+    ntokens = 16
 
     ref = ModelState(m, DevArray; nctx = 256, chunk = 8)
     prefill!(ref, m, prompt)
@@ -436,10 +453,11 @@ end
     ds = DraftState(head, DevArray; nctx = 256, chunk = 8)
     sp = Speculator(m, head, st, ds; nmax = 3)
     got = generate!(sp, prompt, ntokens)
-    # Verification runs chunk products, whose Float16 activation rounding (relative 2^-11) the
-    # single-token steps do not have: the tokens are plain decoding's up to a first position whose
-    # top-2 logit gap is within the 2e-2 margin of the chunk tests.
-    @test tokens_agree(got, want, margins, 2.0e-2)
+    # Verification runs at most nmax + 1 = 4 columns through `matvec_cols!` in Float32: logits within
+    # 2.0e-5 of the largest logit of single-token steps (measured on the CPU backend over chunks of
+    # 2 and 4 columns), margin 1e-4. The tokens are plain decoding's, except where the top-2 gap is
+    # within twice that margin; all 16 gaps exceed 3.9e-3, so all tokens must agree.
+    @test tokens_agree(got, want, margins, 1.0e-4; min_agree = 16)
     @test sp.drafted > 0 && sp.cycles > 0
     foreach(release!, (ref, st, ds, sp, head, m))
 end
@@ -547,13 +565,14 @@ end
     end
 end
 
-@testitem "qwen4exp prompts of repeated tokens run in chunks shorter than 16 and match forward!" setup = [Dev] begin
-    using AnviLLM, GGUFForge
+@testitem "qwen4exp prompts of repeated tokens run in chunks shorter than 16 and match forward!" setup = [Dev, RandomQwen4] begin
+    using AnviLLM, GGUFForge, Random
 
-    f = AnviLLM.qwen4exp_synthetic(16)    # sparse attention past 19 positions
+    # Random weights stay finite for about 48 positions, so the prompts have 35.
+    f = randomize!(AnviLLM.qwen4exp_synthetic(16), Xoshiro(11))    # sparse attention past 19 positions
     m = load_model(f, DevArray; warm = false, nctx = 256)
     ref = ModelState(m, DevArray; nctx = 256)
-    for toks in (zeros(Int32, 91), repeat(Int32[5, 17, 3, 9], 23))    # the last chunk of 8 has 3 positions
+    for toks in (zeros(Int32, 35), repeat(Int32[5, 17, 3, 9], 9)[1:35])    # the last chunk of 8 has 3 positions
         st = ModelState(m, DevArray; nctx = 256, chunk = 8)
         logits = Array(prefill!(st, m, toks))
         reset!(ref)
@@ -561,7 +580,10 @@ end
             forward!(ref, m, t, p - 1)
         end
         @test all(isfinite, logits)
-        @test relmax(logits, Array(ref.logits)) <= 2.0e-2    # one-part chunk products, as above
+        @test maximum(abs, logits) > 0.1
+        # Chunks of at most 8 columns run `matvec_cols!` in Float32: 3.6e-6 and 1.5e-5 of the largest
+        # logit measured on the CPU backend, margin 1e-4 as in the chunk test above.
+        @test relmax(logits, Array(ref.logits)) <= 1.0e-4
         release!(st)
     end
     release!(ref)
@@ -642,8 +664,10 @@ end
     foreach(release!, (sp, st, ds, head, m))
 end
 
-@testitem "fused hyper-connection decode launches equal the unfused ones: streams, logits and greedy tokens" setup = [Dev] begin
+# Random weights for the synthetic qwen4exp files, whose quantized tensors are otherwise zeros.
+@testmodule RandomQwen4 begin
     using AnviLLM, GGUFForge, Random
+    export randomize!
 
     # The synthetic file's quantized tensors are zeros. Random blocks make a model whose streams and logits are not zero: a
     # block's scales are set so that its values are centered (unsigned levels offset by their minimum) and a product of a
@@ -695,6 +719,11 @@ end
         end
         return f
     end
+end
+
+@testitem "fused hyper-connection decode launches equal the unfused ones: streams, logits and greedy tokens" setup = [Dev, RandomQwen4] begin
+    using AnviLLM, GGUFForge, Random
+
 
     f = randomize!(first(AnviLLM.synthetic_ggufs(Val(:qwen4exp))), Xoshiro(11))
     m = load_model(f, DevArray; warm = false, nctx = 128)
@@ -712,7 +741,9 @@ end
                 lf, xf = step!(fused, true, tok, pos)
                 lp, xp = step!(plain, false, tok, pos)
                 all(isfinite, lf) && all(isfinite, xf) || error("non-finite values at position $pos")
-                # The launches may choose differently only where the logits are closer than their difference.
+                # The launches may choose differently only where the top-2 gap is within twice the 1e-5 logit
+                # bound (zero difference measured on the CPU backend, where the launches coincide; the GPU
+                # backends run the fused kernels).
                 same &= argmax(lf) == argmax(lp) || top2_margin(lp) <= 2 * 1.0e-5 * maximum(abs, lp)
                 worst_x = max(worst_x, maximum(abs.(xf .- xp)) / maximum(abs, xp))
                 worst_l = max(worst_l, maximum(abs.(lf .- lp)) / maximum(abs, lp))
@@ -864,10 +895,10 @@ end
     release!(m)
 end
 
-@testitem "a QSA layer's dense-attention scratch covers its dense span, not the context" setup = [Dev] begin
-    using AnviLLM, GGUFForge
+@testitem "a QSA layer's dense-attention scratch covers its dense span, not the context" setup = [Dev, RandomQwen4] begin
+    using AnviLLM, GGUFForge, Random
 
-    f = AnviLLM.qwen4exp_synthetic(16)
+    f = randomize!(AnviLLM.qwen4exp_synthetic(16), Xoshiro(11))
     m = load_model(f, DevArray; warm = false, nctx = 4096)
     st = ModelState(m, DevArray; nctx = 4096, chunk = 8)
     q = first(filter(!isnothing, [AnviLLM.qsa_of(s) for layers in m.kinds for layer in layers for s in layer]))
@@ -875,13 +906,16 @@ end
     @test reach == 4 * (4 + 1) - 1
     full = AnviLLM.attention_scratch_length(4096, AnviLLM.spec(q).nh, AnviLLM.spec(q).hd; tokens = AnviLLM.COLS_MAX)
     @test length(st.buf.scores) == AnviLLM.attention_scratch_length(reach, AnviLLM.spec(q).nh, AnviLLM.spec(q).hd; tokens = AnviLLM.COLS_MAX) < full
-    # Positions past the dense span run the sparse path, and a prompt across it matches forward!.
-    toks = Int32.(mod.(7 .* (1:70) .+ 3, 500))
+    # Positions past the dense span run the sparse path, and a prompt across it matches forward!. Random
+    # weights stay finite for about 48 positions, so the prompt is 40 tokens.
+    toks = Int32.(mod.(7 .* (1:40) .+ 3, 500))
     ref = ModelState(m, DevArray; nctx = 4096)
     for (p, t) in enumerate(toks)
         forward!(ref, m, t, p - 1)
     end
-    @test relmax(Array(prefill!(st, m, toks)), Array(ref.logits)) <= 2.0e-2    # one-part chunk products
+    # A chunk of 8 columns runs `matvec_cols!` in Float32: 8.7e-6 of the largest logit measured on the CPU
+    # backend for this prompt (chunk test above); margin 1e-4.
+    @test relmax(Array(prefill!(st, m, toks)), Array(ref.logits)) <= 1.0e-4
     @test_throws "scratch needs" AnviLLM.attention!(
         DevArray(zeros(Float32, 128)), DevArray(zeros(Float32, 128)), DevArray(zeros(Float32, 128 * 1024)), DevArray(zeros(Float32, 128 * 1024)),
         DevArray(zeros(Float32, 8)), 0, 700, 128, 1, 1, 1024,
