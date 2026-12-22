@@ -183,6 +183,9 @@ function draft_input!(matmul, x, ds::DraftState, head::DraftHead, rows, h, T)
     return x
 end
 
+# The target's hidden states `h` must be on the head's device: a kernel cannot take arrays of two backends.
+check_hidden_device(ds::DraftState, h) = get_backend(h) == get_backend(ds.st.x) || throw(ArgumentError("the hidden states `h` are not on the draft state's device: $(typeof(h))"))
+
 """
     draft_rows!(ds, head, tokens, h, pos) -> logits
 
@@ -198,6 +201,7 @@ function draft_rows!(ds::DraftState, head::DraftHead, tokens::AbstractVector{<:I
     T = length(tokens)
     0 < T <= ds.chunk || throw(ArgumentError(lazy"$T rows do not fit a chunk of $(ds.chunk)"))
     0 <= pos && pos + T <= st.nctx || throw(ArgumentError(lazy"positions $pos:$(pos + T - 1) outside the state's 0:$(st.nctx - 1)"))
+    check_hidden_device(ds, h)
     all(t -> 0 <= t < m.embed.M, tokens) || throw(ArgumentError(lazy"tokens outside the vocabulary 0:$(m.embed.M - 1)"))
     copyto!(pre.rows, 1, Int32.(tokens), 1, T)
     draft_input!(view(pre.x, 1:(hidden_width(m) * T)), ds, head, view(pre.rows, 1:T), h, T) do y, w, x, c
@@ -221,6 +225,7 @@ function draft_step!(ds::DraftState, head::DraftHead, h, pos::Integer; token::Un
     st = ds.st
     m = head.model
     0 <= pos < st.nctx || throw(ArgumentError(lazy"position $pos outside the state's 0:$(st.nctx - 1)"))
+    check_hidden_device(ds, h)
     isnothing(token) || (0 <= token < m.embed.M ? fill!(st.row, token) : throw(ArgumentError(lazy"token $token outside the vocabulary 0:$(m.embed.M - 1)")))
     fill!(st.pos, pos)
     draft_input!(st.x, ds, head, st.row, h, 1) do y, w, x, c

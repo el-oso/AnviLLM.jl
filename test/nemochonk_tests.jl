@@ -1422,7 +1422,7 @@ end
 @testitem "nemochonk speculation with the tiered store equals plain decoding bit for bit" setup = [Dev, TierSetup, NanoSpec] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
     using AnviLLM, GGUFForge
 
-    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 33, experts = 16)
+    f = read_gguf(AnviLLM.nemochonk_synthetic(; mtp = true, seed = 33, experts = 16))
     m = load_model(f, DevArray; warm = false, nctx = 256)
     counts = AnviLLM.record_expert_counts(m, [Int32.(mod.(7 .* (1:5) .+ 3, 500))]; tokens = 12)
     release!(m)
@@ -1450,7 +1450,7 @@ end
     @test AnviLLM.hidden_width(m) == AnviLLM.hidden_width(head.model) == m.nembd
     ds = DraftState(head, DevArray; nctx = 64, chunk = 8)
     n = m.nembd
-    h = Float32.(sin.(0.37 .* (1:(3n))))
+    h = DevArray(Float32.(sin.(0.37 .* (1:(3n)))))
     rows = Array(AnviLLM.draft_rows!(ds, head, [5, 9, 17], h, 0))
     hidden = Array(AnviLLM.last_hidden(ds, head, 3))
     @test all(isfinite, rows) && maximum(abs, rows) > 0
