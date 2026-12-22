@@ -149,6 +149,20 @@ function peek_draft(sp, d)
     return drafts, gaps, margins
 end
 
+# With CYCLES=1, `dflash` writes every cycle to OUT/<target>/cycles_<drafter>_d<d>.csv: the position of the cycle's
+# last accepted token (pos0, as llama.cpp's LLAMA_DRAFT_LOG lines), its drafts and their selector margins, read back
+# from the lattice of the block the cycle drafted. The read is a device-to-host copy per cycle.
+const CYCLES = get(ENV, "CYCLES", "0") == "1"
+
+function cycle_record(sp, prompt, pos0, k, a, new)
+    ds = sp.ds
+    t = ds.topk
+    lat = Array(ds.blk.lat)[1:(ds.last_n[] * (t + t * t))]
+    drafts, _, margins = iszero(k) ? (Int[], Float64[], Float64[]) : walk_margins(lat, t, k)
+    new[1:a] == drafts[1:a] || error("the lattice walk [$(ids_string(drafts))] does not give the cycle's accepted tokens [$(ids_string(new[1:a]))]")
+    return (prompt, pos0, ids_string(drafts), ids_string(round.(margins; sigdigits = 4)))
+end
+
 function mode_dflash(target, drafter)
     println("pathof(AnviLLM) = ", pathof(AnviLLM))
     dir = target_dir(target)
@@ -173,6 +187,7 @@ function mode_dflash(target, drafter)
     sp = nothing
     for d in DRAFT_MAX
         sp = Speculator(m, head, st, ds; nmax = d)
+        cycles = []
         for p in PROMPTS
             want = [parse(Int, r["token"]) for r in ref if r["prompt"] == p]
             gaps = [parse(Float64, r["gap"]) for r in ref if r["prompt"] == p]
@@ -188,9 +203,10 @@ function mode_dflash(target, drafter)
             ncycles = 0
             t1 = time()
             while length(out) < NTOKENS && !AnviLLM.is_eog(tok, Int32(out[end]))
-                d0 = sp.drafted
+                d0, a0, pos0 = sp.drafted, sp.accepted, sp.n
                 new = AnviLLM.cycle!(sp; nmax = min(d, NTOKENS - length(out) - 1))
                 sp.drafted > d0 && (ncycles += 1)
+                CYCLES && push!(cycles, cycle_record(sp, p, pos0, sp.drafted - d0, sp.accepted - a0, new))
                 for (j, t) in pairs(new)
                     push!(out, t)
                     k = length(out)
@@ -215,6 +231,7 @@ function mode_dflash(target, drafter)
                 )
             )
             update_csv(out_csv, header, rows)
+            CYCLES && write_csv(joinpath(dir, "cycles_$(name_of(drafter))_d$d.csv"), "prompt,pos0,drafts,margins", cycles)
             @printf(
                 "DFLASH d=%d %s: %d tokens; prefill %.2f s; decode %.2f tok/s; %d drafting cycles, %d of %d drafts accepted, %.3f per cycle; first draft [%s]; tokens %s",
                 d, p, length(out), tp, (length(out) - 1) / td, ncycles, sp.accepted, sp.drafted, acc, ids_string(draft), verdict
