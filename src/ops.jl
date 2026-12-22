@@ -3098,6 +3098,7 @@ function delta_chunk!(
     length(y) >= (T - 1) * ldy + max(ao, bo) + nv || throw(DimensionMismatch(lazy"y is too short for $T positions"))
     length(state) == nv * dk * dv || throw(DimensionMismatch(lazy"state needs $nv × $dk × $dv values, has $(length(state))"))
     length(dt_bias) == length(a) == nv || throw(DimensionMismatch(lazy"dt_bias and a need $nv values"))
+    isnothing(gates) || length(gates) >= 2nv * T || throw(DimensionMismatch(lazy"gates has $(length(gates)) values, $T positions of $nv heads need $(2nv * T)"))
     backend = get_backend(o)
     nsave = trail === state ? 0 : min(Int(T), length(trail) ÷ length(state))
     W = default_reduction_width(backend)
@@ -3116,7 +3117,6 @@ function delta_chunk!(
         end
         return o
     end
-    isnothing(gates) || length(gates) >= 2nv * T || throw(DimensionMismatch(lazy"gates has $(length(gates)) values, $T positions of $nv heads need $(2nv * T)"))
     g = isnothing(gates) ? similar(o, 2nv * T) : gates
     delta_gates_kernel!(backend, 256)(g, y, Int(ldy), Int(ao), Int(bo), dt_bias, a, Int(T), Val(Int(nv)); ndrange = nv * T)
     delta_chunk_kernel!(backend, jb * ic)(
