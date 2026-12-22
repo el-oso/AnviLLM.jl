@@ -902,3 +902,21 @@ end
     end
     @test !AnviLLM.host_decodable(AnviLLM.Q4_0Format())
 end
+
+@testitem "a hyper-connected block's chunk scratch holds its inner GLU's few scratch" setup = [Dev] begin
+    using AnviLLM, KernelAbstractions
+    struct FewBackend <: KernelAbstractions.Backend end
+    AnviLLM.has_few(::FewBackend, fmt) = true
+    f = AnviLLM.qwen4exp_synthetic(16)
+    m = load_model(f, DevArray; warm = false, nctx = 64)
+    blocks = [s.block for kind in m.kinds for layer in kind for s in layer]
+    wrapped = filter(b -> b isa AnviLLM.HCBlock && b.inner isa AnviLLM.Parallel, blocks)
+    @test !isempty(wrapped)
+    for h in wrapped
+        g = only(filter(x -> x isa AnviLLM.GLU, [h.inner.a, h.inner.b]))
+        want = AnviLLM.few_scratch_length(g.down, 16, AnviLLM.FEW_VARIANT)
+        @test want > 0
+        @test AnviLLM.chunk_few(h, 16, FewBackend()) == want
+        @test AnviLLM.chunk_few(h, 16, CPU()) == 0
+    end
+end

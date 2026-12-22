@@ -24,6 +24,8 @@ head_packed(mix::HCMix, chunk, parts) = maximum(w -> matmul_scratch_length(w.fmt
 ple_chunk_buffers(::Nothing, chunk) = (;)
 ple_chunk_buffers(p::PLEBlock, chunk) = map(n -> n * chunk, ple_buffers(p))
 
+chunk_few(h::HCBlock, chunk, backend) = chunk_few(h.inner, chunk, backend)
+
 function chunk_buffers(h::HCBlock, chunk, nctx)
     return merge_buffers(merge_buffers(chunk_buffers(h.inner, chunk, nctx), hc_chunk_buffers(h.mix, chunk)), ple_chunk_buffers(h.ple, chunk))
 end

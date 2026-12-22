@@ -158,17 +158,16 @@ end
     AnviLLM.has_mma_tile_i8(::FewBackend) = true
     q4k(K, M) = AnviLLM.QWeight(nothing, AnviLLM.Q4KFormat(), K, M)
     bf16(K, M) = AnviLLM.QWeight(nothing, AnviLLM.BF16Format(), K, M)
-    # Entries of the table: cols wins at 4 columns and few at 16 on a large Q4_K shape; a BF16 shape has no few kernel.
-    @test AnviLLM.product_route(q4k(6656, 4096), 4, FewBackend()) === :cols
-    @test AnviLLM.product_route(q4k(6656, 4096), 16, FewBackend()) === :few
-    @test AnviLLM.product_route(q4k(6656, 4096), 9, FewBackend()) === :tile
-    @test AnviLLM.product_route(bf16(6656, 1664), 16, FewBackend()) === :tile
-    # A backend without the few-column kernel takes the default for an entry whose route is few.
-    @test AnviLLM.product_route(q4k(6656, 4096), 16, CPU()) === :tile
+    # A measured shape takes its table entry where the backend can run it, else the default for its column count.
+    for ((name, K, M, T), r) in AnviLLM.PRODUCT_ROUTES
+        w = AnviLLM.QWeight(nothing, getfield(AnviLLM, name)(), K, M)
+        @test AnviLLM.product_route(w, T, FewBackend()) === r.route
+        @test AnviLLM.product_route(w, T, CPU()) === (r.route === :few ? (T <= AnviLLM.COLS_MAX ? :cols : :tile) : r.route)
+    end
     # Shapes and column counts with no entry: cols up to COLS_MAX, then the tile product.
     @test AnviLLM.product_route(q4k(256, 512), 8, FewBackend()) === :cols
     @test AnviLLM.product_route(q4k(256, 512), 9, FewBackend()) === :tile
-    @test AnviLLM.product_route(q4k(6656, 4096), 7, FewBackend()) === :cols
+    @test AnviLLM.product_route(bf16(256, 512), 16, FewBackend()) === :tile
     # Every entry names a route this module defines and a log it records.
     for (key, r) in AnviLLM.PRODUCT_ROUTES
         @test r.route in (:few, :cols, :tile)

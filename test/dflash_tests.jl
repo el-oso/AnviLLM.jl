@@ -156,88 +156,215 @@
     end
 end
 
-# Running error bounds of one product of a weight with `T` columns, on the paths `dflash_product!` takes. Each bound follows the
-# route's kernel in its order of operations and adds, for every `Float32` rounding of an exact value `z` with bound `E` so far,
-# `u32 (|z| + 2E)` (Higham §3.3); `few_ref.jl`'s `few_bound` is the bound of `:few`.
+# Running error bounds of one product of a weight with `T` columns, on the paths `dflash_product!` takes. Each bound is a host
+# walk of the route's kernel in its own order of operations (the kernel's index helpers give the chunk, lane and pass
+# layouts), carrying for every value the exact Float64 counterpart `z` and a bound `e` on the computed value's distance from it
+# (Higham §3.3): each `Float32` rounding of a result adds `u32 (|a| + |b| + 2e)` for operands `a` and `b` of the rounded
+# operation (so terms that cancel count by magnitude), and each loss on the inputs enters where the input does.
+# `few_ref.jl`'s `few_bound` is the bound of `:few`. The `:tile` bound of a backend with `mma_tile` follows `mm_kernel!`
+# and assumes of the tile multiply what `few_ref.jl` does: at most `4 u32 (|C| + Σ |a b|)` per multiply.
 @testmodule ProductBound begin
-    export product_bound
+    export product_bound, weight_tables, tile_bound
     using AnviLLM, LinearAlgebra
     include(joinpath(pkgdir(AnviLLM), "test", "few_ref.jl"))
+    const A = AnviLLM
 
-    const U32 = 2.0^-24
-    const U16SQ = 2.0^-22
+    const U32 = FEW_U
+    const U16SQ = FEW_U16SQ
+    const SUBNORMAL = 2.0^-25
+
+    # A computed value's exact counterpart and a bound on their distance: arrays of the output's shape.
+    rnd(operands, e) = e .+ U32 .* (operands .+ 2 .* e)
+    function addb((za, ea), (zb, eb))
+        e = ea .+ eb
+        return za .+ zb, rnd(abs.(za) .+ abs.(zb), e)
+    end
+    # `c` times a value, `c` exact in `Float32`.
+    mulb(c, (z, e)) = (c .* z, rnd(abs.(c .* z), abs.(c) .* e))
 
     """
-        product_bound(route, W, dec, qw, backend, T, xv) -> (y, e)
+        weight_tables(w::QWeight) -> NamedTuple
 
-    The Float64 product `y = W * xv` (`xv`: `K × T`) and a bound `e` on its distance from the device's `Float32` product on
-    `route` with exactly `xv` as the activations. `dec` is the Q4_K decoding of `W` (`q4k_decode`) for `:few`, `qw` the
-    `QWeight` the device multiplies.
+    The weights of `w` as the `matvec_cols!` and `matvec!` kernels decode them, read through the kernels' own chunk helpers
+    (`chunk_at`, `chunk_fetch`, `group_word`, `gather_byte`): `M × K` arrays, indexed by row and position along `K`, of the
+    raw value `Q`, its sub-group's `SC` and `MN`, its chunk's `D` and `DM`, the value `W = α Q + β` and the loss `Wd` of
+    forming it in `Float32` (`u32 (|α Q| + |β|)`); and for each chunk `lane` of a row (0-based) the positions `ks[lane + 1]` it
+    covers, in the order a lane multiplies them.
     """
-    function product_bound(route, W, dec, qw, backend, T, xv)
-        M, K = size(W)
-        fmt = qw.fmt
-        y = W * xv
-        wround = fmt isa AnviLLM.BF16Format ? 0.0 : fmt isa AnviLLM.Q8_0Format ? 1.0 : 3.0
-        store = U32 * abs.(y)
-        e = if route === :few
-            last(few_bound(Val(:f16x2), dec, Float32.(xv)))
+    function weight_tables(w)
+        fmt, K, M = w.fmt, w.K, w.M
+        data = Array(w.data)
+        NSB = K ÷ A.block_elems(fmt)
+        L = A.chunks_per_block(fmt) * NSB
+        rule = A.value_rule(fmt)
+        nsub, nwp, epw, xs = A.nsubgroups(fmt), A.words_per_subgroup(fmt), A.elems_per_word(fmt), A.subgroup_xstride(fmt)
+        T = () -> zeros(M, K)
+        Q, SC, MN, D, DM, W, Wd = T(), T(), T(), T(), T(), T(), T()
+        seen = zeros(Int, M, K)
+        ks = [Int[] for _ in 1:L]
+        for r in 0:(M - 1), lane in 0:(L - 1)
+            base, j, xbase = A.chunk_at(fmt, 0, r, M, NSB, 0, 0, lane)
+            (d, dmin), scmn, words = A.chunk_fetch(fmt, data, base, j)
+            for s in 0:(nsub - 1)
+                sc, mn = scmn[s + 1]
+                α, β = A.value_affine(rule, d, dmin, sc, mn)
+                for wi in 0:(nwp - 1), b in 0:(epw - 1)
+                    k = xbase + s * xs + wi * epw + b + 1
+                    q = A.raw_value(rule, A.gather_byte(fmt, A.group_word(fmt, words, s, wi), s, b))
+                    Q[r + 1, k], SC[r + 1, k], MN[r + 1, k], D[r + 1, k], DM[r + 1, k] = q, sc, mn, d, dmin
+                    W[r + 1, k] = Float64(α) * Float64(q) + Float64(β)
+                    Wd[r + 1, k] = U32 * (abs(Float64(α) * Float64(q)) + abs(Float64(β)))
+                    seen[r + 1, k] += 1
+                    r == 0 && push!(ks[lane + 1], k)
+                end
+            end
+        end
+        all(isone, seen) || error("the chunk walk does not cover every weight once")
+        return (; Q, SC, MN, D, DM, W, Wd, ks, L, nsub, gs = nwp * epw, rule, fmt, K, M)
+    end
+
+    """
+        product_bound(route, tb, dec, backend, T, xv) -> e
+
+    A bound on the distance of the device's `Float32` product `W * xv` on `route` from the Float64 product, with exactly `xv`
+    (`K × T`) as the activations. `tb` is `weight_tables` of the weight; `dec` its `q4k_decode` for `:few`.
+    """
+    function product_bound(route, tb, dec, backend, xv)
+        (; fmt, K, M) = tb
+        T = size(xv, 2)
+        if route === :few
+            return last(few_bound(Val(:f16x2), dec, Float32.(xv))) .+ U32 .* abs.(tb.W * xv)
         elseif route === :cols
-            lane_bound(W, xv, AnviLLM.cols_schedule(fmt, K, M, T, backend).Lphys, wround)
-        elseif AnviLLM.has_mma_tile(backend)
-            tile_bound(W, xv)
-        else
-            # `matmul!` without `mma_tile` runs `launch_mv_id!`.
-            L = min(AnviLLM.mv_lanes(fmt, K, 1, backend), first(AnviLLM.tiling(AnviLLM.chunks_per_block(fmt) * (K ÷ AnviLLM.block_elems(fmt)), backend)))
-            lane_bound(W, xv, L, wround)
-        end
-        return y, e + store
-    end
-
-    # `Σ_k W[r, k] x[k, t]` in `L` interleaved lanes of `Float32` sums, the lanes then added in order; the weights are
-    # rounded to `Float32` (`wround` roundings) and each product rounds once.
-    function lane_bound(W, xv, L, wround)
-        M, K = size(W)
-        T = size(xv, 2)
-        tot = zeros(M, T)
-        etot = zeros(M, T)
-        for l in 1:min(L, K)
-            acc = zeros(M, T)
             e = zeros(M, T)
-            for k in l:L:K
-                z = W[:, k] * xv[k:k, :]
-                e .+= U32 * (1 + wround) * abs.(z)
-                acc .+= z
-                e .+= U32 .* (abs.(acc) .+ 2e)
+            for t0 in 0:A.COLS_MAX:(T - 1)
+                nc = min(A.COLS_MAX, T - t0)
+                cols = (t0 + 1):(t0 + nc)
+                e[:, cols] = cols_bound(tb, A.cols_schedule(fmt, K, M, nc, backend), xv[:, cols])
             end
-            if l == 1
-                tot, etot = acc, e
-            else
-                tot .+= acc
-                etot .+= e
-                etot .+= U32 .* (abs.(tot) .+ 2etot)
-            end
+            return e
+        elseif A.has_mma_tile(backend)
+            return tile_bound(tb, xv)
         end
-        return etot
+        # `matmul!` without `mma_tile` runs `launch_mv_id!` with the columns as slots.
+        return gather_bound(tb, A.mv_schedule(fmt, K, M, T, backend), xv)
     end
 
-    # The tile product: each activation and each weight split into two `Float16` parts (`u16²` of the value lost each, and
-    # 2^-25 per activation for subnormals), 4 tile multiplies per step of 16 values, each adding at most
-    # `4 u32 (|C| + Σ|a b|)`, the steps summed in order in `Float32`.
-    function tile_bound(W, xv)
-        M, K = size(W)
-        T = size(xv, 2)
-        A = abs.(W) * abs.(xv)
-        e = U16SQ * (A + A) + 2.0^-25 * (abs.(W) * ones(K, T))
-        acc = zeros(M, T)
-        for k0 in 1:16:K
-            ks = k0:min(k0 + 15, K)
-            acc .+= W[:, ks] * xv[ks, :]
-            S = abs.(W[:, ks]) * abs.(xv[ks, :])
-            e .+= 16U32 .* (abs.(acc) .+ S)
-            e .+= U32 .* (abs.(acc) .+ 2e)
+    # The sums of the lanes of one row segment after the kernel's reduction: `tree_reduce!`'s halving tree over the
+    # `Lphys` lanes of each of `SK` segments, then `combine_segments!`'s left-to-right sum of the segments.
+    function reduce_lanes(lanes, Lphys, SK)
+        segs = map(0:(SK - 1)) do seg
+            v = lanes[(seg * Lphys + 1):((seg + 1) * Lphys)]
+            o = Lphys ÷ 2
+            while o >= 1
+                for p in 1:o
+                    v[p] = addb(v[p], v[p + o])
+                end
+                o ÷= 2
+            end
+            first(v)
         end
-        return e
+        return foldl(addb, segs)
+    end
+
+    # `chunk_sums(acc, lane)` is a lane's pair after the chunk `lane`; lane `P` of the `Lphys * SK` takes chunks
+    # `P, P + Lphys * SK, ...` below `L`, from zero.
+    function row_bound(chunk_sums, zero_pair, L, Lphys, SK)
+        lanes = map(0:(Lphys * SK - 1)) do P
+            acc = zero_pair
+            for lane in P:(Lphys * SK):(L - 1)
+                acc = chunk_sums(acc, lane)
+            end
+            acc
+        end
+        return last(reduce_lanes(lanes, Lphys, SK))
+    end
+
+    # `mv_cols!`: per chunk, each value `α q + β` (formed in `Float32`, loss `Wd`) times the activation, added to the lane's
+    # sum, or with `sums_apart` to the chunk's own sum that is then added to the lane's.
+    function cols_bound(tb, sched, X)
+        (; M) = tb
+        T = size(X, 2)
+        z0 = (zeros(M, T), zeros(M, T))
+        apart = A.sums_apart(tb.fmt)
+        function chunk(acc, lane)
+            part = apart ? z0 : acc
+            for k in tb.ks[lane + 1]
+                xk = X[k:k, :]
+                p = tb.W[:, k] .* xk
+                part = addb(part, (p, rnd(abs.(p), tb.Wd[:, k] .* abs.(xk))))
+            end
+            return apart ? addb(acc, part) : part
+        end
+        return row_bound(chunk, z0, sched.L, sched.Lphys, sched.SK)
+    end
+
+    # `mv_id!` with `row_dot`'s chunk arithmetic: per sub-group the dot of raw values with the activations and the sum of the
+    # activations, scaled and summed over the chunk's sub-groups, then combined with the chunk's scales into the lane's sum.
+    function gather_bound(tb, sched, X)
+        (; M, rule, gs) = tb
+        T = size(X, 2)
+        z0 = (zeros(M, T), zeros(M, T))
+        affine = rule isa A.AffineMin
+        function chunk(acc, lane)
+            ks = tb.ks[lane + 1]
+            sc_dot, mn_xs = z0, z0
+            for s in 0:(tb.nsub - 1)
+                sub = ks[(s * gs + 1):((s + 1) * gs)]
+                dot, xsum = z0, z0
+                for k in sub
+                    xk = X[k:k, :] .* ones(M)
+                    dot = addb(dot, mulb(tb.Q[:, k], (xk, zeros(M, T))))
+                    xsum = addb(xsum, (xk, zeros(M, T)))
+                end
+                sc_dot = addb(sc_dot, mulb(tb.SC[:, sub[1]], dot))
+                affine && (mn_xs = addb(mn_xs, mulb(tb.MN[:, sub[1]], xsum)))
+            end
+            d, dmin = tb.D[:, ks[1]], tb.DM[:, ks[1]]
+            part = mulb(d, sc_dot)
+            affine && (part = addb(part, mulb(-dmin, mn_xs)))
+            return addb(acc, part)
+        end
+        return row_bound(chunk, z0, sched.L, sched.Lphys, sched.SK)
+    end
+
+    # `mm_kernel!` with two `Float16` parts: the activations and the weights (formed in `Float32`, then split) enter as
+    # `hi + lo`, losing at most `u16²` of the value and `2^-25` each; the products of `lo` parts are left out. The values of a
+    # pass (64 positions in `mm_kpos`'s order) are multiplied 16 at a time by three tile multiplies, each adding at most
+    # `4 u32 (|C| + Σ |a b|)`; the pass's sum starts from zero, and the passes are added in order in `Float32`.
+    function tile_bound(tb, X)
+        (; fmt, K, M) = tb
+        T = size(X, 2)
+        P = 2
+        KP = A.mm_kp(P)
+        nch = A.mm_chunks(fmt, K)
+        KT = A.mm_packed_length(fmt, K, P)
+        NP = KT ÷ KP
+        tail = cld(nch * A.mm_chunk_values(fmt) % KP, 16)
+        absW, absX = abs.(tb.W), abs.(X)
+        δW = tb.Wd .+ U16SQ .* absW .+ SUBNORMAL
+        δX = U16SQ .* absX .+ SUBNORMAL
+        inputs = δW * absX .+ absW * δX .+ δW * δX .+ U16SQ .* (absW * absX)
+        acc = (zeros(M, T), zeros(M, T))
+        for p in 0:(NP - 1)
+            z, e = zeros(M, T), zeros(M, T)
+            nslices = p == NP - 1 && !iszero(tail) ? tail : KP ÷ 16
+            for s in 0:(nslices - 1)
+                ks = Int[]
+                for u in (16s):(16s + 15)
+                    k, valid = A.mm_kpos(fmt, u, p, nch, KP)
+                    valid && push!(ks, k + 1)
+                end
+                isempty(ks) && continue
+                zs = tb.W[:, ks] * X[ks, :]
+                S = (absW[:, ks] .+ δW[:, ks]) * (absX[ks, :] .+ δX[ks, :])
+                z = z .+ zs
+                for _ in 1:3
+                    e = e .+ 4 .* U32 .* (abs.(z) .+ e .+ S)
+                end
+            end
+            acc = addb(acc, (z, e))
+        end
+        return last(acc) .+ inputs
     end
 end
 
@@ -829,6 +956,9 @@ end
         for (name, qw, W, tensor) in products
             dec = qw.fmt isa AnviLLM.Q4KFormat ? ProductBound.q4k_decode(reinterpret(UInt32, collect(GGUFForge.raw_tensor_bytes(c.f, tensor))), 1:qw.M, qw.K) : nothing
             K, M = qw.K, qw.M
+            tb = ProductBound.weight_tables(qw)
+            # The chunk walk reproduces the reference weights.
+            @test maximum(abs, tb.W .- W) <= 1.0e-12 * maximum(abs, W)
             for T in (1, 4, 8, 9, 16)
                 x = randn(Float32, K, T)
                 u = randn(Float32, K, T)
@@ -844,12 +974,17 @@ end
                     y = DevArray(zeros(Float32, M * T))
                     pair = gated ? (DevArray(vec(u)), AnviLLM.silu_glu) : nothing
                     AnviLLM.dflash_product!(y, qw, DevArray(vec(x)), T, scratch; pair, prefer = route)
-                    ref, own = ProductBound.product_bound(route, W, dec, qw, backend, T, act)
-                    # `act` is the exact `silu_glu` of the `Float32` inputs; the device's own `Float32` value differs by at most 8 u32.
-                    e = own + abs.(W) * ((gated ? 8 * ProductBound.U32 : 0.0) .* abs.(act))
+                    ref = tb.W * act
+                    # `act` is the exact `silu_glu` of the `Float32` inputs. The device forms `x * (1 / (1 + exp(-x))) * u` in `Float32`:
+                    # with `exp` within 2 ulp (4 u32 relative), the sum 1 + exp adds u32 to the denominator, the reciprocal, the two
+                    # products and their roundings one each: at most (4 + 1 + 1 + 1 + 1) u32 = 8 u32 of `act` per activation.
+                    e = ProductBound.product_bound(route, tb, dec, backend, act) .+ abs.(W) * ((gated ? 8 * ProductBound.U32 : 0.0) .* abs.(act))
                     err = abs.(reshape(Array(y), M, T) .- ref)
                     @test all(err .<= e)
                     @test maximum(err ./ e) >= 0.01
+                    # The tile bound of a backend with `mma_tile` can only be compared with a device product there; here it must
+                    # at least be finite and positive for the same weight.
+                    route === :tile && T == 4 && name == "q" && @test all(e -> isfinite(e) && e > 0, ProductBound.tile_bound(tb, act))
                 end
             end
         end
@@ -867,10 +1002,9 @@ end
         (; attn = :Q8_0, ffn = :Q8_0, fc = :Q8_0, conv = bf16, hidden = bf16, tables = bf16),
         (; attn = bf16, ffn = bf16, fc = bf16, conv = bf16, hidden = bf16, tables = bf16),
     )
-    # End-to-end agreement of the block's rows and the injected cells with the reference, by route. The bound of each
-    # product is the item "dflash_product! on every route ..."'s; a bound accumulated through the block's norms and
-    # attention is not finite for these weights (the first-order bound on a feed-forward input exceeds its value), so
-    # these relative limits are the largest per-product relative bound of each route at the drafter's K of 256 and 512.
+    # End-to-end agreement of the block's rows and the injected cells with the reference, by route, within fixed relative
+    # limits (about 100 times the Float32 unit roundoff). They are a sanity check of the composition, not derived bounds:
+    # the derived bounds are those of the products, in the item "dflash_product! on every route ...".
     block_rtol = (; tile = 2.0e-5, cols = 1.0e-5, few = 2.0e-5)
     inject_rtol = (; tile = 2.0e-5, cols = 1.0e-5, few = 2.0e-5)
     for types in typesets
