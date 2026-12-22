@@ -1401,6 +1401,35 @@ function b_sort(v, pos, kw)
     return Any[x for x in sort(collect(Any, v); lt = before)]
 end
 
+# Jinja2's attribute path: `"a.b.0"` looks up `a`, then `b`, then index 0; an integer is one index.
+function attribute_path(x, attribute)
+    attribute isa AbstractString || return lookup(x, attribute)
+    for part in split(attribute, '.')
+        x = lookup(x, all(isdigit, part) && !isempty(part) ? parse(Int, part) : String(part))
+    end
+    return x
+end
+
+# Jinja2's `unique`: the first of the items that compare equal, by `attribute` when given and,
+# unless `case_sensitive`, with strings compared in lowercase.
+function b_unique(v, pos, kw)
+    length(pos) + length(kw) <= 2 || tplerror("unique takes at most case_sensitive and attribute")
+    case_sensitive = argval(pos, kw, "case_sensitive", 1, false) === true
+    attribute = argval(pos, kw, "attribute", 2, UNDEFINED)
+    function key(x)
+        attribute isa Undefined || (x = attribute_path(x, attribute))
+        return !case_sensitive && x isa AbstractString ? lowercase(x) : x
+    end
+    seen, result = Any[], Any[]
+    for x in v
+        k = key(x)
+        any(s -> jequal(s, k), seen) && continue
+        push!(seen, k)
+        push!(result, x)
+    end
+    return result
+end
+
 function b_map(v, pos, kw)
     v isa AbstractVector || return Any[]
     attribute = argval(pos, kw, "attribute", 99, UNDEFINED)
@@ -1454,7 +1483,7 @@ const BUILTINS = Dict{Symbol, Dict{String, Function}}(
     :array => Dict(
         "default" => b_default, "list" => b_list, "first" => b_first, "last" => b_last,
         "length" => b_length, "string" => b_repr_string, "tojson" => b_tojson,
-        "map" => b_map, "join" => b_join, "reverse" => b_reverse, "sort" => b_sort,
+        "map" => b_map, "join" => b_join, "reverse" => b_reverse, "sort" => b_sort, "unique" => b_unique,
     ),
     :object => Dict(
         "get" => b_get, "keys" => b_keys, "values" => b_values, "items" => b_items,
@@ -2084,14 +2113,16 @@ function tool_context(tool)
     get(tool, "type", nothing) == "function" || tplerror("unsupported tool type")
     fn = get(tool, "function", nothing)
     fn isa AbstractDict && haskey(fn, "name") || tplerror("tool without a function name")
-    return JSON.Object{String, Any}(
-        "type" => "function",
-        "function" => JSON.Object{String, Any}(
-            "name" => String(fn["name"]),
-            "description" => String(get(fn, "description", "")),
-            "parameters" => get(fn, "parameters", JSON.Object{String, Any}()),
-        ),
+    # `defer_loading` sits on the function or on the tool; the function's wins.
+    defer = get(fn, "defer_loading", get(tool, "defer_loading", false))
+    defer isa Bool || tplerror("Expected 'defer_loading' to be a boolean, got ", jstring(defer))
+    f = JSON.Object{String, Any}(
+        "name" => String(fn["name"]),
+        "description" => String(get(fn, "description", "")),
+        "parameters" => get(fn, "parameters", JSON.Object{String, Any}()),
     )
+    defer && (f["defer_loading"] = true)
+    return JSON.Object{String, Any}("type" => "function", "function" => f)
 end
 
 """

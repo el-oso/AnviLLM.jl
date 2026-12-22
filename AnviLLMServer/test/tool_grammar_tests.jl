@@ -33,10 +33,18 @@
         @test (label, got.text) == (label, want["grammar"])
         @test (label, got.lazy) == (label, want["grammar_lazy"])
         triggers = [(kinds[t["type"]], t["value"]) for t in want["grammar_triggers"]]
+        thinking = (want["thinking_start_tag"], want["thinking_end_tags"])
+        if format isa S.MuseReply
+            # cases.json holds llama.cpp's lazy Muse grammar for Muse Glimmer, which has no commentary
+            # recipient. The server's trigger also passes over `to=commentary` messages, and its reasoning
+            # tags are those of llama.cpp's Muse parser for Muse Glimmer 1.5 (see muse_tests.jl).
+            triggers = [(k, replace(v, "(?!user<" => "(?!commentary<\\|message\\|>)(?!user<")) for (k, v) in triggers]
+            thinking = ("<|start|>assistant to=self<|message|>", ["<|eom|>"])
+        end
         @test (label, [(k, v) for (k, v) in got.triggers]) == (label, triggers)
         @test (label, got.preserved) == (label, want["preserved_tokens"])
-        @test (label, got.thinking_start) == (label, want["thinking_start_tag"])
-        @test (label, got.thinking_ends) == (label, want["thinking_end_tags"])
+        @test (label, got.thinking_start) == (label, thinking[1])
+        @test (label, got.thinking_ends) == (label, thinking[2])
     end
 end
 

@@ -599,9 +599,9 @@ function muse_tool_grammar(tools, choice::Symbol, parallel::Bool)
     lazy = choice === :auto
     return ToolGrammar(
         gp_grammar(a, lazy), lazy,
-        Pair{Symbol, String}[:pattern => "(?:^|<\\|start\\|>assistant)( to=(?!self<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)"],
+        Pair{Symbol, String}[:pattern => "(?:^|<\\|start\\|>assistant)( to=(?!self<\\|message\\|>)(?!commentary<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)"],
         ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<atem:function_calls>", "<atem:invoke", "<atem:parameter", "</atem:parameter>", "</atem:invoke>", "</atem:function_calls>"],
-        "", String[],
+        thinking_tags(MuseReply())...,
     )
 end
 

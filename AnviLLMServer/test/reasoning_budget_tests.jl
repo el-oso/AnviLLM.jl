@@ -340,8 +340,8 @@ end
 
 @testitem "the reasoning tags of a reply format are those of its tool grammar" setup = [BudgetSetup] begin
     tools = [Dict("type" => "function", "function" => Dict("name" => "f", "parameters" => Dict("type" => "object", "properties" => Dict("a" => Dict("type" => "string")))))]
-    for format in (S.QwenReply(true), S.QwenReply(true, true), S.GemmaReply())
-        g = S.tool_grammar(format, tools, :auto, true)
+    for format in (S.QwenReply(true), S.QwenReply(true, true), S.GemmaReply(), S.MuseReply()), choice in (:auto, :required)
+        g = S.tool_grammar(format, tools, choice, true)
         @test (g.thinking_start, g.thinking_ends) == S.thinking_tags(format)
     end
     @test S.thinking_tags(S.QwenReply(false)) == ("", String[])
@@ -350,6 +350,35 @@ end
     @test first(S.thinking_tags(S.QwenReply(true, true))[2]) == "</think>"
     @test first(S.thinking_tags(S.QwenReply(true))[2]) == "\n</think>"
     @test S.thinking_tags(S.GemmaReply()) == ("<|channel>thought", ["<channel|>", "<|tool_call>"])
+    # llama-server's reasoning_budget_start_tag and reasoning_budget_end_tags for Muse Glimmer 1.5.
+    @test S.thinking_tags(S.MuseReply()) == ("<|start|>assistant to=self<|message|>", ["<|eom|>"])
+end
+
+@testitem "a Muse reasoning budget counts each to=self message, whose start tag spans the generation prompt" setup = [BudgetSetup] begin
+    # The tags as a vocabulary might split them: the generation prompt `<|start|>assistant` is two
+    # tokens, and ` to=self<|message|>` two more.
+    START, ASSISTANT, TO_SELF, MESSAGE, EOM, TO_COMMENTARY, TO_USER, MSG = Int32.(1:8)
+    open_tag = [START, ASSISTANT, TO_SELF, MESSAGE]
+    pool, masks = forced_masks(Int32[MSG, EOM], 100)
+    g = S.ReasoningGate(S.TokenMatcher([open_tag]), S.TokenMatcher([[EOM]]); budget = 2, forced = Int32[MSG, EOM], pool, masks)
+    feed!(tokens...) = [S.gate_accept!(g, t) for t in tokens]
+    feed!(START, ASSISTANT) # the generation prompt
+    @test g.state === :idle
+    feed!(TO_SELF, MESSAGE)
+    @test g.state === :counting && g.remaining == 2
+    feed!(50, 51)
+    @test S.forcing(g) && S.forced_token(g) == MSG
+    @test isnothing(S.gate_accept!(g, MSG))
+    @test S.gate_accept!(g, EOM) == [EOM] && g.state === :done
+    # A commentary message is not reasoning, and its <|eom|> closes nothing.
+    feed!(START, ASSISTANT, TO_COMMENTARY, MESSAGE, 50, 51, 52, EOM)
+    @test g.state === :done && S.watching(g)
+    # The next to=self message gets a fresh budget and may end by itself.
+    feed!(START, ASSISTANT, TO_SELF, MESSAGE, 50)
+    @test g.state === :counting && g.remaining == 1
+    @test S.gate_accept!(g, EOM) == [EOM] && g.state === :done
+    feed!(START, ASSISTANT, TO_USER, MESSAGE, 50, 51, 52)
+    @test g.state === :done
 end
 
 @testitem "the reasoning gate and constraints of a request, with a real vocabulary" tags = [:real_model] setup = [BudgetSetup] begin

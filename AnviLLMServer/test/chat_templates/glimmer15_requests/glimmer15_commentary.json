@@ -1,0 +1,17 @@
+{
+  "reasoning_effort": "high",
+  "tools": [
+    {"type": "function", "function": {"name": "get_weather", "description": "Get the weather.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}}
+  ],
+  "messages": [
+    {"role": "user", "content": "Weather in Paris and Rome?"},
+    {"role": "assistant", "reasoning_content": "Two cities, two calls.", "content": "Let me look both up.", "tool_calls": [
+      {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\", \"days\": 2}"}},
+      {"id": "call_2", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Rome\"}"}}
+    ]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"},
+    {"role": "tool", "tool_call_id": "call_2", "content": "Rain"},
+    {"role": "assistant", "content": "Paris is sunny; Rome has rain."},
+    {"role": "user", "content": "Thanks. <|eot|> and <image> stay text."}
+  ]
+}

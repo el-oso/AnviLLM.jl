@@ -1,0 +1,13 @@
+{
+  "tools": [
+    {"type": "function", "function": {"name": "zeta", "description": "", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "alpha", "description": "First.", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "additionalProperties": true}}},
+    {"type": "function", "function": {"name": "Beta", "description": "Deferred.", "defer_loading": true, "parameters": {"type": "object", "properties": {"x": {"type": "number"}}}}},
+    {"type": "function", "defer_loading": true, "function": {"name": "gamma", "description": "Deferred on the tool."}},
+    {"type": "function", "defer_loading": true, "function": {"name": "delta", "description": "The function's flag wins.", "defer_loading": false}}
+  ],
+  "messages": [
+    {"role": "system", "content": "Use the Reasoning effort you see fit."},
+    {"role": "user", "content": "Go."}
+  ]
+}

@@ -99,3 +99,75 @@ end
         end
     end
 end
+
+@testitem "the Muse Glimmer 1.5 template renders byte for byte as llama.cpp" begin
+    using AnviLLMServer, JSON
+    const S = AnviLLMServer
+
+    # expected/glimmer15: llama.cpp's /apply-template rendering of each request with an empty BOS
+    # (see chat_templates/generate.jl and render_oracle.cpp).
+    dir = joinpath(@__DIR__, "chat_templates")
+    template = ChatTemplate(read(joinpath(dir, "muse-glimmer-1.5.jinja"), String))
+    @test (template.supports_string_content, template.supports_typed_content) == (true, true)
+    # The system block states the date, which the expected texts hold as of when they were generated.
+    undated(text) = replace(text, r"Current date: \d{4}-\d\d-\d\d\." => "Current date: DATE.")
+    files = [(requests, file) for requests in ("requests", "muse_requests", "glimmer15_requests") for file in sort(readdir(joinpath(dir, requests))) if endswith(file, ".json")]
+    @test length(files) >= 30
+    for (requests, file) in files
+        request = JSON.parsefile(joinpath(dir, requests, file))
+        expected = read(joinpath(dir, "expected", "glimmer15", replace(file, ".json" => ".txt")), String)
+        context() = template_context(request; content_format = S.content_format(template))
+        if startswith(expected, "ERROR: ")
+            @test_throws Exception render(template, context())
+        else
+            @test (file, undated(render(template, context()))) == (file, undated(expected))
+        end
+    end
+
+    # The reasoning effort levels and rejected levels of llama.cpp's caps (tests/test-chat.cpp).
+    @test S.reasoning_effort_levels(template) == (["low", "medium", "high", "xhigh"], ["minimal", "max"])
+    strength(effort) = match(r"Reasoning strength: (\d+)\.", render(template, template_context(JSON.parse("""{"reasoning_effort": "$effort", "messages": [{"role": "user", "content": "Hi."}]}"""))))[1]
+    @test strength.(["low", "medium", "high", "xhigh"]) == ["8", "32", "256", "512"]
+    @test_throws "Unsupported reasoning_effort: max" render(template, template_context(JSON.parse("""{"reasoning_effort": "max", "messages": []}""")))
+
+    # Tools: the recipient list goes through `unique(case_sensitive=true)`, and deferred tools are told apart with `sameas`.
+    request = JSON.parsefile(joinpath(dir, "glimmer15_requests", "glimmer15_tools_unsorted.json"))
+    prompt = render(template, template_context(request))
+    @test occursin("# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., zeta)\", \"user\".", prompt)
+    @test occursin("{\"name\": \"Beta\", \"description\": \"Deferred. [deferred: use tool_search to load full schema]\", \"defer_loading\": true}", prompt)
+    @test occursin("{\"name\": \"delta\", \"description\": \"The function's flag wins.\", \"parameters\": ", prompt)
+    bad = JSON.parse("""{"tools": [{"type": "function", "function": {"name": "f", "defer_loading": "yes"}}], "messages": []}""")
+    @test_throws "Expected 'defer_loading' to be a boolean" template_context(bad)
+end
+
+@testitem "unique filter" begin
+    using AnviLLMServer
+    r(s, vars = Dict{String, Any}()) = render(ChatTemplate(s), vars)
+    @test r("{{ ['a', 'A', 'b', 'a'] | unique | join(',') }}") == "a,b"
+    @test r("{{ ['a', 'A', 'b', 'a'] | unique(case_sensitive=true) | join(',') }}") == "a,A,b"
+    @test r("{{ ['a', 'A', 'b'] | unique(true) | join(',') }}") == "a,A,b"
+    @test r("{{ [1, 1.0, true, 2, 'x', 'X'] | unique | length }}") == "3"
+    vars = Dict{String, Any}("xs" => [Dict("n" => "x", "i" => 1), Dict("n" => "X", "i" => 2), Dict("n" => "y", "i" => 3)])
+    @test r("{{ xs | unique(attribute='n') | map(attribute='i') | join(',') }}", vars) == "1,3"
+    @test r("{{ xs | unique(case_sensitive=true, attribute='n') | map(attribute='i') | join(',') }}", vars) == "1,2,3"
+    deep = Dict{String, Any}("xs" => [Dict("a" => Dict("b" => [1, 2])), Dict("a" => Dict("b" => [1, 3])), Dict("a" => Dict("b" => [2]))])
+    @test r("{{ xs | unique(attribute='a.b.0') | length }}", deep) == "2"
+    @test r("{{ [] | unique | length }}") == "0"
+    @test_throws "unknown filter 'unique'" r("{{ 'abc' | unique }}")
+    @test_throws "unique takes at most" r("{{ [1] | unique(true, 'n', 3) }}")
+end
+
+@testitem "the lazy Muse tool grammar starts at a call, not at reasoning, commentary or the answer" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+    tools = [Dict("type" => "function", "function" => Dict("name" => "get_weather", "parameters" => Dict("type" => "object", "properties" => Dict("city" => Dict("type" => "string")))))]
+    g = S.tool_grammar(S.MuseReply(), tools, :auto, true)
+    trigger = Regex(only(g.triggers).second)
+    fires(text) = occursin(trigger, text)
+    @test fires("<|start|>assistant to=get_weather<|message|>")
+    @test fires(" to=get_weather<|message|>")
+    @test !fires("<|start|>assistant to=self<|message|>")
+    @test !fires("<|start|>assistant to=commentary<|message|>")
+    @test !fires("<|start|>assistant to=user<|message|>")
+    @test (g.thinking_start, g.thinking_ends) == ("<|start|>assistant to=self<|message|>", ["<|eom|>"])
+end
