@@ -700,7 +700,7 @@ end
         moe = moe_layer(w, DevArray; k, scale)
         buf = map(len -> len isa Tuple ? DevArray(zeros(len...)) : DevArray(zeros(Float32, len)), AnviLLM.buffers(moe, nothing))
         out = DevArray(zeros(Float32, n))
-        AnviLLM.latent_moe_column!(out, moe, DevArray(h), DevArray(sc), buf, eps, DevArray(Int32[0]))
+        AnviLLM.latent_moe!(out, moe, DevArray(h), DevArray(sc), nothing, buf, eps, DevArray(Int32[0]), 1, (y, w, x) -> AnviLLM.matvec!(y, w, x, DevArray(Int32[0])))
         ids, wts, want = moe_reference(w, h, sc, Float64(eps); k, scale)
         got_ids = Array(buf.lm_ids)
         @test sort(Int.(got_ids)) == ids
@@ -726,11 +726,117 @@ end
     buf = map(len -> len isa Tuple ? DevArray(zeros(len...)) : DevArray(zeros(Float32, len)), AnviLLM.buffers(moe, nothing))
     out = DevArray(zeros(Float32, n))
     sc = fill(10.0f0, n)
-    AnviLLM.latent_moe_column!(out, moe, DevArray(randn(rng, Float32, n)), DevArray(sc), buf, eps, DevArray(Int32[0]))
+    AnviLLM.latent_moe!(out, moe, DevArray(randn(rng, Float32, n)), DevArray(sc), nothing, buf, eps, DevArray(Int32[0]), 1, (y, w, x) -> AnviLLM.matvec!(y, w, x, DevArray(Int32[0])))
     p = sigmoid64.(Float64.(w.router) * Float64.(sc))
     @test sum(sort(p; rev = true)[1:k]) < 6.1035e-5
     @test Array(buf.lm_rw) ≈ sort(p; rev = true)[1:k] ./ 6.103515625e-5 .* scale rtol = 1.0e-4
 end
+
+@testitem "latent_moe! over 1 to COLS_MAX positions: each dense product within rounding of a Float64 product, the routing a Float64 routing's where the scores' gap allows" setup = [Dev, NanoRef] begin
+    using AnviLLM, Random
+
+    A = AnviLLM
+    n, d, F, E, k, scale, eps = 32, 32, 64, 12, 4, 3.16f0, 1.0f-5
+    u = Base.eps(Float32) / 2
+    # A term of a product rounds at most four times relative to the Float64 product of the weight's dequantized value
+    # with the input, and a sum of K terms in any order K - 1 times: |y - ref| <= γ(K + 4) Σ |w x|.
+    γ(n) = n * u / (1 - n * u)
+    f64(x) = Float64.(x)
+
+    # Q8_0 rows of `m` (`rows × cols`) and their dequantized values, scale `max |v| / 127` per block of 32.
+    function q8(m)
+        rows, cols = size(m)
+        raw = UInt8[]
+        deq = zeros(rows, cols)
+        for r in 1:rows, b in 0:(cols ÷ 32 - 1)
+            v = m[r, (32b + 1):(32b + 32)]
+            s = Float16(maximum(abs, v) / 127)
+            q = round.(Int8, clamp.(v ./ Float32(s), -127, 127))
+            h = reinterpret(UInt16, s)
+            append!(raw, (h % UInt8, (h >> 8) % UInt8), reinterpret(UInt8, q))
+            deq[r, (32b + 1):(32b + 32)] = Float64(s) .* q
+        end
+        return A.QWeight(DevArray(collect(reinterpret(A.weight_eltype(A.Q8_0Format()), raw))), A.Q8_0Format(), cols, rows), deq
+    end
+    f32(m) = A.QWeight(DevArray(vec(permutedims(m))), A.F32Format(), size(m, 2), size(m, 1))
+    qe(ms) = A.QWeight(DevArray(reduce(vcat, [vec(permutedims(m)) for m in ms])), A.F32Format(), size(first(ms), 2), size(first(ms), 1))
+
+    # Each product, column by column, against the Float64 product of `W` with the input the kernel had.
+    within(got, W, x, K, M, T; extra = zeros(M * T)) = all(1:T) do t
+        xt = f64(x[((t - 1) * K + 1):(t * K)])
+        e = extra[((t - 1) * M + 1):(t * M)]
+        all(abs.(got[((t - 1) * M + 1):(t * M)] .- (W * xt .+ e)) .<= γ(K + 4 + !iszero(e)) .* (abs.(W) * abs.(xt) .+ abs.(e)))
+    end
+
+    rng = Xoshiro(7)
+    checked, total, last_moe = Ref(0), Ref(0), Ref{Any}(nothing)
+    for trial in 1:3, T in 1:A.COLS_MAX
+        w = moe_weights(rng; n, d, F, E)
+        # The dense weights as Nano stores them: the router in F32, the latent projections and the shared block in Q8_0.
+        (down, Wdown), (lup, Wlup), (sup, Wsup), (sdown, Wsdown) = q8(w.down), q8(w.lup), q8(w.sup), q8(w.sdown)
+        moe = A.LatentMoE(f32(w.router), DevArray(w.bias), down, qe(w.up), qe(w.dn), DevArray(w.rnorm), lup, A.ReluSqFFN(sup, sdown); k, scale)
+        last_moe[] = moe
+        buf = map(len -> len isa Tuple ? DevArray(zeros(len...)) : DevArray(zeros(Float32, len)), A.buffers(moe, nothing; tokens = T))
+        h, sc = randn(rng, Float32, n * T), randn(rng, Float32, n * T)
+        out = DevArray(zeros(Float32, n * T))
+        # The products of a prompt chunk of at most COLS_MAX positions (`chunk_matmul!`).
+        mm!(y, w, x) = A.matvec_cols!(y, w, view(x, 1:(w.K * T)), T)
+        A.latent_moe!(out, moe, DevArray(h), DevArray(sc), nothing, buf, eps, DevArray(Int32[0]), T, mm!)
+        host(v, len) = Array(v)[1:len]
+        logits, ids, rw = host(buf.lm_logits, E * T), host(buf.lm_ids, k * T), host(buf.lm_rw, k * T)
+        latent, acc, shared, sact = host(buf.lm_latent, d * T), host(buf.lm_acc, d * T), host(buf.lm_shared, n * T), host(buf.lm_sact, F * T)
+
+        Wr = f64(w.router)
+        @test within(logits, Wr, sc, n, E, T)
+        @test within(latent, Wdown, sc, n, d, T)
+        @test within(shared, Wsdown, sact, F, n, T)
+        @test within(Array(out), Wlup, acc, d, n, T; extra = f64(shared))
+        # The activations: `relusq_clamp` changes by at most 32 max(tanh sech²) = 64 / (3√3) < 12.32 times the change of its
+        # argument, and its Float32 evaluation is within 8u of the exact value (4.1u on a sweep of 2e6 points).
+        @test all(1:T) do t
+            ht = f64(h[((t - 1) * n + 1):(t * n)])
+            ref = relusq64.(Wsup * ht)
+            all(abs.(sact[((t - 1) * F + 1):(t * F)] .- ref) .<= 12.32 .* γ(n + 4) .* (abs.(Wsup) * abs.(ht)) .+ 8u .* ref)
+        end
+
+        for t in 1:T
+            sct = f64(sc[((t - 1) * n + 1):(t * n)])
+            δ = maximum(γ(n + 4) .* (abs.(Wr) * abs.(sct)))
+            p = sigmoid64.(Wr * sct)
+            score = p .+ f64(w.bias)
+            order = sortperm(score; rev = true)
+            sel = sort(order[1:k] .- 1)
+            got = ids[((t - 1) * k + 1):(t * k)]
+            total[] += 1
+            # A score is within δ / 4 + 6u of the Float64 score (the sigmoid's slope is at most 1/4, its Float32
+            # evaluation within 4u, the bias's addition one rounding), which is at most δ once δ >= 8u: the choice can
+            # differ only where the k-th and (k + 1)-th scores are within 2δ.
+            score[order[k]] - score[order[k + 1]] > 2 * max(δ, 8u) || continue
+            checked[] += 1
+            @test sort(Int.(got)) == sel
+            # The weights p / Σp * scale, each p within ε = δ / 4 + 4u, and k + 3 roundings of the quotient.
+            ε = δ / 4 + 4u
+            S = sum(p[order[1:k]])
+            for (j, e) in enumerate(got)
+                ref = p[e + 1] / S * scale
+                @test abs(rw[(t - 1) * k + j] - ref) <= scale * (ε / S + p[e + 1] * k * ε / S^2) + (k + 3) * u * ref
+            end
+            # The experts are the per-position kernels on the position's latent vector, choice and weights: bit for bit.
+            a = DevArray(zeros(Float32, F * k))
+            col(v, w) = DevArray(v[((t - 1) * w + 1):(t * w)])
+            A.matvec_gather!(moe.up_exps.fmt, a, moe.up_exps.data, col(latent, d), col(ids, k), d, F, 0)
+            a .= A.relusq_clamp.(a)
+            r = DevArray(zeros(Float32, d))
+            A.matvec_gather_routed!(moe.down_exps.fmt, DevArray(zeros(Float32, d * k)), r, moe.down_exps.data, a, col(ids, k), col(rw, k), F, d, F)
+            A.rmsnorm!(r, r, moe.routed_norm, eps, d)
+            @test Array(r) == acc[((t - 1) * d + 1):(t * d)]
+        end
+    end
+    # Most positions' choice is checked.
+    @test checked[] >= 0.9 * total[]
+    @test_throws "9 positions are not in 1:8" A.latent_moe!(DevArray(zeros(Float32, 9n)), last_moe[], nothing, nothing, nothing, (;), eps, nothing, 9, nothing)
+end
+
 
 @testitem "predict_next! reads the streams with the next layer's read and gives its router's experts of largest sigmoid score plus bias" setup = [Dev, NanoRef] begin
     using AnviLLM, Random
@@ -874,7 +980,7 @@ end
     @test !AnviLLM.on_disk(nothing, 1, 0)
 end
 
-@testitem "latent_moe_offloaded! publishes the router's choice, predicts the next layer's experts into their own buffer, then waits" begin
+@testitem "latent_moe! with offloaded experts publishes the router's choice, predicts the next layer's experts into their own buffer, then waits" begin
     using AnviLLM
 
     function find_def(e, name)
@@ -896,7 +1002,7 @@ end
     # `pred = v` as a named tuple's field.
     field(v) = Expr(:kw, :pred, v)
     src = Meta.parseall(read(joinpath(pkgdir(AnviLLM), "src", "latent_moe.jl"), String))
-    def = find_def(src, :latent_moe_offloaded!)
+    def = find_def(src, :latent_moe!)
     @test !isnothing(def)
     @test calls_in_order!(Symbol[], def, (:offload_publish!, :predict_next!, :offload_break!)) == [:offload_publish!, :predict_next!, :offload_break!]
     # The break reads the prediction from `lm_pred`, never from the ids the layer chose.
