@@ -344,7 +344,7 @@ const ROUTE_LOGS = (
     G2 = "bench/remeasure/dflash7b/G2_few.log",
     G3pre = "bench/remeasure/dflash7b/G3_few_pre.log",
     X5 = "bench/remeasure/dflash7b/X5_route_all_T.log",
-    X5b = "bench/remeasure/dflash7b/X5b_head_cols.log",
+    X5b = "bench/remeasure/dflash7b/X5b_cols_over8.log",
 )
 const PRODUCT_ROUTES = Dict{Tuple{Symbol, Int, Int, Int}, @NamedTuple{route::Symbol, us::Float64, log::Symbol}}(
     (:BF16Format, 6656, 256, 1) => (route = :cols, us = 40.5, log = :X5),

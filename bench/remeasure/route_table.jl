@@ -6,12 +6,12 @@
 # Where several weights share a shape the fastest measurement counts. The paired down shape takes
 # its few-column rows from G3_few_pre.log only.
 #   X5_route_all_T.log: `ROUTE set name fmt K M T path µs bytes floor_µs ratio` (paths tile, cols, few; every T in 1:16,
-#   the down product with its pair), and X5b_head_cols.log (the same lines for the target head's `cols_project!`, T in 1:16).
+#   the down product with its pair), and X5b_cols_over8.log (the same lines for `cols_project!` at T in 9:16 on every shape).
 # When X5 exists the X5 files are the only source: the table is every shape and T, fastest path.
 const DIR = joinpath(@__DIR__, "dflash7b")
 const PAIRED = (19968, 6656)
 best = Dict{Tuple{String, Int, Int, Int}, NamedTuple}()
-const X5 = filter(isfile, [joinpath(DIR, "X5_route_all_T.log"), joinpath(DIR, "X5b_head_cols.log")])
+const X5 = filter(isfile, [joinpath(DIR, "X5_route_all_T.log"), joinpath(DIR, "X5b_cols_over8.log")])
 function offer!(key, route, us, log)
     cur = get(best, key, nothing)
     return (isnothing(cur) || us < cur.us) && (best[key] = (; route, us, log))

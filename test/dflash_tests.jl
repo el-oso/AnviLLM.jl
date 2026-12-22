@@ -242,8 +242,10 @@ end
                 e[:, cols] = cols_bound(tb, A.cols_schedule(fmt, K, M, nc, backend), xv[:, cols])
             end
             return e
-        elseif A.has_mma_tile(backend)
+        elseif A.has_mma_tile(backend) && A.default_reduction_width(backend) == 32
             return tile_bound(tb, xv)
+        elseif A.has_chunk_matmul(backend)
+            throw(ArgumentError("no bound for `packed_matmul!` of 1000 4 24 27 30 44 46 110 122 134 135 994 1000nameof(typeof(backend)))"))
         end
         # `matmul!` without `mma_tile` runs `launch_mv_id!` with the columns as slots.
         return gather_bound(tb, A.mv_schedule(fmt, K, M, T, backend), xv)
@@ -357,10 +359,11 @@ end
                 isempty(ks) && continue
                 zs = tb.W[:, ks] * X[ks, :]
                 S = (absW[:, ks] .+ δW[:, ks]) * (absX[ks, :] .+ δX[ks, :])
-                z = z .+ zs
+                # Each multiply takes the sum before the slice, which cancellation can leave as large as `|z| + S`.
                 for _ in 1:3
                     e = e .+ 4 .* U32 .* (abs.(z) .+ e .+ S)
                 end
+                z = z .+ zs
             end
             acc = addb(acc, (z, e))
         end
@@ -964,7 +967,7 @@ end
                 u = randn(Float32, K, T)
                 # The down product takes its activations as the gate and up values' `silu_glu`, which the device forms in `Float32`.
                 gated = name == "down"
-                act = gated ? Float64.(AnviLLM.silu_glu.(x, u)) : Float64.(x)
+                act = gated ? (g -> g / (1 + exp(-g))).(Float64.(x)) .* Float64.(u) : Float64.(x)
                 scratch = (;
                     packed = DevArray(zeros(Float16, AnviLLM.matmul_scratch_length(qw.fmt, K, T))), act = DevArray(zeros(Float32, K * T)),
                     few = DevArray(zeros(Int8, 4 * K * T)),

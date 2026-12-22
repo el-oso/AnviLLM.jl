@@ -7,16 +7,16 @@
 #
 #   ROUTE set name fmt K M T path µs bytes floor_µs ratio
 #
-# `path` is `tile` (`matmul!`), `cols` (`matvec_cols!`, T <= COLS_MAX) or `few` (`matmul_few!`, a Q4_K weight with
+# `path` is `tile` (`matmul!`), `cols` (`cols_project!`: launches of `matvec_cols!` of at most `COLS_MAX` columns) or `few` (`matmul_few!`, a Q4_K weight with
 # 3 <= T <= 16). The down product takes its activations as a pair `(up, silu_glu)` on every path: `tile` and `few` form
-# them in the product, `cols` in `scratch.act` first. `µs` is the median of 50 calls, each between two device
+# them in the product, `cols` in `scratch.act` first, `COLS_MAX` columns at a time. `µs` is the median of 50 calls, each between two device
 # synchronizations, after 5 warm calls; `floor_µs` is `bytes` at 640 GB/s. `bench/remeasure/route_table.jl` builds the
 # route table from these lines.
 include(joinpath(@__DIR__, "drafter_products.jl"))
 
 const ALL_T = 1:16
 
-function time_routes(set, name, w, DevArray)
+function time_routes(set, name, w, DevArray; Ts = ALL_T, paths = (:tile, :cols, :few))
     (; fmt, K, M) = w
     backend = KA.get_backend(w.data)
     Tmax = maximum(ALL_T)
@@ -30,7 +30,7 @@ function time_routes(set, name, w, DevArray)
     )
     bytes = sizeof(w.data)
     floor_us = bytes / (FLOOR_GBPS * 1.0e3)
-    for T in ALL_T, path in (:tile, :cols, :few)
+    for T in Ts, path in paths
         AnviLLM.route_available(path, w, T, backend) || continue
         xt, yt = view(x, 1:(K * T)), view(y, 1:(M * T))
         pair = isdown ? (view(up, 1:(K * T)), AnviLLM.silu_glu) : nothing
