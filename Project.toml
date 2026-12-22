@@ -28,7 +28,7 @@ AnviLLMMetalExt = "Metal"
 [compat]
 AMDGPU = "2.13"
 Adapt = "4"
-GGUFForge = "0.1"
+GGUFForge = "0.1.1"
 KernelAbstractions = "0.10.1"
 Libdl = "1"
 Metal = "1.12"

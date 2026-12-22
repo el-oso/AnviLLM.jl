@@ -102,7 +102,10 @@ value_rule(::FQ4_G256Format) = ScaledOffset()
 @inline elem_value(::Plain, q) = reinterpret(Float32, q)
 @inline elem_value(::Table{LO, HI}, q) where {LO, HI} = Float32(reinterpret(Int8, (ifelse(q < 8, LO, HI) >> (8 * (q & 7))) % UInt8))
 @inline elem_value(::IQ1Delta, q) = Float32(Int32((q + 1) & 3) - Int32(1)) + ifelse(iszero(q & 4), 0.125f0, -0.125f0)
-# The value of code `q` in a block whose super-scales are `(d, dmin)`.
+# The value of code `q` in a block whose super-scales are `(d, dmin)`. Only `ScaledOffset`
+# reads `dmin`; for every other rule this is `elem_value(rule, q)`, and `chunk_parts` compiles
+# to the same code either way (`code_typed`, and `code_llvm` and `code_native` on x86, for
+# Q4_K, IQ3_S, Q4_0, Q8_0 and F32).
 @inline elem_value(rule, q, dmin) = elem_value(rule, q)
 @inline elem_value(::ScaledOffset, q, o) = Float32(q) + o
 
@@ -533,6 +536,7 @@ end
             for b in 0:(epw - 1)
                 qraw = gather_byte(fmt, word, s, b)
                 xv = xload(xp, xoff0 + wi * epw + b + 1)
+                # `dmin` changes the value only under `ScaledOffset` (see `elem_value`).
                 dot = accum(rule, dot, elem_value(rule, qraw, dmin), xv)
                 xs += xv
             end

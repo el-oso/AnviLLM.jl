@@ -83,6 +83,8 @@ end
     # chunk's sum is scaled by `d` in a fused multiply-add into the row's sum, and the lanes'
     # sums are added: at most K + 1 roundings on any term's path, |y - ref| <= γ(K + 1) Σ |w x|.
     # A routed output adds the product with the routing weight and nu - 1 sums: γ(K + 1 + nu).
+    # These depths assume `muladd` fuses into one rounding; unfused, the product of each term
+    # with x rounds too, one more on every path: γ(K + 2), and γ(K + 2 + nu) routed.
     rng = MersenneTwister(4402)
     # One slot (8 lanes, two rows a lane) at Glimmer's widths and a few rows, and expert
     # gathers of 3 slots (32 lanes, one row) with a shared and with per-slot activations.
@@ -133,6 +135,8 @@ end
     # Float32: products of an f16 with an f16 or a 4-bit integer), then its products with
     # the columns are added by fused multiply-adds and the sums of chunks and lanes added: at
     # most K roundings on any term's path, |y - ref| <= γ(K) Σ |w x| per column.
+    # This assumes `muladd` fuses; unfused, the value and its product with x round apart, one
+    # more on every path: γ(K + 1).
     rng = MersenneTwister(4403)
     for (K, M) in ((6656, 70), (256, 9), (2048, 300))
         raw = fq4_blocks(rng, M * (K ÷ 256))
@@ -165,6 +169,8 @@ end
     # a row. So |y - ref| <= |S - ref| + γ(n) Σ |terms|, with `S` the exact sum of those
     # products, both evaluated in Float64 (whose own rounding adds 2γ₆₄(n) Σ |terms|). A
     # backend without the tiles runs the matvec once per column, within γ(K + 1) Σ |w x|.
+    # The tile products of Float16 parts are exact in Float32 whether or not they fuse; the
+    # matvec's γ(K + 1) assumes `muladd` fuses, and is γ(K + 2) unfused.
     parts_of(v, P) = (h = Float16(v); P == 1 ? (Float64(h),) : (Float64(h), Float64(Float16(v - Float32(h)))))
     γ64(n) = n * (eps(Float64) / 2) / (1 - n * (eps(Float64) / 2))
     function tile_bound(w32, x, P, ref)
