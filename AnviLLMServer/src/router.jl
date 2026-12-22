@@ -721,8 +721,13 @@ function discover_models!(
         # `spec_type` picks the sources of drafts as `--spec-type` does: the head only with `draft-mtp`.
         spec_type = get(o, "spec_type", nothing)
         lookup_options = (; (Symbol(k) => o[k] for k in (LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS...) if haskey(o, k))...)
-        # `draft_max = 0` turns speculation off, lookups included.
-        iszero(get(o, "draft_max", 1)) && ((spec_type, lookup_options) = (nothing, (;)))
+        # `draft_max = 0` turns speculation off: the keys that configure it are logged and dropped.
+        speculation_off = iszero(get(o, "draft_max", 1))
+        if speculation_off
+            ignored = [k for k in ("spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "draft_min", "draft_p_min", "draft_sampling") if haskey(o, k)]
+            isempty(ignored) || println(log, "model ", id, ": draft_max = 0 turns speculation off; ignoring ", join(ignored, ", "), " in ", override_path(p))
+            spec_type, lookup_options = nothing, (;)
+        end
         lookup_max = 0
         if !isnothing(spec_type)
             types, mtp, dflash = AnviLLM.spec_types_from_names(spec_type)
@@ -751,7 +756,7 @@ function discover_models!(
             end
         end
         draft_max = clamp_draft_max(draft, draft_max, haskey(o, "draft_max") ? "draft_max in the override file of model $id" : "the default draft_max of model $id")
-        draft_options = (; (Symbol(k) => (k == "draft_sampling" ? Symbol(o[k]) : o[k]) for k in ("draft_min", "draft_p_min", "draft_sampling") if haskey(o, k))...)
+        draft_options = (; (Symbol(k) => (k == "draft_sampling" ? Symbol(o[k]) : o[k]) for k in ("draft_min", "draft_p_min", "draft_sampling") if haskey(o, k) && !speculation_off)...)
         draft_kind(draft) === :dflash || isempty(draft_options) ||
             (err = something(err, "draft_min, draft_p_min and draft_sampling apply to a DFlash drafter; $id has $(isnothing(draft) ? "none" : "a draft head")"))
         cache_k = cache_format(get(o, "cache_type_k", cache_type_k))

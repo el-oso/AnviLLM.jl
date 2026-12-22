@@ -412,8 +412,13 @@ end
     e = entry(fs, Dict("draft" => fs.drafter, "spec_type" => "ngram-simple"))
     @test isnothing(e.error) && isnothing(e.draft)
     # `draft_max = 0` turns speculation off: no drafter and no lookup.
-    e = entry(fs, Dict("draft" => fs.drafter, "draft_max" => 0, "spec_type" => "draft-dflash,ngram-simple"))
-    @test isnothing(e.error) && isnothing(e.draft) && isnothing(e.spec_type)
+    log = IOBuffer()
+    over = Dict("draft" => fs.drafter, "draft_max" => 0, "spec_type" => "draft-dflash,ngram-simple", "spec_ngram_simple_size_n" => 3, "draft_min" => 1)
+    e = entry(fs, over; log)
+    @test isnothing(e.error) && isnothing(e.draft) && isnothing(e.spec_type) && isempty(e.draft_options)
+    @test occursin(r"model m: draft_max = 0 turns speculation off; ignoring spec_type, spec_ngram_simple_size_n, draft_min in .*m\.anvillm\.toml", String(take!(log)))
+    entry(fs, Dict("draft" => fs.drafter, "draft_max" => 0); log)
+    @test !occursin("turns speculation off", String(take!(log)))
     @test occursin("draft_max must be a non-negative integer", entry(fs, Dict("draft_max" => -1)).error)
     e = entry(fs, Dict("draft" => false, "spec_type" => "draft-dflash"))
     @test e.error == "spec_type names a DFlash drafter, but $(e.path) has no draft file (set draft in the override file)"
@@ -448,6 +453,9 @@ end
     # `--draft-max 0` turns speculation off, with the drafter and the lookup named or not.
     @test S.speculation_options(fs.drafter, 0, "draft-dflash,ngram-simple", (; spec_ngram_simple_size_n = 3)) == (nothing, 1, nothing, (;))
     @test S.speculation_options(fs.drafter, 2, "draft-dflash", (;)) == (fs.drafter, 2, "draft-dflash", (;))
+    # A drafter that is not the DFLASH2 variant is refused without `spec_type` too.
+    @test_throws "the drafter is the DFLASH variant; only DFLASH2 is supported" S.Engine(fs.target; ctx = 256, chunk = 8, draft = plain.drafter, fit_ctx = () -> 256)
+    @test_throws "the drafter is the DFLASH variant" S.serve(fs.target; draft = plain.drafter, ctx = 256, chunk = 8, port = 1)
     @test_throws "need a draft file" S.Engine(fs.target; ctx = 256, chunk = 8, draft_p_min = 0.1, fit_ctx = () -> 256)
     @test_throws "apply to a DFlash drafter" S.Engine(fs.target; ctx = 256, chunk = 8, draft = fs.target, draft_min = 1, fit_ctx = () -> 256)
 end
