@@ -57,7 +57,8 @@ end
 
 function make_state(m, DevArray, head, capture; nctx, graphs)
     chunk = AnviLLM.has_chunk_matmul(KA.get_backend(m.ids0)) ? 512 : AnviLLM.COLS_MAX
-    return ModelState(m, DevArray; nctx, chunk, graphs, capture = capture ? head.target_layers : Int[])
+    kwargs = capture ? (; capture = head.target_layers) : (;)  # `capture` only where the state is to capture
+    return ModelState(m, DevArray; nctx, chunk, graphs, kwargs...)
 end
 
 # Whether `ModelState` takes a `capture` keyword.
