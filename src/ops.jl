@@ -9,6 +9,7 @@
 # order as ggml's `dequantize_row_*`.
 @inline dequant_value(::AffineMin, d, dmin, sc, mn, q) = (d * sc) * Float32(q) - dmin * mn
 @inline dequant_value(rule::FMARule, d, dmin, sc, mn, q) = (d * sc) * elem_value(rule, q)
+@inline dequant_value(::ScaledOffset, d, o, sc, mn, q) = elem_value(ScaledOffset(), q, o) * (d * sc)
 
 # Writes the values of chunk `j` of the block at `base` to `out[obase + 1 + ...]`: sub-group
 # `s`'s values from `obase + s * sstride` on. The default `sstride` puts them at the

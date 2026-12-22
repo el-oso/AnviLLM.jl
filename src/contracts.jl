@@ -208,10 +208,20 @@ scale packed into the scale bytes; 56 bytes per 256-value superblock.
 """
 struct IQ1_MFormat <: AbstractQuantFormat end
 
+"""
+    FQ4_G256Format <: AbstractQuantFormat
+
+Betelgeuse-AI's FQ4_G256 (ggml type 44): an f16 scale `d` and an f16 offset `o` per 256 values,
+then 128 bytes of 4-bit codes `q`, the low nibble of byte `j` value `2j` and the high nibble
+value `2j + 1`; a value is `(q + o) * d`. 132 bytes per block.
+"""
+struct FQ4_G256Format <: AbstractQuantFormat end
+
 # The formats of 256-value superblocks, and of 32-value blocks.
 const SuperblockFormat = Union{
     Q2KFormat, Q3KFormat, Q4KFormat, Q5KFormat, Q6KFormat, IQ4_XSFormat, TQ1_0Format, TQ2_0Format,
     IQ2_XXSFormat, IQ2_XSFormat, IQ2_SFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat, IQ1_MFormat,
+    FQ4_G256Format,
 }
 const Block32Format = Union{Q4_0Format, Q4_1Format, Q5_0Format, Q5_1Format, Q8_0Format, IQ4_NLFormat, MXFP4Format, F32Format, BF16Format, F16Format}
 
@@ -259,6 +269,7 @@ quant_format(::Val{:IQ3_XXS}) = IQ3_XXSFormat()
 quant_format(::Val{:IQ3_S}) = IQ3_SFormat()
 quant_format(::Val{:IQ1_S}) = IQ1_SFormat()
 quant_format(::Val{:IQ1_M}) = IQ1_MFormat()
+quant_format(::Val{:FQ4_G256}) = FQ4_G256Format()
 
 # A GGMLType's dtype symbol — the one quant_format is keyed on and GGUFForge's tensor_meta
 # reports: the float types carry their Julia element type's name, every other type its GGML
@@ -291,6 +302,7 @@ block_bytes(::IQ3_XXSFormat) = 98
 block_bytes(::IQ3_SFormat) = 110
 block_bytes(::IQ1_SFormat) = 50
 block_bytes(::IQ1_MFormat) = 56
+block_bytes(::FQ4_G256Format) = 132
 block_bytes(::Q4_0Format) = 18
 block_bytes(::Q4_1Format) = 20
 block_bytes(::Q5_0Format) = 22
@@ -323,9 +335,10 @@ end
 # Logical chunks per block (`L = chunks_per_block(F) * NSB`): the unit one reduction lane
 # advances by. Q4_K's and Q5_K's chunk is a 64-element sub-block pair, two per 128-value
 # half; Q6_K's, Q2_K's, Q3_K's and TQ2_0's is 16 elements, 4 positions across 4 groups of
-# the same quant bytes; TQ1_0's is the 4 values of one byte position; a 32-value block
-# format's is the whole block, and IQ4_XS's and the codebook formats' one 32-value sub-block.
-chunks_per_block(::Union{Q4KFormat, Q5KFormat}) = 4
+# the same quant bytes; FQ4_G256's is 64 values, as Q4_K's; TQ1_0's is the 4 values of one
+# byte position; a 32-value block format's is the whole block, and IQ4_XS's and the codebook
+# formats' one 32-value sub-block.
+chunks_per_block(::Union{Q4KFormat, Q5KFormat, FQ4_G256Format}) = 4
 chunks_per_block(::Union{Q6KFormat, Q2KFormat, Q3KFormat, TQ2_0Format}) = 16
 chunks_per_block(::TQ1_0Format) = 64
 chunks_per_block(::Union{IQ4_XSFormat, IQ2_XXSFormat, IQ2_XSFormat, IQ2_SFormat, IQ3_XXSFormat, IQ3_SFormat, IQ1_SFormat, IQ1_MFormat}) = 8
@@ -336,7 +349,9 @@ chunks_per_block(::Block32Format) = 1
 # reduction width. Q4_K's 64 was measured at Ornith's shapes by
 # `bench/remeasure/q4k_groupsize.jl`; 256 is measured for Q6_K, Q4_0, Q8_0 and F32
 # (`bench/remeasure/format_cmp.jl`) and untested for the other formats.
-workgroup(::Union{Q4KFormat, Q5KFormat}) = 64
+# FQ4_G256 takes Q4_K's 64, and Q4_K's lanes and rows below, unmeasured for it: its chunks
+# are 64 values, as Q4_K's, and a row of K values is 0.52K bytes against Q4_K's 0.56K.
+workgroup(::Union{Q4KFormat, Q5KFormat, FQ4_G256Format}) = 64
 workgroup(::AbstractQuantFormat) = 256
 
 # A Q4_K or Q5_K row rereads the whole activation vector from cache, 4K bytes against
@@ -348,8 +363,8 @@ workgroup(::AbstractQuantFormat) = 256
 # 37.1 → 34.3 µs, 5120→10240 58.3 → 56.2, 5120→17408 95.3 → 87.2, 17408→5120 90.6 → 86.6,
 # Q5_K 17408→5120 110.3 → 106.5. Q6_K, Q8_0 and Q4_0 gained nothing or lost; expert
 # launches (several slots) lost and keep 32 lanes and one row.
-mv_lanes(::Union{Q4KFormat, Q5KFormat}, K::Integer, nu::Integer) = nu == 1 ? 8 : typemax(Int)
-rows_per_segment(::Union{Q4KFormat, Q5KFormat}, K, M, nu) = nu == 1 ? 2 : 1
+mv_lanes(::Union{Q4KFormat, Q5KFormat, FQ4_G256Format}, K::Integer, nu::Integer) = nu == 1 ? 8 : typemax(Int)
+rows_per_segment(::Union{Q4KFormat, Q5KFormat, FQ4_G256Format}, K, M, nu) = nu == 1 ? 2 : 1
 
 # A 768-wide IQ3_S row has 24 chunks. With 32 lanes per row, 8 lanes fetch the last chunk
 # again and discard it; with 8 lanes and one segment per row each lane multiplies 3 chunks
@@ -367,8 +382,8 @@ rw_workgroup(::IQ3_SFormat) = 64
 # Lanes per row of a single-slot gate+up product (`launch_mv_id2!`), two rows of each matrix
 # per lane: on the R9700, every layer's matrices cycled so the weights come from memory, Muse
 # Glimmer 30B's 6656→19968 pair takes 244 µs with 16 lanes against 263 with 32 and 247 with 8,
-# Qwen3.8-27B's 5120→17408 pair 166 against 167 and 169.
-mv2_lanes(::Q4KFormat, nu) = nu == 1 ? 16 : typemax(Int)
+# Qwen3.8-27B's 5120→17408 pair 166 against 167 and 169. FQ4_G256 takes Q4_K's, unmeasured.
+mv2_lanes(::Union{Q4KFormat, FQ4_G256Format}, nu) = nu == 1 ? 16 : typemax(Int)
 
 function matvec_gather!(fmt::AbstractQuantFormat, y::DenseVec, w::DenseVec, x::DenseVec, ids::DenseVec, K, M, xstride)
     check_weight_eltype(fmt, w)
@@ -466,6 +481,7 @@ end
 @verify IQ3_SFormat
 @verify IQ1_SFormat
 @verify IQ1_MFormat
+@verify FQ4_G256Format
 
 """
     AbstractTokenizer
