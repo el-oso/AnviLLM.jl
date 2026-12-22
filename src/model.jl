@@ -283,14 +283,16 @@ With `graphs` (the default on a backend with `has_graphs`, such as AMDGPU, unles
 `persistent`), `forward!` records each step's launches once and replays them while the
 blocks' `grid_key`s stay the same (for attention, every 64 positions), with the same
 results as launching them; `prefill!` does the same for each chunk of up to `SHORT_MAX`
-positions (`COLS_MAX` with offloaded experts), by its size.
+positions (`COLS_MAX` with offloaded experts), by its size, whose first and last positions
+have the same `grid_key`s; other chunks launch directly.
 
 With `chunk > 0`, the state can also run prompts `chunk` positions at a time ([`prefill!`](@ref)):
 it holds buffers for a chunk, and each sliding window's cache holds `window + chunk - 1`
 positions. The chunk's matrix products take `prefill_parts` `Float16` parts of each value
 (1 or 2, see `matmul!`). Models with blocks that have no chunk path throw `ArgumentError`, as
 does a `chunk` above `SHORT_MAX` on a backend without `has_chunk_matmul` (products of a
-whole chunk). A chunk of up to `SHORT_MAX` positions, and without `mma_tile` any chunk,
+whole chunk), and a `chunk` above `COLS_MAX` with offloaded experts on a backend without
+`mma_tile`. A chunk of up to `SHORT_MAX` positions, and without `mma_tile` any chunk,
 attends up to `COLS_MAX` positions per launch of `attention!`.
 
 One part rounds each weight and activation to 11 significant bits; two keep about 22, and a
@@ -349,7 +351,7 @@ Recorded{H, N}() where {H, N} = Recorded{H, N}(ntuple(_ -> -1, Val(N)), nothing)
 
 # A state's recorded launches: the step at a position whose grid keys (`keys`, the model's
 # distinct `grid_keys`) gave `key`, and in `chunks[T]` a chunk of `T <= SHORT_MAX` positions,
-# keyed by whether it forms the last position's logits and its last position's grid keys.
+# keyed by `chunk_key`: whether it forms the last position's logits and its last position's grid keys.
 mutable struct StepGraphs{H, K <: Tuple, N, C}
     keys::K
     key::NTuple{N, Int}
@@ -447,6 +449,8 @@ function build_state(
     prefill_parts in (1, 2) || throw(ArgumentError(lazy"prefill_parts must be 1 or 2, got $prefill_parts"))
     chunk <= SHORT_MAX || has_chunk_matmul(get_backend(m.ids0)) ||
         throw(ArgumentError(lazy"chunk = $chunk needs has_chunk_matmul, which $(get_backend(m.ids0)) does not provide; without it a chunk holds at most $SHORT_MAX positions"))
+    chunk <= COLS_MAX || isnothing(m.offload) || mma_products(get_backend(m.ids0)) ||
+        throw(ArgumentError(lazy"chunk = $chunk with offloaded experts needs the tile multiplies (mma_tile), which $(get_backend(m.ids0)) does not provide; without them a chunk holds at most $COLS_MAX positions"))
     persistent && !has_grid_sync(get_backend(m.ids0)) &&
         throw(ArgumentError(lazy"persistent = true needs device-scope atomics, which $(get_backend(m.ids0)) does not provide"))
     graphs && persistent &&

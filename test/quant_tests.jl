@@ -804,43 +804,80 @@ end
     end
 end
 
-@testitem "matmul! of 1 to 17 columns through mma_tile: each column within its Float16 parts' bound of the Float64 product, the rest of a strided y untouched" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+@testitem "matmul! of 1 to 17 columns through mma_tile: within its Float16 parts' bound of the Float64 product, exact where the arithmetic is, and equal to the 128-token tile's columns" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
     using AnviLLM, Random
 
-    # Q8_0 weights of scale 2^-6: every value exact in Float16, so only the activations' parts
-    # round. One part leaves |x - x̂| <= u₁₆ |x|, two |x - hi - lo| <= u₁₆² |x| (u₁₆ = 2^-11); the
-    # parts' products are exact in Float32, and with two parts a column adds 2K of them. The
-    # sums allow twice the rounding of correctly rounded Float32 additions, for an accumulator
-    # that truncates: |y - W x| <= (u₁₆^P + 2γ(P K + 4)) Σ |w x|.
     A = AnviLLM
     @test A.has_mma_tile(DEV_BACKEND)
     u, u16 = eps(Float32) / 2, eps(Float16) / 2
     γ(n) = n * u / (1 - n * u)
     rng = MersenneTwister(41)
-    for (K, M) in ((4096, 37), (320, 300))
-        q = rand(rng, Int8, K, M)
+    # Q8_0 rows of the quants `q` (K × M) at scale 2^-6, so every value is exact in Float16.
+    function q8(q)
+        K, M = size(q)
         raw = UInt8[]
         for r in 1:M, b in 0:(K ÷ 32 - 1)
             append!(raw, reinterpret(UInt8, [Float16(1 / 64)]), reinterpret(UInt8, q[(32b + 1):(32b + 32), r]))
         end
-        w = DevArray(raw)
-        Wd = Float64.(permutedims(q)) ./ 64
+        return DevArray(raw), Float64.(permutedims(q)) ./ 64
+    end
+    # `matmul!`'s product with the 128-token tile it takes for more than 16 tokens.
+    function wide!(y, w, x, K, M, T, parts, ldy, yoff)
+        KT = A.mm_packed_length(Q8_0Format(), K, parts)
+        xp = devzeros(Float16, A.matmul_scratch_length(Q8_0Format(), K, T; parts))
+        A.mm_pack_kernel!(DEV_BACKEND, 256)(xp, x, nothing, nothing, T, Q8_0Format(), Val(K), Val(KT), Val(parts); ndrange = T * KT)
+        WG = A.mm_workgroup(A.MM_TM, A.MM_TN, A.MM_NTW)
+        A.mm_kernel!(DEV_BACKEND, (WG, 1))(
+            y, w, xp, nothing, nothing, Q8_0Format(), T, T, ldy, yoff, Val(K), Val(M), Val(KT), Val(parts), Val(A.MM_TM), Val(A.MM_TN), Val(A.MM_NTW), DEV_BACKEND;
+            ndrange = (cld(M, A.MM_TM) * WG, cld(T, A.MM_TN)),
+        )
+        devsync()
+        return y
+    end
+
+    # Random activations. One part leaves |x - x̂| <= u₁₆ |x|, two |x - hi - lo| <= u₁₆² |x|
+    # (u₁₆ = 2^-11), each at least 2^-25 absolute (Float16's subnormal spacing, halved); the
+    # parts' products are exact in Float32, and with two parts a column adds 2K of them. With the
+    # tile multiply's Float32 additions rounded to nearest (an assumption, not checked against
+    # AMD's documentation): |y - W x| <= (u₁₆^P + γ(P K + 4)) Σ |w x| + 2^-25 Σ |w|.
+    # The 16-token tile computes each column as the 128-token tile does: the same multiplies of
+    # the same 16-value slices in the same order, so their columns are equal bit for bit.
+    for (K, M) in ((4096, 37), (320, 300))
+        w, Wd = q8(rand(rng, Int8, K, M))
         for T in 1:17, parts in (1, 2)
             x = randn(rng, Float32, K * T)
             ldy, yoff = M + 5, 3
             y = DevArray(fill(NaN32, T * ldy + yoff))
             A.matmul!(y, w, DevArray(x), Q8_0Format(), K, M; parts, ldy, yoff)
             yh = Array(y)
-            bound = u16^parts + 2γ(parts * K + 4)
+            rel = u16^parts + γ(parts * K + 4)
             for t in 1:T
                 xt = Float64.(x[((t - 1) * K + 1):(t * K)])
                 got = yh[((t - 1) * ldy + yoff + 1):((t - 1) * ldy + yoff + M)]
-                @test all(abs.(got .- Wd * xt) .<= bound .* (abs.(Wd) * abs.(xt)))
+                @test all(abs.(got .- Wd * xt) .<= rel .* (abs.(Wd) * abs.(xt)) .+ 2.0^-25 .* vec(sum(abs, Wd; dims = 2)))
             end
             written = falses(length(yh))
             foreach(t -> written[((t - 1) * ldy + yoff + 1):((t - 1) * ldy + yoff + M)] .= true, 1:T)
             @test all(isnan, yh[.!written])
+            if T <= 16
+                yw = DevArray(fill(NaN32, T * ldy + yoff))
+                @test Array(wide!(yw, w, DevArray(x), K, M, T, parts, ldy, yoff)) == yh
+            end
         end
+    end
+
+    # Activations of 13 significant bits (n / 16, |n| < 2^12) and quants of 3 (|q| <= 7): two parts
+    # hold each activation exactly, and every product and partial sum (multiples of 2^-10 below
+    # 2^14 for K = 256) is exact in Float32 in any order, so two parts give the exact product;
+    # one part rounds the activations to 11 bits and does not.
+    K, M, T = 256, 64, 16
+    w, Wd = q8(rand(rng, Int8(-7):Int8(7), K, M))
+    x = Float32.(rand(rng, -4095:4095, K * T)) ./ 16
+    exact = Wd * reshape(Float64.(x), K, T)
+    for parts in (1, 2)
+        y = devzeros(Float32, M * T)
+        A.matmul!(y, w, DevArray(x), Q8_0Format(), K, M; parts)
+        @test (reshape(Array(y), M, T) == exact) == (parts == 2)
     end
 end
 

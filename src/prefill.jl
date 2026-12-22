@@ -54,8 +54,8 @@ chunk_weights(a::Attention) = (a.proj..., a.wo)
 
 chunk_rows(g::GLU) = 2 * g.gate.M
 chunk_weights(g::GLU) = (g.gate, g.up, g.down)
-# The activations `act.(gate, up)` of a few tokens, formed apart for `matvec_cols!`.
-chunk_buffers(g::GLU, chunk) = (glu_act = g.down.K * min(chunk, SHORT_MAX),)
+# The activations `act.(gate, up)` of up to `COLS_MAX` tokens, formed apart for `matvec_cols!`.
+chunk_buffers(g::GLU, chunk) = (glu_act = g.down.K * min(chunk, COLS_MAX),)
 
 # The router's products take two parts whatever the state's `parts`: they choose the experts.
 chunk_rows(::MoE) = 0
@@ -153,9 +153,14 @@ function chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, a::Gated, T; ldy = w.
     x = view(a.x, 1:(w.K * T))
     u = view(a.u, 1:(w.K * T))
     if T <= COLS_MAX || !has_chunk_matmul(get_backend(y))
-        act = view(pre.buf.glu_act, 1:(w.K * T))
-        act .= a.act.(x, u)
-        return cols_project!(y, w, act, T; ldy, yoff)
+        for t0 in 0:COLS_MAX:(T - 1)
+            nc = min(COLS_MAX, T - t0)
+            cols = (t0 * w.K + 1):((t0 + nc) * w.K)
+            act = view(pre.buf.glu_act, 1:(w.K * nc))
+            act .= a.act.(view(x, cols), view(u, cols))
+            matvec_cols!(view(y, (t0 * ldy + 1):length(y)), w, act, nc; ldy, yoff)
+        end
+        return y
     end
     return matmul!(y, w.data, x, w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff, pair = (u, a.act))
 end
@@ -402,16 +407,16 @@ end
 
 # The chunk's launches once its token ids and positions are on the device: for up to
 # `SHORT_MAX` positions in a state with `graphs`, recorded and replayed while the chunk's
-# size, `head` and its last position's grid keys stay the same (see `StepGraphs`); its
-# kernels read the positions from the device. A new recording follows a direct chunk.
-# With offloaded experts only chunks of up to `COLS_MAX` positions are recorded: a longer
-# chunk's breaks run on the host (`offload_break!`).
+# size and `chunk_key` stay the same (see `StepGraphs`); its kernels read the positions from
+# the device. A new recording follows a direct chunk. A chunk without a key, and with
+# offloaded experts one of more than `COLS_MAX` positions (its breaks run on the host,
+# `offload_break!`), is launched directly.
 launch_chunk!(::Nothing, st, m, p, T, head) = chunk_launches!(st, m, p, T, head)
 function launch_chunk!(g::StepGraphs, st, m, p, T, head)
-    (T > SHORT_MAX || T > COLS_MAX && !isnothing(m.offload)) && return chunk_launches!(st, m, p, T, head)
+    key = chunk_key(g.keys, p, T, head)
+    (T > SHORT_MAX || T > COLS_MAX && !isnothing(m.offload) || isnothing(key)) && return chunk_launches!(st, m, p, T, head)
     backend = get_backend(m.ids0)
     c = g.chunks[T]
-    key = (Int(head), map(k -> grid_key(k, p + T - 1), g.keys)...)
     if isnothing(c.exec) || key != c.key
         chunk_launches!(st, m, p, T, head)
         c.key = map(_ -> -1, key)
@@ -422,6 +427,18 @@ function launch_chunk!(g::StepGraphs, st, m, p, T, head)
     end
     return nothing
 end
+
+# The key of a recorded chunk of `T` positions from `p`: `head` and the last position's grid
+# keys, or `nothing` where a grid key differs between the first position and the last. A
+# chunk's launches take their grids from several of its positions (`attention!` of each group
+# of `COLS_MAX` positions from the group's last, one position at a time from each, the
+# indexer's groups from theirs), and grid keys never decrease with the position: with equal
+# keys at both ends every position has the last one's.
+function chunk_key(keys::Tuple, p, T, head)
+    last = map(k -> grid_key(k, p + T - 1), keys)
+    return map(k -> grid_key(k, p), keys) == last ? (Int(head), last...) : nothing
+end
+
 
 function chunk_launches!(st::ModelState, m::Model, p, T, head)
     pre = st.pre

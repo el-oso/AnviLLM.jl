@@ -1638,48 +1638,201 @@ end
     @test_throws "chunk = 64 needs has_chunk_matmul" ModelState(m, Array; nctx = 128, chunk = 64)
     @test_throws "chunk = $(AnviLLM.SHORT_MAX + 1) needs has_chunk_matmul" ModelState(m, Array; nctx = 128, chunk = AnviLLM.SHORT_MAX + 1)
     @test ModelState(m, Array; nctx = 128, chunk = AnviLLM.SHORT_MAX).pre.chunk == AnviLLM.SHORT_MAX
+    # With offloaded experts a chunk above COLS_MAX needs the tile multiplies; `ModelState` reads only
+    # whether there is an offload before it refuses.
+    mo = AnviLLM.Model(ntuple(i -> fieldname(AnviLLM.Model, i) === :offload ? :offload : getfield(m, i), fieldcount(AnviLLM.Model))...)
+    @test_throws "chunk = $(AnviLLM.COLS_MAX + 1) with offloaded experts needs the tile multiplies" ModelState(mo, Array; nctx = 128, chunk = AnviLLM.COLS_MAX + 1)
+    @test ModelState(mo, Array; nctx = 128, chunk = AnviLLM.COLS_MAX).pre.chunk == AnviLLM.COLS_MAX
 end
 
-@testitem "prefill! chunks of up to SHORT_MAX positions replay their recorded launches with the direct launches' logits" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+@testitem "a chunk is recorded only when its first and last positions have the same grid keys" begin
+    using AnviLLM
+
+    # Attention over the whole context: its grids change every 64 positions (`attention_chunks`).
+    keys = (AnviLLM.AttentionWindow(0),)
+    key(p, T) = AnviLLM.chunk_key(keys, p, T, false)
+    gk(p) = AnviLLM.grid_key(keys[1], p)
+    # 16 positions from 56 and from 60 agree at both ends; their first groups of COLS_MAX end at
+    # 63 and 67, on either side of 64: neither has a key.
+    @test gk(56) == gk(60) && gk(56 + 15) == gk(60 + 15) && gk(63) != gk(67)
+    @test isnothing(key(56, 16)) && isnothing(key(60, 16))
+    # 9 positions from 56 and from 93 agree at their last position, not in their first group's.
+    @test gk(56 + 8) == gk(93 + 8) && isnothing(key(56, 9))
+    @test key(93, 9) == key(100, 9) != key(0, 9)
+    @test key(0, 16) == key(40, 16) && key(48, 16) == key(0, 16)
+    @test key(64, 16) == key(112, 16)
+    @test key(64, 16) != AnviLLM.chunk_key(keys, 64, 16, true)
+    # A sliding window of 64: every position past the window has the same grids.
+    w = (AnviLLM.AttentionWindow(64),)
+    @test AnviLLM.chunk_key(w, 200, 16, false) == AnviLLM.chunk_key(w, 300, 16, false)
+    @test !isnothing(AnviLLM.chunk_key(w, 56, 16, false)) == (AnviLLM.grid_key(w[1], 56) == AnviLLM.grid_key(w[1], 71))
+end
+
+@testmodule RandomGlimmer begin
+    export random_glimmer
     using AnviLLM, Random
 
-    # muse-glimmer's synthetic layers with random weights: scales of about 1e-3 keep the logits
-    # inside the softcap's range (about ±15 of 20).
-    g = first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer"))))
-    rng = MersenneTwister(3)
-    scales = Dict(:Q4_0 => (0,), :Q4_K => (0, 2), :Q5_K => (0, 2), :Q6_K => (208,), :Q8_0 => (0,))
-    for info in g.tensor_infos
-        length(info.dims) == 2 || continue
-        raw, dtype, fmt = AnviLLM.tensor_layout(g, info.name)
-        haskey(scales, dtype) || continue
-        rand!(rng, raw)
-        bb = block_bytes(fmt)
-        for b in 0:(length(raw) ÷ bb - 1), off in scales[dtype]
-            h = reinterpret(UInt16, Float16(1.0e-3 * (0.5 + rand(rng))))
-            raw[b * bb + off + 1] = h % UInt8
-            raw[b * bb + off + 2] = (h >> 8) % UInt8
+    # muse-glimmer's synthetic layers (dense attention and gated feed-forward blocks, a sliding
+    # window of 64) with random weights: scales of about 1e-3 keep the logits inside the
+    # softcap's range (about ±15 of 20).
+    function random_glimmer(rng)
+        g = first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer"))))
+        scales = Dict(:Q4_0 => (0,), :Q4_K => (0, 2), :Q5_K => (0, 2), :Q6_K => (208,), :Q8_0 => (0,))
+        for info in g.tensor_infos
+            length(info.dims) == 2 || continue
+            raw, dtype, fmt = AnviLLM.tensor_layout(g, info.name)
+            haskey(scales, dtype) || continue
+            rand!(rng, raw)
+            bb = block_bytes(fmt)
+            for b in 0:(length(raw) ÷ bb - 1), off in scales[dtype]
+                h = reinterpret(UInt16, Float16(1.0e-3 * (0.5 + rand(rng))))
+                raw[b * bb + off + 1] = h % UInt8
+                raw[b * bb + off + 2] = (h >> 8) % UInt8
+            end
         end
+        return g
     end
+end
+
+@testitem "prefill! chunks of up to SHORT_MAX positions replay their recorded launches with the direct launches' logits" setup = [Dev, RandomGlimmer] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM, Random
+
+    rng = MersenneTwister(3)
+    g = random_glimmer(rng)
     m = load_model(g, DevArray; warm = false, nctx = 256)
     V = m.output.w.M
     sg, sd = (ModelState(m, DevArray; nctx = 256, chunk = AnviLLM.SHORT_MAX, graphs) for graphs in (true, false))
     @test !isnothing(sg.graphs) && isnothing(sd.graphs)
     # Each size records, then replays at later positions; the positions cross 64, where the
-    # full-attention layers' grid keys change (a new recording), and the window of 64.
+    # full-attention layers' grid keys change (a new recording), and the window of 64. The
+    # 9-position chunk at 56 ends past 64 and its first group before: it runs directly, and
+    # the one at 93 records.
     sizes = (16, 16, 12, 12, 9, 16, 12, 9, 16, 16)
     differ = 0
-    for (T, p) in zip(sizes, cumsum((0, sizes[1:(end - 1)]...)))
-        toks = Int32.(rand(rng, 0:(V - 1), T))
-        lg, ld = devzeros(Float32, V * T), devzeros(Float32, V * T)
-        prefill!(sg, m, toks, p; logits = lg)
-        prefill!(sd, m, toks, p; logits = ld)
-        differ += Array(lg) != Array(ld) || Array(sg.logits) != Array(sd.logits)
+    # With every position's logits (`head = false`), then again without (`head = true`).
+    for head in (false, true)
+        foreach(reset!, (sg, sd))
+        for (T, p) in zip(sizes, cumsum((0, sizes[1:(end - 1)]...)))
+            toks = Int32.(rand(rng, 0:(V - 1), T))
+            if head
+                prefill!(sg, m, toks, p)
+                prefill!(sd, m, toks, p)
+            else
+                lg, ld = devzeros(Float32, V * T), devzeros(Float32, V * T)
+                prefill!(sg, m, toks, p; logits = lg)
+                prefill!(sd, m, toks, p; logits = ld)
+                global differ += Array(lg) != Array(ld)
+            end
+            global differ += Array(sg.logits) != Array(sd.logits)
+        end
     end
     @test iszero(differ)
     @test count(c -> !isnothing(c.exec), sg.graphs.chunks) == 3
     @test maximum(abs, Array(sd.logits)) > 1
+    # 16 positions from 56, then again from 60 (a rewind, as after rejected draft tokens): the
+    # grid keys agree at both ends (positions 56, 60 and 71, 75), the first groups' last
+    # positions (63, 67) do not, so neither chunk may replay the other's launches.
+    foreach(reset!, (sg, sd))
+    for (p, T) in ((0, 16), (16, 16), (32, 16), (48, 8), (56, 16), (60, 16))
+        toks = Int32.(rand(rng, 0:(V - 1), T))
+        lg, ld = devzeros(Float32, V * T), devzeros(Float32, V * T)
+        prefill!(sg, m, toks, p; logits = lg)
+        prefill!(sd, m, toks, p; logits = ld)
+        @test Array(lg) == Array(ld)
+    end
     release!(sg)
     release!(sd)
+    release!(m)
+end
+
+@testitem "without has_chunk_matmul a chunk of SHORT_MAX positions equals two chunks of COLS_MAX bit for bit" setup = [Dev, RandomGlimmer] begin
+    using AnviLLM, Random
+
+    # The same launches either way: products and attention take `COLS_MAX` columns per launch
+    # from the chunk's start, and every other kernel works column by column.
+    if AnviLLM.has_chunk_matmul(DEV_BACKEND)
+        @test_skip "the backend multiplies a chunk of more than COLS_MAX positions together"
+    else
+        rng = MersenneTwister(5)
+        m = load_model(random_glimmer(rng), DevArray; warm = false, nctx = 256)
+        V = m.output.w.M
+        N, C = AnviLLM.SHORT_MAX, AnviLLM.COLS_MAX
+        a, b = (ModelState(m, DevArray; nctx = 256, chunk) for chunk in (N, C))
+        toks = Int32.(rand(rng, 0:(V - 1), 3N))
+        # Three chunks, the third across position 64.
+        for p in 0:N:(2N)
+            la, lb = devzeros(Float32, V * N), devzeros(Float32, V * N)
+            prefill!(a, m, toks[(p + 1):(p + N)], p; logits = la)
+            prefill!(b, m, toks[(p + 1):(p + C)], p; logits = view(lb, 1:(V * C)))
+            prefill!(b, m, toks[(p + C + 1):(p + N)], p + C; logits = view(lb, (V * C + 1):(V * N)))
+            @test Array(la) == Array(lb)
+            @test Array(a.logits) == Array(b.logits)
+        end
+        @test maximum(abs, Array(a.logits)) > 1
+        foreach(release!, (a, b))
+        release!(m)
+    end
+end
+
+@testitem "attention of a chunk of 9 to SHORT_MAX positions, in groups of COLS_MAX: each position within rounding of exact attention, across position 64" setup = [Dev, RandomGlimmer, AttnRef] begin
+    using AnviLLM, Random
+
+    A = AnviLLM
+    rng = MersenneTwister(13)
+    m = load_model(random_glimmer(rng), DevArray; warm = false, nctx = 256)
+    st = ModelState(m, DevArray; nctx = 256, chunk = A.SHORT_MAX)
+    u = eps(Float32) / 2
+    γ(n) = n * u / (1 - n * u)
+    # Error of each position's output against exact attention over the Float16 values the caches
+    # hold. Scores q⋅k round by at most δ = γ(hd) Σ|q k|; each weight exp(s - max) then by a
+    # factor within exp(±2δ) and, with exp correct to 2 ulp (an assumption about the device's
+    # exp, not checked), (1 ± u)^4 for the exponent's and the result's rounding, and again
+    # (1 ± u)^4 per merge of the ATTN_CHUNK-position partial results that rescales it. The
+    # weighted sums of n terms add γ(n + 2) relative to Σ w|v| and Σ w, so
+    # |o - ô| <= 2(ε + γ(n + 2)) Σ p|v| with ε = exp(2δ)(1 + u)^(4 + 4 nchunks) - 1.
+    function check(kind, p, T)
+        a, c = m.kinds[kind][1][1].block, st.states[kind][1][1]
+        s = A.spec(a)
+        hd, nh, nkv, ns, nq = s.hd, s.nh, s.nkv, c.nslots, s.hd * s.nh
+        copyto!(c.k, Float16.(randn(rng, Float32, length(c.k))))
+        copyto!(c.v, Float16.(randn(rng, Float32, length(c.v))))
+        R = nq + 40
+        y = randn(rng, Float32, R * T) .* 0.1f0
+        copyto!(view(st.pre.pos, 1:T), Int32.(p:(p + T - 1)))
+        att = devzeros(Float32, nq * T)
+        A.chunk_dense_attention!(att, a, c, st, m, p, T, DevArray(y), R)
+        got = reshape(Array(att), nq, T)
+        kv, vv = held_values(c.k), held_values(c.v)
+        ok = true
+        for t in 0:(T - 1)
+            last = p + t
+            first = iszero(s.window) ? 0 : max(0, last - s.window + 1)
+            q = y[(t * R + 1):(t * R + nq)]
+            oh = exact_attention(q, kv, vv, first, last, hd, nh, nkv, ns)
+            n, nchunks = last - first + 1, cld(last - first + 1, A.ATTN_CHUNK)
+            for h in 0:(nh - 1)
+                row(j) = ((j % ns) * nkv + h ÷ (nh ÷ nkv)) * hd
+                qh = Float64.(q[(h * hd + 1):(h * hd + hd)])
+                sc = [sum(qh .* kv[(row(j) + 1):(row(j) + hd)]) for j in first:last]
+                δ = γ(hd) * maximum(sum(abs.(qh .* kv[(row(j) + 1):(row(j) + hd)])) for j in first:last)
+                pw = exp.(sc .- maximum(sc))
+                pw ./= sum(pw)
+                ε = exp(2δ) * (1 + u)^(4 + 4nchunks) - 1
+                for d in 1:hd
+                    bound = 2 * (ε + γ(n + 2)) * sum(pw[i] * abs(vv[row(j) + d]) for (i, j) in enumerate(first:last))
+                    ok &= abs(got[h * hd + d, t + 1] - oh[h * hd + d]) <= bound
+                end
+            end
+        end
+        return ok
+    end
+    full = findfirst(k -> k[1][1].block isa A.Attention && iszero(A.spec(k[1][1].block).window), m.kinds)
+    windowed = findfirst(k -> k[1][1].block isa A.Attention && A.spec(k[1][1].block).window == 64, m.kinds)
+    # Groups that end before 64 and after it, one that crosses it, chunks past the window.
+    for kind in (full, windowed), (p, T) in ((56, 16), (60, 16), (56, 9), (57, 12), (0, 16), (120, A.SHORT_MAX), (130, 13))
+        @test check(kind, p, T)
+    end
+    release!(st)
     release!(m)
 end
 
