@@ -821,9 +821,9 @@ end
     u = AnviLLM.Uploader(lck, Threads.Condition(lck), Any[], Any[], false, Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), current_task(), tab, nothing)
     off = AnviLLM.ExpertOffload(
         AnviLLM.ExpertPool[pool], AnviLLM.ExpertLayer[], zeros(Int32, 2E), E, k, 0, u, Int32[], Int32[], Int32[], Int32[],
-        -1, zeros(Int32, 4), (; tab), 0, false, AnviLLM.OffloadStats(), nothing, 0, Any[],
+        -1, zeros(Int32, 4), (; tab), 0, false, AnviLLM.OffloadStats(2), nothing, 0, Any[],
         0, nothing, Threads.Atomic{Int}(0), false, nothing, zeros(Int32, 2E), zeros(Int32, E), Int32[], false, 0, 0, true, nothing, Ptr{UInt8}[], nothing,
-        (; predict = true), AnviLLM.ExpertLayer[],
+        (; predict = true), AnviLLM.ExpertLayer[], zeros(Int8, 2E), fill(false, 2E), 0,
     )
     bytes = zeros(UInt8, 16E)
     for i in 0:1
@@ -838,7 +838,7 @@ end
     hsids = zeros(Int32, k)
     AnviLLM.claim_slots!(off, layer, Int32[3, 5], hsids, k)
     demanded = Int.(hsids .+ 1)
-    off.stats = AnviLLM.OffloadStats()
+    off.stats = AnviLLM.OffloadStats(2)
     t = @elapsed AnviLLM.prefetch_ahead!(off, layer, Int32[0, 1, 2, 6], 1)
     s = off.stats
     @test s.prefetch_requested == 3 && s.prefetch_issued == 2 && s.prefetch_dropped == 1
@@ -861,6 +861,195 @@ end
     AnviLLM.cool!(pool, keep)
     AnviLLM.claim_slots!(off, nxt, Int32[4, 7], hsids, k)
     @test hsids[2] + 1 == keep
+end
+
+@testmodule FakeOffload begin
+    using AnviLLM, KernelAbstractions
+
+    export FakeSlots, fake_offload, close_fake!, demand!
+
+    # A backend whose copies to the "device" are host copies that have finished when they return, so that the offload's
+    # upload and read tasks run on the CPU.
+    struct FakeBackend <: KernelAbstractions.Backend end
+    struct FakeSlots <: AbstractVector{UInt8}
+        data::Vector{UInt8}
+    end
+    Base.size(s::FakeSlots) = size(s.data)
+    Base.getindex(s::FakeSlots, i::Int) = s.data[i]
+    AnviLLM.copy_to_device_async!(dst::FakeSlots, offset::Integer, src::Ptr, nbytes::Integer) =
+        (GC.@preserve dst unsafe_copyto!(pointer(dst.data) + offset, Ptr{UInt8}(src), nbytes); nothing)
+    AnviLLM.event_create(::FakeBackend) = nothing
+    AnviLLM.event_record!(::FakeBackend, ev) = nothing
+    AnviLLM.event_done(::FakeBackend, ev) = true
+    AnviLLM.event_destroy!(::FakeBackend, ev) = nothing
+
+    # An offload of `L` routed layers of `E` experts (`len` bytes each of gate, up and down), `k` chosen per position and
+    # `npred` predicted, sharing one pool of `nslots` slots; each layer but the last predicts the next. With `tier`
+    # (`L × E`, `TIER_HOST` or `TIER_DISK`), the experts are read from a store: the host tier's from host memory, the disk
+    # tier's from a file.
+    function fake_offload(; E = 8, k = 1, npred = 2, nslots = 8, L = 2, len = 16, tier = nothing)
+        nkeys = L * E
+        mail = AnviLLM.Mailbox(zeros(Int32, AnviLLM.MAIL_WORDS), nothing, UInt32[0, 0], fill(Int32(-1), nkeys), nothing)
+        store = nothing
+        if !isnothing(tier)
+            path, io = mktemp()
+            write(io, rand(UInt8, 3 * len * nkeys))
+            close(io)
+            at = [(l - 1) * 3 * len * E for l in 1:L]
+            host_at = fill(-1, L, E)
+            nhost = 0
+            for l in 1:L, e in 1:E
+                tier[l, e] == AnviLLM.TIER_HOST || continue
+                host_at[l, e] = nhost
+                nhost += 3 * len
+            end
+            lens = fill(len, L)
+            store = AnviLLM.ExpertStore(
+                FakeBackend(), path, open(path), at, at .+ len * E, at .+ 2 * len * E, lens, lens, lens, tier, host_at,
+                zeros(UInt8, nhost), [zeros(UInt8, 3 * len) for _ in 1:2], false,
+            )
+        end
+        u = AnviLLM.Uploader(FakeBackend(), mail.tab; store)
+        pool = AnviLLM.ExpertPool(FakeSlots(zeros(UInt8, 2 * len * (nslots + 1))), FakeSlots(zeros(UInt8, len * (nslots + 1))), 2 * len, len, nslots, 1)
+        off = AnviLLM.ExpertOffload(
+            AnviLLM.ExpertPool[pool], AnviLLM.ExpertLayer[], zeros(Int32, nkeys), E, k, 0, u, zeros(Int32, 64), zeros(Int32, 64),
+            zeros(Int32, 64), zeros(Int32, E), -1, zeros(Int32, npred), mail, 0, false, AnviLLM.OffloadStats(L), nothing, npred, Any[],
+            0, nothing, Threads.Atomic{Int}(0), false, FakeBackend(), zeros(Int32, nkeys), zeros(Int32, E), Int32[], false, 0, 0,
+            false, nothing, Ptr{UInt8}[], store, (; predict = true), AnviLLM.ExpertLayer[], zeros(Int8, nkeys), fill(false, nkeys), 0,
+        )
+        bytes = rand(UInt8, len * E)
+        for i in 0:(L - 1)
+            push!(off.layers, AnviLLM.ExpertLayer(off, i, i * E, pool, bytes, bytes, bytes, len, len, len, nothing, nothing, nothing, nothing, npred))
+            i < L - 1 && (off.layers[end].has_next = true)
+        end
+        return off
+    end
+
+    function close_fake!(off)
+        AnviLLM.close_uploader!(off.uploader)
+        isnothing(off.store) || (close(off.store.io); rm(off.store.path))
+        return nothing
+    end
+
+    # A direct break of one position of `layer` that chooses the experts `ids` and, for a layer that predicts, predicts
+    # `pred` for the next one: the host's part of `start_break!` after the read-back, then `finish_break!`.
+    function demand!(off, layer, ids; pred = Int32[])
+        length(pred) == (layer.has_next ? layer.npred : 0) || error("a layer that predicts needs its prediction, another none")
+        off.epoch += 1
+        off.stats.breaks += 1
+        off.positions = 1
+        AnviLLM.note_prediction!(off, layer, ids)
+        n = length(ids)
+        AnviLLM.claim_slots!(off, layer, ids, off.hsids, n)
+        copyto!(off.hpred, pred)
+        AnviLLM.finish_break!(layer, (; sids = FakeSlots(zeros(UInt8, 4n))), 1)
+        return nothing
+    end
+end
+
+@testitem "the offload counts demanded uploads by tier, layer and cause, and the causes outlive a reset of the statistics" setup = [FakeOffload] begin
+    using AnviLLM
+
+    E = 8
+    H, D = AnviLLM.TIER_HOST, AnviLLM.TIER_DISK
+    # Layer 0's experts are in the host tier; layer 1's first half too, its second half on disk.
+    tier = [fill(H, 1, E); fill(H, 1, E ÷ 2) fill(D, 1, E ÷ 2)]
+    off = fake_offload(; E, tier)
+    l0, l1 = off.layers
+    pool = only(off.pools)
+    s() = off.stats
+    consistent() = s().demand_host + s().demand_disk == s().demand_misses && sum(s().miss_cause) == sum(s().miss_layer) == s().demand_misses
+    try
+        # Nothing was ever in a slot: every miss is cold. Each break of layer 0 fetches the first rank of its prediction
+        # ahead, from the host tier; layer 1 misses experts 4 and 5, on disk.
+        demand!(off, l0, Int32[0]; pred = Int32[2, 3])
+        demand!(off, l1, Int32[4])
+        demand!(off, l0, Int32[1]; pred = Int32[3, 2])
+        demand!(off, l1, Int32[5])
+        @test s().demand_misses == 4 && s().prefetch_issued == 2 && iszero(s().demand_hits)
+        @test s().miss_cause[:, AnviLLM.MISS_COLD] == [2, 2] && sum(s().miss_cause) == 4
+        @test s().miss_layer == [2 0; 0 2] && s().demand_disk == 2
+        @test iszero(s().reread)
+        @test consistent()
+        AnviLLM.wait_idle!(off.uploader)
+
+        # `refill!` empties every slot, and their experts are noted as gone that way.
+        resident = sort(filter(>=(0), pool.key_of))
+        @test resident == [0, 1, E + 2, E + 3, E + 4, E + 5]
+        off.epoch += 1
+        AnviLLM.refill!(off, pool)
+        AnviLLM.reclaim!(off, true)
+        @test all(<(0), pool.key_of) && sort(filter(>=(0), pool.last_key)) == resident
+        @test all(k -> off.gone[k + 1] == AnviLLM.GONE_LRU, resident)
+        # A prefetch of expert 1 of layer 1 then takes the least recently used of those slots: its expert is noted as
+        # gone for a prefetch.
+        v = first(AnviLLM.victim(pool, off.epoch))
+        taken = pool.last_key[v]
+        AnviLLM.prefetch_ahead!(off, l0, Int32[1, 0], 1)
+        @test pool.key_of[v] == E + 1 && pool.last_key[v] == -1
+        @test off.gone[taken + 1] == AnviLLM.GONE_PREFETCH
+        @test all(k -> off.gone[k + 1] == AnviLLM.GONE_LRU, setdiff(resident, taken))
+        AnviLLM.wait_idle!(off.uploader)
+
+        # A reset starts the counts again; the causes stay.
+        AnviLLM.reset_offload_stats!(off)
+        @test iszero(s().demand_misses) && iszero(s().miss_cause) && iszero(s().miss_layer)
+        # The expert the prefetch displaced. Layer 1's prediction does not name it, and layer 0 has none.
+        taken < E ? demand!(off, l0, Int32[taken]; pred = Int32[1, 0]) : demand!(off, l1, Int32[taken - E])
+        @test s().miss_cause[taken ÷ E + 1, AnviLLM.MISS_PREFETCH] == 1 && s().demand_misses == 1
+        # An expert of layer 0 that `refill!` emptied; the break predicts an expert of layer 1 that `refill!` emptied too,
+        # in the second rank, which is not fetched ahead.
+        lru = first(setdiff(0:1, taken))
+        skipped = taken == E + 4 ? 5 : 4
+        demand!(off, l0, Int32[lru]; pred = Int32[0, skipped])
+        @test s().miss_cause[1, AnviLLM.MISS_LRU] == 1
+        demand!(off, l1, Int32[skipped])
+        @test s().miss_cause[2, AnviLLM.MISS_PRED_SKIPPED] == 1
+        # Both disk-tier experts were read before the reset.
+        @test s().reread == 1 + (taken in (E + 4, E + 5))
+        @test s().demand_misses == 3 && consistent()
+        AnviLLM.wait_idle!(off.uploader)
+        # `offload_stats` returns copies of the counts.
+        @test offload_stats(off).miss_cause == s().miss_cause && offload_stats(off).miss_cause !== s().miss_cause
+    finally
+        close_fake!(off)
+    end
+end
+
+@testitem "a demanded expert whose prefetch is under way is counted late, and a wait for every upload is counted" setup = [FakeOffload] begin
+    using AnviLLM
+
+    off = fake_offload()
+    l0, l1 = off.layers
+    u = off.uploader
+    try
+        demand!(off, l0, Int32[0]; pred = Int32[2, 3])
+        AnviLLM.wait_idle!(u)
+        # The upload task waits for the lock the test holds, so the prefetch is pending when layer 1 demands it.
+        off.epoch += 1
+        lock(u.lock)
+        try
+            AnviLLM.prefetch_ahead!(off, l0, Int32[5, 6], 1)
+            off.epoch += 1
+            AnviLLM.claim_slots!(off, l1, Int32[5], off.hsids, 1)
+        finally
+            unlock(u.lock)
+        end
+        AnviLLM.wait_slots!(off)
+        @test off.stats.late_prefetch == 1 && off.stats.demand_hits == 1 && off.stats.demand_misses == 1
+        @test iszero(off.stats.idle_waits)
+        AnviLLM.wait_idle!(u)
+
+        # Every slot is being filled: a demanded expert waits for every upload once, then finds none free.
+        pool = only(off.pools)
+        pool.pending .= 1
+        off.epoch += 1
+        @test_throws "too few for the experts one step needs" AnviLLM.claim_slots!(off, l1, Int32[7], off.hsids, 1)
+        @test off.stats.idle_waits == 1 && off.stats.idle_ns >= 0
+        pool.pending .= 0
+    finally
+        close_fake!(off)
+    end
 end
 
 @testitem "on_disk tells the experts that are only in the store's file" begin
