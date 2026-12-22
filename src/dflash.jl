@@ -401,6 +401,92 @@ function truncate_injected!(ds::DFlashState, len::Integer)
     return ds
 end
 
+# --- Saving and restoring the drafter's state ---------------------------------------------
+
+"""
+    DFlashSaved
+
+A copy of the sequence state of a [`DFlashState`](@ref): its caches as a [`Snapshot`](@ref) or a
+[`SequenceSave`](@ref) copies a target's (a snapshot holds the sliding layers' rings, a sequence save
+also the other layers' first `len` positions), the ring records `slot_pos` of the same cells (a
+record of a layer whose cells a snapshot leaves out is empty), and the injected length `valid`.
+"""
+mutable struct DFlashSaved{R}
+    caches::R
+    slot_pos::Vector{Vector{Int}}
+    valid::Int
+end
+
+# The cells of the first `len` positions and their records; a ring's whole. A full layer's cells before
+# a snapshot's position stay in place until it is restored (only later positions are written), so a
+# snapshot (`len = 0`) needs no record of them.
+saved_records(ds::DFlashState, len) = [r[1:(c.nslots < ds.ctx ? c.nslots : len)] for (r, c) in zip(ds.slot_pos, ds.caches)]
+
+saved_state(ds::DFlashState, nctx, dup) = DFlashSaved(saved_state(ds.caches, ds.ctx, dup), saved_records(ds, 0), ds.valid[])
+saved_state(s::DFlashSaved, nctx, dup) = DFlashSaved(saved_state(s.caches, nctx, dup), deepcopy(s.slot_pos), s.valid)
+sequence_state(ds::DFlashState, nctx, len, take) = DFlashSaved(sequence_state(ds.caches, ds.ctx, len, take), saved_records(ds, len), ds.valid[])
+
+function transfer_state!(dst::DFlashSaved, src::DFlashState)
+    transfer_state!(dst.caches, src.caches)
+    foreach((d, s) -> copyto!(d, 1, s, 1, length(d)), dst.slot_pos, src.slot_pos)
+    dst.valid = src.valid[]
+    return nothing
+end
+function transfer_state!(dst::DFlashState, src::DFlashSaved)
+    transfer_state!(dst.caches, src.caches)
+    foreach((d, s) -> copyto!(d, 1, s, 1, length(s)), dst.slot_pos, src.slot_pos)
+    dst.valid[] = src.valid
+    return nothing
+end
+function restore_sequence!(dst::DFlashState, src::DFlashSaved)
+    restore_sequence!(dst.caches, src.caches)
+    foreach((d, s) -> copyto!(d, 1, s, 1, length(s)), dst.slot_pos, src.slot_pos)
+    dst.valid[] = src.valid
+    return nothing
+end
+
+free_arrays!(s::DFlashSaved) = free_arrays!(s.caches)
+tree_nbytes(s::DFlashSaved) = tree_nbytes(s.caches) + sum(sizeof, s.slot_pos; init = 0)
+
+"""
+    snapshot(st::ModelState, ds::DFlashState; host = false) -> Snapshot
+
+A [`Snapshot`](@ref) of the target's state `st` and of its DFlash drafter's `ds` together: the
+drafter's rings, ring records and injected length go with the target's non-rollbackable parts.
+[`snapshot!`](@ref), [`restore!`](@ref) and
+[`snapshot_nbytes`](@ref) take both states as well; with `nothing` for `ds` they are the target's
+alone. After `restore!`, [`truncate_injected!`](@ref) at the snapshot's position forgets the
+drafter's cells of later positions.
+"""
+snapshot(st::ModelState, ds::DFlashState; host::Bool = false) = Snapshot(saved_state(((st.states, st.aux), ds), st.nctx, host ? Array : copy))
+snapshot(st::ModelState, ::Nothing; host::Bool = false) = snapshot(st; host)
+snapshot!(snap::Snapshot, st::ModelState, ds::DFlashState) = (transfer_state!(snap.saved, ((st.states, st.aux), ds)); snap)
+snapshot!(snap::Snapshot, st::ModelState, ::Nothing) = snapshot!(snap, st)
+restore!(st::ModelState, ds::DFlashState, snap::Snapshot) = (transfer_state!(((st.states, st.aux), ds), snap.saved); st)
+restore!(st::ModelState, ::Nothing, snap::Snapshot) = restore!(st, snap)
+function snapshot_nbytes(st::ModelState, ds::DFlashState)
+    n = Ref(0)
+    saved = saved_state(ds, ds.ctx, a -> (n[] += sizeof(a); a))
+    return snapshot_nbytes(st) + n[] + sum(sizeof, saved.slot_pos; init = 0)
+end
+snapshot_nbytes(st::ModelState, ::Nothing) = snapshot_nbytes(st)
+
+"""
+    save_sequence(ds::DFlashState, len) -> SequenceSave
+
+The DFlash drafter's sequence state after its first `len` positions in host memory, as
+[`save_sequence`](@ref) copies a target's: every layer's cells of those positions (a ring's
+whole), their ring records and the injected length. [`load_sequence!`](@ref) puts it back and
+[`sequence_nbytes`](@ref) counts it.
+"""
+save_sequence(ds::DFlashState, len::Integer) = SequenceSave(sequence_state(ds, ds.ctx, len, host_prefix), Int(len))
+load_sequence!(ds::DFlashState, save::SequenceSave) = (restore_sequence!(ds, save.saved); ds)
+function sequence_nbytes(ds::DFlashState, len::Integer)
+    c = ByteCount(Ref(0))
+    sequence_state(ds.caches, ds.ctx, len, (a, n) -> host_prefix(c, a, n))
+    return c.n[] + sum(c -> sizeof(Int) * (c.nslots < ds.ctx ? c.nslots : len), ds.caches; init = 0)
+end
+
 # --- The draft pass -------------------------------------------------------------------------
 
 # The block buffers of a state, for a block of `head.block_size` positions (`n` = one fewer drafted rows):

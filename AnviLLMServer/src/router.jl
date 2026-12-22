@@ -204,7 +204,8 @@ What serving the model in GGUF file `f` takes, with prompt chunks of `chunk` pos
 engine's `snapshots` and key and value caches stored in formats `cache_k` and `cache_v`.
 With `draft_max > 0`, decoding is speculative: the state keeps a trail of `draft_max + 1` copies of the recurrent states.
 With `head` (default: when `draft_max > 0`), the draft head of `draft` (a GGUF file, or `nothing` for `f`'s own) adds its weights
-(if a separate file), its one attention layer's cache and its chunk buffers; without it the drafts come from n-gram lookups alone.
+(if a separate file), its one attention layer's cache and its chunk buffers; a DFlash drafter (`draft` of architecture `dflash`)
+adds its weights and what [`dflash_layout`](@ref) counts. Without a head the drafts come from n-gram lookups alone.
 With `expert_cache_mib`, the experts of the model's own layers stay in host memory: the weights count
 the cache's `expert_cache_mib` MiB of device slots in place of them.
 `expert_static_mib` MiB of further device slots hold the experts that stay on the device (`AnviLLM.load_model`).
@@ -226,14 +227,50 @@ function memory_layout(
     AnviLLM.keeps_embedding_on_host(f) && (weights -= length(GGUFForge.raw_tensor_bytes(f, "token_embd.weight")))
     isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f))
     weights += Int(expert_static_mib) << 20
-    if head
+    snapshot = snapshot_bytes(attention, recurrent, chunk; cache_k, cache_v)
+    if head && !isnothing(draft) && get(draft.metadata, "general.architecture", nothing) == "dflash"
+        dp, df, ds = dflash_layout(draft.metadata, md, chunk, snapshots)
+        per_position += dp
+        fixed += df
+        snapshot += ds
+        weights += tensor_bytes(draft)
+    elseif head
         # The head is one full-attention layer of the target's shape (qwen35's nextn block).
         hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v, reach = dense_reach(md))
         per_position += hp + indexer_bytes(md, chunk; head = true, cache_k)
         fixed += hf + scratch_bytes(md, chunk, 0)
         isnothing(draft) || (weights += tensor_bytes(draft))
     end
-    return MemoryLayout(weights, per_position, fixed, snapshot_bytes(attention, recurrent, chunk; cache_k, cache_v))
+    return MemoryLayout(weights, per_position, fixed, snapshot)
+end
+
+"""
+    dflash_layout(dm, md, chunk, snapshots) -> (per_position, fixed, snapshot)
+
+The device bytes a DFlash drafter with GGUF metadata `dm` adds to serving the target with metadata
+`md` (its weights aside): its Float16 keys and values (a full layer's per position; a sliding layer's
+ring of `window + chunk - 1` positions in the state and in each of the `snapshots`), the target's
+capture of the drafter's target layers and the inject buffers for `chunk` positions, and the draft
+block's buffers less their matmul scratch. `snapshot` is what one snapshot adds: the rings and their
+records.
+"""
+function dflash_layout(dm::AbstractDict, md::AbstractDict, chunk::Integer, snapshots::Integer)
+    key(k) = Int(dm["dflash.$k"])
+    E, nl, hd = key("embedding_length"), key("block_count"), key("attention.key_length")
+    nq, nk = key("attention.head_count") * hd, key("attention.head_count_kv") * hd
+    window = Int(get(dm, "dflash.attention.sliding_window", 0))
+    sliding = window > 0 ? count(Bool, dm["dflash.attention.sliding_window_pattern"]) : 0
+    kv, ring = 2 * 2 * nk, window + chunk - 1
+    per_position = kv * (nl - sliding)
+    snapshot = sliding * (kv + sizeof(Int)) * ring
+    capture = 4 * chunk * length(dm["dflash.target_layers"]) * Int(md["$(md["general.architecture"]).embedding_length"])
+    inject = 4 * chunk * (E + 2nk + 1)
+    T, k, r = Int(get(dm, "dflash.block_size", 16)), key("selector_top_k"), key("selector_rank")
+    n, V = T - 1, length(md["tokenizer.ggml.tokens"])
+    cd = 2 * key("conv_kernel_size") * (E ÷ key("conv_group_size"))
+    npred = 1 + (n - 1) * k
+    block = 4 * (T * (2 + 3E + cd + 2nq + 2nk + 2key("feed_forward_length")) + n * (E + V + 3k + r + r * k + k + k^2) + npred * (1 + r))
+    return per_position, sliding * kv * ring * (1 + snapshots) + capture + inject + block, snapshot
 end
 
 # Context lengths are multiples of this: fewer distinct cache sizes to tune attention for.

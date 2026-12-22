@@ -595,9 +595,9 @@ snapshot(st::ModelState; host::Bool = false) = Snapshot(saved_state((st.states, 
 The bytes of one [`Snapshot`](@ref) of `st`; zero when every part of its state rolls back by position.
 """
 function snapshot_nbytes(st::ModelState)
-    n = 0
-    saved_state((st.states, st.aux), st.nctx, a -> (n += sizeof(a); a))
-    return n
+    n = Ref(0)
+    saved_state((st.states, st.aux), st.nctx, a -> (n[] += sizeof(a); a))
+    return n[]
 end
 
 """

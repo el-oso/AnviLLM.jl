@@ -3,7 +3,7 @@
 # A snapshot of the state after the first `pos` tokens of `Engine.held`; `stamp` is when it
 # was last made or used. With a draft head, `pending` is the target's normalized output at
 # position `pos - 1`, which the head needs to continue from there (its cache is rolled back
-# by position and needs no copy).
+# by position and needs no copy). With a DFlash drafter, `snap` holds the drafter's rings too.
 mutable struct SavedState
     snap::Snapshot
     pos::Int
@@ -13,9 +13,10 @@ end
 
 # The draft head's state and the speculator that runs the engine's state with it. Between
 # requests the head has seen exactly the tokens the state holds, and `speculator.pending` is
-# the target's normalized output at the last of them.
+# the target's normalized output at the last of them. A DFlash drafter's state holds the
+# target's layer inputs of at least the tokens the state holds (`state.valid[] >= length(held)`).
 struct Drafting
-    state::Union{Nothing, AnviLLM.DraftState}   # `nothing` when the speculator drafts from a lookup alone
+    state::Union{Nothing, AnviLLM.DraftState, AnviLLM.DFlashState}   # `nothing` when the speculator drafts from a lookup alone
     speculator::AnviLLM.Speculator
     nmax::Int
 end
@@ -141,7 +142,9 @@ next-token-prediction block, replies are decoded speculatively: the block propos
 (`AnviLLM.Speculator`). Greedy replies are the same tokens as without it; sampled replies
 follow the same distribution but not the same random stream. With `lookup`, an `AnviLLM.Lookup`, each step takes the draft the lookup
 copies from the token history when it has one (as long as the lookup's types make it, as in llama.cpp), and the block's proposals
-otherwise; without `draft` the lookup is the only source.
+otherwise; without `draft` the lookup is the only source. A `draft` file of architecture `dflash` holds a DFlash drafter
+(`AnviLLM.load_dflash`): it drafts a block of `draft_max` tokens from the layer inputs the model captures as it runs, and
+the snapshots, checkpoints and cached prompts below hold its state with the model's.
 With `draft_vocab`, the path of a
 token id list (`AnviLLM.read_draft_vocab`), the block scores and proposes only those tokens
 (`AnviLLM.load_draft_head`'s `vocab`); the model still checks every proposal. The chat template, tokenizer and reply format come from the
@@ -318,25 +321,43 @@ function Engine(
     # A file that holds its own block shares its embedding and output with the model.
     own = !isnothing(draft) && samefile(draft, path)
     try
-        if !isnothing(draft)
+        dfile = isnothing(draft) ? nothing : own ? f : AnviLLM.read_split_gguf(draft)
+        dflash = !isnothing(dfile) && get(dfile.metadata, "general.architecture", nothing) == "dflash"
+        if dflash
+            isnothing(draft_vocab) || throw(ArgumentError("draft_vocab restricts an MTP head's tokens; the DFlash drafter $draft has none to restrict"))
+            head = AnviLLM.load_dflash(dfile, DEVICE[], model)
+            progress!(false)
+        elseif !isnothing(draft)
             vocab = isnothing(draft_vocab) ? nothing : AnviLLM.read_draft_vocab(draft_vocab)
-            head = AnviLLM.load_draft_head(own ? f : AnviLLM.read_split_gguf(draft), DEVICE[], model; shared = own, vocab, rope, rope_md = md)
+            head = AnviLLM.load_draft_head(dfile, DEVICE[], model; shared = own, vocab, rope, rope_md = md)
             progress!(false)
         end
         if isnothing(fit_ctx)
-            layout = memory_layout(f; chunk, snapshots, draft = own || isnothing(draft) ? nothing : AnviLLM.read_split_gguf(draft), draft_max = isnothing(draft) && isnothing(lookup) ? 0 : nspec, head = !isnothing(draft), cache_k, cache_v)
+            layout = memory_layout(f; chunk, snapshots, draft = own ? nothing : dfile, draft_max = isnothing(draft) && isnothing(lookup) ? 0 : nspec, head = !isnothing(draft), cache_k, cache_v)
             check_state_fits(layout, ctx, device_free(); margin = MARGIN)
         else
             ctx = slot_ctx(md, Int(fit_ctx()), rope)
             reason = context_shift ? shift_unsupported(md, ctx, chunk) : nothing
             isnothing(reason) || throw(ArgumentError(reason))
         end
-        state = ModelState(model, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
+        state = ModelState(model, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v, capture = dflash ? head.target_layers : Int[])
         AnviLLM.warm_prompt!(state, model)
         progress!(false)
         reason = context_shift ? AnviLLM.shift_refusal(state, model) : nothing
         isnothing(reason) || throw(ArgumentError("context shift is not supported: " * reason))
-        snapshot_bytes = AnviLLM.snapshot_nbytes(state)
+        drafting = nothing
+        if dflash
+            # The drafter's caches stay Float16 whatever the target's types, as llama.cpp's draft
+            # cache types default to f16: the draft pass reads plain floats.
+            ds = AnviLLM.DFlashState(head, model; ctx, chunk)
+            drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, lookup), nspec)
+        elseif !isnothing(head)
+            ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
+            drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, mtp_max = draft_max, lookup), nspec)
+        elseif !isnothing(lookup)
+            drafting = Drafting(nothing, AnviLLM.Speculator(model, state; nmax = nspec, lookup), nspec)
+        end
+        snapshot_bytes = AnviLLM.snapshot_nbytes(state, dflash ? ds : nothing)
         max_checkpoints = checkpoint_count(snapshot_bytes, ctx, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
         cache_bytes_limit = cache_limit(snapshot_bytes, max_checkpoints, cache_ram_mib)
         iszero(snapshot_bytes) || log_request(
@@ -344,13 +365,6 @@ function Engine(
             cache_ram_mib < 0 ? "no cache-ram limit" : "within cache-ram $cache_ram_mib MiB", "; prompt cache: ",
             cache_bytes_limit < 0 ? "none" : iszero(cache_bytes_limit) ? "unlimited" : "$(cache_bytes_limit >> 20) MiB",
         )
-        drafting = nothing
-        if !isnothing(head)
-            ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
-            drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, mtp_max = draft_max, lookup), nspec)
-        elseif !isnothing(lookup)
-            drafting = Drafting(nothing, AnviLLM.Speculator(model, state; nmax = nspec, lookup), nspec)
-        end
         return Engine(
             model, state, GGUFTokenizer(f), template, reply_format(template_source, template), ctx,
             something(alias, first(splitext(basename(path)))), String(path), (cache_name(cache_k), cache_name(cache_v)),
@@ -398,10 +412,23 @@ function fall_back!(e::Engine)
         (isnothing(s) || c.pos > s.pos) && (s = c)
     end
     isnothing(s) && return invalidate!(e)
-    restore!(e.state, s.snap)
+    restore_point!(e, s)
     s isa SavedState && (s.stamp = (e.tick += 1))
-    restore_pending!(e.draft, s)
     resize!(e.held, s.pos)
+    return nothing
+end
+
+# A DFlash drafter's state, which the engine's snapshots, checkpoints and cached prompts include;
+# `nothing` for other drafters and without one.
+dflash_state(e) = isnothing(e.draft) || !(e.draft.state isa AnviLLM.DFlashState) ? nothing : e.draft.state
+
+# Puts the state, and a DFlash drafter's, back to `point`, a snapshot or checkpoint; the drafter
+# forgets the positions after it.
+function restore_point!(e, point)
+    ds = dflash_state(e)
+    restore!(e.state, ds, point.snap)
+    isnothing(ds) || AnviLLM.truncate_injected!(ds, point.pos)
+    restore_pending!(e.draft, point)
     return nothing
 end
 
@@ -710,13 +737,25 @@ end
 # the state continues from the tokens it holds, or from the latest snapshot or checkpoint of a
 # prefix, and the later positions are overwritten by what runs next. At least one token is left
 # to run, for the logits after the prompt. `e.resumed` says which of them it was.
+#
+# A DFlash drafter drafts only after positions whose layer inputs it was given, and `forward!`
+# steps capture none. When the state holds tokens past the drafter's `valid` ones, a target whose
+# state rolls back by position (no recurrent state and no sliding-window ring: `snapshot_nbytes` is
+# zero) continues from `valid`, running the rest of the prompt again with capture. Any other
+# target cannot go back to `valid` by itself (its recurrent state and rings are those after the
+# last token), so it continues from a snapshot or checkpoint, which hold the drafter's state too,
+# or from the start.
 function resume!(e::Engine, tokens)
     st = e.state
+    ds = dflash_state(e)
     n = length(tokens)
     shared = shared_prefix(e.held, tokens)
     limit = min(shared, n - 1)
     # The state itself, when what it holds is all a prefix of the request.
     start = shared == length(e.held) && length(e.held) <= n - 1 ? length(e.held) : 0
+    if !isnothing(ds) && start > ds.valid[]
+        start = iszero(AnviLLM.snapshot_nbytes(st)) ? ds.valid[] : 0
+    end
     kind = start > 0 ? :state : :none
     best = nothing
     for s in e.saved
@@ -727,20 +766,20 @@ function resume!(e::Engine, tokens)
         end
     end
     if !isnothing(best)
-        restore!(st, best.snap)
+        restore_point!(e, best)
         best.stamp = (e.tick += 1)
-        restore_pending!(e.draft, best)
     end
     cp = best_checkpoint(e.checkpoints, start, limit)
     if !isnothing(cp)
-        restore!(st, cp.snap)
-        restore_pending!(e.draft, cp)
+        restore_point!(e, cp)
         start = cp.pos
         kind = :checkpoint
     elseif isnothing(best) && iszero(start)
         reset!(st)
         isnothing(e.draft) || fill!(e.draft.speculator.pending, 0)
     end
+    # The drafter's cells after `start`, like the state's, are about to be overwritten.
+    isnothing(ds) || AnviLLM.truncate_injected!(ds, start)
     # Snapshots and checkpoints after `start` describe positions that are about to be overwritten.
     filter!(e.saved) do s
         s.pos <= start || (push!(e.spare, s.snap); false)
@@ -788,7 +827,7 @@ function park!(e::Engine, cache::PromptCache)
     len = length(e.held)
     saved_bytes = length(e.saved) * e.snapshot_bytes
     bytes = AnviLLM.sequence_nbytes(e.state, len) + saved_bytes + length(e.checkpoints) * e.snapshot_bytes
-    isnothing(draft_state(e)) || (bytes += AnviLLM.sequence_nbytes(draft_state(e).st, len))
+    isnothing(draft_state(e)) || (bytes += AnviLLM.sequence_nbytes(draft_state(e), len))
     reason = admit!(cache, e.held, bytes)
     if !isnothing(reason)
         log_request("prompt cache: not saving the held prompt of ", len, " tokens: ", reason)
@@ -802,7 +841,7 @@ function park!(e::Engine, cache::PromptCache)
     sort!(checkpoints; by = c -> c.pos)
     push!(
         cache.entries, CachedPrompt(
-            copy(e.held), AnviLLM.save_sequence(e.state, len), isnothing(draft_state(e)) ? nothing : AnviLLM.save_sequence(draft_state(e).st, len),
+            copy(e.held), AnviLLM.save_sequence(e.state, len), isnothing(draft_state(e)) ? nothing : AnviLLM.save_sequence(draft_state(e), len),
             checkpoints, isnothing(e.draft) ? Float32[] : Array(e.draft.speculator.pending), bytes,
         )
     )
@@ -819,7 +858,7 @@ function unpark!(e::Engine, cache::PromptCache, entry::CachedPrompt)
     t0 = time()
     invalidate!(e)
     AnviLLM.load_sequence!(e.state, entry.sequence)
-    isnothing(draft_state(e)) || AnviLLM.load_sequence!(draft_state(e).st, entry.draft)
+    isnothing(draft_state(e)) || AnviLLM.load_sequence!(draft_state(e), entry.draft)
     isnothing(e.draft) || copyto!(e.draft.speculator.pending, entry.pending)
     append!(e.held, entry.tokens)
     append!(e.checkpoints, entry.checkpoints)
@@ -838,7 +877,7 @@ function make_checkpoint!(e::Engine, pos::Integer)
         log_request("erasing context checkpoint at ", c.pos, " (", round(e.snapshot_bytes / 2^20; digits = 1), " MiB)")
         c.parked || push!(e.checkpoint_spare, c.snap)
     end
-    snap = isempty(e.checkpoint_spare) ? snapshot(e.state; host = true) : snapshot!(pop!(e.checkpoint_spare), e.state)
+    snap = isempty(e.checkpoint_spare) ? snapshot(e.state, dflash_state(e); host = true) : snapshot!(pop!(e.checkpoint_spare), e.state, dflash_state(e))
     push!(e.checkpoints, Checkpoint(snap, pos, e.task, isnothing(e.draft) ? Float32[] : Array(e.draft.speculator.pending)))
     log_request(
         "created context checkpoint ", length(e.checkpoints), " of ", e.max_checkpoints, " at ", pos, " tokens (",
@@ -853,12 +892,12 @@ function keep!(e::Engine, pos::Integer)
     i = findfirst(s -> s.pos == pos, e.saved)
     if isnothing(i)
         if !isempty(e.spare)
-            snap = snapshot!(pop!(e.spare), e.state)
+            snap = snapshot!(pop!(e.spare), e.state, dflash_state(e))
         elseif length(e.saved) < e.max_snapshots
-            snap = snapshot(e.state)
+            snap = snapshot(e.state, dflash_state(e))
         else
             _, j = findmin(s -> s.stamp, e.saved)
-            snap = snapshot!(e.saved[j].snap, e.state)
+            snap = snapshot!(e.saved[j].snap, e.state, dflash_state(e))
             deleteat!(e.saved, j)
         end
         push!(e.saved, SavedState(snap, pos, 0, isnothing(e.draft) ? Float32[] : Array(e.draft.speculator.pending)))
