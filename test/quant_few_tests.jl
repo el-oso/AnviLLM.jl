@@ -15,7 +15,7 @@
 end
 
 @testsnippet FewGPU begin
-    using AnviLLM, Printf
+    using AnviLLM
     # `matmul_few!` against the Float64 product for every shape and column count: every output
     # within the variant's bound, the bound not vacuous (some output reaches 1% of it), and the
     # values of `y` between the strided columns untouched. The last shape's activations include
@@ -35,7 +35,7 @@ end
                 y = reduce(hcat, (yh[(t * ldy + yoff + 1):(t * ldy + yoff + M)] for t in 0:(T - 1)))
                 err = abs.(y .- y64[:, 1:T])
                 b = bound[:, 1:T]
-                @printf("%s K = %d M = %d T = %d: max err %.3g, max err/bound %.3g\n", variant, K, M, T, maximum(err), maximum(err ./ b))
+                println("$variant K = $K M = $M T = $T: max err $(round(maximum(err); sigdigits = 3)), max err/bound $(round(maximum(err ./ b); sigdigits = 3))")
                 @test all(err .<= b)
                 @test maximum(err ./ b) >= 0.01
                 outside = trues(length(yh))
