@@ -18,11 +18,7 @@ nc_ffn!(u, f::ReluSqFFN, h, shortcut, st, m) =
     relusq_ffn!(u, f, h, view(st.buf.lm_sact, 1:(f.up.M)), (y, w, x) -> matvec!(y, w, x, m.ids0))
 function nc_ffn!(u, f::LatentMoE, h, shortcut, st, m)
     isnothing(shortcut) && throw(ArgumentError("a LatentMoE reads the layer's moe_read: the block has none"))
-    if isnothing(f.offload)
-        latent_moe_column!(u, f, h, shortcut, st.buf, m.eps, m.ids0)
-    else
-        latent_moe_offloaded!(u, f, h, shortcut, st.x, st.buf, m.eps, m.ids0, 1)
-    end
+    latent_moe!(u, f, h, shortcut, st.x, st.buf, m.eps, m.ids0, 1, (y, w, x) -> matvec!(y, w, x, m.ids0))
     if !isnothing(f.counts[])
         isnothing(st.graphs) || throw(ArgumentError(COUNTING_NEEDS_NO_GRAPHS))
         tally_experts!(f, view(st.buf.lm_ids, 1:(f.k)))
@@ -129,10 +125,12 @@ function chunk_embed!(st, m::Model{<:Any, <:Any, <:OutputHead{<:Any, <:HCHead}},
     return nothing
 end
 
-# The latent mixture of experts over the chunk into `out`, as `latent_moe_column!` computes each position: the chunk's
-# positions routed together, their assignments grouped by expert (`expert_slots!`) and multiplied per expert
-# (`matmul_experts!`); without the tile multiplies, or for at most `COLS_MAX` positions, one position at a time as
-# `forward!` does, which keeps a few positions' choice of experts the one `forward!` makes.
+# The products `mm!(y, w, x)` of the chunk's `T` columns.
+chunk_products(pre, T) = (y, w, x) -> chunk_matmul!(pre, y, w, x, T)
+
+# The latent mixture of experts over the chunk into `out`: the chunk's positions routed together, their assignments
+# grouped by expert (`expert_slots!`) and multiplied per expert (`matmul_experts!`); for at most `COLS_MAX` positions,
+# `latent_moe!` over all of them, and without the tile multiplies `latent_moe!` one position at a time.
 function chunk_latent_moe!(out, moe::LatentMoE, h, shortcut, st, m, T)
     pre = st.pre
     b = pre.buf
@@ -141,10 +139,10 @@ function chunk_latent_moe!(out, moe::LatentMoE, h, shortcut, st, m, T)
         throw(ArgumentError("prompt chunks of more than $COLS_MAX positions with offloaded experts need the tile multiplies"))
     end
     if T <= COLS_MAX || !mma_products(get_backend(out))
-        isnothing(moe.offload) || return latent_moe_offloaded!(out, moe, h, shortcut, pre.x, b, m.eps, m.ids0, T)
+        T <= COLS_MAX && return latent_moe!(out, moe, h, shortcut, pre.x, b, m.eps, m.ids0, T, chunk_products(pre, T))
         for t in 0:(T - 1)
             col = (t * n + 1):((t + 1) * n)
-            latent_moe_column!(view(out, col), moe, view(h, col), view(shortcut, col), b, m.eps, m.ids0)
+            latent_moe!(view(out, col), moe, view(h, col), view(shortcut, col), nothing, b, m.eps, m.ids0, 1, (y, w, x) -> matvec!(y, w, x, m.ids0))
         end
         return out
     end
