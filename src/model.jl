@@ -679,7 +679,7 @@ greedy!(st::ModelState) = greedy!(st.row, st.logits, st.bestv, st.besti)
     load_model(f::GGUFForge.GGUFFile, to_device; warm = true, nctx = 4096, cache_k = F16Format(),
                cache_v = F16Format(),
                expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing,
-               trace_experts = false, expert_prefetch = 0, rope = RopeScaling()) -> Model
+               trace_experts = false, expert_prefetch = 0, expert_mtp = false, rope = RopeScaling()) -> Model
 
 The model in GGUF file `f`, its weights moved to the device by `to_device` (e.g.
 `ROCArray`), built by the recipe registered for its `general.architecture`. Throws
@@ -711,6 +711,10 @@ that the calibration's counts rank highest per byte fill `expert_static_mib` of 
 a miss needs them. `expert_cache_mib` still sizes the slots filled by use. Without a calibration, experts are ranked in
 layer and expert order. `expert_static_mib` needs one of the other two.
 
+With `expert_mtp`, the experts of the file's next-token-prediction block are one more layer of the offload (and of the tiers: the
+calibration, which does not count them, ranks them last), for the draft head [`load_draft_head`](@ref) loads on this model; without
+it, a head of a model with offloaded experts is refused where its experts would be read from the store.
+
 With `rope`, a [`RopeScaling`](@ref), the rotary embedding of every attention layer is scaled as llama.cpp's
 `--rope-scaling` and `--yarn-*` options do, over the file's own `rope.scaling` keys; a draft head must be loaded with the same.
 """
@@ -718,7 +722,7 @@ function load_model(
         f::GGUFForge.GGUFFile, to_device; warm::Bool = true, nctx::Integer = 4096,
         cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format(),
         expert_cache_mib::Union{Nothing, Integer} = nothing, expert_static_mib::Integer = 0, expert_host_mib::Integer = 0,
-        expert_calibration::Union{Nothing, AbstractString} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0,
+        expert_calibration::Union{Nothing, AbstractString} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0, expert_mtp::Bool = false,
         rope::RopeScaling = NO_ROPE_SCALING,
     )
     arch = get(f.metadata, "general.architecture", nothing)
@@ -731,22 +735,26 @@ function load_model(
     cache_bytes = isnothing(expert_cache_mib) ? nothing : Int(expert_cache_mib) << 20
     backend = get_backend(to_device(UInt8[]))
     counts = nothing
+    expert_mtp && isnothing(cache_bytes) && throw(ArgumentError("expert_mtp needs expert_cache_mib: it reserves a layer of the expert offload"))
     if tiered
         counts = if isnothing(expert_calibration)
-            zeros(Int, expert_shape(f))
+            zeros(Int, expert_shape(f; mtp = expert_mtp))
         else
             read_calibration(expert_calibration, f; model_path = first(data_file_offset(f)))
         end
+        # The calibration ranks the model's own layers; the experts of the head, which it did not see, rank last.
+        nextra = expert_mtp ? length(expert_layers(f; mtp = true)[1]) - size(counts, 1) : 0
+        nextra > 0 && (counts = vcat(counts, zeros(Int, nextra, size(counts, 2))))
     end
     # The slots the offload will allocate are known from the counts alone, before the host tier is read from the file.
     expert_bytes = isnothing(cache_bytes) ? nothing :
-        offload_device_bytes(f, cache_bytes, counts, Int(expert_static_mib) << 20, Int(expert_host_mib) << 20)
+        offload_device_bytes(f, cache_bytes, counts, Int(expert_static_mib) << 20, Int(expert_host_mib) << 20; mtp = expert_mtp)
     check_fits(f, backend; expert_bytes)
     store = nothing
     if tiered
-        store = ExpertStore(f, counts; backend, vram_static_bytes = Int(expert_static_mib) << 20, host_bytes = Int(expert_host_mib) << 20)
+        store = ExpertStore(f, counts; backend, vram_static_bytes = Int(expert_static_mib) << 20, host_bytes = Int(expert_host_mib) << 20, mtp = expert_mtp)
     end
-    offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch, store)
+    offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch, store, mtp = expert_mtp)
     loader = WeightLoader(to_device; deferred = warm, offload, rope)
     m = nothing
     try
@@ -884,10 +892,11 @@ reclaim_device_memory!(::KernelAbstractions.Backend) = nothing
 # after collecting garbage and reclaiming what the backend keeps. An allocation that fails at full device memory is
 # not safe to recover from on every driver. The file's size is an upper bound for the weights: a recipe may leave some
 # of its tensors out. With `expert_bytes` (`pool_bytes` of the offload: slots filled by use, slots held for good, spare
-# slots), the expert tensors are not counted: the device holds those slots in their place.
-function check_fits(f::GGUFForge.GGUFFile, backend; expert_bytes = nothing)
+# slots), the expert tensors are not counted: the device holds those slots in their place. `select(name)` selects the tensors
+# counted; `what` names them in the error.
+function check_fits(f::GGUFForge.GGUFFile, backend; expert_bytes = nothing, select = Returns(true), what = "the model's tensors")
     # The per-layer token embedding table stays in host memory (`HCHost`).
-    held(t) = t.name != "per_layer_token_embd.weight" && (isnothing(expert_bytes) || !contains(t.name, "_exps.weight"))
+    held(t) = t.name != "per_layer_token_embd.weight" && select(t.name) && (isnothing(expert_bytes) || !contains(t.name, "_exps.weight"))
     weights = sum(t -> held(t) ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos; init = 0)
     experts = something(expert_bytes, (lru = 0, static = 0, spare = 0))
     need = weights + experts.lru + experts.static + experts.spare
@@ -900,7 +909,7 @@ function check_fits(f::GGUFForge.GGUFFile, backend; expert_bytes = nothing)
     gib(x) = round(x / 2^30; digits = 2)
     parts = isnothing(expert_bytes) ? "" :
         lazy" (weights $(gib(weights)) GiB, expert slots filled by use $(gib(experts.lru)) GiB, static tier $(gib(experts.static)) GiB, spare slots $(gib(experts.spare)) GiB)"
-    error(lazy"the model's tensors take $(gib(need)) GiB$parts, before any state; $(gib(free)) GiB of device memory are free")
+    error(lazy"$what take $(gib(need)) GiB$parts, before any state; $(gib(free)) GiB of device memory are free")
 end
 
 """

@@ -33,7 +33,10 @@ loaded from), always from `target`, so they are on the device once. With `vocab`
 collection of 0-based token ids ([`read_draft_vocab`](@ref)), the head's output weight is only
 those tokens' rows, copied from the output weight it would otherwise use, in that weight's
 format: the head then proposes only those tokens. The head's own experts (a mixture-of-experts
-architecture) are always on the device, whether or not `target`'s are offloaded.
+architecture) are always on the device, whether or not `target`'s are offloaded, except for nemochonk: the experts of its head are
+a layer of `target`'s offload, which `target` reserves with `load_model(...; expert_mtp = true)` (a head of an offloaded
+`target` loaded without it is an `ArgumentError`). The head's tensors must fit in the free device memory; if not, nothing is uploaded
+and an `ErrorException` says how much it needs.
 Throws `ArgumentError` for an architecture
 without a `draft_recipe`, a file without such a block, the file without the weights `target`
 should supply when none is given, and a `vocab` that is empty, repeats an id or holds one
@@ -48,7 +51,15 @@ function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; sha
         isempty(ids) && throw(ArgumentError("the draft vocabulary is empty"))
         allunique(ids) || throw(ArgumentError("the draft vocabulary repeats a token id"))
     end
-    settle_frees!(get_backend(to_device(UInt8[])))
+    backend = get_backend(to_device(UInt8[]))
+    settle_frees!(backend)
+    nall = get(f.metadata, "$arch.block_count", nothing)
+    # A file shared with `target` holds the trunk too: only the head's block is the head's.
+    own = shared && !isnothing(nall) ? startswith("blk.$(Int(nall) - 1).") : Returns(true)
+    check_fits(
+        f, backend; select = own, what = "the draft head's tensors",
+        expert_bytes = draft_experts_in_store(Val(Symbol(arch)), target) ? (; lru = 0, static = 0, spare = 0) : nothing,
+    )
     loader = WeightLoader(to_device; rope, rope_md)
     try
         return draft_recipe(Val(Symbol(arch)), f, loader, target, shared, ids)
@@ -60,6 +71,9 @@ function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; sha
 end
 
 draft_recipe(::Val{A}, f, to_device, target, shared, vocab) where {A} = throw(ArgumentError(lazy"no draft head recipe for architecture $A"))
+
+# Whether the head's routed experts are a layer of `target`'s expert offload, and so take no device memory of their own.
+draft_experts_in_store(::Val, target) = false
 
 """
     read_draft_vocab(path) -> Vector{Int32}
@@ -135,7 +149,12 @@ Frees the device memory of the head's weights now, including any it took from it
 model; neither may be used afterwards.
 """
 function release!(head::DraftHead)
-    free_reachable!(head, IdSet{Any}())
+    seen = IdSet{Any}()
+    # The slots of the head's experts belong to the target's offload, which frees them with the target.
+    for b in moe_blocks(head.model)
+        b.offload isa ExpertLayer && push!(seen, b.offload.pool.gu, b.offload.pool.down)
+    end
+    free_reachable!(head, seen)
     settle_frees!(get_backend(head.eh.data))
     return nothing
 end

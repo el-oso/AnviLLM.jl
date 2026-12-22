@@ -179,13 +179,14 @@ function data_file_offset(f::GGUFForge.GGUFFile)
 end
 
 """
-    ExpertStore(f, counts; backend, vram_static_bytes, host_bytes, staging = 8)
+    ExpertStore(f, counts; backend, vram_static_bytes, host_bytes, staging = 8, mtp = false)
 
 Where the experts of the routed layers of `f` live: `counts` (layers × experts, see [`record_expert_counts`](@ref)) rank
 them by calls per byte (ties to the lower layer, then expert); the highest-ranked fill `vram_static_bytes` of the
 device (tier `TIER_STATIC`), the next `host_bytes` of a pinned host buffer (`TIER_HOST`, filled by `fill_tiers!`), and
 the rest stay in the file (`TIER_DISK`), which a miss reads into one of `staging` pinned buffers. The tiers are
 prefixes of the ranking: an expert that does not fit ends its tier. `source` says where an expert not in the static set is.
+With `mtp`, the layers include the next-token-prediction block's experts, after the model's own; `counts` has a row for it too.
 """
 mutable struct ExpertStore
     backend::Any
@@ -227,10 +228,10 @@ function assign_tiers(counts::AbstractMatrix{<:Integer}, bytes::AbstractVector{<
     return tier
 end
 
-function ExpertStore(f::GGUFForge.GGUFFile, counts::AbstractMatrix{<:Integer}; backend, vram_static_bytes::Integer, host_bytes::Integer, staging::Integer = 8)
+function ExpertStore(f::GGUFForge.GGUFFile, counts::AbstractMatrix{<:Integer}; backend, vram_static_bytes::Integer, host_bytes::Integer, staging::Integer = 8, mtp::Bool = false)
     vram_static_bytes >= 0 && host_bytes >= 0 || throw(ArgumentError("the static and host tiers cannot have negative sizes"))
     staging >= 1 || throw(ArgumentError(lazy"staging = $staging buffers; at least one is needed"))
-    _, tensors = expert_layers(f)
+    _, tensors = expert_layers(f; mtp)
     size(counts, 1) == length(tensors) ||
         throw(DimensionMismatch(lazy"the counts have $(size(counts, 1)) layers; the file has $(length(tensors)) routed layers"))
     E = size(counts, 2)

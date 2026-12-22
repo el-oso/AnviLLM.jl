@@ -1370,12 +1370,14 @@ end
     end
 end
 
-# Plain greedy decoding of `ntokens` tokens after `prompt`, and the same through a speculator with the head `head`.
+# Fixtures for the draft head's tests: plain greedy decoding, the same through a speculator, and a model whose draft head
+# predicts what the trunk does for most tokens.
 @testmodule NanoSpec begin
-    using AnviLLM
+    using AnviLLM, GGUFForge
 
-    export plain_decode, speculate
+    export plain_decode, speculate, echo_mtp!, load_tiered
 
+    # Plain greedy decoding of `ntokens` tokens after `prompt`.
     function plain_decode(m, DevArray, prompt, ntokens)
         ref = ModelState(m, DevArray; nctx = 256, chunk = 8)
         prefill!(ref, m, prompt)
@@ -1390,6 +1392,7 @@ end
         return want
     end
 
+    # The same decoding through a speculator with the head `head`, and its counts.
     function speculate(m, head, DevArray, prompt, ntokens; nmax = 3)
         st = ModelState(m, DevArray; nctx = 256, chunk = 8)
         ds = DraftState(head, DevArray; nctx = 256, chunk = 8)
@@ -1399,45 +1402,79 @@ end
         foreach(release!, (st, ds, sp))
         return got, stats
     end
+
+    set_bytes!(f, name, v) = (copyto!(reinterpret(eltype(v), GGUFForge.raw_tensor_bytes(f, name)), v); nothing)
+
+    # Rewrites the weights of the randomized synthetic file `f` (with `mtp`) so that the head proposes what the trunk chooses for
+    # most tokens: the trunk's layers add nothing to its streams, so its output depends on the last token alone (a fixed map from a
+    # token to the next); the head's block adds nothing to its input, which is the token's normalized embedding, and its output
+    # norm is the trunk's, scaled per value by `1 + noise * randn`, so that its choice differs from the trunk's for some tokens.
+    function echo_mtp!(f, noise, seed)
+        nl = Int(f.metadata["nemochonk.block_count"]) - 1
+        S = Int(f.metadata["nemochonk.hyper_connection.count"])
+        for info in f.tensor_infos
+            name = info.name
+            m = match(r"^blk\.(\d+)\.(.*)$", name)
+            isnothing(m) && continue
+            L, rest = parse(Int, m[1]), m[2]
+            if L < nl
+                endswith(rest, "_write.weight") && fill!(GGUFForge.raw_tensor_bytes(f, name), 0)
+                endswith(rest, "_mix.weight") && set_bytes!(f, name, Float16.(vec([i == j ? 1.0 : 0.0 for i in 1:S, j in 1:S])))
+            elseif rest in ("attn_output.weight", "ffn_latent_up.weight", "ffn_down_shexp.weight")
+                fill!(GGUFForge.raw_tensor_bytes(f, name), 0)
+            end
+        end
+        p = "blk.$nl."
+        n = Int(f.metadata["nemochonk.embedding_length"])
+        # `eh_proj` takes the embedding half of its input through: 127 * (1 / 127) on the diagonal of its first `n` columns.
+        eh = GGUFForge.raw_tensor_bytes(f, p * "nextn.eh_proj.weight")
+        fill!(eh, 0)
+        blocks_per_row = 2n ÷ 32
+        for r in 0:(n - 1)
+            o = (r * blocks_per_row + r ÷ 32) * 34
+            bits = reinterpret(UInt16, Float16(1 / 127))
+            eh[o + 1] = bits % UInt8
+            eh[o + 2] = (bits >> 8) % UInt8
+            eh[o + 2 + r % 32 + 1] = 127
+        end
+        set_bytes!(f, p * "nextn.enorm.weight", ones(Float32, n))
+        out_norm = copy(reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, "output_norm.weight")))
+        rng = AnviLLM.SynthRNG(UInt64(seed))
+        set_bytes!(f, p * "nextn.shared_head_norm.weight", Float32[out_norm[i] * (1 + noise * AnviLLM.normal!(rng)) for i in 1:n])
+        return f
+    end
+
+    # A model of `f` with tiered experts (static, host and disk tiers, a calibration and the smallest cache) and a reserved layer
+    # for its head's experts; `f` is written to a file, which the store reads.
+    function load_tiered(f, DevArray, TierSetup; mtp = true)
+        path = AnviLLM.write_synthetic_gguf(joinpath(mktempdir(), "tier.gguf"), f)
+        fm = read_gguf(path)
+        m = load_model(fm, DevArray; warm = false, nctx = 256)
+        counts = AnviLLM.record_expert_counts(m, [Int32.(mod.(7 .* (1:5) .+ 3, 500))]; tokens = 12)
+        release!(m)
+        cal = AnviLLM.write_calibration(joinpath(mktempdir(), "tier.experts.toml"), fm, counts)
+        tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal, expert_mtp = mtp)
+        mib = TierSetup.tiny_cache_mib(fm, DevArray; tiers...)
+        return fm, load_model(fm, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, tiers...)
+    end
 end
 
 @testitem "nemochonk's draft head speculates to the tokens plain greedy decoding gives" setup = [Dev, NanoSpec] begin
     using AnviLLM, GGUFForge
 
-    # Random weights, so that the head proposes varied tokens and the target rejects some of them.
     f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 21)
+    echo_mtp!(f, 0.5, 4)
     m = load_model(f, DevArray; warm = false, nctx = 256)
     head = load_draft_head(f, DevArray, m; shared = true)
     @test head.model.streams == 1 && length(head.hnorm) == m.nembd
     prompt = Int.(mod.(11 .* (1:30) .+ 5, 500))
-    ntokens = 24
+    ntokens = 40
     want = plain_decode(m, DevArray, prompt, ntokens)
     got, stats = speculate(m, head, DevArray, prompt, ntokens)
     @test got == want
     @test stats.drafted > 0 && stats.cycles > 0
-    @test stats.accepted < stats.drafted
-    foreach(release!, (head, m))
-end
-
-@testitem "nemochonk speculation with the tiered store equals plain decoding bit for bit" setup = [Dev, TierSetup, NanoSpec] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
-    using AnviLLM, GGUFForge
-
-    f = read_gguf(AnviLLM.nemochonk_synthetic(; mtp = true, seed = 33, experts = 16))
-    m = load_model(f, DevArray; warm = false, nctx = 256)
-    counts = AnviLLM.record_expert_counts(m, [Int32.(mod.(7 .* (1:5) .+ 3, 500))]; tokens = 12)
-    release!(m)
-    cal = AnviLLM.write_calibration(joinpath(mktempdir(), "tier.experts.toml"), f, counts)
-    tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal)
-    mib = tiny_cache_mib(f, DevArray; tiers...)
-    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, tiers...)
-    head = load_draft_head(f, DevArray, m; shared = true)
-    prompt = Int.(mod.(11 .* (1:30) .+ 5, 500))
-    want = plain_decode(m, DevArray, prompt, 24)
-    got, stats = speculate(m, head, DevArray, prompt, 24)
-    @test got == want
-    @test stats.drafted > 0 && stats.accepted < stats.drafted
-    s = offload_stats(m)
-    @test s.host_misses + s.disk_reads > 0
+    # The head proposes the trunk's choice for most tokens, not all of them.
+    @test 0 < stats.accepted < stats.drafted
     foreach(release!, (head, m))
 end
 
@@ -1461,4 +1498,187 @@ end
     @test maximum(abs, step .- rows) <= 1.0e-5 * maximum(abs, rows)
     @test maximum(abs, Array(AnviLLM.step_hidden(ds.st, head.model)) .- hidden) <= 1.0e-5 * maximum(abs, hidden)
     foreach(release!, (ds, head, m))
+end
+
+@testitem "nemochonk's draft head equals a Float64 transcription of llama.cpp's MTP graph" setup = [Dev, NanoRef] begin
+    using AnviLLM, GGUFForge, Random
+
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 21)
+    m = load_model(f, DevArray; warm = false, nctx = 64)
+    head = load_draft_head(f, DevArray, m; shared = true)
+    ds = DraftState(head, DevArray; nctx = 64, chunk = 8)
+    n, nh, hd, E, k = m.nembd, 2, 128, 16, 4
+    L = 6
+    p = "blk.$L."
+    eps = Float64(1.0f-5)
+    scale = Float64(3.16f0)
+
+    # A weight as a Float64 matrix (its rows by `K`), dequantized by the row dequantizer.
+    function dense(name)
+        w = AnviLLM.QWeight(f, name, DevArray)
+        nrows = sizeof(w.data) ÷ (w.K ÷ AnviLLM.block_elems(w.fmt) * AnviLLM.block_bytes(w.fmt))
+        out = DevArray(zeros(Float32, nrows * w.K))
+        AnviLLM.dequant_rows!(w.fmt, out, w.data, DevArray(Int32.(0:(nrows - 1))), w.K)
+        return permutedims(reshape(Float64.(Array(out)), w.K, nrows))
+    end
+    vec64(name) = Float64.(AnviLLM.float_tensor(f, name))
+    embed, output = dense("token_embd.weight"), dense("output.weight")
+    EH, Wq, Wk, Wv, Wo = (dense(p * s) for s in ("nextn.eh_proj.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"))
+    up, dn = dense(p * "ffn_up_exps.weight"), dense(p * "ffn_down_exps.weight")
+    F, d = size(up, 1) ÷ E, size(up, 2)
+    w = (;
+        n, d, F, E, router = dense(p * "ffn_gate_inp.weight"), bias = vec64(p * "exp_probs_b.bias"), down = dense(p * "ffn_latent_down.weight"),
+        up = [up[((e - 1) * F + 1):(e * F), :] for e in 1:E], dn = [dn[((e - 1) * d + 1):(e * d), :] for e in 1:E], rnorm = vec64(p * "ffn_routed_norm.weight"),
+        lup = dense(p * "ffn_latent_up.weight"), sup = dense(p * "ffn_up_shexp.weight"), sdown = dense(p * "ffn_down_shexp.weight"),
+    )
+    enorm, hnorm, snorm = (vec64(p * "nextn." * s * ".weight") for s in ("enorm", "hnorm", "shared_head_norm"))
+    attn_norm, ffn_norm, pre_exp_norm = (vec64(p * s) for s in ("attn_norm.weight", "ffn_norm.weight", "ffn_pre_exp_norm.weight"))
+
+    # nemochonk.cpp's build_mtp and build_mqa on the rows of `tokens` with the trunk's outputs `H` before them (columns); the
+    # logits of the last row. `variant` names a deliberate departure from it, which a test of the head must notice.
+    function reference(tokens, H; variant = :llama)
+        T = length(tokens)
+        Kc, Vc = zeros(hd, T), zeros(hd, T)
+        logits = nothing
+        for i in 1:T
+            e = rms64(embed[tokens[i] + 1, :], enorm, eps)
+            hh = rms64(Float64.(H[:, i]), hnorm, eps)
+            x = variant == :swap ? EH * [hh; e] : EH * [e; hh]
+            a = rms64(x, attn_norm, eps)
+            Kc[:, i], Vc[:, i] = Wk * a, Wv * a
+            q = reshape(Wq * a, hd, nh) ./ sqrt(hd)
+            att = zeros(hd, nh)
+            for g in 1:nh
+                sc = Kc[:, 1:i]' * q[:, g]
+                pr = exp.(sc .- maximum(sc))
+                att[:, g] = Vc[:, 1:i] * (pr ./ sum(pr))
+            end
+            r = x .+ Wo * vec(att)
+            c = rms64(r, ffn_norm, eps)
+            routed = rms64(variant == :post_attention ? r : x, pre_exp_norm, eps)
+            _, _, moe = moe_reference(w, c, routed, eps; k, scale)
+            y = r .+ moe
+            z = variant == :no_head_norm ? rms64(y, ones(n), eps) : rms64(y, snorm, eps)
+            logits = output * z
+        end
+        return logits
+    end
+
+    rng = Xoshiro(3)
+    tokens = [5, 9, 17, 3]
+    H = randn(rng, Float32, n, length(tokens))
+    got = Float64.(Array(AnviLLM.draft_rows!(ds, head, tokens, DevArray(vec(H)), 0)))
+    want = reference(tokens, H)
+    scale_of = maximum(abs, want)
+    @test scale_of > 0.1
+    @test maximum(abs, got .- want) <= 2.0e-3 * scale_of
+    # Each departure from the graph moves the logits by far more than that tolerance.
+    for variant in (:swap, :post_attention, :no_head_norm)
+        @test maximum(abs, got .- reference(tokens, H; variant)) > 0.05 * scale_of
+    end
+    foreach(release!, (ds, head, m))
+end
+
+@testitem "a draft block that is not an attention layer with experts is refused naming the shape" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 21)
+    m = load_model(f, DevArray; warm = false, nctx = 64)
+    kv = f.metadata["nemochonk.attention.head_count_kv"]
+    eff = f.metadata["nemochonk.expert_feed_forward_length"]
+    kv[end] = 0
+    @test_throws "expected a nemochonk MTP attention and MoE layer" load_draft_head(f, DevArray, m; shared = true)
+    kv[end] = 1
+    eff[end] = 0
+    @test_throws "expected a nemochonk MTP attention and MoE layer" load_draft_head(f, DevArray, m; shared = true)
+    release!(m)
+end
+
+@testitem "a draft head that does not fit the free device memory is refused before anything is uploaded" setup = [StubDevice] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 21)
+    m = load_model(f, Array; warm = false, nctx = 64)
+    # The head's own tensors: its block's, since the embedding and the output head are the target's.
+    need = sum(t -> startswith(t.name, "blk.6.") ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos)
+    try
+        HOSTFREE[] = need - 1
+        @test_throws "the draft head's tensors take" load_draft_head(f, Array, m; shared = true)
+        HOSTFREE[] = need
+        head = load_draft_head(f, Array, m; shared = true)
+        @test head isa DraftHead
+        release!(head)
+    finally
+        HOSTFREE[] = nothing
+    end
+    release!(m)
+end
+
+@testitem "a hidden state on another device than the draft state's is refused" setup = [Dev, NanoSpec] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 21)
+    m = load_model(f, DevArray; warm = false, nctx = 64)
+    head = load_draft_head(f, DevArray, m; shared = true)
+    ds = DraftState(head, DevArray; nctx = 64, chunk = 8)
+    host = zeros(Float32, m.nembd)
+    @test_throws "not on the draft state's device" AnviLLM.draft_rows!(ds, head, [5], host, 0)
+    @test_throws "not on the draft state's device" AnviLLM.draft_step!(ds, head, host, 0; token = 5)
+    foreach(release!, (ds, head, m))
+end
+
+@testitem "nemochonk speculation with the tiered store equals plain decoding bit for bit" setup = [Dev, TierSetup, NanoSpec] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    prompt = Int.(mod.(11 .* (1:30) .+ 5, 500))
+    # The head's experts are a layer of the store: its layer count, the tiers and the head's own reads show it.
+    fr = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 33, experts = 16)
+    resident = load_model(fr, DevArray; warm = false, nctx = 256)
+    head0 = load_draft_head(fr, DevArray, resident; shared = true)
+    ds0 = DraftState(head0, DevArray; nctx = 64, chunk = 8)
+    n = resident.nembd
+    h = DevArray(Float32.(sin.(0.37 .* (1:(3n)))))
+    want_rows = Array(AnviLLM.draft_rows!(ds0, head0, [5, 9, 17], h, 0))
+    foreach(release!, (ds0, head0, resident))
+
+    fm, m = load_tiered(fr, DevArray, TierSetup)
+    off = m.offload
+    ntrunk = length(off.layers)
+    @test size(off.store.tier, 1) == ntrunk + 1 && isempty(off.heads)
+    head = load_draft_head(fm, DevArray, m; shared = true)
+    @test length(off.heads) == 1 && length(off.layers) == ntrunk
+    layer = only(off.heads)
+    @test layer.index == ntrunk
+    ds = DraftState(head, DevArray; nctx = 64, chunk = 8)
+    reset_offload_stats!(m)
+    @test AnviLLM.draft_rows!(ds, head, [5, 9, 17], h, 0) |> Array == want_rows
+    # Only the head ran: what it demanded came from the store's host and disk tiers.
+    s = offload_stats(m)
+    @test s.demand_misses > 0 && s.host_misses + s.disk_reads > 0
+    @test any(>(0), view(off.uses, (layer.base + 1):(layer.base + off.E)))
+    foreach(release!, (ds, head, m))
+
+    # Speculation on a model whose head proposes mostly what the trunk chooses.
+    fe = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 34, experts = 16)
+    echo_mtp!(fe, 0.5, 4)
+    fm, m = load_tiered(fe, DevArray, TierSetup)
+    head = load_draft_head(fm, DevArray, m; shared = true)
+    want = plain_decode(m, DevArray, prompt, 40)
+    reset_offload_stats!(m)
+    got, stats = speculate(m, head, DevArray, prompt, 40)
+    @test got == want
+    @test stats.drafted > 0 && 0 < stats.accepted < stats.drafted
+    s = offload_stats(m)
+    @test s.host_misses + s.disk_reads > 0
+    @test any(>(0), view(m.offload.uses, (only(m.offload.heads).base + 1):(only(m.offload.heads).base + m.offload.E)))
+    foreach(release!, (head, m))
+end
+
+@testitem "a head of a model whose experts are offloaded without the head's layer is refused" setup = [Dev, TierSetup, NanoSpec] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 33, experts = 16)
+    fm, m = load_tiered(f, DevArray, TierSetup; mtp = false)
+    @test_throws "load it with expert_mtp = true" load_draft_head(fm, DevArray, m; shared = true)
+    release!(m)
 end

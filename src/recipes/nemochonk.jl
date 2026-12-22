@@ -24,7 +24,7 @@ function nemochonk_per_layer(md, key, n)
     return Int.(v)
 end
 
-function nemochonk_parts(f::GGUFForge.GGUFFile, to_device)
+function nemochonk_parts(f::GGUFForge.GGUFFile, to_device; offload = offload_of(to_device))
     md = f.metadata
     key(k) = qwen35_key(md, k)
     used = Set{String}()
@@ -114,7 +114,6 @@ function nemochonk_parts(f::GGUFForge.GGUFFile, to_device)
         check_moe_keys()
         router = q(p * "ffn_gate_inp.weight")
         k = Int(key("expert_used_count"))
-        offload = offload_of(to_device)
         layer, up_exps, down_exps = if isnothing(offload)
             nothing, q(p * "ffn_up_exps.weight"), q(p * "ffn_down_exps.weight")
         else
@@ -142,7 +141,7 @@ function nemochonk_parts(f::GGUFForge.GGUFFile, to_device)
         block, rest = ffn(L, p, draft)
         return (Sublayer(NCBlock(m, block; attn_read, attn_write, rest...), (), nothing, 1.0f0),)
     end
-    return (; key, q, v32, S, nall, nl, nextn, eps, layer, used)
+    return (; key, q, v32, S, nall, nl, nextn, eps, layer, used, kv, eff)
 end
 
 function recipe(::Val{:nemochonk}, f::GGUFForge.GGUFFile, to_device)
@@ -166,13 +165,24 @@ end
 # The next-token-prediction head of file `f` (the tensors `blk.<block_count - 1>.*`), after llama.cpp's `build_mtp` in
 # `src/models/nemochonk.cpp`. Its block is a layer of one stream with plain reads and writes (`rmsnorm(x) .* norm` and
 # `x + u`) run on `eh_proj * [rmsnorm(embed(t)) .* enorm; rmsnorm(h) .* hnorm]`, where `h` is the trunk's output after
-# its stream read and `output_norm`; the router of the experts reads `x` as it enters the block. The output head's norm
-# is `nextn.shared_head_norm`. `token_embd.weight` and `output.weight` are those of `target` when the file is `shared`
-# with it, else the file's own. The head's experts are always on the device.
+# its stream read and `output_norm`; the router of the experts reads `rmsnorm(x) .* ffn_pre_exp_norm` of `x` as it enters
+# the block, so the block must have `ffn_pre_exp_norm.weight` (llama.cpp routes on the post-attention norm without it; a file
+# without it is an error here). The output head's norm is `nextn.shared_head_norm`. The block is an attention layer with its
+# indexer and a latent mixture of experts, else an `ArgumentError`. `token_embd.weight` and `output.weight` are those of
+# `target` when the file is `shared` with it, else the file's own.
+#
+# The head's experts are a layer of `target`'s expert offload (the last one, reserved by `load_model(...; expert_mtp = true)`)
+# when `target` has one, else they are on the device.
 function draft_recipe(::Val{:nemochonk}, f::GGUFForge.GGUFFile, to_device, target, shared, vocab)
-    (; q, v32, nextn, eps, layer) = nemochonk_parts(f, to_device)
-    isone(nextn) || throw(ArgumentError(lazy"the file has nextn_predict_layers = $nextn; the draft head needs exactly 1"))
+    offload = target isa Model ? target.offload : nothing
     L = Int(qwen35_key(f.metadata, "block_count")) - 1
+    plan = isnothing(offload) ? nothing : offload.plan
+    isnothing(plan) || L in plan.blocks ||
+        throw(ArgumentError("the target's experts are offloaded without a layer for the next-token-prediction block: load it with expert_mtp = true"))
+    (; q, v32, nextn, eps, layer, kv, eff) = nemochonk_parts(f, to_device; offload = isnothing(offload) ? nothing : (offload, plan))
+    isone(nextn) || throw(ArgumentError(lazy"the file has nextn_predict_layers = $nextn; the draft head needs exactly 1"))
+    isone(kv[L + 1]) && eff[L + 1] > 0 && haskey(f.index, "blk.$L.indexer.attn_k.weight") ||
+        throw(ArgumentError(lazy"expected a nemochonk MTP attention and MoE layer: block $L has head_count_kv = $(kv[L + 1]), expert_feed_forward_length = $(eff[L + 1])"))
     p = "blk.$L."
     out = if !shared && haskey(f.index, "output.weight")
         isnothing(vocab) ? q("output.weight") : output_rows(f, "output.weight", vocab, to_device)
@@ -186,6 +196,8 @@ function draft_recipe(::Val{:nemochonk}, f::GGUFForge.GGUFFile, to_device, targe
     ids = isnothing(vocab) ? nothing : to_device(vocab)
     return DraftHead(head, v32(p * "nextn.enorm.weight"), v32(p * "nextn.hnorm.weight"), q(p * "nextn.eh_proj.weight"), ids)
 end
+
+draft_experts_in_store(::Val{:nemochonk}, target) = target isa Model && !isnothing(target.offload)
 
 # --- A synthetic model -----------------------------------------------------------------------
 

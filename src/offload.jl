@@ -628,6 +628,8 @@ mutable struct ExpertOffload <: OffloadHost
     owner::Any
     registered::Vector{Ptr{UInt8}}
     store::Any
+    plan::Any   # `(blocks, layers, ntrunk)` as `build_offload` returns it, for the layers added later
+    heads::Vector{ExpertLayer}   # the layers of draft heads, which a model's recorded steps do not run
 end
 
 # Ends the upload task after its queued uploads and frees what the offload holds on the host and
@@ -1058,7 +1060,7 @@ function run_break!(layer::ExpertLayer, buf, T::Integer)
     by_expert = T > COLS_MAX
     if by_expert
         he2s = host_vector!(off, :he2s, off.E)
-        layer === first(off.layers) && begin_chunk!(off)
+        (layer === first(off.layers) || any(h -> h === layer, off.heads)) && begin_chunk!(off)
         claim_chunk!(off, layer, hids, n, view(he2s, 1:(off.E)))
     else
         claim_slots!(off, layer, hids, host_vector!(off, :hsids, n), n)
@@ -1513,10 +1515,12 @@ function expert_tensors(f::GGUFForge.GGUFFile, L::Integer)
 end
 
 # The blocks of `f` that hold experts (`blocks`, 0-based) and their `expert_tensors`. The next-token-prediction blocks
-# after the model's own layers hold experts too, which only a draft head reads.
-function expert_layers(f::GGUFForge.GGUFFile)
+# after the model's own layers hold experts too, which only a draft head reads: with `mtp` they are the last layers of the list.
+function expert_layers(f::GGUFForge.GGUFFile; mtp::Bool = false)
     arch = get(f.metadata, "general.architecture", "")
-    nmain = Int(get(f.metadata, "$arch.block_count", length(f.tensor_infos))) - Int(get(f.metadata, "$arch.nextn_predict_layers", 0))
+    nall = Int(get(f.metadata, "$arch.block_count", length(f.tensor_infos)))
+    nextn = Int(get(f.metadata, "$arch.nextn_predict_layers", 0))
+    nmain = nall - nextn
     blocks = Int[]
     layers = Tuple[]
     for L in 0:(nmain - 1)
@@ -1526,19 +1530,29 @@ function expert_layers(f::GGUFForge.GGUFFile)
         push!(layers, t)
     end
     isempty(layers) && throw(ArgumentError("the file has no expert tensors (blk.N.ffn_gate_exps.weight, ffn_up_exps, ffn_down_exps, or ffn_gate_up_exps, ffn_down_exps) to offload"))
+    if mtp
+        # With `mtp`, the next-token-prediction blocks' experts are the last routed layers.
+        nextn > 0 || throw(ArgumentError("the file has no next-token-prediction block: its experts cannot be reserved in the store"))
+        for L in nmain:(nall - 1)
+            t = expert_tensors(f, L)
+            isnothing(t) && throw(ArgumentError(lazy"the next-token-prediction block $L has no expert tensors to place in the store"))
+            push!(blocks, L)
+            push!(layers, t)
+        end
+    end
     return blocks, layers
 end
 
 # The number of routed layers of `f` and of experts in each.
-function expert_shape(f::GGUFForge.GGUFFile)
-    _, layers = expert_layers(f)
+function expert_shape(f::GGUFForge.GGUFFile; mtp::Bool = false)
+    _, layers = expert_layers(f; mtp)
     g, u = layers[1][1], layers[1][2]
     ref = isempty(g[1]) ? u : g
     return length(layers), n_experts(ref[3], ref[1], ref[4], ref[5])
 end
 
 """
-    ExpertOffload(f, to_device, cache_bytes; trace = false, prefetch = 0, store = nothing) -> (offload, plan)
+    ExpertOffload(f, to_device, cache_bytes; trace = false, prefetch = 0, store = nothing, mtp = false) -> (offload, plan)
 
 The offload of the experts of GGUF file `f` (layers `blk.L.ffn_{gate,up,down}_exps.weight`, or `ffn_gate_up_exps.weight` and `ffn_down_exps.weight`,
 or `ffn_up_exps.weight` and `ffn_down_exps.weight`)
@@ -1550,10 +1564,13 @@ for `expert_layer!`.
 With an [`ExpertStore`](@ref) `store`, whose layers are the routed ones, the experts are read from it and not
 from the mapped file: those it holds in the static tier are in slots beyond the list's, loaded now, and a miss is
 served from its host tier or read from the file. The offload owns the store and closes it with the offload or when this throws.
+
+With `mtp`, the experts of the file's next-token-prediction block are one more routed layer after the model's own (the store's layers include it
+too): its pool class, tiers and slots are those of the other layers, and a draft head adds its layer to the offload with `expert_layer!`.
 """
-function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; trace::Bool = false, prefetch::Integer = 0, store = nothing)
+function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; trace::Bool = false, prefetch::Integer = 0, store = nothing, mtp::Bool = false)
     return try
-        build_offload(f, to_device, cache_bytes, trace, prefetch, store)
+        build_offload(f, to_device, cache_bytes, trace, prefetch, store, mtp)
     catch
         isnothing(store) || close_store!(store)
         rethrow()
@@ -1596,8 +1613,8 @@ end
 
 # The device bytes the experts of `f` take when offloaded with `cache_bytes` of slots and `static_bytes` of experts held
 # for good (ranked by `counts`; `host_bytes` of the next experts live on the host and take no device memory).
-function offload_device_bytes(f::GGUFForge.GGUFFile, cache_bytes::Integer, counts, static_bytes::Integer, host_bytes::Integer)
-    _, layers = expert_layers(f)
+function offload_device_bytes(f::GGUFForge.GGUFFile, cache_bytes::Integer, counts, static_bytes::Integer, host_bytes::Integer; mtp::Bool = false)
+    _, layers = expert_layers(f; mtp)
     g1, u1 = layers[1][1], layers[1][2]
     ref = isempty(g1[1]) ? u1 : g1
     E = n_experts(ref[3], ref[1], ref[4], ref[5])
@@ -1609,9 +1626,9 @@ function offload_device_bytes(f::GGUFForge.GGUFFile, cache_bytes::Integer, count
     return pool_bytes(pool_plan(layers, E, cache_bytes, tier))
 end
 
-function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, trace::Bool, prefetch::Integer, store)
+function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, trace::Bool, prefetch::Integer, store, mtp::Bool)
     backend = get_backend(to_device(UInt8[]))
-    blocks, layers = expert_layers(f)
+    blocks, layers = expert_layers(f; mtp)
     isnothing(store) || size(store.tier, 1) == length(layers) ||
         throw(DimensionMismatch(lazy"the store has $(size(store.tier, 1)) layers; the file has $(length(layers)) routed layers"))
     isnothing(store) && foreach(l -> foreach(t -> isempty(t[1]) || prefault!(t[1]), l), layers)
@@ -1651,7 +1668,7 @@ function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, t
             pools, ExpertLayer[], zeros(Int32, length(layers) * E), E, 0, 0, Uploader(backend, mail.tab; store),
             host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, 64), host_alloc(backend, Int32, 8192), host_alloc(backend, Int32, E),
             -1, zeros(Int32, 64), mail, 0, false, OffloadStats(), trace ? Int32[] : nothing, Int(prefetch), Any[],
-            MAIL_SPINS, nothing, Threads.Atomic{Int}(0), false, backend, zeros(Int32, length(layers) * E), zeros(Int32, E), Int32[], false, 0, 0, true, nothing, registered, store,
+            MAIL_SPINS, nothing, Threads.Atomic{Int}(0), false, backend, zeros(Int32, length(layers) * E), zeros(Int32, E), Int32[], false, 0, 0, true, nothing, registered, store, nothing, ExpertLayer[],
         )
     catch
         foreach(p -> unregister_range!(backend, p), registered)
@@ -1660,7 +1677,8 @@ function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, t
         host_free(backend, mail.tab)
         rethrow()
     end
-    plan = (; blocks, layers)
+    plan = (; blocks, layers, ntrunk = mtp ? length(expert_layers(f)[1]) : length(blocks))
+    off.plan = plan
     if !isnothing(store)
         try
             fill_tiers!(off, store, plan)
@@ -1690,14 +1708,17 @@ function expert_layer!(off::ExpertOffload, plan, L::Integer, router, prenorm, es
     npred = max(off.prefetch, k)
     k * COLS_MAX + npred <= MAIL_ENTRY ||
         throw(ArgumentError(lazy"routing to $k experts and predicting $npred do not fit the mailbox"))
+    # A draft head's layers (those after the model's) are kept apart: a recorded step of the model runs the model's layers alone.
+    head = ordinal > plan.ntrunk
+    mine = head ? off.heads : off.layers
     length(off.layers) < MAIL_ENTRIES || throw(ArgumentError(lazy"more than $MAIL_ENTRIES offloaded layers do not fit the mailbox"))
-    length(off.layers) == ordinal - 1 || throw(ArgumentError(lazy"block $L is the routed layer $ordinal; the offload has $(length(off.layers)) layers: add the layers in order"))
+    length(mine) == ordinal - 1 - (head ? plan.ntrunk : 0) || throw(ArgumentError(lazy"block $L is the routed layer $ordinal; the offload has $(length(mine)) such layers: add the layers in order"))
     length(off.prev_pred) >= npred || resize!(off.prev_pred, npred)
     layer = ExpertLayer(
         off, ordinal - 1, (ordinal - 1) * off.E, pool, g[1], u[1], d[1], length(g[1]) ÷ off.E, length(u[1]) ÷ off.E, length(d[1]) ÷ off.E,
         router, prenorm, escale, npred,
     )
-    push!(off.layers, layer)
+    push!(mine, layer)
     return layer, gate_up, down
 end
 
