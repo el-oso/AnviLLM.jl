@@ -19,7 +19,7 @@ const DFLASH_UNSUPPORTED_LAYER_TENSORS = (
     "post_ffw_norm.weight", "layer_output_scale.weight", "attn_sinks.weight", "ctx_mix.weight",
 )
 const DFLASH_UNSUPPORTED_KEYS = (
-    "logit_scale", "final_logit_softcapping", "embedding_scale", "attention.scale", "attention.value_scale",
+    "final_logit_softcapping", "embedding_scale", "attention.scale", "attention.value_scale",
     "selector_softcap_after_correction", "rope.dimension_sections", "attention.rope_pattern",
 )
 
@@ -112,6 +112,9 @@ function check_dflash(f::GGUFForge.GGUFFile, target::Model)
     for k in DFLASH_UNSUPPORTED_KEYS
         haskey(md, "dflash." * k) && throw(ArgumentError(lazy"the drafter has the key dflash.$k, which is not supported"))
     end
+    # llama.cpp scales the logits the selector reads by `logit_scale` unless it is 0; 1 leaves them unchanged.
+    scale = get(md, "dflash.logit_scale", 1)
+    scale in (0, 1) || throw(ArgumentError(lazy"the drafter's dflash.logit_scale is $scale; only 1 (or 0, no scale) is supported"))
     for k in keys(md)
         startswith(k, "dflash.rope.scaling.") && throw(ArgumentError(lazy"the drafter has the key $k, which is not supported"))
     end
@@ -151,6 +154,11 @@ function check_dflash(f::GGUFForge.GGUFFile, target::Model)
         throw(ArgumentError(lazy"selector_top_k = $topk needs a row of $(topk + topk^2) values within the embedding width $E"))
     sK, sM = dflash_dims(f, "selector_hidden.weight")
     sK == E && sM == rank || throw(ArgumentError(lazy"selector_hidden.weight is $sK by $sM, not $E by selector_rank = $rank"))
+    for name in ("selector_predecessor.weight", "selector_successor.weight")
+        fmt = quant_format(GGUFForge.tensor_meta(f, name).dtype)
+        fmt isa BF16Format || iszero(rank % block_elems(fmt)) ||
+            throw(ArgumentError(lazy"$name is $fmt, whose blocks of $(block_elems(fmt)) values do not divide selector_rank = $rank; such a table must be BF16"))
+    end
     kernel, group = Int(key("conv_kernel_size")), Int(key("conv_group_size"))
     (group > 0 && iszero(E % group)) || throw(ArgumentError(lazy"conv_group_size = $group does not divide the embedding width $E"))
     for L in 0:(nl - 1), s in ("attn", "ffn")
@@ -245,6 +253,10 @@ function bf16_rows!(out::DenseVec{Float32}, w::DenseVec{UInt32}, rows::DenseVec{
     bf16_rows_kernel!(get_backend(out), 64)(out, w, rows, Int(r); ndrange = length(rows) * r)
     return out
 end
+
+# Rows `rows` (0-based, on the device and in range) of the selector table `w`, `w.K` values each, as `Float32`s.
+table_rows!(out, w::QWeight{<:Any, BF16Format}, rows) = bf16_rows!(out, w.data, rows, w.K)
+table_rows!(out, w::QWeight, rows) = launch_dequant_rows!(w.fmt, out, w.data, rows, w.K)
 
 """
     release!(head::DFlashHead) -> nothing
@@ -819,8 +831,8 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
     copyto!(pids, 1, Int32[anchor], 1, 1)
     n > 1 && copyto!(pids, 2, cand, 1, (n - 1) * k)
     prows, srows = prefix(b.prows, head.rank * length(pids)), prefix(b.srows, head.rank * k * n)
-    bf16_rows!(prows, head.selector.predecessor.data, pids, head.rank)
-    bf16_rows!(srows, head.selector.successor.data, cand, head.rank)
+    table_rows!(prows, head.selector.predecessor, pids)
+    table_rows!(srows, head.selector.successor, cand)
     lat = prefix(b.lat, n * (k + k * k))
     lattice_kernel!(get_backend(lat), 256)(lat, cand, unary, prows, srows, sgate, Val(k), head.rank; ndrange = length(lat))
     ds.last_n[] = n
@@ -907,16 +919,17 @@ end
 # --- In the speculator ----------------------------------------------------------------------
 
 """
-    Speculator(m, head::DFlashHead, st, ds::DFlashState; nmax = 2, n_min = 0, p_min = 0, lookup = nothing, sampling = nothing, seed = 0, draft_sampling = :greedy)
+    Speculator(m, head::DFlashHead, st, ds::DFlashState; nmax = 2, block_max = min(nmax, head.block_size - 1), n_min = 0, p_min = 0, lookup = nothing, sampling = nothing, seed = 0, draft_sampling = :greedy)
 
 Speculative decoding for target `m` with the DFlash drafter `head` and its state `ds`. `st` must
 capture `head.target_layers` (`ModelState(m, to_device; chunk, capture = head.target_layers)`),
 have a chunk of more than `nmax` positions and of at most `ds.chunk`, and a context no longer than `ds.ctx`. Every target chunk the speculator
 runs is injected into `ds`: each prompt chunk whole, and of a cycle's check only the positions it keeps.
 
-A cycle drafts with one block of `nmax` masks after the last token (fewer only where the block
-would pass the end of the target's context) and takes at most the cycle's `nmax` of the
-walk's tokens. The walk stops before a token less likely than `p_min`; a walk shorter than
+A cycle drafts with one block of `block_max` masks (by default the smaller of `nmax` and
+`head.block_size - 1`) after the last token (fewer only where the block would pass the end of the target's context) and takes at most the cycle's `nmax` of the
+walk's tokens; `nmax` alone bounds the drafts of `lookup`. The walk stops before a token less
+likely than `p_min`; a walk shorter than
 `n_min` (or `head.block_size - 1`, if smaller) is dropped before the draft is cut to the cycle's `nmax`. Under sampling (see
 [`configure!`](@ref)), a draft walked greedily (`draft_sampling = :greedy`) is checked as a
 lookup draft is, each token proposed with certainty; with `draft_sampling = :probabilistic` the
@@ -929,11 +942,12 @@ state restored without the drafter's) were never injected. `settle!` keeps `ds`'
 positions to those the target keeps.
 """
 function Speculator(
-        m::Model, head::DFlashHead, st::ModelState, ds::DFlashState; nmax::Integer = 2, n_min::Integer = 0, p_min::Real = 0,
+        m::Model, head::DFlashHead, st::ModelState, ds::DFlashState; nmax::Integer = 2, block_max::Integer = min(nmax, head.block_size - 1), n_min::Integer = 0, p_min::Real = 0,
         lookup::Union{Nothing, Lookup} = nothing, sampling::Union{Nothing, SamplingParams} = nothing, seed::Integer = 0, draft_sampling::Symbol = :greedy,
     )
     nmax >= 0 || throw(ArgumentError(lazy"nmax = $nmax must not be negative"))
-    nmax + 1 <= head.block_size || throw(ArgumentError(lazy"nmax = $nmax drafts and the last token do not fit the drafter's block of $(head.block_size)"))
+    block_max + 1 <= head.block_size || throw(ArgumentError(lazy"block_max = $block_max drafts and the last token do not fit the drafter's block of $(head.block_size)"))
+    0 <= block_max <= nmax || throw(ArgumentError(lazy"block_max = $block_max must be between 0 and nmax = $nmax"))
     isnothing(st.pre) && throw(ArgumentError("the target's state has no chunk buffers: make it with ModelState(m, to_device; chunk, capture)"))
     nmax < st.pre.chunk || throw(ArgumentError(lazy"nmax = $nmax drafts and the last token do not fit the state's chunk of $(st.pre.chunk)"))
     st.nctx <= ds.ctx || throw(ArgumentError(lazy"the target's context of $(st.nctx) positions is longer than the drafter state's $(ds.ctx)"))
@@ -949,7 +963,7 @@ function Speculator(
     enable_trail!(st, nmax + 1)
     sp = Speculator(
         m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, 0), z(Float32, 0), z(Int32, nmax + 1), z(Int32, max(nmax, 1)),
-        Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(nmax), 0, 0, 0, Int(n_min), Float64(p_min), draft_sampling === :probabilistic, false,
+        Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(block_max), 0, 0, 0, Int(n_min), Float64(p_min), draft_sampling === :probabilistic, false,
     )
     return configure!(warm_chunks!(sp), sampling, seed)
 end
@@ -961,7 +975,7 @@ drafter_sparse_start(::Speculator, ::DFlashHead) = 0
 captured_columns(st::ModelState, head::DFlashHead, T) = view(st.pre.cap, 1:(head.fc.K * T))
 
 # Every inject size (the kept rows of a cycle and a whole prompt chunk) at `p`, the positions before `p`,
-# and a block of `nmax` masks at `p` with both walks; the drafter then holds no injected position.
+# and a block of `sp.mtp_max` masks at `p` with both walks; the drafter then holds no injected position.
 function warm_drafter!(sp::Speculator, head::DFlashHead, p)
     (; st, ds, nmax) = sp
     chunk = st.pre.chunk
@@ -971,11 +985,12 @@ function warm_drafter!(sp::Speculator, head::DFlashHead, p)
     for c in Iterators.partition(0:(p - 1), chunk)
         inject!(ds, head, captured_columns(st, head, length(c)), first(c), length(c))
     end
-    if nmax > 0
-        draft_block!(ds, head, 0, p, nmax)
-        drafts = zeros(Int, nmax)
-        select_drafts!(drafts, ds, nmax)
-        sample_drafts!(drafts, zeros(ds.topk, nmax), ds, nmax, 1, Returns(0.5))
+    b = sp.mtp_max
+    if b > 0
+        draft_block!(ds, head, 0, p, b)
+        drafts = zeros(Int, b)
+        select_drafts!(drafts, ds, b)
+        sample_drafts!(drafts, zeros(ds.topk, b), ds, b, 1, Returns(0.5))
         k = ds.topk
         scatter_values!(ds.blk.logits, view(ds.blk.cand, 1:k), view(ds.blk.probs, 1:k))
     end
@@ -1005,10 +1020,10 @@ function drafter_catch_up!(sp::Speculator, ::DFlashHead)
     return nothing
 end
 
-# One block of `sp.nmax` masks after the last token (fewer at the end of the context), walked to at most `nmax` tokens.
+# One block of `sp.mtp_max` masks after the last token (fewer at the end of the context), walked to at most `nmax` tokens.
 function drafter_propose!(sp::Speculator, head::DFlashHead, nmax)
     (; st, ds) = sp
-    n = min(sp.nmax, st.nctx - 1 - sp.n)
+    n = min(sp.mtp_max, st.nctx - 1 - sp.n)
     nmax > 0 && n > 0 || return Int[]
     draft_block!(ds, head, sp.rows[end], sp.n, n)
     drafts = zeros(Int, n)

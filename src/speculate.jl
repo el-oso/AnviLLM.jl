@@ -50,7 +50,7 @@ mutable struct Speculator{M <: Model, H, S <: ModelState, D, V, I}
     history::Vector{Int}   # the prompt and the tokens chosen so far, for the penalties
     bias::Union{Nothing, Sampler}   # adds the logit bias to the logits greedy decoding takes the largest of
     lookup::Union{Nothing, Lookup}   # drafts from the token history, tried before the head
-    mtp_max::Int     # the longest chain the head proposes
+    mtp_max::Int     # the longest chain the head proposes; for DFlash, the masks of its block
     lookup_cycles::Int   # cycles that checked a lookup draft
     lookup_drafted::Int
     lookup_accepted::Int

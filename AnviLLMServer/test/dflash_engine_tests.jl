@@ -12,7 +12,7 @@
     # Per quantized format: the block's bytes, the offset of its Float16 scales and their values.
     const QSCALES = Dict(
         :Q4_0 => (18, 0, Float16[0.01]), :Q8_0 => (34, 0, Float16[5.0e-4]), :Q4_K => (144, 0, Float16[2.0e-4, 2.0e-4]),
-        :Q5_K => (176, 0, Float16[2.0e-4, 2.0e-4]), :Q6_K => (210, 208, Float16[5.0e-5]),
+        :Q5_K => (176, 0, Float16[2.0e-4, 2.0e-4]), :Q6_K => (210, 208, Float16[5.0e-5]), :Q2_K => (84, 80, Float16[5.0e-3, 5.0e-3]),
     )
 
     # Every tensor of `f` filled with random values that keep each sublayer's output of order one.
@@ -68,13 +68,16 @@
     end
 
     # Files in `dir`: the target, and a drafter of random weights with a sliding layer (a ring of `6 + chunk - 1` cells)
-    # and a full one, so that its drafts depend on the cells it holds. The bigram follows a random cycle through `C`.
-    function files(dir; seed = 1)
+    # and a full one, so that its drafts depend on the cells it holds; `kw` go to `dflash_synthetic`, and `block` sets its
+    # block size. The bigram follows a random cycle through `C`.
+    function files(dir; seed = 1, block = nothing, kw...)
         rng = Xoshiro(seed)
         cyc = shuffle(rng, C)
         f = Dict(cyc[i] => cyc[mod1(i + 1, 15)] for i in 1:15)
         target = AnviLLM.write_synthetic_gguf(joinpath(dir, "target.gguf"), target_file(f))
-        drafter = AnviLLM.write_synthetic_gguf(joinpath(dir, "drafter.gguf"), randomize!(AnviLLM.dflash_synthetic(; sliding = (true, false)), rng))
+        df = AnviLLM.dflash_synthetic(; sliding = (true, false), kw...)
+        isnothing(block) || (df.metadata["dflash.block_size"] = UInt32(block))
+        drafter = AnviLLM.write_synthetic_gguf(joinpath(dir, "drafter.gguf"), randomize!(df, rng))
         return (; target, drafter, f, cyc)
     end
 
@@ -106,13 +109,23 @@
         return (; cells, valid = ds.valid[], lat = Array(ds.blk.lat))
     end
 
-    # Whether two views hold the same positions, cells within `tol` of each other (relative to the largest), and
-    # lattices within `tol`.
-    function same_view(a, b, tol)
+    # Two runs that put the same positions through chunks of other widths (each at most `COLS_MAX`) give each cell the
+    # same inputs, but `matvec_cols!` splits a product's sums by the number of columns. Their Float32 values then differ
+    # by rounding: at most 768 * 2^-24 (768 is the longest sum, fc's) for each of the three products in a row (fc, then k
+    # or v after the norms), about 1.4e-4 of the largest value, below a Float16 ulp, 2^-10. Rounding to the Float16 cells
+    # adds at most one ulp, so the cells agree within two ulps of the largest.
+    const CELL_TOL = 2 * eps(Float16)
+    # The lattice comes from the block's pass over those cells: 1e-5 of the largest score is empirical (the measured
+    # difference is 0 on the CPU).
+    const LAT_TOL = 1.0e-5
+
+    # Whether two views hold the same positions, cells within `CELL_TOL` of the largest of each other, and lattices
+    # within `LAT_TOL`.
+    function same_view(a, b)
         keys(a.cells) == keys(b.cells) && a.valid == b.valid || return false
         scale = maximum(v -> maximum(abs, v), values(a.cells))
-        all(k -> maximum(abs, a.cells[k] .- b.cells[k]) <= tol * scale, keys(a.cells)) || return false
-        return maximum(abs, a.lat .- b.lat) <= tol * maximum(abs, a.lat)
+        all(k -> maximum(abs, a.cells[k] .- b.cells[k]) <= CELL_TOL * scale, keys(a.cells)) || return false
+        return maximum(abs, a.lat .- b.lat) <= LAT_TOL * maximum(abs, a.lat)
     end
 end
 
@@ -125,9 +138,9 @@ end
     word(n, from = 1) = String(Char.(fs.cyc[mod1.(from:(from + n - 1), 15)]))
     other = String(Char.(fs.cyc[[7, 8, 9]]))
     # Runs `requests` on `e`; the last one resumes as `kind` says. Then runs the last one again from an empty state and
-    # compares what it drafted, the drafter's cells and its last lattice. Positions run in other chunks give the same
-    # values up to the drafter's rounding: 1e-5 of the largest is empirical (the measured difference is 0 on the CPU).
+    # compares what it drafted, the drafter's cells and its last lattice, within `same_view`'s bounds.
     function check(e, kind, requests...)
+        @test e.state.pre.chunk <= AnviLLM.COLS_MAX
         for r in requests[1:(end - 1)]
             D.run!(e, r)
         end
@@ -140,7 +153,7 @@ end
         @test e.resumed == (:none, 0)
         @test drafted > 0 && drafted == fresh
         @test e.held == held
-        @test D.same_view(got, D.drafter_view(e), 1.0e-5)
+        @test D.same_view(got, D.drafter_view(e))
         return nothing
     end
     # The snapshot one token before the end of the first prompt: the second request differs from there.
@@ -153,6 +166,112 @@ end
     # A checkpoint during the first prompt, without snapshots.
     e = D.engine(fs; ctx = 256, snapshots = 0, checkpoint_min_step = 8, ctx_checkpoints = 8)
     check(e, (:checkpoint, 16), D.request(word(40)), D.request(word(30) * other))
+    close(e)
+end
+
+@testitem "restoring a snapshot, a checkpoint or a cached prompt puts the drafter's saved cells back bit for bit" setup = [DFlashEngine] begin
+    using AnviLLM, AnviLLMServer
+    const S = AnviLLMServer
+    D = DFlashEngine
+    fs = D.files(mktempdir())
+    word(n) = String(Char.(fs.cyc[mod1.(1:n, 15)]))
+    # Overwrites the drafter's cells and records: those of its sliding layers, which snapshots hold, or with `full` all.
+    function scramble!(ds; full = false)
+        for (c, r) in zip(ds.caches, ds.slot_pos)
+            full || c.nslots < ds.ctx || continue
+            fill!(c.k, 7)
+            fill!(c.v, 7)
+            fill!(r, -1)
+        end
+        ds.valid[] = 0
+        return nothing
+    end
+    # Restores `point` and compares the drafter with the drafter part of its snapshot: the sliding layers' cells and
+    # records, the records past the point forgotten.
+    function check_point(e, point)
+        ds, saved = e.draft.state, point.snap.saved[2]
+        scramble!(ds)
+        S.restore_point!(e, point)
+        for (l, c) in enumerate(ds.caches)
+            c.nslots < ds.ctx || continue
+            @test Array(c.k) == Array(saved.caches[l].k) && Array(c.v) == Array(saved.caches[l].v)
+            @test ds.slot_pos[l] == map(p -> p >= point.pos ? -1 : p, saved.slot_pos[l])
+        end
+        @test ds.valid[] == min(saved.valid, point.pos)
+        return nothing
+    end
+    e = D.engine(fs; ctx = 256)
+    D.run!(e, D.request(word(20)))
+    check_point(e, e.saved[end])
+    # A cached prompt: every layer's cells of the positions it holds, as the drafter had them.
+    want = D.drafter_view(e)
+    S.park!(e, e.prompt_cache)
+    scramble!(e.draft.state; full = true)
+    S.unpark!(e, e.prompt_cache, e.prompt_cache.entries[end])
+    got = D.drafter_view(e)
+    @test got.cells == want.cells && got.valid == want.valid
+    close(e)
+    e = D.engine(fs; ctx = 256, snapshots = 0, checkpoint_min_step = 8, ctx_checkpoints = 8)
+    D.run!(e, D.request(word(40)))
+    @test length(e.checkpoints) >= 2
+    check_point(e, e.checkpoints[1])
+    close(e)
+end
+
+@testitem "a DFlash request cancelled in a cycle falls back, and one that fails is forgotten" setup = [DFlashEngine] begin
+    using AnviLLM, AnviLLMServer
+    const S = AnviLLMServer
+    D = DFlashEngine
+    fs = D.files(mktempdir())
+    word(n) = String(Char.(fs.cyc[mod1.(1:n, 15)]))
+    e = D.engine(fs; ctx = 256)
+    body = D.request(word(30); max_tokens = 20)
+    # The reply `body` gets from an empty state, which each request below must still get.
+    want, drafted = D.run!(e, body)
+    @test drafted > 0
+    full = copy(e.held)
+    # The 6th token of the reply arrives within a cycle: cycles take up to 4 tokens.
+    stop(err) = (k = Ref(0); _ -> ((k[] += 1) == 6 && throw(err)))
+    S.invalidate!(e)
+    empty!(e.prompt_cache.entries)
+    @test_throws S.Cancelled S.complete(e, body, S.gen_spec(body); on_reply = stop(S.Cancelled()))
+    # The state is back at its latest snapshot, a prefix of the prompt and the reply so far, and the drafter holds it.
+    @test 0 < length(e.held) < 30 + 6 && e.held == full[1:length(e.held)]
+    @test e.draft.state.valid[] == length(e.held)
+    again, _ = D.run!(e, body)
+    @test again.reply.content == want.reply.content
+    # Any other error forgets the state, and the drafter's with it.
+    @test_throws "a test failure" S.complete(e, body, S.gen_spec(body); on_reply = stop(ErrorException("a test failure")))
+    @test isempty(e.held) && isempty(e.saved) && isempty(e.checkpoints)
+    again, drafted_again = D.run!(e, body)
+    @test e.resumed == (:none, 0)
+    @test again.reply.content == want.reply.content && drafted_again == drafted
+    close(e)
+end
+
+@testitem "a restore that fails part way forgets the state and the drafter's" setup = [DFlashEngine] begin
+    using AnviLLM, AnviLLMServer
+    const S = AnviLLMServer
+    D = DFlashEngine
+    fs = D.files(mktempdir())
+    word(n) = String(Char.(fs.cyc[mod1.(1:n, 15)]))
+    e = D.engine(fs; ctx = 256)
+    body = D.request(word(30); max_tokens = 20)
+    want, drafted = D.run!(e, body)
+    # The request shares 40 tokens with the state, which resumes from the snapshot at the end of the prompt. That
+    # snapshot's drafter part is made too long for its cache: restoring it puts the target back, then fails on the drafter.
+    other = D.request(word(40) * String(Char.(fs.cyc[[9, 10, 11]])); max_tokens = 5)
+    s = e.saved[findlast(s -> s.pos <= 40, e.saved)]
+    saved = s.snap.saved[2]
+    caches = saved.caches
+    l = findfirst(c -> c.nslots < e.draft.state.ctx, e.draft.state.caches)
+    saved.caches = Base.setindex(caches, AnviLLM.KVCache(vcat(caches[l].k, caches[l].k), caches[l].v, caches[l].nslots), l)
+    @test_throws BoundsError S.complete(e, other, S.gen_spec(other))
+    saved.caches = caches
+    @test isempty(e.held) && isempty(e.saved) && isempty(e.checkpoints)
+    again, drafted_again = D.run!(e, body)
+    @test e.resumed == (:none, 0)
+    @test again.reply.content == want.reply.content && drafted_again == drafted
     close(e)
 end
 
@@ -172,7 +291,7 @@ end
         _, fresh = D.run!(e, second)
         @test drafted > 0 && drafted == fresh
         @test e.held == held
-        @test D.same_view(got, D.drafter_view(e), 1.0e-5)
+        @test D.same_view(got, D.drafter_view(e))
         return nothing
     end
     # Token probabilities: the first reply is decoded without the drafter, and the state falls back to the prompt's snapshot.
@@ -201,35 +320,66 @@ end
     close(e)
 end
 
+@testitem "a DFlash engine with the default lookup loads and drafts" setup = [DFlashEngine] begin
+    using AnviLLM, AnviLLMServer
+    const S = AnviLLMServer
+    D = DFlashEngine
+    # A lookup's drafts may be longer than the drafter's block: the block drafts at most `draft_max` tokens, the lookup
+    # up to its own limit. The CPU's chunks hold at most 8 positions, so there a block of 4 stands in for the drafter's
+    # 16 against the default lookup's 48.
+    cpu = D.BACKEND == "cpu"
+    fs = D.files(mktempdir(); block = cpu ? 4 : nothing)
+    lookup = cpu ? AnviLLM.Lookup(["ngram-simple"]; spec_ngram_simple_size_n = 4, spec_ngram_simple_size_m = 6) : AnviLLM.Lookup(["ngram-simple"])
+    e = D.engine(fs; ctx = 256, chunk = cpu ? 8 : 64, lookup)
+    sp = e.draft.speculator
+    @test (sp.nmax, sp.mtp_max) == (AnviLLM.lookup_limit(lookup), 3)
+    @test sp.nmax >= sp.head.block_size
+    word(n) = String(Char.(fs.cyc[mod1.(1:n, 15)]))
+    # The prompt repeats nothing until its cycle comes round again: the drafter drafts first, then the lookup.
+    c, drafted = D.run!(e, D.request(word(10); max_tokens = 30))
+    @test c.reply.content == word(40)[11:40]
+    @test sp.lookup_drafted > 0 && drafted - sp.lookup_drafted > 0
+    close(e)
+    # The settings out of range, by name.
+    @test_throws "draft_max = 4 drafts and the last token do not fit the DFlash drafter's block of 4; the most is 3" D.engine(D.files(mktempdir(); block = 4); ctx = 256, draft_max = 4)
+    @test_throws "the lookup's longest draft, 8 tokens, must be less than chunk = 8" D.engine(fs; ctx = 256, lookup = AnviLLM.Lookup(["ngram-simple"]; spec_ngram_simple_size_n = 4, spec_ngram_simple_size_m = 8))
+    @test_throws "draft_max = 8 must be less than chunk = 8" D.engine(fs; ctx = 256, draft_max = 8)
+end
+
 @testitem "memory_layout counts a dflash drafter's ring and tables" setup = [DFlashEngine] begin
     using AnviLLM, AnviLLMServer
     const S = AnviLLMServer
     D = DFlashEngine
-    fs = D.files(mktempdir())
-    tf, df = AnviLLM.read_split_gguf(fs.target), AnviLLM.read_split_gguf(fs.drafter)
+    # The synthetic drafter's formats, and those of a mixed-quantization file (Q4_0 convolutions and selector tables).
+    mixed = (; attn = :Q4_0, ffn = :Q2_K, fc = :Q4_0, conv = :Q4_0, hidden = Symbol("Core.BFloat16"), tables = :Q4_0)
     ctx, chunk, snapshots = 256, 8, 2
-    layout(; kw...) = S.memory_layout(tf; chunk, snapshots, draft_max = 3, kw...)
-    base, with = layout(head = false), layout(draft = df, head = true)
-    m = AnviLLM.load_model(tf, S.DEVICE[]; nctx = ctx, warm = false)
-    head = AnviLLM.load_dflash(df, S.DEVICE[], m)
-    st = AnviLLM.ModelState(m, S.DEVICE[]; nctx = ctx, chunk, capture = head.target_layers)
-    ds = AnviLLM.DFlashState(head, m; ctx, chunk)
     # The device bytes of an object's arrays.
     nbytes(x::AbstractArray) = isbitstype(eltype(x)) ? sizeof(x) : sum(nbytes, x; init = 0)
     nbytes(x::Union{Tuple, NamedTuple}) = sum(nbytes, x; init = 0)
     nbytes(x::Union{Number, Symbol, Nothing}) = 0
     nbytes(x) = sum(f -> nbytes(getfield(x, f)), fieldnames(typeof(x)); init = 0)
-    # The weights: the drafter's own tensors, its selector tables among them.
-    @test with.weights - base.weights == nbytes((head.layers, head.fc, head.selector, head.enc_norm, head.out_norm))
-    @test with.weights - base.weights > nbytes(head.selector) > 0
-    # The state: every cache, the ring in each snapshot as well, the capture, and the inject and block buffers but
-    # their matmul scratch.
-    rings = sum(c -> c.nslots < ctx ? sizeof(c.k) + sizeof(c.v) : 0, ds.caches)
-    @test rings > 0
-    state = nbytes(ds.caches) + nbytes((ds.g, ds.k, ds.v, ds.pos)) + nbytes(Base.structdiff(ds.blk, (; packed = 0))) + sizeof(st.pre.cap)
-    @test S.state_bytes(with, ctx) - S.state_bytes(base, ctx) == state + snapshots * rings
-    @test with.per_position - base.per_position == sum(c -> c.nslots < ctx ? 0 : (sizeof(c.k) + sizeof(c.v)) ÷ ctx, ds.caches)
-    # A snapshot: the rings and their records, as the engine's snapshots take them.
-    @test with.snapshot - base.snapshot == AnviLLM.snapshot_nbytes(st, ds) - AnviLLM.snapshot_nbytes(st)
-    foreach(AnviLLM.release!, (ds, st, head, m))
+    for fs in (D.files(mktempdir()), D.files(mktempdir(); rank = 32, types = mixed))
+        tf, df = AnviLLM.read_split_gguf(fs.target), AnviLLM.read_split_gguf(fs.drafter)
+        layout(; kw...) = S.memory_layout(tf; chunk, snapshots, draft_max = 3, kw...)
+        base, with = layout(head = false), layout(draft = df, head = true)
+        m = AnviLLM.load_model(tf, S.DEVICE[]; nctx = ctx, warm = false)
+        head = AnviLLM.load_dflash(df, S.DEVICE[], m)
+        st = AnviLLM.ModelState(m, S.DEVICE[]; nctx = ctx, chunk, capture = head.target_layers)
+        ds = AnviLLM.DFlashState(head, m; ctx, chunk)
+        # The weights: the drafter's own tensors, its selector tables among them.
+        @test with.weights - base.weights == nbytes((head.layers, head.fc, head.selector, head.enc_norm, head.out_norm))
+        @test with.weights - base.weights > nbytes(head.selector) > 0
+        # The state: every cache, the ring in each snapshot as well, the capture, and the inject and block buffers with
+        # their matmul scratch.
+        rings = sum(c -> c.nslots < ctx ? sizeof(c.k) + sizeof(c.v) : 0, ds.caches)
+        @test rings > 0
+        state = nbytes(ds.caches) + nbytes((ds.g, ds.k, ds.v, ds.pos, ds.packed)) + nbytes(ds.blk) + sizeof(st.pre.cap)
+        # Those are all of the drafter state's arrays but its host records.
+        @test nbytes(ds) == state - sizeof(st.pre.cap) + nbytes(ds.slot_pos)
+        @test S.state_bytes(with, ctx) - S.state_bytes(base, ctx) == state + snapshots * rings
+        @test with.per_position - base.per_position == sum(c -> c.nslots < ctx ? 0 : (sizeof(c.k) + sizeof(c.v)) ÷ ctx, ds.caches)
+        # A snapshot: the rings and their records, as the engine's snapshots take them.
+        @test with.snapshot - base.snapshot == AnviLLM.snapshot_nbytes(st, ds) - AnviLLM.snapshot_nbytes(st)
+        foreach(AnviLLM.release!, (ds, st, head, m))
+    end
 end

@@ -320,7 +320,11 @@ end
     end
     f = syn()
     f.metadata["dflash.logit_scale"] = 0.2f0
-    @test_throws "the key dflash.logit_scale, which is not supported" load_dflash(f, DevArray, target)
+    @test_throws "dflash.logit_scale is 0.2; only 1 (or 0, no scale) is supported" load_dflash(f, DevArray, target)
+    for s in (1.0f0, 0.0f0)
+        f.metadata["dflash.logit_scale"] = s
+        release!(load_dflash(f, DevArray, target))
+    end
     @test_throws "has tensor d2t, which is not supported" load_dflash(syn(; extra = (("d2t", :Float32, [8]),)), DevArray, target)
     f = syn()
     f.metadata["dflash.rope.scaling.factor"] = 2.0f0
@@ -553,7 +557,7 @@ end
     # 0.1 to 0.4).
     const QSCALES = Dict(
         :Q4_0 => (18, 0, Float16[0.01]), :Q8_0 => (34, 0, Float16[5.0e-4]), :Q4_K => (144, 0, Float16[2.0e-4, 2.0e-4]),
-        :Q5_K => (176, 0, Float16[2.0e-4, 2.0e-4]), :Q6_K => (210, 208, Float16[5.0e-5]),
+        :Q5_K => (176, 0, Float16[2.0e-4, 2.0e-4]), :Q6_K => (210, 208, Float16[5.0e-5]), :Q2_K => (84, 80, Float16[5.0e-3, 5.0e-3]),
     )
 
     # Fills the tensors `names` of `f` (the synthetic files hold zeros in every quantized tensor) with random values of
@@ -652,13 +656,13 @@ end
         return reduce(vcat, out)
     end
 
-    # `block` sets the drafter's block size, `nheads` and `nkv` its head counts, `cache` the format of its caches; positions
-    # before `from` are not injected.
-    function draft_case(DevArray; sliding = (true, true), seed = 21, pos0 = 20, chunk = 10, block = nothing, nheads = 2, nkv = 1, cache = F32Format(), from = 0)
+    # `block` sets the drafter's block size, `nheads` and `nkv` its head counts, `rank` and `types` its selector rank and
+    # weight formats (`dflash_synthetic`), `cache` the format of its caches; positions before `from` are not injected.
+    function draft_case(DevArray; sliding = (true, true), seed = 21, pos0 = 20, chunk = 10, block = nothing, nheads = 2, nkv = 1, rank = 16, types = nothing, cache = F32Format(), from = 0)
         rng = Xoshiro(seed)
         tf = randomize!(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), rng, ("token_embd.weight", "output.weight"))
         target = load_model(tf, DevArray; warm = false, nctx = 32)
-        f = AnviLLM.dflash_synthetic(; sliding, nheads, nkv)
+        f = AnviLLM.dflash_synthetic(; sliding, nheads, nkv, rank, types)
         isnothing(block) || (f.metadata["dflash.block_size"] = UInt32(block))
         randomize!(f, rng, [info.name for info in f.tensor_infos])
         head = load_dflash(f, DevArray, target)
@@ -751,6 +755,53 @@ end
         release!(c.head)
         release!(c.target)
     end
+end
+
+@testitem "a drafter in Q2_K, Q4_0 and BF16 (Q4_0 convolutions and selector tables) drafts the reference block and lattice" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
+    using AnviLLM
+    # The formats of a mixed-quantization drafter file: Q2_K feed-forward weights, Q4_0 attention, fc, convolution
+    # projections and selector tables, a BF16 selector hidden matrix. Rank 32 is one Q4_0 block per table row.
+    types = (; attn = :Q4_0, ffn = :Q2_K, fc = :Q4_0, conv = :Q4_0, hidden = Symbol("Core.BFloat16"), tables = :Q4_0)
+    c = draft_case(DevArray; seed = 23, rank = 32, types)
+    @test (c.head.fc.fmt, c.head.layers[1].mats.up.fmt, c.head.layers[1].mats.q.fmt, c.head.layers[1].mats.attn_conv_proj.fmt) ==
+        (Q4_0Format(), AnviLLM.Q2KFormat(), Q4_0Format(), Q4_0Format())
+    @test (c.head.selector.hidden.fmt, c.head.selector.predecessor.fmt, c.head.rank) == (AnviLLM.BF16Format(), Q4_0Format(), 32)
+    n, anchor, pos0, k = 7, 302, c.pos0, c.head.topk
+    eps = Float64(c.head.eps)
+    X = embedding_rows(c.tf, "token_embd.weight", [anchor; fill(c.head.mask_token, n)])
+    ctx = inject_kv(Float64.(c.feats), 0:(pos0 - 1), c.ref, eps)
+    hid = draft_block(X, pos0, ctx, c.ref, eps)
+    draft_block!(c.ds, c.head, anchor, pos0, n)
+    E = c.head.nembd
+    got = reshape(Array(c.ds.blk.h)[1:(E * (n + 1))], E, n + 1)
+    # The tolerances of the BF16 and K-quant drafter's items above.
+    @test got ≈ hid rtol = 5.0e-6 atol = 1.0e-6 * maximum(abs, hid)
+    V = c.target.output.w.M
+    logits = embedding_rows(c.tf, "output.weight", 0:(V - 1))' * hid
+    Wh = DFlashDraftFixture.weight(c.f, "selector_hidden.weight")
+    pred = embedding_rows(c.f, "selector_predecessor.weight", 0:(V - 1))
+    succ = embedding_rows(c.f, "selector_successor.weight", 0:(V - 1))
+    cand, score = selector_lattice(logits, hid, anchor, Wh, pred, succ, k)
+    lat = reshape(Array(c.ds.blk.lat)[1:((k + k^2) * n)], k + k^2, n)
+    mine = [Int.(lat[1:k, i]) for i in 1:n]
+    scale = maximum(maximum(abs, s) for s in score)
+    for i in 1:n
+        @test Set(mine[i]) == Set(cand[i])
+        for j in 1:k, cc in 1:k
+            jr = i == 1 ? 1 : findfirst(==(mine[i - 1][j]), cand[i - 1])
+            cr = findfirst(==(mine[i][cc]), cand[i])
+            @test lat[k + (j - 1) * k + cc, i] ≈ score[i][jr, cr] rtol = 1.0e-4 atol = 1.0e-5 * scale
+        end
+    end
+    release!(c.ds)
+    release!(c.head)
+    release!(c.target)
+    # A quantized table whose rows are not whole blocks cannot be read by rows.
+    f = AnviLLM.dflash_synthetic(; types)
+    tf = first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer"))))
+    target = load_model(tf, DevArray; warm = false, nctx = 32)
+    @test_throws "selector_predecessor.weight is Q4_0Format(), whose blocks of 32 values do not divide selector_rank = 16; such a table must be BF16" load_dflash(f, DevArray, target)
+    release!(target)
 end
 
 @testitem "the walk, including p_min stopping, equals the reference walk" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
@@ -1455,7 +1506,8 @@ end
     @test_throws "the target's state captures no layer inputs" Speculator(r.m, r.head, plain, ds; nmax = 7)
     other = ModelState(r.m, DevArray; nctx = 128, chunk = 8, capture = [0, 1, 3])
     @test_throws "captures layers [0, 1, 3], the drafter reads [0, 2, 3]" Speculator(r.m, r.head, other, ds; nmax = 7)
-    @test_throws "do not fit the drafter's block of 8" Speculator(r.m, r.head, st, ds; nmax = 8)
+    @test_throws "block_max = 8 drafts and the last token do not fit the drafter's block of 8" Speculator(r.m, r.head, st, ds; nmax = 7, block_max = 8)
+    @test_throws "block_max = 3 must be between 0 and nmax = 2" Speculator(r.m, r.head, st, ds; nmax = 2, block_max = 3)
     small = DFlashState(r.head, r.m; ctx = 64, chunk = 8)
     @test_throws "longer than the drafter state's 64" Speculator(r.m, r.head, st, small; nmax = 7)
     foreach(release!, (plain, other, small))

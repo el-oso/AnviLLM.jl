@@ -290,6 +290,12 @@ function Engine(
     draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))
     # The most tokens a step proposes: the head's chain, or the longest lookup draft that fits.
     nspec = isnothing(lookup) ? draft_max : max(isnothing(draft) ? 0 : draft_max, AnviLLM.lookup_limit(lookup))
+    nspec < chunk || throw(
+        ArgumentError(
+            isnothing(lookup) || nspec == draft_max ? lazy"draft_max = $draft_max must be less than chunk = $chunk" :
+                lazy"the lookup's longest draft, $nspec tokens, must be less than chunk = $chunk",
+        ),
+    )
     check_cache_format(cache_k)
     check_cache_format(cache_v)
     keep >= -1 || throw(ArgumentError(lazy"keep = $keep must be at least -1 (-1 keeps the whole prompt)"))
@@ -326,6 +332,8 @@ function Engine(
         if dflash
             isnothing(draft_vocab) || throw(ArgumentError("draft_vocab restricts an MTP head's tokens; the DFlash drafter $draft has none to restrict"))
             head = AnviLLM.load_dflash(dfile, DEVICE[], model)
+            draft_max < head.block_size ||
+                throw(ArgumentError(lazy"draft_max = $draft_max drafts and the last token do not fit the DFlash drafter's block of $(head.block_size); the most is $(head.block_size - 1)"))
             progress!(false)
         elseif !isnothing(draft)
             vocab = isnothing(draft_vocab) ? nothing : AnviLLM.read_draft_vocab(draft_vocab)
@@ -350,7 +358,7 @@ function Engine(
             # The drafter's caches stay Float16 whatever the target's types, as llama.cpp's draft
             # cache types default to f16: the draft pass reads plain floats.
             ds = AnviLLM.DFlashState(head, model; ctx, chunk)
-            drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, lookup), nspec)
+            drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, block_max = draft_max, lookup), nspec)
         elseif !isnothing(head)
             ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
             drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, mtp_max = draft_max, lookup), nspec)
@@ -423,12 +431,18 @@ end
 dflash_state(e) = isnothing(e.draft) || !(e.draft.state isa AnviLLM.DFlashState) ? nothing : e.draft.state
 
 # Puts the state, and a DFlash drafter's, back to `point`, a snapshot or checkpoint; the drafter
-# forgets the positions after it.
+# forgets the positions after it. A restore that fails part way may leave the target restored and
+# the drafter not, so it forgets the state and its snapshots and checkpoints before rethrowing.
 function restore_point!(e, point)
     ds = dflash_state(e)
-    restore!(e.state, ds, point.snap)
-    isnothing(ds) || AnviLLM.truncate_injected!(ds, point.pos)
-    restore_pending!(e.draft, point)
+    try
+        restore!(e.state, ds, point.snap)
+        isnothing(ds) || AnviLLM.truncate_injected!(ds, point.pos)
+        restore_pending!(e.draft, point)
+    catch
+        invalidate!(e)
+        rethrow()
+    end
     return nothing
 end
 

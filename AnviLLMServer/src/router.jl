@@ -229,7 +229,7 @@ function memory_layout(
     weights += Int(expert_static_mib) << 20
     snapshot = snapshot_bytes(attention, recurrent, chunk; cache_k, cache_v)
     if head && !isnothing(draft) && get(draft.metadata, "general.architecture", nothing) == "dflash"
-        dp, df, ds = dflash_layout(draft.metadata, md, chunk, snapshots)
+        dp, df, ds = dflash_layout(draft, f, chunk, snapshots)
         per_position += dp
         fixed += df
         snapshot += ds
@@ -245,16 +245,17 @@ function memory_layout(
 end
 
 """
-    dflash_layout(dm, md, chunk, snapshots) -> (per_position, fixed, snapshot)
+    dflash_layout(draft, f, chunk, snapshots) -> (per_position, fixed, snapshot)
 
-The device bytes a DFlash drafter with GGUF metadata `dm` adds to serving the target with metadata
-`md` (its weights aside): its Float16 keys and values (a full layer's per position; a sliding layer's
-ring of `window + chunk - 1` positions in the state and in each of the `snapshots`), the target's
-capture of the drafter's target layers and the inject buffers for `chunk` positions, and the draft
-block's buffers less their matmul scratch. `snapshot` is what one snapshot adds: the rings and their
-records.
+The device bytes the DFlash drafter file `draft` adds to serving the target file `f` (its weights
+aside): its Float16 keys and values (a full layer's per position; a sliding layer's ring of
+`window + chunk - 1` positions in the state and in each of the `snapshots`), the target's capture of
+the drafter's target layers, the inject buffers for `chunk` positions and the draft block's buffers,
+each set with the Float16 scratch of its widest matrix product. `snapshot` is what one snapshot
+adds: the rings and their records.
 """
-function dflash_layout(dm::AbstractDict, md::AbstractDict, chunk::Integer, snapshots::Integer)
+function dflash_layout(draft, f, chunk::Integer, snapshots::Integer)
+    dm, md = draft.metadata, f.metadata
     key(k) = Int(dm["dflash.$k"])
     E, nl, hd = key("embedding_length"), key("block_count"), key("attention.key_length")
     nq, nk = key("attention.head_count") * hd, key("attention.head_count_kv") * hd
@@ -270,6 +271,14 @@ function dflash_layout(dm::AbstractDict, md::AbstractDict, chunk::Integer, snaps
     cd = 2 * key("conv_kernel_size") * (E ÷ key("conv_group_size"))
     npred = 1 + (n - 1) * k
     block = 4 * (T * (2 + 3E + cd + 2nq + 2nk + 2key("feed_forward_length")) + n * (E + V + 3k + r + r * k + k + k^2) + npred * (1 + r))
+    # The packed matmul operands: the inject's products over `chunk` columns, the block's over `T`.
+    fmt(g, name) = (AnviLLM.quant_format(GGUFForge.tensor_meta(g, name).dtype), Int(GGUFForge.tensor_meta(g, name).dims[end]))
+    packed(T, ws) = 2 * maximum(((fm, K),) -> AnviLLM.matmul_scratch_length(fm, K, T), ws)
+    mats(s) = [fmt(draft, "blk.$L.$s.weight") for L in 0:(nl - 1)]
+    inject += packed(chunk, [fmt(draft, "fc.weight"); mats("attn_k"); mats("attn_v")])
+    output = haskey(f.index, "output.weight") ? "output.weight" : "token_embd.weight"
+    names = ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down", "attn_conv_proj", "ffn_conv_proj")
+    block += packed(T, [fmt(f, output); fmt(draft, "selector_hidden.weight"); reduce(vcat, mats.(names))])
     return per_position, sliding * kv * ring * (1 + snapshots) + capture + inject + block, snapshot
 end
 
