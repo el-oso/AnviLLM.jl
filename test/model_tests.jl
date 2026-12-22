@@ -1788,19 +1788,20 @@ end
     # Error of each position's output against exact attention over the Float16 values the
     # caches hold. The bound is the tile path's (`attention!` with `mma_attention`), which
     # exceeds the scalar path's. With u = 2^-24 and h = 2^-25 (half Float16's subnormal step):
-    # - Queries are split into two Float16 parts, |q - q₁ - q₂| <= 4u|q| + h; keys are exact.
-    #   The 2hd part products are exact in Float32 and summed with γ(2hd), so each score is off
-    #   by at most δ = (1 + γ(2hd))(4u Σ|q k| + h Σ|k|) + γ(2hd) Σ|q k|.
+    # - Queries are split into two Float16 parts, |q - q₁ - q₂| <= 4u|q| + h and
+    #   |q₁| + |q₂| <= (1 + 2^-10)|q| + 3h; keys are exact. The 2hd part products are exact in
+    #   Float32 and summed with γ(2hd) of their magnitudes, so each score is off by at most
+    #   δ = 4u Σ|q k| + h Σ|k| + γ(2hd)((1 + 2^-10) Σ|q k| + 3h Σ|k|).
     # - A weight exp(s - m) is then off by a factor within f^±1, f = exp(2δ + u r (1 + c))
-    #   (1 + u)^(2 + 3c): r bounds the computed score range (the exponent's rounding), exp is
-    #   taken to be correct to 2 ulp (an assumption about the device's exp, not checked), and
-    #   each of the c = nchunks merges of ATTN_CHUNK-position partial results rescales by one
-    #   more exp and a product. ε = f - 1.
+    #   (1 + u)^(4 + 5c): r bounds the computed score range (the exponent's rounding), exp is
+    #   taken to be correct to 2 ulp, at most 4u relative (an assumption about the device's
+    #   exp, not checked), and each of the c = nchunks merges of ATTN_CHUNK-position partial
+    #   results rescales by one more exp and a product. ε = f - 1.
     # - The weights' sum Z adds n + c + 2 terms in Float32; the weighted values split each
-    #   weight into two parts as the queries (4u relative, h absolute, the values exact) and add
-    #   2n + 2c + 2 terms. So the numerator is within E = (1 + ε)(1 + 4u)(1 + γ(2n + 2c + 2)) - 1
-    #   of Σ w|v| plus (1 + γ(2n + 2c + 2)) h Σ|v|, and the sum within E′ = (1 + ε)(1 +
-    #   γ(n + c + 2)) - 1 of Z, so |o - ô| <= ((E + E′) Σ p|v| + (1 + γ) h Σ|v| / Z) / (1 - E′).
+    #   weight into two parts as the queries (the values exact) and add 2n + 2c + 2 terms with
+    #   g = γ(2n + 2c + 2). So the numerator is within E = (1 + ε)(1 + 4u)(1 + (1 + 2^-10) g) - 1
+    #   of Σ w|v| plus (1 + 3g) h Σ|v|, and the sum within E′ = (1 + ε)(1 + γ(n + c + 2)) - 1 of
+    #   Z, so |o - ô| <= ((E + E′) Σ p|v| + (1 + 3g) h Σ|v| / Z) / (1 - E′).
     worst = Ref(0.0)
     function check(kind, p, T)
         a, c = m.kinds[kind][1][1].block, st.states[kind][1][1]
@@ -1828,18 +1829,18 @@ end
                 qh = Float64.(q[(h * hd + 1):(h * hd + hd)])
                 ks = [kv[(row(j) + 1):(row(j) + hd)] for j in first:last]
                 sc = [sum(qh .* k) for k in ks]
-                δ = maximum((1 + γ(2hd)) * (4u * sum(abs.(qh .* k)) + hf * sum(abs, k)) + γ(2hd) * sum(abs.(qh .* k)) for k in ks)
+                δ = maximum(4u * sum(abs.(qh .* k)) + hf * sum(abs, k) + γ(2hd) * ((1 + 2.0^-10) * sum(abs.(qh .* k)) + 3hf * sum(abs, k)) for k in ks)
                 r = maximum(sc) - minimum(sc) + 2δ
-                ε = exp(2δ + u * r * (1 + nc)) * (1 + u)^(2 + 3nc) - 1
+                ε = exp(2δ + u * r * (1 + nc)) * (1 + u)^(4 + 5nc) - 1
                 gN = γ(2n + 2nc + 2)
-                E = (1 + ε) * (1 + 4u) * (1 + gN) - 1
+                E = (1 + ε) * (1 + 4u) * (1 + (1 + 2.0^-10) * gN) - 1
                 E′ = (1 + ε) * (1 + γ(n + nc + 2)) - 1
                 w = exp.(sc .- maximum(sc))
                 Z = sum(w)
                 pw = w ./ Z
                 for d in 1:hd
                     vs = [vv[row(j) + d] for j in first:last]
-                    bound = ((E + E′) * sum(pw .* abs.(vs)) + (1 + gN) * hf * sum(abs, vs) / Z) / (1 - E′)
+                    bound = ((E + E′) * sum(pw .* abs.(vs)) + (1 + 3gN) * hf * sum(abs, vs) / Z) / (1 - E′)
                     err = abs(got[h * hd + d, t + 1] - oh[h * hd + d])
                     ok &= err <= bound
                     worst[] = max(worst[], err / bound)
