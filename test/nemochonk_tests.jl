@@ -732,6 +732,85 @@ end
     @test Array(buf.lm_rw) ≈ sort(p; rev = true)[1:k] ./ 6.103515625e-5 .* scale rtol = 1.0e-4
 end
 
+@testitem "predict_next! gives each position's experts of largest sigmoid score plus bias under the next layer's router" setup = [Dev, NanoRef] begin
+    using AnviLLM, Random
+
+    n, E, npred, P, T = 32, 12, 6, 3, 4
+    rng = Xoshiro(41)
+    router = randn(rng, Float32, E, n)
+    bias = 0.05f0 .* randn(rng, Float32, E)
+    x = randn(rng, Float32, n * T)
+    qr = AnviLLM.QWeight(DevArray(vec(permutedims(router))), AnviLLM.F32Format(), n, E)
+    pred = DevArray(fill(Int32(-7), npred * T))
+    pred_rw = DevArray(zeros(Float32, npred * T))
+    logits = DevArray(zeros(Float32, E))
+    AnviLLM.predict_next!(pred, pred_rw, logits, qr, DevArray(bias), 3.16f0, DevArray(x), n, npred, P, DevArray(Int32[0]))
+    got = Array(pred)
+    for t in 1:P
+        s = sigmoid64.(Float64.(router) * Float64.(x[((t - 1) * n + 1):(t * n)])) .+ Float64.(bias)
+        @test got[((t - 1) * npred + 1):(t * npred)] == sortperm(s; rev = true)[1:npred] .- 1
+    end
+    # Positions past `P` are not predicted.
+    @test all(==(-7), got[(P * npred + 1):end])
+    AnviLLM.predict_next!(pred, pred_rw, logits, qr, DevArray(bias), 3.16f0, DevArray(x), n, npred, 0, DevArray(Int32[0]))
+    @test Array(pred) == got
+end
+
+@testitem "routed layers predict the next routed layer; the last one and a draft head's layers predict nothing" begin
+    using AnviLLM
+
+    struct NoHost <: AnviLLM.OffloadHost end
+    pool = AnviLLM.ExpertPool(UInt8[], UInt8[], 1, 1, 2, 1)
+    layer(i; bias = Float32[i]) = AnviLLM.ExpertLayer(NoHost(), i, 16i, pool, UInt8[], UInt8[], UInt8[], 0, 0, 0, Float32[i, i], nothing, Float32(i), bias, 4)
+    off = (; layers = [layer(0), layer(1), layer(2)], heads = [layer(3)])
+    AnviLLM.link_layers!(off)
+    for (a, b) in zip(off.layers, off.layers[2:end])
+        @test a.has_next
+        @test a.next_router === b.router && a.next_bias === b.bias && a.next_escale === b.escale && isnothing(a.next_prenorm)
+    end
+    @test !last(off.layers).has_next && !only(off.heads).has_next
+    @test AnviLLM.predicted_positions(last(off.layers), 1) == 0 && !AnviLLM.predicts(only(off.heads), 1)
+    @test_throws "differ in the types" AnviLLM.link_layers!((; layers = [layer(0), layer(1; bias = nothing)], heads = []))
+end
+
+@testitem "on_disk tells the experts that are only in the store's file" begin
+    using AnviLLM
+
+    store = (; tier = [AnviLLM.TIER_STATIC AnviLLM.TIER_HOST AnviLLM.TIER_DISK; AnviLLM.TIER_DISK AnviLLM.TIER_HOST AnviLLM.TIER_HOST])
+    @test [AnviLLM.on_disk(store, l, e) for l in 1:2, e in 0:2] == [false false true; true false false]
+    @test !AnviLLM.on_disk(nothing, 1, 0)
+end
+
+@testitem "latent_moe_offloaded! publishes the router's choice, predicts the next layer's experts into their own buffer, then waits" begin
+    using AnviLLM
+
+    function find_def(e, name)
+        e isa Expr || return nothing
+        e.head === :function && e.args[1] isa Expr && (e.args[1].args[1] === name) && return e
+        for a in e.args
+            r = find_def(a, name)
+            isnothing(r) || return r
+        end
+        return nothing
+    end
+    function calls_in_order!(out, e, names)
+        e isa Expr || return out
+        e.head === :call && e.args[1] in names && push!(out, e.args[1])
+        foreach(a -> calls_in_order!(out, a, names), e.args)
+        return out
+    end
+    has_expr(e, x) = e == x || (e isa Expr && any(a -> has_expr(a, x), e.args))
+    # `pred = v` as a named tuple's field.
+    field(v) = Expr(:kw, :pred, v)
+    src = Meta.parseall(read(joinpath(pkgdir(AnviLLM), "src", "latent_moe.jl"), String))
+    def = find_def(src, :latent_moe_offloaded!)
+    @test !isnothing(def)
+    @test calls_in_order!(Symbol[], def, (:offload_publish!, :predict_next!, :offload_break!)) == [:offload_publish!, :predict_next!, :offload_break!]
+    # The break reads the prediction from `lm_pred`, never from the ids the layer chose.
+    @test has_expr(def, field(:(buf.lm_pred)))
+    @test !has_expr(def, field(:(buf.lm_ids)))
+end
+
 @testitem "an indexed attention layer rejects a query, key or value norm" setup = [Dev, TIRef] begin
     using AnviLLM, Random
 
@@ -1067,15 +1146,52 @@ end
     @test hash_run(m, DevArray; graphs = true) == expected
     s = offload_stats(m)
     @test s.static_hits > 0 && s.host_misses > 0 && s.disk_reads > 0
-    @test s.demand_misses == s.host_misses + s.disk_reads
+    @test s.demand_misses + s.prefetch_issued == s.host_misses + s.disk_reads
+    @test s.prefetch_issued > 0
     reset_offload_stats!(m)
     @test hash_run(m, DevArray; graphs = false) == expected
     @test offload_stats(m).disk_reads > 0
+
+    # A prediction of experts that are only in the file and in no slot fetches none of them ahead.
+    off = m.offload
+    layer, nxt = off.layers[1], off.layers[2]
+    AnviLLM.reclaim!(off, true)
+    absent = [Int32(e) for e in 0:(off.E - 1) if AnviLLM.on_disk(off.store, nxt.index + 1, e) && iszero(off.slot_of[nxt.base + e + 1])]
+    @test !isempty(absent)
+    reset_offload_stats!(m)
+    AnviLLM.prefetch_ahead!(off, layer, [absent[mod1(j, length(absent))] for j in 1:(layer.npred)], 1)
+    AnviLLM.wait_idle!(off.uploader)
+    s = offload_stats(m)
+    @test s.prefetch_requested == 0 && s.disk_reads == 0
     release!(m)
 
     # Without a calibration the experts are ranked in layer order; the host tier alone changes no result.
     m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, expert_host_mib = 1)
     @test hash_run(m, DevArray; graphs = true) == expected
+    release!(m)
+end
+
+@testitem "offloaded nemochonk issues predicted uploads and predicts some experts right" setup = [Dev, TierSetup] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    expected = hash_run(m, DevArray; graphs = true)
+    release!(m)
+    mib = tiny_cache_mib(f, DevArray)
+    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib)
+    off = m.offload
+    # Each routed layer predicts the next one's experts with that layer's router and bias; the last predicts nothing.
+    moes = AnviLLM.moe_blocks(m)
+    @test [l.has_next for l in off.layers] == [fill(true, length(moes) - 1); false]
+    @test all(i -> off.layers[i].next_router === moes[i + 1].router && off.layers[i].next_bias === moes[i + 1].bias, 1:(length(moes) - 1))
+    for graphs in (true, false)
+        reset_offload_stats!(m)
+        @test hash_run(m, DevArray; graphs) == expected
+        s = offload_stats(m)
+        @test s.predicted > 0 && s.predicted_right > 0
+        @test s.prefetch_issued > 0
+    end
     release!(m)
 end
 
@@ -1665,6 +1781,8 @@ end
     @test length(off.heads) == 1 && length(off.layers) == ntrunk
     layer = only(off.heads)
     @test layer.index == ntrunk
+    # The head's layer is never predicted: the trunk's last routed layer predicts nothing, nor does the head's.
+    @test !layer.has_next && [l.has_next for l in off.layers] == [fill(true, ntrunk - 1); false]
     ds = DraftState(head, DevArray; nctx = 64, chunk = 8)
     reset_offload_stats!(m)
     @test AnviLLM.draft_rows!(ds, head, [5, 9, 17], h, 0) |> Array == want_rows

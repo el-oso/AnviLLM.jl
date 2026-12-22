@@ -174,12 +174,13 @@ end
 
 What `MoE` holds when its experts are offloaded: the layer's place in the model, its pool,
 and where each expert's bytes are in host memory (`gate`, `up`, `down`: the file's tensors
-of all experts, `*_len` bytes per expert). `router`, `prenorm` and `escale` are the router
-of the layer and the norm weight of its input; those of the following layer (`next_*`, set by
+of all experts, `*_len` bytes per expert). `router`, `prenorm`, `escale` and `bias` are the router
+of the layer, the norm weight of its input, its expert scale and the bias of its sigmoid scores (each `nothing` where the
+model has none); those of the following layer (`next_*`, set by
 `link_layers!` when `has_next`) predict which experts it will choose, the `npred` best of its router,
 for each position of a break that the mailbox entry has room for (`predicted_positions`).
 """
-mutable struct ExpertLayer{P <: ExpertPool, R, V, S, A <: AbstractVector{UInt8}}
+mutable struct ExpertLayer{P <: ExpertPool, R, V, S, B, A <: AbstractVector{UInt8}}
     off::OffloadHost
     index::Int
     base::Int
@@ -193,13 +194,15 @@ mutable struct ExpertLayer{P <: ExpertPool, R, V, S, A <: AbstractVector{UInt8}}
     router::R
     prenorm::V
     escale::S
+    bias::B
     npred::Int
     has_next::Bool
     next_router::R
     next_prenorm::V
     next_escale::S
-    function ExpertLayer(off, index, base, pool::P, gate::A, up::A, down::A, gate_len, up_len, down_len, router::R, prenorm::V, escale::S, npred) where {P, A, R, V, S}
-        return new{P, R, V, S, A}(off, index, base, pool, gate, up, down, gate_len, up_len, down_len, router, prenorm, escale, npred, false)
+    next_bias::B
+    function ExpertLayer(off, index, base, pool::P, gate::A, up::A, down::A, gate_len, up_len, down_len, router::R, prenorm::V, escale::S, bias::B, npred) where {P, A, R, V, S, B}
+        return new{P, R, V, S, B, A}(off, index, base, pool, gate, up, down, gate_len, up_len, down_len, router, prenorm, escale, bias, npred, false)
     end
 end
 
@@ -1013,6 +1016,11 @@ end
 # that are demanded, the link being busy about as long as a layer takes to compute.
 ahead_ranks(layer::ExpertLayer) = max(1, 3 * layer.npred ÷ 4)
 
+# Whether expert `e` (0-based) of routed layer `l` (1-based) is only in the file of `store` (`nothing`: no store). Such an
+# expert is never fetched ahead: the disk reader serves one read at a time, so a read that is not used delays the
+# demanded ones behind it by a whole read.
+on_disk(store, l::Integer, e::Integer) = !isnothing(store) && store.tier[l, e + 1] == TIER_DISK
+
 # Starts the uploads of the experts `hpred` predicted for the layer after `layer` by a break over
 # `T` positions. The statistics of predictions (`prev_pred`) follow the steps of one position only.
 function prefetch_ahead!(off::ExpertOffload, layer::ExpertLayer, hpred, T::Integer)
@@ -1020,7 +1028,8 @@ function prefetch_ahead!(off::ExpertOffload, layer::ExpertLayer, hpred, T::Integ
     for j in 1:npredicted(layer, T)
         e = hpred[j]
         0 <= e < off.E || throw(ArgumentError(lazy"the device predicted expert $e of 0:$(off.E - 1)"))
-        ((j - 1) % layer.npred < ahead_ranks(layer) || !iszero(off.slot_of[nxt.base + e + 1])) && acquire!(nxt, e, false)
+        ahead = (j - 1) % layer.npred < ahead_ranks(layer) && !on_disk(off.store, nxt.index + 1, e)
+        (ahead || !iszero(off.slot_of[nxt.base + e + 1])) && acquire!(nxt, e, false)
     end
     off.predicted_for = isone(T) ? nxt.index : -1
     isone(T) && copyto!(off.prev_pred, 1, hpred, 1, layer.npred)
@@ -1467,13 +1476,15 @@ end
 
 # --- Setting up --------------------------------------------------------------------------
 
-# The layers of an offloaded model, each linked to the one after it.
-function link_layers!(off::ExpertOffload)
+# Links each routed layer of the model (`off.layers`) to the next, which it predicts; the last one and a draft head's
+# layers (`off.heads`) predict nothing.
+function link_layers!(off)
     for (a, b) in zip(off.layers, Iterators.drop(off.layers, 1))
-        (typeof(a.router), typeof(a.prenorm), typeof(a.escale)) == (typeof(b.router), typeof(b.prenorm), typeof(b.escale)) || throw(ArgumentError("consecutive offloaded layers differ in the types of their routers or norms"))
+        (typeof(a.router), typeof(a.prenorm), typeof(a.escale), typeof(a.bias)) == (typeof(b.router), typeof(b.prenorm), typeof(b.escale), typeof(b.bias)) || throw(ArgumentError("consecutive offloaded layers differ in the types of their routers or norms"))
         a.next_router = b.router
         a.next_prenorm = b.prenorm
         a.next_escale = b.escale
+        a.next_bias = b.bias
         a.has_next = true
     end
     return off
@@ -1692,13 +1703,13 @@ function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, t
 end
 
 """
-    expert_layer!(off, plan, L, router, prenorm, escale, k) -> (layer, gate_up, down)
+    expert_layer!(off, plan, L, router, prenorm, escale, k; bias = nothing) -> (layer, gate_up, down)
 
-Adds layer `L` (0-based block) to `off`, which routes each position to `k` experts, and returns its
+Adds layer `L` (0-based block) to `off`, which routes each position to `k` experts (`bias`: the bias of sigmoid scores), and returns its
 `ExpertLayer` and the `QWeight`s `gate_up` and `down` that read from its pool's slots. Without a gate tensor,
 `gate_up` holds the up matrices alone.
 """
-function expert_layer!(off::ExpertOffload, plan, L::Integer, router, prenorm, escale, k::Integer)
+function expert_layer!(off::ExpertOffload, plan, L::Integer, router, prenorm, escale, k::Integer; bias = nothing)
     ordinal = findfirst(==(L), plan.blocks)
     isnothing(ordinal) && throw(ArgumentError(lazy"block $L has no experts to offload"))
     g, u, d, pool = plan.layers[ordinal]
@@ -1717,7 +1728,7 @@ function expert_layer!(off::ExpertOffload, plan, L::Integer, router, prenorm, es
     length(off.prev_pred) >= npred || resize!(off.prev_pred, npred)
     layer = ExpertLayer(
         off, ordinal - 1, (ordinal - 1) * off.E, pool, g[1], u[1], d[1], length(g[1]) ÷ off.E, length(u[1]) ÷ off.E, length(d[1]) ÷ off.E,
-        router, prenorm, escale, npred,
+        router, prenorm, escale, bias, npred,
     )
     push!(mine, layer)
     return layer, gate_up, down

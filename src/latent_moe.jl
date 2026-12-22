@@ -164,7 +164,8 @@ function buffers(moe::LatentMoE, ::Nothing; tokens::Integer = 1)
         lm_stage = d * k * tokens, lm_acc = d * tokens, lm_sact = moe.shared.up.M * tokens, lm_shared = n * tokens,
     )
     isnothing(moe.offload) && return base
-    return merge(base, (lm_sids = (Int32, k * tokens), lm_e2s = (Int32, E)))
+    np = moe.offload.npred * min(tokens, COLS_MAX)
+    return merge(base, (lm_sids = (Int32, k * tokens), lm_e2s = (Int32, E), lm_pred = (Int32, np), lm_pred_rw = np))
 end
 
 buffers(f::ReluSqFFN, ::Nothing; tokens::Integer = 1) = (lm_sact = f.up.M * tokens,)
@@ -192,10 +193,24 @@ function latent_moe_column!(out, moe::LatentMoE, h, shortcut, buf, eps, ids0)
     return out
 end
 
+# The experts the next routed layer's router (`router`, its sigmoid scores' `bias` and `scale`) chooses for each of the
+# first `P` positions of `x` (`n` values each), `npred` of them per position into `pred` and their weights into `pred_rw`;
+# `logits` holds one position's scores.
+function predict_next!(pred, pred_rw, logits, router, bias, scale, x, n, npred, P, ids0)
+    for t in 1:P
+        r = ((t - 1) * npred + 1):(t * npred)
+        matvec!(logits, router, view(x, ((t - 1) * n + 1):(t * n)), ids0)
+        route_sigmoid_topk!(view(pred, r), view(pred_rw, r), logits, bias, scale)
+    end
+    return pred
+end
+
 # The block's output for `T` positions (at most `COLS_MAX`) with offloaded experts into `out`, each as `latent_moe_column!`
 # computes it: the routers first, then the break (src/offload.jl), which leaves the slots of the chosen experts in
 # `buf.lm_sids`, then each position's experts. What does not depend on the experts (the latent vectors and the
-# shared block) is computed between the point the break publishes the ids and the wait for the experts.
+# shared block) is computed between the point the break publishes the ids and the wait for the experts. A layer followed by
+# another routed layer (`predicts`) also applies that layer's router to `shortcut` there, and the break fetches the
+# experts it ranks best ahead (`buf.lm_pred`).
 function latent_moe_offloaded!(out, moe::LatentMoE, h, shortcut, buf, eps, ids0, T)
     E, n, d, F, k = moe.router.M, moe.router.K, latent_size(moe), moe.up_exps.M, moe.k
     cols(v, w, t) = view(v, ((t - 1) * w + 1):(t * w))
@@ -204,9 +219,10 @@ function latent_moe_offloaded!(out, moe::LatentMoE, h, shortcut, buf, eps, ids0,
         matvec!(logits, moe.router, cols(shortcut, n, t), ids0)
         route_sigmoid_topk!(cols(buf.lm_ids, k, t), cols(buf.lm_rw, k, t), logits, moe.bias, moe.scale)
     end
-    ob = (; ids = buf.lm_ids, sids = buf.lm_sids, pred = buf.lm_ids, e2s = buf.lm_e2s)
+    ob = (; ids = buf.lm_ids, sids = buf.lm_sids, pred = buf.lm_pred, e2s = buf.lm_e2s)
     layer = moe.offload
     offload_publish!(layer, ob, T)
+    predicts(layer, T) && predict_next!(buf.lm_pred, buf.lm_pred_rw, logits, layer.next_router, layer.next_bias, layer.next_escale, shortcut, n, layer.npred, predicted_positions(layer, T), ids0)
     for t in 1:T
         matvec!(cols(buf.lm_latent, d, t), moe.latent_down, cols(shortcut, n, t), ids0)
         relusq_ffn!(cols(buf.lm_shared, n, t), moe.shared, cols(h, n, t), view(buf.lm_sact, 1:(moe.shared.up.M)), (y, w, x) -> matvec!(y, w, x, ids0))
