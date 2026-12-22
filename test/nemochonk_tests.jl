@@ -929,6 +929,11 @@ end
     @test calls_in_order!(Symbol[], def, names) == [
         :route_sigmoid_topk!, :start_break!, :latent_down, :relusq_ffn!, :finish_break!, :remap_tiles!, :matmul_experts!, :matmul_experts!, :chunk_matmul!,
     ]
+    # Only an offloaded block's buffers have `lm_e2s`: every read of it is behind `isnothing(moe.offload) ||`.
+    guarded(e) = Meta.isexpr(e, :||) && e.args[1] == :(isnothing(moe.offload))
+    count_reads(e) = e == :(b.lm_e2s) ? 1 : (e isa Expr && !guarded(e) ? sum(count_reads, e.args; init = 0) : 0)
+    @test has_expr(def, :(b.lm_e2s))
+    @test iszero(count_reads(def))
     # A direct break is the two halves in order.
     def = find_def(Meta.parseall(read(joinpath(pkgdir(AnviLLM), "src", "offload.jl"), String)), :run_break!)
     @test calls_in_order!(Symbol[], def, (:start_break!, :finish_break!, :wait_slots!, :stream_sync!)) == [:start_break!, :finish_break!]
