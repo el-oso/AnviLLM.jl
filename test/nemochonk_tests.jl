@@ -1174,7 +1174,9 @@ end
     recurrent_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.RecurrentState]
     indexed_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.IndexedState]
     # One-part chunk products round to Float16 once more than forward!'s float32 columns do.
-    for (parts, tol) in ((1, 2.0e-2), (2, 2.0e-3)), chunk in (8, 16, 70)
+    # Without has_chunk_matmul a chunk holds at most SHORT_MAX positions.
+    chunks = unique((8, 16, AnviLLM.has_chunk_matmul(DEV_BACKEND) ? 70 : AnviLLM.SHORT_MAX))
+    for (parts, tol) in ((1, 2.0e-2), (2, 2.0e-3)), chunk in chunks
         st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = parts, cache_k = F32Format(), cache_v = F32Format())
         logits = prefill!(st, m, toks)
         got = Array(logits)

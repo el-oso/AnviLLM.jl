@@ -439,7 +439,6 @@ function chunk_key(keys::Tuple, p, T, head)
     return map(k -> grid_key(k, p), keys) == last ? (Int(head), last...) : nothing
 end
 
-
 function chunk_launches!(st::ModelState, m::Model, p, T, head)
     pre = st.pre
     chunk_embed!(st, m, T)

@@ -1662,10 +1662,12 @@ end
     @test key(0, 16) == key(40, 16) && key(48, 16) == key(0, 16)
     @test key(64, 16) == key(112, 16)
     @test key(64, 16) != AnviLLM.chunk_key(keys, 64, 16, true)
-    # A sliding window of 64: every position past the window has the same grids.
+    # A sliding window of 64 spans one chunk of 64 at every position: alone it never sends a
+    # chunk to direct launches, and with full attention only chunks across a multiple of 64 go.
     w = (AnviLLM.AttentionWindow(64),)
-    @test AnviLLM.chunk_key(w, 200, 16, false) == AnviLLM.chunk_key(w, 300, 16, false)
-    @test !isnothing(AnviLLM.chunk_key(w, 56, 16, false)) == (AnviLLM.grid_key(w[1], 56) == AnviLLM.grid_key(w[1], 71))
+    @test all(p -> AnviLLM.chunk_key(w, p, 16, false) == AnviLLM.chunk_key(w, 0, 16, false), 0:300)
+    both = (w..., keys...)
+    @test [p for p in 0:200 if isnothing(AnviLLM.chunk_key(both, p, 16, false))] == [49:63; 113:127; 177:191]
 end
 
 @testmodule RandomGlimmer begin
@@ -1783,13 +1785,23 @@ end
     st = ModelState(m, DevArray; nctx = 256, chunk = A.SHORT_MAX)
     u = eps(Float32) / 2
     γ(n) = n * u / (1 - n * u)
-    # Error of each position's output against exact attention over the Float16 values the caches
-    # hold. Scores q⋅k round by at most δ = γ(hd) Σ|q k|; each weight exp(s - max) then by a
-    # factor within exp(±2δ) and, with exp correct to 2 ulp (an assumption about the device's
-    # exp, not checked), (1 ± u)^4 for the exponent's and the result's rounding, and again
-    # (1 ± u)^4 per merge of the ATTN_CHUNK-position partial results that rescales it. The
-    # weighted sums of n terms add γ(n + 2) relative to Σ w|v| and Σ w, so
-    # |o - ô| <= 2(ε + γ(n + 2)) Σ p|v| with ε = exp(2δ)(1 + u)^(4 + 4 nchunks) - 1.
+    # Error of each position's output against exact attention over the Float16 values the
+    # caches hold. The bound is the tile path's (`attention!` with `mma_attention`), which
+    # exceeds the scalar path's. With u = 2^-24 and h = 2^-25 (half Float16's subnormal step):
+    # - Queries are split into two Float16 parts, |q - q₁ - q₂| <= 4u|q| + h; keys are exact.
+    #   The 2hd part products are exact in Float32 and summed with γ(2hd), so each score is off
+    #   by at most δ = (1 + γ(2hd))(4u Σ|q k| + h Σ|k|) + γ(2hd) Σ|q k|.
+    # - A weight exp(s - m) is then off by a factor within f^±1, f = exp(2δ + u r (1 + c))
+    #   (1 + u)^(2 + 3c): r bounds the computed score range (the exponent's rounding), exp is
+    #   taken to be correct to 2 ulp (an assumption about the device's exp, not checked), and
+    #   each of the c = nchunks merges of ATTN_CHUNK-position partial results rescales by one
+    #   more exp and a product. ε = f - 1.
+    # - The weights' sum Z adds n + c + 2 terms in Float32; the weighted values split each
+    #   weight into two parts as the queries (4u relative, h absolute, the values exact) and add
+    #   2n + 2c + 2 terms. So the numerator is within E = (1 + ε)(1 + 4u)(1 + γ(2n + 2c + 2)) - 1
+    #   of Σ w|v| plus (1 + γ(2n + 2c + 2)) h Σ|v|, and the sum within E′ = (1 + ε)(1 +
+    #   γ(n + c + 2)) - 1 of Z, so |o - ô| <= ((E + E′) Σ p|v| + (1 + γ) h Σ|v| / Z) / (1 - E′).
+    worst = Ref(0.0)
     function check(kind, p, T)
         a, c = m.kinds[kind][1][1].block, st.states[kind][1][1]
         s = A.spec(a)
@@ -1803,24 +1815,34 @@ end
         A.chunk_dense_attention!(att, a, c, st, m, p, T, DevArray(y), R)
         got = reshape(Array(att), nq, T)
         kv, vv = held_values(c.k), held_values(c.v)
+        hf = 2.0^-25
         ok = true
         for t in 0:(T - 1)
             last = p + t
             first = iszero(s.window) ? 0 : max(0, last - s.window + 1)
             q = y[(t * R + 1):(t * R + nq)]
             oh = exact_attention(q, kv, vv, first, last, hd, nh, nkv, ns)
-            n, nchunks = last - first + 1, cld(last - first + 1, A.ATTN_CHUNK)
+            n, nc = last - first + 1, cld(last - first + 1, A.ATTN_CHUNK)
             for h in 0:(nh - 1)
                 row(j) = ((j % ns) * nkv + h ÷ (nh ÷ nkv)) * hd
                 qh = Float64.(q[(h * hd + 1):(h * hd + hd)])
-                sc = [sum(qh .* kv[(row(j) + 1):(row(j) + hd)]) for j in first:last]
-                δ = γ(hd) * maximum(sum(abs.(qh .* kv[(row(j) + 1):(row(j) + hd)])) for j in first:last)
-                pw = exp.(sc .- maximum(sc))
-                pw ./= sum(pw)
-                ε = exp(2δ) * (1 + u)^(4 + 4nchunks) - 1
+                ks = [kv[(row(j) + 1):(row(j) + hd)] for j in first:last]
+                sc = [sum(qh .* k) for k in ks]
+                δ = maximum((1 + γ(2hd)) * (4u * sum(abs.(qh .* k)) + hf * sum(abs, k)) + γ(2hd) * sum(abs.(qh .* k)) for k in ks)
+                r = maximum(sc) - minimum(sc) + 2δ
+                ε = exp(2δ + u * r * (1 + nc)) * (1 + u)^(2 + 3nc) - 1
+                gN = γ(2n + 2nc + 2)
+                E = (1 + ε) * (1 + 4u) * (1 + gN) - 1
+                E′ = (1 + ε) * (1 + γ(n + nc + 2)) - 1
+                w = exp.(sc .- maximum(sc))
+                Z = sum(w)
+                pw = w ./ Z
                 for d in 1:hd
-                    bound = 2 * (ε + γ(n + 2)) * sum(pw[i] * abs(vv[row(j) + d]) for (i, j) in enumerate(first:last))
-                    ok &= abs(got[h * hd + d, t + 1] - oh[h * hd + d]) <= bound
+                    vs = [vv[row(j) + d] for j in first:last]
+                    bound = ((E + E′) * sum(pw .* abs.(vs)) + (1 + gN) * hf * sum(abs, vs) / Z) / (1 - E′)
+                    err = abs(got[h * hd + d, t + 1] - oh[h * hd + d])
+                    ok &= err <= bound
+                    worst[] = max(worst[], err / bound)
                 end
             end
         end
@@ -1832,6 +1854,7 @@ end
     for kind in (full, windowed), (p, T) in ((56, 16), (60, 16), (56, 9), (57, 12), (0, 16), (120, A.SHORT_MAX), (130, 13))
         @test check(kind, p, T)
     end
+    println("attention of 9 to SHORT_MAX positions: largest error ", worst[], " of the bound")
     release!(st)
     release!(m)
 end
