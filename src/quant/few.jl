@@ -117,12 +117,13 @@ end
         c = mma_parts_sum(tile_parts(x0), (few_f16(few_nibbles(q[j + 1][1], n)),), zero8(), backend)
         c = mma_parts_sum(tile_parts(x1), (few_f16(few_nibbles(q[j + 1][2], n)),), c, backend)
         dsc = d * sm[s + 1][1]
-        (map((a, ci) -> muladd(dsc, ci, a), acc, c), Base.setindex(ps, sum(x0) + sum(x1), s + 1))
+        (map((a, ci) -> muladd(dsc, ci, a), acc, c), Base.setindex(ps, (sum(x0) + sum(x1)) * 0.0625f0, s + 1))
     end
-    # A's column `8h + s` is this lane's sum of sub-block `s`, B's row `8h + s` its row's `m`:
-    # the product sums both halves' sums of each sub-block times `m`.
+    # A's column `8h + s` is this lane's sum of sub-block `s` divided by 16, B's row `8h + s` its
+    # row's `m`: the product sums both halves' sums of each sub-block times `m`. The division keeps a
+    # sum of 16 values below 65504 in `Float16` wherever the values are.
     cm = mma_parts_sum(tile_parts(ps), (map(t -> Float16(t[2]), sm),), zero8(), backend)
-    return map((a, ci) -> muladd(-dmin, ci, a), acc, cm)
+    return map((a, ci) -> muladd(-16dmin, ci, a), acc, cm)
 end
 
 # One unit, `Val(:int8)`: `xs` is the rounded activations, `ub` the unit's first byte there.
@@ -240,13 +241,16 @@ end
 # `16:23` swap.
 @inline few_slot(k) = ifelse(8 <= k < 24, xor(k, 24), k)
 
-# 32 values rounded to `Int32` quants in `-127:127` with scale `d = amax / 127` (0 for all zeros).
+# 32 values rounded to `Int32` quants in `-127:127` with scale `d = amax / 127`. A scale below
+# `floatmin` (`1 / d` overflows below about 2.9e-39) makes the block zeros (`d = 0`, every quant 0). A NaN keeps
+# `d = NaN` (`max` propagates it), so the block's column of the product comes out NaN.
 @inline function few_round(v::NTuple{32, Float32})
     # Folds and `ntuple` rather than `map` and `maximum`: Base takes tuples of 32 or more
     # values through a `Vector{Any}`.
     d = few_fold((a, k) -> max(a, abs(v[k + 1])), 0.0f0, Val(32)) / 127.0f0
-    id = iszero(d) ? 0.0f0 : 1.0f0 / d
-    return d, ntuple(k -> unsafe_trunc(Int32, round(v[k] * id)), Val(32))
+    tiny = d < floatmin(Float32)
+    id = tiny ? 0.0f0 : 1.0f0 / d
+    return ifelse(tiny, 0.0f0, d), ntuple(k -> tiny ? Int32(0) : unsafe_trunc(Int32, round(v[k] * id)), Val(32))
 end
 
 """
@@ -259,7 +263,12 @@ of `x`, with `3 <= T <= 16`, on a backend with [`has_few`](@ref) for `w.fmt`. Wi
 `variant` is `Val(:int8)`, which rounds each 32 activations to `Int8` with a `Float32` scale
 into `scratch` (an `Int8` vector of at least [`few_scratch_length`](@ref) values) before the
 products, or `Val(:f16x2)`, which multiplies the activations as two `Float16` parts each and
-takes `scratch = nothing`. Throws `ArgumentError` for a `T`, format or backend without a
+takes `scratch = nothing`.
+
+For `Val(:f16x2)` the activations must lie below 65504 in magnitude: they enter the tile as
+`Float16` parts. `Val(:int8)` takes any finite activations; a 32-value block whose largest
+magnitude is below `127 * floatmin(Float32)` multiplies as zeros. With either variant a NaN
+activation makes its column of `y` NaN. Throws `ArgumentError` for a `T`, format or backend without a
 few-column kernel and for mismatched sizes.
 """
 function matmul_few!(

@@ -3,12 +3,12 @@
     using AnviLLM, LinearAlgebra, Random
     include(joinpath(pkgdir(AnviLLM), "test", "few_ref.jl"))
 
-    # Random Q4_K weights of `M` rows, 16 columns of activations, and each variant's Float64
-    # product and bound for those columns (a column's bound does not depend on `T`).
-    function few_case(seed, K, M)
+    # Random Q4_K weights of `M` rows, 16 columns of activations (`few_activations`), and each
+    # variant's Float64 product and bound for those columns (a column's bound does not depend on `T`).
+    function few_case(seed, K, M; big = false)
         rng = Xoshiro(seed)
         w = q4k_random(rng, M, K)
-        x = few_activations(rng, K, 16)
+        x = few_activations(rng, K, 16; big)
         dec = q4k_decode(w, 1:M, K)
         return w, x, Dict(v => few_bound(v, dec, x) for v in (Val(:int8), Val(:f16x2)))
     end
@@ -18,10 +18,11 @@ end
     using AnviLLM, Printf
     # `matmul_few!` against the Float64 product for every shape and column count: every output
     # within the variant's bound, the bound not vacuous (some output reaches 1% of it), and the
-    # values of `y` between the strided columns untouched.
+    # values of `y` between the strided columns untouched. The last shape's activations include
+    # a block of about 5000 (`big`). Then a NaN activation makes its column, and only it, NaN.
     function few_gpu_check(variant)
-        for (i, (K, M)) in enumerate(((6656, 4096), (4096, 6656), (33280, 512), (6656, 200)))
-            w, x, refs = few_case(i, K, M)
+        for (i, (K, M, big)) in enumerate(((6656, 4096, false), (4096, 6656, false), (33280, 512, false), (6656, 200, false), (6656, 200, true)))
+            w, x, refs = few_case(i, K, M; big)
             y64, bound = refs[variant]
             wq = AnviLLM.QWeight(DevArray(w), AnviLLM.Q4KFormat(), K, M)
             for T in (3, 4, 8, 9, 15, 16)
@@ -44,6 +45,15 @@ end
                 @test all(isnan, yh[outside])
             end
         end
+        K, M, T = 512, 40, 4
+        w, x, _ = few_case(9, K, M)
+        x[100, 2] = NaN32
+        wq = AnviLLM.QWeight(DevArray(w), AnviLLM.Q4KFormat(), K, M)
+        yd = DevArray(zeros(Float32, M * T))
+        scratch = variant === Val(:int8) ? DevArray(zeros(Int8, AnviLLM.few_scratch_length(wq, T, variant))) : nothing
+        y = reshape(Array(AnviLLM.matmul_few!(yd, wq, DevArray(vec(x[:, 1:T])), T, variant; scratch)), M, T)
+        @test all(isnan, y[:, 2])
+        @test all(isfinite, y[:, [1, 3, 4]])
         return nothing
     end
 end
@@ -76,14 +86,24 @@ end
 
 @testitem "matmul_few!'s lanes, emulated on the host, are within each variant's bound" setup = [FewRef] begin
     # The kernel's per-lane functions with a host tile multiply: K = 1280 gives the wavefronts
-    # 2, 1, 1 and 1 units, M = 20 a partial second workgroup.
+    # 2, 1, 1 and 1 units, M = 20 a partial second workgroup; the second case has a block of
+    # about 5000 per column. Then a NaN activation makes its column, and only it, NaN.
     K, M = 1280, 20
-    w, x, refs = few_case(7, K, M)
-    for v in (Val(:int8), Val(:f16x2)), T in (3, 8, 9, 16)
-        y = few_emulate(v, w, x[:, 1:T], M)
-        y64, bound = refs[v]
-        err = abs.(y .- y64[:, 1:T])
-        @test all(err .<= bound[:, 1:T])
-        @test maximum(err ./ bound[:, 1:T]) >= 0.01
+    for big in (false, true)
+        w, x, refs = few_case(7, K, M; big)
+        for v in (Val(:int8), Val(:f16x2)), T in (3, 8, 9, 16)
+            y = few_emulate(v, w, x[:, 1:T], M)
+            y64, bound = refs[v]
+            err = abs.(y .- y64[:, 1:T])
+            @test all(err .<= bound[:, 1:T])
+            @test maximum(err ./ bound[:, 1:T]) >= 0.01
+        end
+    end
+    w, x, _ = few_case(9, K, M)
+    x[100, 2] = NaN32
+    for v in (Val(:int8), Val(:f16x2))
+        y = few_emulate(v, w, x[:, 1:4], M)
+        @test all(isnan, y[:, 2])
+        @test all(isfinite, y[:, [1, 3, 4]])
     end
 end

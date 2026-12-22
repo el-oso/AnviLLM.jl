@@ -18,14 +18,18 @@ function q4k_random(rng, M, K)
     return collect(reinterpret(UInt32, bytes))
 end
 
-# `K × T` activations: standard normal, except one 32-value block per column whose magnitudes
-# span 1e-6 to 1e3 with random signs.
-function few_activations(rng, K, T)
+# `K × T` activations: standard normal, except in each column one 32-value block whose
+# magnitudes span 1e-6 to 1e3 with random signs, and another below `127 * floatmin(Float32)`
+# (`Val(:int8)` takes it as zeros). With `big`, a third block holds values of about 5000 of one
+# sign, so that a lane's 16-value sum passes 65504.
+function few_activations(rng, K, T; big = false)
     x = randn(rng, Float32, K, T)
     for t in 1:T
-        b = 32 * rand(rng, 0:(K ÷ 32 - 1))
+        b1, b2, b3 = 32 .* randperm(rng, K ÷ 32)[1:3] .- 32
         mags = [1.0e-6; 1.0e3; exp10.(-6 .+ 9 .* rand(rng, 30))]
-        x[(b + 1):(b + 32), t] = Float32.(mags .* rand(rng, (-1, 1), 32))
+        x[(b1 + 1):(b1 + 32), t] = Float32.(mags .* rand(rng, (-1, 1), 32))
+        x[(b2 + 1):(b2 + 32), t] = Float32.(exp10.(-40 .+ 2 .* rand(rng, 32)) .* rand(rng, (-1, 1), 32))
+        big && (x[(b3 + 1):(b3 + 32), t] = Float32.(5000 .* (0.9 .+ 0.2 .* rand(rng, 32))))
     end
     return x
 end
@@ -98,9 +102,11 @@ error bound, Higham §3.3). Terms per variant:
   (Float16 denormals kept); each sub-block's four tile multiplies, and each unit's two
   minimum-term ones, err by at most `4u (|C| + Σ |a b|)` per output (assumed of the
   hardware: products exact, at most two roundings per tile multiply, or one truncation);
-  the lanes' 16-value sums of each sub-block (15 roundings) and their split.
+  the lanes' 16-value sums of each sub-block (15 roundings) and the split of the sums divided
+  by 16, which loses at most `u16² |p| + 16 * 2^-25` of a sum `p`.
 - `Val(:int8)`: rounding each 32 values to `Int8` with scale `s` loses at most
-  `s (1/2 + 2^-12)` per value, times `Σ |w|`; the tile products are exact `Int32`; the scales
+  `s (1/2 + 2^-12)` per value, times `Σ |w|`, and a block of scale 0 (below `floatmin`) all
+  of its values, `Σ |w| |x|`; the tile products are exact `Int32`; the scales
   and sums are applied in `Float32`.
 """
 function few_bound(variant::Val, dec, x::AbstractMatrix{Float32})
@@ -160,7 +166,7 @@ function few_unit_bound(::Val{:f16x2}, sub, dec, i, t, u, acc, e)
         ms += m
     end
     dmin = dec.dmin[i, u + 1]
-    e += dmin * (15.01 * FEW_U * xa * (1 + 2FEW_U16SQ) + FEW_U16SQ * ab + 2 * 2.0^-25 * ms + 8 * FEW_U * (ab + 15.01 * FEW_U * xa) * (1 + 2.0^-10))
+    e += dmin * (15.01 * FEW_U * xa * (1 + 2FEW_U16SQ) + FEW_U16SQ * ab + 2 * 2.0^-21 * ms + 8 * FEW_U * (ab + 15.01 * FEW_U * xa) * (1 + 2.0^-10))
     z = dmin * cm
     acc -= z
     e += FEW_U * (abs(z) + abs(acc) + 2e)
@@ -180,13 +186,13 @@ function few_terms(::Val{:int8}, dec, x, x64)
     end
     return (;
         CT = few_subsums(dec.q, xt), D, SX = few_subsums(ones(1, K), xt)[1, :, :],
-        WA = few_subsums(abs.(q4k_weights(dec)), ones(K, 1))[:, :, 1],
+        WA = few_subsums(abs.(q4k_weights(dec)), ones(K, 1))[:, :, 1], WX = few_subsums(abs.(q4k_weights(dec)), abs.(x64)),
     )
 end
 
 function few_unit_bound(::Val{:int8}, sub, dec, i, t, u, acc, e)
     for s in (8u + 1):(8u + 8)
-        e += sub.WA[i, s] * sub.D[s, t] * (0.5 + 2.0^-12)
+        e += iszero(sub.D[s, t]) ? sub.WX[i, s, t] : sub.WA[i, s] * sub.D[s, t] * (0.5 + 2.0^-12)
         z = dec.a[i, s] * sub.CT[i, s, t]
         acc += z
         e += FEW_U * (2abs(z) + abs(acc) + 3e)
