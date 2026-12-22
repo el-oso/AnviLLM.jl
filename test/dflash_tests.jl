@@ -1247,9 +1247,12 @@ end
     ds = DFlashState(head, r.m; ctx = 256, chunk = 8)
     sp = Speculator(r.m, head, st, ds; nmax, lookup)
     # The fresh state gets the committed positions only, each from the same target inputs, at the same positions
-    # and in calls of the same widths as the speculator's state got them: the prompt's chunks from a fresh target
-    # state that runs the prompt in the same chunks, and each cycle's kept columns of the check's capture. The same
-    # kernels on the same inputs give the same bits, so the cells are compared bit for bit.
+    # and in inject calls of the same widths as the speculator's state got them: the prompt's chunks from a fresh
+    # target state that runs the prompt in the same chunks, and each cycle's committed tokens run through that
+    # state as one chunk of the kept `a + 1` positions. The rigged target's layers are zero, so a captured column
+    # is its token's normalized embedding row whatever the chunk's width; the same kernels on the same inputs give
+    # the same bits, so the cells are compared bit for bit, and a capture that holds other tokens' inputs, or
+    # injects them at other positions, differs.
     fst = ModelState(r.m, DevArray; nctx = 256, chunk = 8, capture = head.target_layers)
     fds = DFlashState(head, r.m; ctx = 256, chunk = 8)
     prefill!(fst, r.m, prompt; on_chunk = (s, c) -> inject!(fds, head, AnviLLM.captured_columns(s, head, length(c)), first(c) - 1, length(c)))
@@ -1274,7 +1277,8 @@ end
         n0, d0, a0 = sp.n, sp.drafted, sp.accepted
         AnviLLM.cycle!(sp)
         nd, a = sp.drafted - d0, sp.accepted - a0
-        inject!(fds, head, copy(AnviLLM.captured_columns(st, head, a + 1)), n0, a + 1)
+        committed = sp.history[(n0 + 1):(n0 + a + 1)]
+        prefill!(fst, r.m, committed, n0; on_chunk = (s, c) -> inject!(fds, head, AnviLLM.captured_columns(s, head, length(c)), n0 + first(c) - 1, length(c)))
         a < nd && push!(kept, a)
         @test isempty(differing(sp.n))
         # Every cell the next block attends is held by the speculator's ring.
