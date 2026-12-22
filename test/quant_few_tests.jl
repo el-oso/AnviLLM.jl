@@ -110,6 +110,12 @@ end
     @test_throws "matmul_few! needs has_few, which $(nameof(typeof(AnviLLM.KernelAbstractions.CPU()))) does not provide for Q4KFormat" AnviLLM.matmul_few!(y, w, x, 4, Val(:int8); scratch = zeros(Int8, 2 * AnviLLM.FEW_UNIT_BYTES))
     @test AnviLLM.few_scratch_length(w, 4, Val(:int8)) == 2 * AnviLLM.FEW_UNIT_BYTES
     @test AnviLLM.few_scratch_length(w, 4, Val(:f16x2)) == 4 * 4 * K
+    # FEW_VARIANT is a variant matmul_few! takes: on CPU it gets as far as the backend check.
+    @test_throws "matmul_few! needs has_few" AnviLLM.matmul_few!(y, w, x, 4, AnviLLM.FEW_VARIANT; scratch = zeros(Int8, AnviLLM.few_scratch_length(w, 4, AnviLLM.FEW_VARIANT)))
+    # The scratch check names what it got, `nothing` included.
+    @test_throws "Val(:f16x2) with a pair needs an Int8 scratch of at least 8192 values, got Nothing" AnviLLM.few_check_scratch(nothing, 8192, "Val(:f16x2) with a pair")
+    @test_throws "got 10-element Vector{Int8}" AnviLLM.few_check_scratch(zeros(Int8, 10), 8192, "Val(:int8)")
+    @test_throws "got 8192-element Vector{Float32}" AnviLLM.few_check_scratch(zeros(Float32, 8192), 8192, "Val(:int8)")
 end
 
 @testitem "matmul_few!'s lanes, emulated on the host, are within each variant's bound" setup = [FewRef] begin

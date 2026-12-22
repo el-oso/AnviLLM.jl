@@ -214,12 +214,8 @@ end
     end
 end
 
-# `Val(:int8)`'s activations: column `t`'s sub-block `s` of unit `u` (thread `(u * 8 + s) * T + t`)
-# rounded to `Int8` with scale `amax / 127`, stored with its scale and the scale times the sum of
-# the rounded values. The quants are stored in the order `0:7, 16:23, 8:15, 24:31`, so lane half
-# `h` reads its two steps' 8 values as 16 contiguous bytes at `16h`.
-# `f(x[i], u[i])` as `Float32` at byte `4(i - 1)` of `xs`, for `Val(:f16x2)` with a pair: formed once
-# here rather than by every workgroup of the product, which would each repeat it.
+# `f(x[i], u[i])` as `Float32` at byte `4(i - 1)` of `xs`, for `Val(:f16x2)` with a pair: the product
+# kernel reads only `Float32` activations.
 @kernel function few_pre_kernel!(xs, x, pair, n)
     i = @index(Global, Linear)
     i <= n && few_pre_store!(xs, x, pair, i)
@@ -229,6 +225,10 @@ end
     return nothing
 end
 
+# `Val(:int8)`'s activations: column `t`'s sub-block `s` of unit `u` (thread `(u * 8 + s) * T + t`)
+# rounded to `Int8` with scale `amax / 127`, stored with its scale and the scale times the sum of
+# the rounded values. The quants are stored in the order `0:7, 16:23, 8:15, 24:31`, so lane half
+# `h` reads its two steps' 8 values as 16 contiguous bytes at `16h`.
 @kernel function few_quant_kernel!(xs, x, pair, T, ::Val{K}) where {K}
     i = @index(Global, Linear) - 1
     us, t = divrem(i, T)
@@ -266,6 +266,14 @@ end
     tiny = d < floatmin(Float32)
     id = tiny ? 0.0f0 : 1.0f0 / d
     return ifelse(tiny, 0.0f0, d), ntuple(k -> tiny ? Int32(0) : unsafe_trunc(Int32, round(v[k] * id)), Val(32))
+end
+
+# Throws unless `scratch` is a 16-byte-aligned `Int8` vector of at least `need` values.
+function few_check_scratch(scratch, need, what)
+    scratch isa DenseVec{Int8} && length(scratch) >= need ||
+        throw(ArgumentError(lazy"$what needs an Int8 scratch of at least $need values, got $(summary(scratch))"))
+    iszero(UInt(pointer(scratch)) % 16) || throw(ArgumentError("the scratch must be 16-byte aligned"))
+    return nothing
 end
 
 """
@@ -309,10 +317,7 @@ function matmul_few!(
     H = T <= 8 ? 8 : 16
     ndrange = cld(M, FEW_ROWS) * FEW_WG
     if variant === Val(:int8)
-        need = few_scratch_length(w, T, variant)
-        scratch isa DenseVec{Int8} && length(scratch) >= need ||
-            throw(ArgumentError(lazy"Val(:int8) needs an Int8 scratch of at least $need values, got $(typeof(scratch)) of length $(length(scratch))"))
-        iszero(UInt(pointer(scratch)) % 16) || throw(ArgumentError("the scratch must be 16-byte aligned"))
+        few_check_scratch(scratch, few_scratch_length(w, T, variant), "Val(:int8)")
         few_quant_kernel!(backend, 256)(scratch, x, pair, Int(T), Val(Int(K)); ndrange = nu * 8 * T)
         few_kernel!(backend, FEW_WG)(y, w.data, scratch, nothing, fmt, variant, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(H), backend; ndrange)
     else
@@ -320,10 +325,7 @@ function matmul_few!(
             iszero(UInt(pointer(x)) % 16) || throw(ArgumentError("x must be 16-byte aligned"))
             few_kernel!(backend, FEW_WG)(y, w.data, x, nothing, fmt, variant, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(H), backend; ndrange)
         else
-            need = few_scratch_length(w, T, variant)
-            scratch isa DenseVec{Int8} && length(scratch) >= need ||
-                throw(ArgumentError(lazy"Val(:f16x2) with a pair needs an Int8 scratch of at least $need values, got $(typeof(scratch)) of length $(length(scratch))"))
-            iszero(UInt(pointer(scratch)) % 16) || throw(ArgumentError("the scratch must be 16-byte aligned"))
+            few_check_scratch(scratch, few_scratch_length(w, T, variant), "Val(:f16x2) with a pair")
             few_pre_kernel!(backend, 256)(scratch, x, pair, Int(T * K); ndrange = T * K)
             few_kernel!(backend, FEW_WG)(y, w.data, scratch, nothing, fmt, variant, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(H), backend; ndrange)
         end
