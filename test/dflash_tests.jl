@@ -893,3 +893,21 @@ end
     release!(c.head)
     release!(c.target)
 end
+
+@testitem "load_dflash refuses a drafter that would leave less than the reserve free" setup = [StubDevice] begin
+    using AnviLLM, GGUFForge
+    target = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), Array; warm = false, nctx = 32)
+    f = only(AnviLLM.synthetic_ggufs(Val(:dflash)))
+    need = sum(t -> t.name == "per_layer_token_embd.weight" ? 0 : length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos)
+    try
+        HOSTFREE[] = need + AnviLLM.DEVICE_RESERVE - 1
+        @test_throws "the DFlash drafter's tensors take" load_dflash(f, Array, target)
+        HOSTFREE[] = need + AnviLLM.DEVICE_RESERVE
+        h = load_dflash(f, Array, target)
+        @test h isa DFlashHead
+        release!(h)
+    finally
+        HOSTFREE[] = nothing
+    end
+    release!(target)
+end

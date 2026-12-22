@@ -373,7 +373,8 @@ end
 # it has already released.
 #
 # It also counts the bytes placed (`placed`, of which `cache` for the key/value caches) against `free`, the device
-# memory a state may take (`nothing`: not counted), and throws before the array that would exceed it is placed.
+# memory a state may take (`nothing`: not counted), and throws before the array that would leave less than
+# `DEVICE_RESERVE` of it free is placed.
 mutable struct Tracked{D}
     to_device::D
     held::Vector{Any}
@@ -412,10 +413,7 @@ function charge!(t::Tracked, bytes::Integer)
     GC.gc(true)
     reclaim_device_memory!(t.backend)
     free = free_device_memory(t.backend)
-    if isnothing(free)  # no longer known: do not refuse
-        t.free = nothing
-        return nothing
-    end
+    isnothing(free) && error("the backend reported its free device memory when the state's count began and no longer does")
     t.free = free + t.placed - bytes
     t.placed + DEVICE_RESERVE <= t.free && return nothing
     gib(x) = round(x / 2^30; digits = 2)
@@ -889,7 +887,8 @@ reclaim_device_memory!(::KernelAbstractions.Backend) = nothing
 
 # Counts the device memory of the weights, the slots and the spare slots; the staging buffers and the upload mailbox are
 # host-pinned (`host_alloc`), not device memory, and are not counted.
-# Throws before anything is uploaded when what the model puts on the device does not fit in the device memory left,
+# Throws before anything is uploaded when what the model puts on the device would leave less than `DEVICE_RESERVE` of the
+# device memory free,
 # after collecting garbage and reclaiming what the backend keeps. An allocation that fails at full device memory is
 # not safe to recover from on every driver. The file's size is an upper bound for the weights: a recipe may leave some
 # of its tensors out. With `expert_bytes` (`pool_bytes` of the offload: slots filled by use, slots held for good, spare

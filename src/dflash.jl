@@ -169,10 +169,12 @@ token embedding and raw output matrix (not its output norm, logit scale or soft 
 `ArgumentError`, naming the numbers, for a file that is not a DFLASH2 drafter on the BASE
 backbone (a DSPARK or LILICORR file is refused naming the variant), whose `fc` input is not
 the target layers' width, whose vocabulary is not `target`'s, that has no
-`tokenizer.ggml.mask_token_id`, or when `target`'s embedding is kept on the host.
+`tokenizer.ggml.mask_token_id`, or when `target`'s embedding is kept on the host, or when the file's tensors would leave less than
+`DEVICE_RESERVE` of the free device memory.
 """
 function load_dflash(f::GGUFForge.GGUFFile, to_device, target::Model)
     check_dflash(f, target)
+    check_fits(f, get_backend(to_device(UInt8[])); what = "the DFlash drafter's tensors")
     md = f.metadata
     key(k) = md["dflash." * k]
     loader = WeightLoader(to_device)

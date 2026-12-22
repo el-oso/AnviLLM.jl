@@ -1816,3 +1816,32 @@ end
     end
     foreach(release!, (ds, st, head, m))
 end
+
+@testitem "trail_bytes is what enable_trail! allocates, for recurrent states and hyper-connection history" begin
+    using AnviLLM, GGUFForge
+
+    # Bytes held by the trail arrays of every state in `x`.
+    held(r::AnviLLM.RecurrentState) = sizeof(r.conv_trail) + sizeof(r.s_trail)
+    held(a::AnviLLM.HCAux) = sizeof(a.hist_trail)
+    held(t::Union{Tuple, AbstractArray}) = sum(held, t; init = 0)
+    held(::AbstractArray{<:Number}) = 0
+    held(_) = 0
+
+    cases = (
+        "recurrent" => load_model(AnviLLM.qwen4exp_synthetic(16; mtp = true), Array; warm = false, nctx = 64),
+        "hyper-connection" => load_model(read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16)), Array; warm = false, nctx = 64),
+    )
+    for (name, m) in cases
+        st = ModelState(m, Array; nctx = 64, chunk = 8)
+        for n in (2, 4)
+            before = held((st.states, st.aux))
+            predicted = AnviLLM.trail_bytes((st.states, st.aux), n)
+            @test predicted > 0
+            AnviLLM.enable_trail!(st, n)
+            @test held((st.states, st.aux)) - before == predicted
+            @test AnviLLM.trail_bytes((st.states, st.aux), n) == 0
+        end
+        release!(st)
+        release!(m)
+    end
+end

@@ -109,7 +109,6 @@ function main(path)
             c, dr, a = sum(x -> x.c, acc), sum(x -> x.dr, acc), sum(x -> x.a, acc)
             @printf("MTP RESULT %s %s d=%d: passes %s tok/s; accepted %d of %d drafted (%.3f), %.3f per cycle; tokens equal plain over %d: %s\n", kind, label, d, join((@sprintf("%.2f", r) for r in rates), ", "), a, dr, a / dr, a / c, n, same); flush(stdout)
             same || println("MTP MISMATCH at ", findfirst(i -> out[i] != plain[i], 1:min(n, length(out))), " (lengths ", length(out), " ", n, ")"); flush(stdout)
-            flush(stdout)
         end
         release!(sp)
         release!(ds)
