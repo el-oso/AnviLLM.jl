@@ -348,13 +348,13 @@ workgroup(::AbstractQuantFormat) = 256
 # 37.1 → 34.3 µs, 5120→10240 58.3 → 56.2, 5120→17408 95.3 → 87.2, 17408→5120 90.6 → 86.6,
 # Q5_K 17408→5120 110.3 → 106.5. Q6_K, Q8_0 and Q4_0 gained nothing or lost; expert
 # launches (several slots) lost and keep 32 lanes and one row.
-mv_lanes(::Union{Q4KFormat, Q5KFormat}, K, nu) = nu == 1 ? 8 : typemax(Int)
+mv_lanes(::Union{Q4KFormat, Q5KFormat}, K::Integer, nu::Integer) = nu == 1 ? 8 : typemax(Int)
 rows_per_segment(::Union{Q4KFormat, Q5KFormat}, K, M, nu) = nu == 1 ? 2 : 1
 
 # A 768-wide IQ3_S row has 24 chunks. With 32 lanes per row, 8 lanes fetch the last chunk
 # again and discard it; with 8 lanes and one segment per row each lane multiplies 3 chunks
 # of its own.
-mv_lanes(::IQ3_SFormat, K, nu) = K == 768 ? 8 : typemax(Int)
+mv_lanes(::IQ3_SFormat, K::Integer, nu::Integer) = K == 768 ? 8 : typemax(Int)
 # Two IQ3_S rows per lane: on the R9700, the matrices cycled so the weights come from memory
 # and 32 lanes per row, 768→4096 with 10 slots took 39.0 µs against 42.7 with one row,
 # 768→3072 6.0 against 9.6, 3072→768 6.6 against 7.2 and 12288→3072 36.7 against 41.2,

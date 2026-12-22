@@ -991,3 +991,24 @@ end
     end
     @test iszero(bad)
 end
+
+@testitem "a launch whose rows per lane or workgroup do not fit its lanes is refused before it runs" begin
+    using AnviLLM
+
+    # A format of one-byte blocks of one value, whose schedule asks for more rows per lane than a segment has
+    # lanes and for routed workgroups smaller than a segment. K = 64 gives 64 chunks: 32 lanes per row, and two
+    # segments per row for a single row.
+    struct Oversized end
+    AnviLLM.block_bytes(::Oversized) = 1
+    AnviLLM.block_elems(::Oversized) = 1
+    AnviLLM.chunks_per_block(::Oversized) = 1
+    AnviLLM.workgroup(::Oversized) = 256
+    AnviLLM.rows_per_segment(::Oversized, K, M, nu) = 64
+    AnviLLM.rw_workgroup(::Oversized) = 16
+    K, M = 64, 1
+    w, x = zeros(UInt8, K * M), zeros(Float32, K)
+    @test_throws "64 rows per lane exceed the 32 lanes of a segment, with 2 segments per row" AnviLLM.launch_mv_id!(Oversized(), zeros(Float32, M), w, x, Int32[0], K, M, 0)
+    @test_throws "a workgroup of 16 threads does not hold whole segments of 32 lanes" AnviLLM.launch_mv_id_rw!(Oversized(), zeros(Float32, M), zeros(Float32, M), w, x, Int32[0], Float32[1], K, M, 0)
+    # The lanes take the row width: the form without it has no method.
+    @test_throws MethodError AnviLLM.mv_lanes(IQ3_SFormat(), 10, AnviLLM.KernelAbstractions.CPU())
+end

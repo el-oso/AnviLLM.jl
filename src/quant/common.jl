@@ -185,11 +185,11 @@ rows_per_segment(fmt, K, M, nu, backend) = rows_per_segment(fmt, K, M, nu)
 # reduction width a lane reads the activations of a run of chunks while lanes on other rows
 # of its wavefront read the same lines, and it fetches each chunk only when it multiplies it,
 # leaving the registers to its `R` rows.
-mv_lanes(fmt, K, nu) = typemax(Int)
+mv_lanes(fmt, K::Integer, nu::Integer) = typemax(Int)
 mv2_lanes(fmt, nu) = typemax(Int)
 # The lanes on `backend`: `mv_lanes(fmt, K, nu)` and `mv2_lanes(fmt, nu)` unless the backend's
 # extension defines a method.
-mv_lanes(fmt, K, nu, backend) = mv_lanes(fmt, K, nu)
+mv_lanes(fmt, K::Integer, nu::Integer, backend) = mv_lanes(fmt, K, nu)
 mv2_lanes(fmt, nu, backend) = mv2_lanes(fmt, nu)
 
 # Segments sharing each row (`mv_id!`'s `SK`): doubled while the launch would keep fewer
@@ -365,6 +365,8 @@ function launch_mv_id_rw!(fmt, ystage::DenseVec{Float32}, yout::DenseVec{Float32
     backend = KernelAbstractions.get_backend(w)
     Lphys, nreps = tiling(L, backend)
     WG = rw_workgroup(fmt)
+    # Each of the workgroup's segments reduces one slot over `Lphys` lanes.
+    WG >= Lphys && iszero(WG % Lphys) || throw(ArgumentError(lazy"a workgroup of $WG threads does not hold whole segments of $Lphys lanes"))
     kern = mv_id_rw!(backend, WG)
     kern(yout, w, x, ids, rw, fmt, nu, Val(K), Val(M), Val(xstride), Val(Lphys), Val(nreps), Val(WG), backend; ndrange = padded_groups(M, WG) * WG)
     return nothing
