@@ -124,7 +124,6 @@ from plain decoding is possible at a near-tie.
 
 ## In the server
 
-
 `anvillm serve --draft FILE` decodes every reply this way; see [Server](server.md). A DFlash drafter file is
 selected by its architecture, or by `--spec-type draft-dflash` / `draft-dflash2`.
 

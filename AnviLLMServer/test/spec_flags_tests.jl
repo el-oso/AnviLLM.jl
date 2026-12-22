@@ -107,6 +107,10 @@ end
     @test o[:draft_max] == 5 && o[:draft_min] == 1 && o[:draft_p_min] == 0.25 && o[:draft_sampling] === :probabilistic
     _, o = S.parse_serve_args(["m.gguf", "--spec-draft-p-min", "0"])
     @test o[:draft_p_min] == 0.0
+    @test S.parse_serve_args(["m.gguf", "--spec-draft-n-max", "0"])[2][:draft_max] == 0
+    @test S.parse_serve_args(["m.gguf", "--draft-max", "0"])[2][:draft_max] == 0
+    @test_throws "needs an integer of at least 0" S.parse_serve_args(["m.gguf", "--spec-draft-n-max", "-1"])
+    @test_throws "need a draft file" S.serve("m.gguf"; draft_min = 3)
     @test_throws "needs an integer of at least 0" S.parse_serve_args(["m.gguf", "--spec-draft-n-min", "-1"])
     @test_throws "needs a number from 0 to 1" S.parse_serve_args(["m.gguf", "--spec-draft-p-min", "2"])
     @test_throws "greedy or probabilistic" S.parse_serve_args(["m.gguf", "--spec-draft-sampling", "beam"])
@@ -120,7 +124,8 @@ end
 
     mktempdir() do dir
         d16 = DFlashDrafts.drafter(dir, "d16.gguf"; block = 16)
-        @test_logs (:warn, r"--draft-max 20.*block of 16.*15") @test S.clamp_draft_max(d16, 20) == 15
+        @test_logs (:warn, r"--draft-max is 20.*block of 16.*using 15") @test S.clamp_draft_max(d16, 20) == 15
+        @test_logs (:warn, r"draft_max in the override file of model m is 16") @test S.clamp_draft_max(d16, 16, "draft_max in the override file of model m") == 15
         @test_logs @test S.clamp_draft_max(d16, 15) == 15
         @test_logs @test S.clamp_draft_max(d16, 3) == 3
         @test_logs @test S.clamp_draft_max("missing.gguf", 20) == 20
@@ -135,6 +140,6 @@ end
     mktempdir() do dir
         plain = DFlashDrafts.drafter(dir, "plain.gguf"; selector = false)
         @test_throws "the DFLASH variant" S.spec_lookup("draft-dflash2", plain, (;))
-        @test isnothing(S.spec_lookup("draft-dflash", plain, (;)))
+        @test_throws "draft-dflash needs a DFLASH2 drafter; $plain is the DFLASH variant" S.spec_lookup("draft-dflash", plain, (;))
     end
 end

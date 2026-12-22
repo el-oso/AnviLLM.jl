@@ -255,6 +255,8 @@ each set with the Float16 scratch of its widest matrix product. `snapshot` is wh
 adds: the rings and their records.
 """
 function dflash_layout(draft, f, chunk::Integer, snapshots::Integer)
+    variant = AnviLLM.dflash_variant(draft)
+    variant === :DFLASH2 || throw(ArgumentError(lazy"the DFlash drafter is the $variant variant; only DFLASH2 is supported"))
     dm, md = draft.metadata, f.metadata
     key(k) = Int(dm["dflash.$k"])
     E, nl, hd = key("embedding_length"), key("block_count"), key("attention.key_length")
@@ -524,7 +526,8 @@ function read_override(path::AbstractString)
         k in OVERRIDE_KEYS || bad("unknown key $k (known: $(join(OVERRIDE_KEYS, ", ")))")
     end
     haskey(t, "alias") && !(t["alias"] isa String && !isempty(t["alias"])) && bad("alias must be a non-empty string")
-    for k in ("ctx", "draft_max", "expert_cache_mib")
+    haskey(t, "draft_max") && !(t["draft_max"] isa Integer && t["draft_max"] >= 0) && bad("draft_max must be a non-negative integer (0: no speculation)")
+    for k in ("ctx", "expert_cache_mib")
         haskey(t, k) && !(t[k] isa Integer && t[k] >= 1) && bad("$k must be a positive integer")
     end
     if haskey(t, "draft")
@@ -712,17 +715,25 @@ function discover_models!(
         own = Symbol(arch) in draftable && has_draft_block(f)
         draft = get(o, "draft", own ? p : Symbol(arch) in draftable ? sidecar_draft(p => f, drafts) : nothing)
         draft === false && (draft = nothing)
-        draft_max = isnothing(draft) ? 0 : get(o, "draft_max", get(DEFAULT_DRAFT_MAX, arch, 0))
+        # A `draft` the override file names runs with the CLI's default of 2 proposals when the architecture has no default.
+        draft_max = isnothing(draft) ? 0 : get(o, "draft_max", get(DEFAULT_DRAFT_MAX, arch, haskey(o, "draft") ? 2 : 0))
         iszero(draft_max) && (draft = nothing)
         # `spec_type` picks the sources of drafts as `--spec-type` does: the head only with `draft-mtp`.
         spec_type = get(o, "spec_type", nothing)
         lookup_options = (; (Symbol(k) => o[k] for k in (LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS...) if haskey(o, k))...)
+        # `draft_max = 0` turns speculation off: the keys that configure it are logged and dropped.
+        speculation_off = iszero(get(o, "draft_max", 1))
+        if speculation_off
+            ignored = [k for k in ("spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "draft_min", "draft_p_min", "draft_sampling") if haskey(o, k)]
+            isempty(ignored) || println(log, "model ", id, ": draft_max = 0 turns speculation off; ignoring ", join(ignored, ", "), " in ", override_path(p))
+            spec_type, lookup_options = nothing, (;)
+        end
         lookup_max = 0
         if !isnothing(spec_type)
             types, mtp, dflash = AnviLLM.spec_types_from_names(spec_type)
             kind = draft_kind(draft)
             if (mtp || !isnothing(dflash)) && isnothing(draft)
-                err = something(err, "spec_type names $(mtp ? "draft-mtp" : "draft-dflash"), but $p has no draft $(mtp ? "head" : "file")")
+                err = something(err, "spec_type names $(mtp ? "draft-mtp" : "a DFlash drafter"), but $p has no draft $(mtp ? "head" : "file") (set draft in the override file)")
             elseif !(kind === :dflash ? !isnothing(dflash) : mtp)
                 draft = nothing
                 draft_max = 0
@@ -744,8 +755,10 @@ function discover_models!(
                 end
             end
         end
-        draft_max = clamp_draft_max(draft, draft_max)
-        draft_options = (; (Symbol(k) => (k == "draft_sampling" ? Symbol(o[k]) : o[k]) for k in ("draft_min", "draft_p_min", "draft_sampling") if haskey(o, k))...)
+        draft_max = clamp_draft_max(draft, draft_max, haskey(o, "draft_max") ? "draft_max in the override file of model $id" : "the default draft_max of model $id")
+        draft_options = (; (Symbol(k) => (k == "draft_sampling" ? Symbol(o[k]) : o[k]) for k in ("draft_min", "draft_p_min", "draft_sampling") if haskey(o, k) && !speculation_off)...)
+        draft_kind(draft) === :dflash || isempty(draft_options) ||
+            (err = something(err, "draft_min, draft_p_min and draft_sampling apply to a DFlash drafter; $id has $(isnothing(draft) ? "none" : "a draft head")"))
         cache_k = cache_format(get(o, "cache_type_k", cache_type_k))
         cache_v = cache_format(get(o, "cache_type_v", cache_type_v))
         expert_cache_mib = get(o, "expert_cache_mib", nothing)
@@ -1017,15 +1030,14 @@ function device_free()
 end
 
 """
-    load_engine(entry; chunk = 512, margin = MARGIN) -> Engine
+    load_engine(entry; chunk = 512, margin = MARGIN, free = device_free) -> Engine
 
 Loads `entry` with the largest context that fits ([`fit_context`](@ref)): estimated from the
 free device memory before loading (the context the weights are loaded and compiled for), then
 computed from the free memory once the weights and the draft head are on the device. A
-context set by the override file is checked against the same memory instead.
+context set by the override file is checked against the same memory instead. `free` returns the free device memory in bytes.
 """
-function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARGIN)
-    free = device_free
+function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARGIN, free = device_free)
     if isnothing(e.ctx)
         ctx = fit_context(free(), e.layout; margin, trained = e.trained)
         fit = () -> fit_context(free(), e.layout; margin, trained = e.trained, loaded = true)

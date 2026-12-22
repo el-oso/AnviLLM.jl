@@ -294,6 +294,8 @@ function Engine(
     checkpoint_min_step >= 0 || throw(ArgumentError(lazy"checkpoint_min_step = $checkpoint_min_step must not be negative"))
     cache_ram_mib >= -1 || throw(ArgumentError(lazy"cache_ram_mib = $cache_ram_mib must be at least -1 (-1: no limit, 0: no prompt cache)"))
     draft_max >= 1 || throw(ArgumentError(lazy"draft_max = $draft_max must be at least 1"))
+    isnothing(draft) && (draft_min != 0 || draft_p_min != 0 || draft_sampling !== :greedy) &&
+        throw(ArgumentError("draft_min, draft_p_min and draft_sampling need a draft file"))
     # The most tokens a step proposes: the head's chain, or the longest lookup draft that fits.
     nspec = isnothing(lookup) ? draft_max : max(isnothing(draft) ? 0 : draft_max, AnviLLM.lookup_limit(lookup))
     isnothing(draft) && isnothing(lookup) || nspec < chunk || throw(
