@@ -213,8 +213,12 @@ Gives the draft head's speculator (`draft`, `nothing` without a head) the target
 """
 restore_pending!(draft, point) = isnothing(draft) ? nothing : copyto!(draft.speculator.pending, point.pending)
 
-# The draft head's state, `nothing` without a head (a lookup alone drafts without one).
-draft_state(e) = isnothing(e.draft) ? nothing : e.draft.state
+# The drafter state the prompt cache saves with the target's (`AnviLLM.save_sequence`): an MTP head's model
+# state or a DFlash drafter's state; `nothing` without one (a lookup alone drafts without one).
+draft_state(e) = isnothing(e.draft) ? nothing : sequence_part(e.draft.state)
+sequence_part(::Nothing) = nothing
+sequence_part(ds::AnviLLM.DraftState) = ds.st
+sequence_part(ds::AnviLLM.DFlashState) = ds
 
 """
     checkpoint_count(snapshot_bytes, ctx, ctx_checkpoints, min_step, cache_ram_mib) -> Int

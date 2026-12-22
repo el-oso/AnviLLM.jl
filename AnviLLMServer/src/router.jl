@@ -204,7 +204,8 @@ What serving the model in GGUF file `f` takes, with prompt chunks of `chunk` pos
 engine's `snapshots` and key and value caches stored in formats `cache_k` and `cache_v`.
 With `draft_max > 0`, decoding is speculative: the state keeps a trail of `draft_max + 1` copies of the recurrent states.
 With `head` (default: when `draft_max > 0`), the draft head of `draft` (a GGUF file, or `nothing` for `f`'s own) adds its weights
-(if a separate file), its one attention layer's cache and its chunk buffers; without it the drafts come from n-gram lookups alone.
+(if a separate file), its one attention layer's cache and its chunk buffers; a DFlash drafter (`draft` of architecture `dflash`)
+adds its weights and what [`dflash_layout`](@ref) counts. Without a head the drafts come from n-gram lookups alone.
 With `expert_cache_mib`, the experts of the model's own layers stay in host memory: the weights count
 the cache's `expert_cache_mib` MiB of device slots in place of them.
 `expert_static_mib` MiB of further device slots hold the experts that stay on the device (`AnviLLM.load_model`).
@@ -226,14 +227,59 @@ function memory_layout(
     AnviLLM.keeps_embedding_on_host(f) && (weights -= length(GGUFForge.raw_tensor_bytes(f, "token_embd.weight")))
     isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f))
     weights += Int(expert_static_mib) << 20
-    if head
+    snapshot = snapshot_bytes(attention, recurrent, chunk; cache_k, cache_v)
+    if head && !isnothing(draft) && get(draft.metadata, "general.architecture", nothing) == "dflash"
+        dp, df, ds = dflash_layout(draft, f, chunk, snapshots)
+        per_position += dp
+        fixed += df
+        snapshot += ds
+        weights += tensor_bytes(draft)
+    elseif head
         # The head is one full-attention layer of the target's shape (qwen35's nextn block).
         hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v, reach = dense_reach(md))
         per_position += hp + indexer_bytes(md, chunk; head = true, cache_k)
         fixed += hf + scratch_bytes(md, chunk, 0)
         isnothing(draft) || (weights += tensor_bytes(draft))
     end
-    return MemoryLayout(weights, per_position, fixed, snapshot_bytes(attention, recurrent, chunk; cache_k, cache_v))
+    return MemoryLayout(weights, per_position, fixed, snapshot)
+end
+
+"""
+    dflash_layout(draft, f, chunk, snapshots) -> (per_position, fixed, snapshot)
+
+The device bytes the DFlash drafter file `draft` adds to serving the target file `f` (its weights
+aside): its Float16 keys and values (a full layer's per position; a sliding layer's ring of
+`window + chunk - 1` positions in the state and in each of the `snapshots`), the target's capture of
+the drafter's target layers, the inject buffers for `chunk` positions and the draft block's buffers,
+each set with the Float16 scratch of its widest matrix product. `snapshot` is what one snapshot
+adds: the rings and their records.
+"""
+function dflash_layout(draft, f, chunk::Integer, snapshots::Integer)
+    dm, md = draft.metadata, f.metadata
+    key(k) = Int(dm["dflash.$k"])
+    E, nl, hd = key("embedding_length"), key("block_count"), key("attention.key_length")
+    nq, nk = key("attention.head_count") * hd, key("attention.head_count_kv") * hd
+    window = Int(get(dm, "dflash.attention.sliding_window", 0))
+    sliding = window > 0 ? count(Bool, dm["dflash.attention.sliding_window_pattern"]) : 0
+    kv, ring = 2 * 2 * nk, window + chunk - 1
+    per_position = kv * (nl - sliding)
+    snapshot = sliding * (kv + sizeof(Int)) * ring
+    capture = 4 * chunk * length(dm["dflash.target_layers"]) * Int(md["$(md["general.architecture"]).embedding_length"])
+    inject = 4 * chunk * (E + 2nk + 1)
+    T, k, r = Int(get(dm, "dflash.block_size", 16)), key("selector_top_k"), key("selector_rank")
+    n, V = T - 1, length(md["tokenizer.ggml.tokens"])
+    cd = 2 * key("conv_kernel_size") * (E ÷ key("conv_group_size"))
+    npred = 1 + (n - 1) * k
+    block = 4 * (T * (2 + 3E + cd + 2nq + 2nk + 2key("feed_forward_length")) + n * (E + V + 3k + r + r * k + k + k^2) + npred * (1 + r))
+    # The packed matmul operands: the inject's products over `chunk` columns, the block's over `T`.
+    fmt(g, name) = (AnviLLM.quant_format(GGUFForge.tensor_meta(g, name).dtype), Int(GGUFForge.tensor_meta(g, name).dims[end]))
+    packed(T, ws) = 2 * maximum(((fm, K),) -> AnviLLM.matmul_scratch_length(fm, K, T), ws)
+    mats(s) = [fmt(draft, "blk.$L.$s.weight") for L in 0:(nl - 1)]
+    inject += packed(chunk, [fmt(draft, "fc.weight"); mats("attn_k"); mats("attn_v")])
+    output = haskey(f.index, "output.weight") ? "output.weight" : "token_embd.weight"
+    names = ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down", "attn_conv_proj", "ffn_conv_proj")
+    block += packed(T, [fmt(f, output); fmt(draft, "selector_hidden.weight"); reduce(vcat, mats.(names))])
+    return per_position, sliding * kv * ring * (1 + snapshots) + capture + inject + block, snapshot
 end
 
 # Context lengths are multiples of this: fewer distinct cache sizes to tune attention for.
@@ -310,7 +356,7 @@ of its override file, `error`, a problem with its override file reported when th
 is requested, the key and value cache formats, `draft_vocab`, the token id list the draft
 head is limited to (`nothing`: the whole vocabulary), the `context_shift`, `keep`, `expert_cache_mib`, `ctx_checkpoints`,
 `checkpoint_min_step` and `cache_ram_mib` settings, and the expert store options `expert_static_mib`, `expert_host_mib`
-and `expert_calibration`,  of [`Engine`](@ref).
+and `expert_calibration`, of [`Engine`](@ref), and the `draft_options` that go with a DFlash `draft`.
 """
 struct ModelEntry
     id::String
@@ -339,11 +385,13 @@ struct ModelEntry
     expert_static_mib::Int
     expert_host_mib::Int
     expert_calibration::Union{Nothing, String}
+    draft_options::NamedTuple           # `draft_min`, `draft_p_min` and `draft_sampling` of `Engine`, as the override file gives them
 end
 ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING, nothing, (;))
 ModelEntry(args::Vararg{Any, 18}) = ModelEntry(args..., nothing, (;))
 ModelEntry(args::Vararg{Any, 20}) = ModelEntry(args..., DEFAULT_CTX_CHECKPOINTS, DEFAULT_CHECKPOINT_MIN_STEP, DEFAULT_CACHE_RAM_MIB)
 ModelEntry(args::Vararg{Any, 23}) = ModelEntry(args..., 0, 0, nothing)
+ModelEntry(args::Vararg{Any, 26}) = ModelEntry(args..., (;))
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
@@ -433,7 +481,7 @@ end
 # The n-gram options of `AnviLLM.Lookup` by their llama.cpp flag names with underscores (`spec_ngram_mod_n_match`), and its cache files.
 const LOOKUP_INT_KEYS = Tuple(replace(n[3:end], '-' => '_') for n in LOOKUP_INT_FLAGS)
 const LOOKUP_FILE_KEYS = ("lookup_cache_static", "lookup_cache_dynamic")
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", ROPE_OVERRIDE_KEYS...)
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_min", "draft_p_min", "draft_sampling", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", ROPE_OVERRIDE_KEYS...)
 # The request fields an override file's `sampling` table sets, and those of them that are counts.
 const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty_last_n", "min_keep")
 const SAMPLING_KEYS = (
@@ -448,6 +496,8 @@ const SAMPLING_KEYS = (
 The settings in the override file `path`, read with the TOML standard library: `alias`
 (the model's id in the API; the file name stays an alias), `ctx`, `draft` (a GGUF file,
 relative to the override file's directory, or `false` for no drafting), `draft_max`,
+`draft_min` (an integer of at least 0), `draft_p_min` (a number from 0 to 1) and `draft_sampling` (`"greedy"` or `"probabilistic"`), as
+`--spec-draft-n-min`, `--spec-draft-p-min` and `--spec-draft-sampling` for a DFlash `draft`,
 `draft_vocab` (a token id list file for `AnviLLM.read_draft_vocab`, relative to the same
 directory), a `sampling` table of request defaults, `cache_type_k`/`cache_type_v` (names as
 [`cache_format`](@ref) takes them), and `context_shift` (a boolean) and `keep` (an integer of at
@@ -485,6 +535,12 @@ function read_override(path::AbstractString)
         elseif d !== false
             bad("draft must be a file name or false")
         end
+    end
+    haskey(t, "draft_min") && !(t["draft_min"] isa Integer && t["draft_min"] >= 0) && bad("draft_min must be a non-negative integer")
+    haskey(t, "draft_p_min") && !(t["draft_p_min"] isa Real && !(t["draft_p_min"] isa Bool) && 0 <= t["draft_p_min"] <= 1) && bad("draft_p_min must be a number from 0 to 1")
+    haskey(t, "draft_sampling") && !(t["draft_sampling"] in ("greedy", "probabilistic")) && bad("draft_sampling must be \"greedy\" or \"probabilistic\"")
+    for k in ("draft_min", "draft_p_min", "draft_sampling")
+        haskey(t, k) && get(t, "draft", nothing) === false && bad("$k needs a draft file")
     end
     for k in ("expert_static_mib", "expert_host_mib")
         haskey(t, k) && !(t[k] isa Integer && t[k] >= 0) && bad("$k must be a non-negative integer")
@@ -663,12 +719,20 @@ function discover_models!(
         lookup_options = (; (Symbol(k) => o[k] for k in (LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS...) if haskey(o, k))...)
         lookup_max = 0
         if !isnothing(spec_type)
-            types, mtp = AnviLLM.spec_types_from_names(spec_type)
-            if !mtp
+            types, mtp, dflash = AnviLLM.spec_types_from_names(spec_type)
+            kind = draft_kind(draft)
+            if (mtp || !isnothing(dflash)) && isnothing(draft)
+                err = something(err, "spec_type names $(mtp ? "draft-mtp" : "draft-dflash"), but $p has no draft $(mtp ? "head" : "file")")
+            elseif !(kind === :dflash ? !isnothing(dflash) : mtp)
                 draft = nothing
                 draft_max = 0
-            elseif isnothing(draft)
-                err = something(err, "spec_type names draft-mtp, but $p has no draft head")
+            else
+                try
+                    spec_lookup(spec_type, draft, (;))
+                catch e
+                    e isa ArgumentError || rethrow()
+                    err = something(err, e.msg)
+                end
             end
             if !isempty(types) && isnothing(err)
                 try
@@ -680,6 +744,8 @@ function discover_models!(
                 end
             end
         end
+        draft_max = clamp_draft_max(draft, draft_max)
+        draft_options = (; (Symbol(k) => (k == "draft_sampling" ? Symbol(o[k]) : o[k]) for k in ("draft_min", "draft_p_min", "draft_sampling") if haskey(o, k))...)
         cache_k = cache_format(get(o, "cache_type_k", cache_type_k))
         cache_v = cache_format(get(o, "cache_type_v", cache_type_v))
         expert_cache_mib = get(o, "expert_cache_mib", nothing)
@@ -716,7 +782,7 @@ function discover_models!(
                 trained, layout, sampling, err,
                 cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib, entry_rp, spec_type, lookup_options,
                 Int(get(o, "ctx_checkpoints", ctx_checkpoints)), Int(get(o, "checkpoint_min_step", checkpoint_min_step)), entry_cache_ram,
-                expert_static_mib, expert_host_mib, expert_calibration,
+                expert_static_mib, expert_host_mib, expert_calibration, draft_options,
             )
         )
         println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
@@ -900,6 +966,9 @@ function router_models_json(r::Router)
             args = Any[]
             isnothing(ctx) || append!(args, ["--ctx", string(ctx)])
             isnothing(e.draft) || append!(args, ["--draft", e.draft, "--draft-max", string(e.draft_max)])
+            for (key, flag) in ((:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_sampling, "--spec-draft-sampling"))
+                haskey(e.draft_options, key) && append!(args, [flag, string(e.draft_options[key])])
+            end
             isnothing(e.spec_type) || append!(args, ["--spec-type", e.spec_type])
             isnothing(e.expert_cache_mib) || append!(args, ["--expert-cache-mib", string(e.expert_cache_mib)])
             e.expert_static_mib > 0 && append!(args, ["--expert-static-mib", string(e.expert_static_mib)])
@@ -966,13 +1035,13 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
     end
     lookup = nothing
     if !isnothing(e.spec_type)
-        types, _ = AnviLLM.spec_types_from_names(e.spec_type)
+        types, _, _ = AnviLLM.spec_types_from_names(e.spec_type)
         isempty(types) || (lookup = AnviLLM.Lookup(types; e.lookup_options...))
     end
     return Engine(
         e.path; ctx, chunk, alias = e.id, lookup, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
         e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.expert_static_mib, e.expert_host_mib, e.expert_calibration, e.rope,
-        e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib,
+        e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib, e.draft_options...,
     )
 end
 

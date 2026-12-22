@@ -20,7 +20,7 @@ const DFLASH_UNSUPPORTED_LAYER_TENSORS = (
     "post_ffw_norm.weight", "layer_output_scale.weight", "attn_sinks.weight", "ctx_mix.weight",
 )
 const DFLASH_UNSUPPORTED_KEYS = (
-    "logit_scale", "final_logit_softcapping", "embedding_scale", "attention.scale", "attention.value_scale",
+    "final_logit_softcapping", "embedding_scale", "attention.scale", "attention.value_scale",
     "selector_softcap_after_correction", "rope.dimension_sections", "attention.rope_pattern",
 )
 
@@ -117,6 +117,9 @@ function check_dflash(f::GGUFForge.GGUFFile, target::Model)
     for k in DFLASH_UNSUPPORTED_KEYS
         haskey(md, "dflash." * k) && throw(ArgumentError(lazy"the drafter has the key dflash.$k, which is not supported"))
     end
+    # llama.cpp scales the logits the selector reads by `logit_scale` unless it is 0; 1 leaves them unchanged.
+    scale = get(md, "dflash.logit_scale", 1)
+    scale in (0, 1) || throw(ArgumentError(lazy"the drafter's dflash.logit_scale is $scale; only 1 (or 0, no scale) is supported"))
     for k in keys(md)
         startswith(k, "dflash.rope.scaling.") && throw(ArgumentError(lazy"the drafter has the key $k, which is not supported"))
     end
@@ -156,6 +159,11 @@ function check_dflash(f::GGUFForge.GGUFFile, target::Model)
         throw(ArgumentError(lazy"selector_top_k = $topk needs a row of $(topk + topk^2) values within the embedding width $E"))
     sK, sM = dflash_dims(f, "selector_hidden.weight")
     sK == E && sM == rank || throw(ArgumentError(lazy"selector_hidden.weight is $sK by $sM, not $E by selector_rank = $rank"))
+    for name in ("selector_predecessor.weight", "selector_successor.weight")
+        fmt = quant_format(GGUFForge.tensor_meta(f, name).dtype)
+        fmt isa BF16Format || iszero(rank % block_elems(fmt)) ||
+            throw(ArgumentError(lazy"$name is $fmt, whose blocks of $(block_elems(fmt)) values do not divide selector_rank = $rank; such a table must be BF16"))
+    end
     kernel, group = Int(key("conv_kernel_size")), Int(key("conv_group_size"))
     (group > 0 && iszero(E % group)) || throw(ArgumentError(lazy"conv_group_size = $group does not divide the embedding width $E"))
     for L in 0:(nl - 1), s in ("attn", "ffn")
@@ -251,6 +259,10 @@ function bf16_rows!(out::DenseVec{Float32}, w::DenseVec{UInt32}, rows::DenseVec{
     return out
 end
 
+# Rows `rows` (0-based, on the device and in range) of the selector table `w`, `w.K` values each, as `Float32`s.
+table_rows!(out, w::QWeight{<:Any, BF16Format}, rows) = bf16_rows!(out, w.data, rows, w.K)
+table_rows!(out, w::QWeight, rows) = launch_dequant_rows!(w.fmt, out, w.data, rows, w.K)
+
 """
     release!(head::DFlashHead) -> nothing
 
@@ -278,6 +290,10 @@ to `chunk` positions at once (`chunk` at least the head's `block_size`). `caches
 `ctx` positions. The buffers of [`draft_block!`](@ref) for a block of `head.block_size` positions
 are part of the state. Throws when the arrays would not fit in the free device memory. The arrays
 are placed on the device of `head`.
+
+The sequence's injected positions are `0:ds.valid[] - 1`: [`inject!`](@ref) extends them when it
+writes at `ds.valid[]` or before it, and [`truncate_injected!`](@ref) shortens them. Saving or
+restoring the drafter's state takes `valid` with the caches and `slot_pos`.
 """
 struct DFlashState{C <: Tuple, A, P, I, B <: NamedTuple}
     caches::C
@@ -289,6 +305,7 @@ struct DFlashState{C <: Tuple, A, P, I, B <: NamedTuple}
     blk::B
     slot_pos::Vector{Vector{Int}}
     last_n::Base.RefValue{Int}
+    valid::Base.RefValue{Int}
     ctx::Int
     chunk::Int
     topk::Int
@@ -324,7 +341,7 @@ function DFlashState(head::DFlashHead, target::Model; ctx::Integer, chunk::Integ
         scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk), (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...))
         DFlashState(
             caches, td(zeros(Float32, chunk * E)), td(zeros(Float32, chunk * nk)), td(zeros(Float32, chunk * nk)),
-            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head), [fill(-1, c.nslots) for c in caches], Ref(0), Int(ctx), Int(chunk), head.topk,
+            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head), [fill(-1, c.nslots) for c in caches], Ref(0), Ref(0), Int(ctx), Int(chunk), head.topk,
         )
     end
 end
@@ -355,6 +372,10 @@ through `fc` and the encoder norm; every layer's `attn_k` and `attn_v` then read
 no layer norm or convolution, the keys are normed per head and rotated at their own position, and
 the values are stored as they are. All `T` columns are multiplied at once. `T` must be at most
 `ds.chunk` and `pos + T` at most `ds.ctx`.
+
+When `pos` is at most `ds.valid[]`, the written positions continue the sequence and
+`ds.valid[]` becomes `pos + T` (cells of later positions belong to a sequence this one
+replaces); after a gap it is left as it is.
 """
 function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVec{Float32}, pos::Integer, T::Integer)
     0 < T <= ds.chunk || throw(ArgumentError(lazy"T = $T must be in 1:$(ds.chunk)"))
@@ -376,7 +397,111 @@ function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVec{Float32}, po
     for (record, c) in zip(ds.slot_pos, ds.caches), p in pos:(pos + T - 1)
         record[p % c.nslots + 1] = p
     end
+    # Positions after a gap do not extend the sequence's injected ones.
+    pos <= ds.valid[] && (ds.valid[] = pos + T)
     return ds
+end
+
+"""
+    truncate_injected!(ds::DFlashState, len) -> ds
+
+Forgets the injected cells of positions `len` and later: `ds.valid[]` becomes at most `len`, and
+[`draft_block!`](@ref) refuses a block that would attend one of those cells until `inject!`
+writes it again.
+"""
+function truncate_injected!(ds::DFlashState, len::Integer)
+    len >= 0 || throw(ArgumentError(lazy"cannot keep $len positions"))
+    for record in ds.slot_pos
+        replace!(p -> p >= len ? -1 : p, record)
+    end
+    ds.valid[] = min(ds.valid[], Int(len))
+    return ds
+end
+
+# --- Saving and restoring the drafter's state ---------------------------------------------
+
+"""
+    DFlashSaved
+
+A copy of the sequence state of a [`DFlashState`](@ref): its caches as a [`Snapshot`](@ref) or a
+[`SequenceSave`](@ref) copies a target's (a snapshot holds the sliding layers' rings, a sequence save
+also the other layers' first `len` positions), the ring records `slot_pos` of the same cells (a
+record of a layer whose cells a snapshot leaves out is empty), and the injected length `valid`.
+"""
+mutable struct DFlashSaved{R}
+    caches::R
+    slot_pos::Vector{Vector{Int}}
+    valid::Int
+end
+
+# The cells of the first `len` positions and their records; a ring's whole. A full layer's cells before
+# a snapshot's position stay in place until it is restored (only later positions are written), so a
+# snapshot (`len = 0`) needs no record of them.
+saved_records(ds::DFlashState, len) = [r[1:(c.nslots < ds.ctx ? c.nslots : len)] for (r, c) in zip(ds.slot_pos, ds.caches)]
+
+saved_state(ds::DFlashState, nctx, dup) = DFlashSaved(saved_state(ds.caches, ds.ctx, dup), saved_records(ds, 0), ds.valid[])
+saved_state(s::DFlashSaved, nctx, dup) = DFlashSaved(saved_state(s.caches, nctx, dup), deepcopy(s.slot_pos), s.valid)
+sequence_state(ds::DFlashState, nctx, len, take) = DFlashSaved(sequence_state(ds.caches, ds.ctx, len, take), saved_records(ds, len), ds.valid[])
+
+function transfer_state!(dst::DFlashSaved, src::DFlashState)
+    transfer_state!(dst.caches, src.caches)
+    foreach((d, s) -> copyto!(d, 1, s, 1, length(d)), dst.slot_pos, src.slot_pos)
+    dst.valid = src.valid[]
+    return nothing
+end
+function transfer_state!(dst::DFlashState, src::DFlashSaved)
+    transfer_state!(dst.caches, src.caches)
+    foreach((d, s) -> copyto!(d, 1, s, 1, length(s)), dst.slot_pos, src.slot_pos)
+    dst.valid[] = src.valid
+    return nothing
+end
+function restore_sequence!(dst::DFlashState, src::DFlashSaved)
+    restore_sequence!(dst.caches, src.caches)
+    foreach((d, s) -> copyto!(d, 1, s, 1, length(s)), dst.slot_pos, src.slot_pos)
+    dst.valid[] = src.valid
+    return nothing
+end
+
+free_arrays!(s::DFlashSaved) = free_arrays!(s.caches)
+tree_nbytes(s::DFlashSaved) = tree_nbytes(s.caches) + sum(sizeof, s.slot_pos; init = 0)
+
+"""
+    snapshot(st::ModelState, ds::DFlashState; host = false) -> Snapshot
+
+A [`Snapshot`](@ref) of the target's state `st` and of its DFlash drafter's `ds` together: the
+drafter's rings, ring records and injected length go with the target's non-rollbackable parts.
+[`snapshot!`](@ref), [`restore!`](@ref) and
+[`snapshot_nbytes`](@ref) take both states as well; with `nothing` for `ds` they are the target's
+alone. After `restore!`, [`truncate_injected!`](@ref) at the snapshot's position forgets the
+drafter's cells of later positions.
+"""
+snapshot(st::ModelState, ds::DFlashState; host::Bool = false) = Snapshot(saved_state(((st.states, st.aux), ds), st.nctx, host ? Array : copy))
+snapshot(st::ModelState, ::Nothing; host::Bool = false) = snapshot(st; host)
+snapshot!(snap::Snapshot, st::ModelState, ds::DFlashState) = (transfer_state!(snap.saved, ((st.states, st.aux), ds)); snap)
+snapshot!(snap::Snapshot, st::ModelState, ::Nothing) = snapshot!(snap, st)
+restore!(st::ModelState, ds::DFlashState, snap::Snapshot) = (transfer_state!(((st.states, st.aux), ds), snap.saved); st)
+restore!(st::ModelState, ::Nothing, snap::Snapshot) = restore!(st, snap)
+function snapshot_nbytes(st::ModelState, ds::DFlashState)
+    n = Ref(0)
+    saved = saved_state(ds, ds.ctx, a -> (n[] += sizeof(a); a))
+    return snapshot_nbytes(st) + n[] + sum(sizeof, saved.slot_pos; init = 0)
+end
+snapshot_nbytes(st::ModelState, ::Nothing) = snapshot_nbytes(st)
+
+"""
+    save_sequence(ds::DFlashState, len) -> SequenceSave
+
+The DFlash drafter's sequence state after its first `len` positions in host memory, as
+[`save_sequence`](@ref) copies a target's: every layer's cells of those positions (a ring's
+whole), their ring records and the injected length. [`load_sequence!`](@ref) puts it back and
+[`sequence_nbytes`](@ref) counts it.
+"""
+save_sequence(ds::DFlashState, len::Integer) = SequenceSave(sequence_state(ds, ds.ctx, len, host_prefix), Int(len))
+load_sequence!(ds::DFlashState, save::SequenceSave) = (restore_sequence!(ds, save.saved); ds)
+function sequence_nbytes(ds::DFlashState, len::Integer)
+    c = ByteCount(Ref(0))
+    sequence_state(ds.caches, ds.ctx, len, (a, n) -> host_prefix(c, a, n))
+    return c.n[] + sum(c -> sizeof(Int) * (c.nslots < ds.ctx ? c.nslots : len), ds.caches; init = 0)
 end
 
 # --- The draft pass -------------------------------------------------------------------------
@@ -387,7 +512,7 @@ end
 # feed-forward gate and up activations; the final hidden rows `res` of rows 1..n, their `logits`, the
 # top-k candidates `cand` with their logits `unary`, the selector's `sgate`, the predecessor ids `pids`
 # (the anchor, then the candidates of rows 1..n-1) with their table rows `prows`, the successors' `srows`,
-# and the lattice `lat` of `k + k^2` values per row.
+# and the lattice `lat` of `k + k^2` values per row; `probs`, the probabilities of a sampled draft's candidates.
 function block_buffers(td, head::DFlashHead)
     T, E, k, r = head.block_size, head.nembd, head.topk, head.rank
     n = T - 1
@@ -403,7 +528,7 @@ function block_buffers(td, head::DFlashHead)
         tok = i32(T), bpos = i32(T), x = f32(E * T), h = f32(E * T), o = f32(E * T), dyn = f32(cd * T), q = f32(nq * T), kb = f32(nk * T),
         vb = f32(nk * T), att = f32(nq * T), gate = f32(ff * T), up = f32(ff * T), res = f32(E * n), logits = f32(head.output.M * n),
         cand = i32(k * n), unary = f32(k * n), sgate = f32(r * n), pids = i32(npred), prows = f32(r * npred), srows = f32(r * k * n),
-        lat = f32(n * (k + k * k)), packed = td(zeros(Float16, scratch)),
+        lat = f32(n * (k + k * k)), probs = f32(k * n), packed = td(zeros(Float16, scratch)),
     )
 end
 
@@ -711,8 +836,8 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
     copyto!(pids, 1, Int32[anchor], 1, 1)
     n > 1 && copyto!(pids, 2, cand, 1, (n - 1) * k)
     prows, srows = prefix(b.prows, head.rank * length(pids)), prefix(b.srows, head.rank * k * n)
-    bf16_rows!(prows, head.selector.predecessor.data, pids, head.rank)
-    bf16_rows!(srows, head.selector.successor.data, cand, head.rank)
+    table_rows!(prows, head.selector.predecessor, pids)
+    table_rows!(srows, head.selector.successor, cand)
     lat = prefix(b.lat, n * (k + k * k))
     lattice_kernel!(get_backend(lat), 256)(lat, cand, unary, prows, srows, sgate, Val(k), head.rank; ndrange = length(lat))
     ds.last_n[] = n
@@ -748,3 +873,208 @@ function select_drafts!(drafts::AbstractVector{<:Integer}, ds::DFlashState, n::I
     end
     return count
 end
+
+"""
+    sample_drafts!(drafts, probs, ds::DFlashState, n, temperature, uniform; p_min = 0) -> Int
+
+The walk of [`select_drafts!`](@ref) with each row's token drawn instead of taken as the best: from
+`softmax(scores / temperature)` over the successors in the row of the predecessor just drawn, the
+candidates taken in the order of their token ids and `uniform()` a number in `[0, 1)` for each draw.
+Writes the tokens to `drafts[1:count]` and each drawn row's probabilities, in the order of its
+candidates in `ds.blk.cand`, to `probs[:, i]` (`probs` is `k × n` or larger, on the host), returning
+`count`. With `p_min > 0` the walk stops before a row whose largest probability is below `p_min`.
+"""
+function sample_drafts!(drafts::AbstractVector{<:Integer}, probs::AbstractMatrix{<:Real}, ds::DFlashState, n::Integer, temperature::Real, uniform; p_min::Real = 0)
+    Base.require_one_based_indexing(drafts, probs)
+    temperature > 0 || throw(ArgumentError(lazy"temperature = $temperature must be above zero"))
+    n == ds.last_n[] || throw(ArgumentError(lazy"n = $n rows, but the last draft_block! drafted $(ds.last_n[])"))
+    k = ds.topk
+    row = k + k * k
+    length(drafts) >= n || throw(ArgumentError(lazy"drafts holds $(length(drafts)) values, the walk may write $n"))
+    size(probs, 1) == k && size(probs, 2) >= n || throw(DimensionMismatch(lazy"probs is $(size(probs)), the walk needs $k by $n"))
+    lat = Array(prefix(ds.blk.lat, n * row))
+    pred = 0
+    count = 0
+    for i in 0:(n - 1)
+        s = view(lat, (i * row + k + pred * k + 1):(i * row + k + pred * k + k))
+        w = exp.((Float64.(s) .- maximum(s)) ./ temperature)
+        total = sum(w)
+        p_min > 0 && 1 / total < p_min && break
+        ids = view(lat, (i * row + 1):(i * row + k))
+        target = uniform() * total
+        # The best candidate, whose probability is not zero, when rounding leaves the target past the running sum.
+        order = sortperm(ids)
+        acc = 0.0
+        pick = argmax(s)
+        for c in order
+            acc += w[c]
+            if acc > target
+                pick = c
+                break
+            end
+        end
+        count += 1
+        drafts[count] = Int(ids[pick])
+        probs[:, count] .= w ./ total
+        pred = pick - 1
+    end
+    return count
+end
+
+# --- In the speculator ----------------------------------------------------------------------
+
+"""
+    Speculator(m, head::DFlashHead, st, ds::DFlashState; nmax = 2, block_max = min(nmax, head.block_size - 1), n_min = 0, p_min = 0, lookup = nothing, sampling = nothing, seed = 0, draft_sampling = :greedy)
+
+Speculative decoding for target `m` with the DFlash drafter `head` and its state `ds`. `st` must
+capture `head.target_layers` (`ModelState(m, to_device; chunk, capture = head.target_layers)`),
+have a chunk of more than `nmax` positions and of at most `ds.chunk`, and a context no longer than `ds.ctx`. Every target chunk the speculator
+runs is injected into `ds`: each prompt chunk whole, and of a cycle's check only the positions it keeps.
+
+A cycle drafts with one block of `block_max` masks (by default the smaller of `nmax` and
+`head.block_size - 1`) after the last token (fewer only where the block would pass the end of the target's context) and takes at most the cycle's `nmax` of the
+walk's tokens; `nmax` alone bounds the drafts of `lookup`. The walk stops before a token less
+likely than `p_min`; a walk shorter than
+`n_min` (or `head.block_size - 1`, if smaller) is dropped before the draft is cut to the cycle's `nmax`. Under sampling (see
+[`configure!`](@ref)), a draft walked greedily (`draft_sampling = :greedy`) is checked as a
+lookup draft is, each token proposed with certainty; with `draft_sampling = :probabilistic` the
+walk draws each token from the selector's scores at the sampling temperature, and that sparse
+distribution is the proposal [`verify!`](@ref) checks.
+
+A cycle refuses to start when `ds` holds fewer injected positions than the sequence has
+(`ds.valid[] < sp.n`): the positions a target ran outside the speculator (`forward!` steps, or a
+state restored without the drafter's) were never injected. `settle!` keeps `ds`'s injected
+positions to those the target keeps.
+
+As the draft head's constructor does, it frees its own buffers and throws when less than
+`DEVICE_RESERVE` of the device memory is free after its warm-up.
+"""
+function Speculator(
+        m::Model, head::DFlashHead, st::ModelState, ds::DFlashState; nmax::Integer = 2, block_max::Integer = min(nmax, head.block_size - 1), n_min::Integer = 0, p_min::Real = 0,
+        lookup::Union{Nothing, Lookup} = nothing, sampling::Union{Nothing, SamplingParams} = nothing, seed::Integer = 0, draft_sampling::Symbol = :greedy,
+    )
+    nmax >= 0 || throw(ArgumentError(lazy"nmax = $nmax must not be negative"))
+    block_max + 1 <= head.block_size || throw(ArgumentError(lazy"block_max = $block_max drafts and the last token do not fit the drafter's block of $(head.block_size)"))
+    0 <= block_max <= nmax || throw(ArgumentError(lazy"block_max = $block_max must be between 0 and nmax = $nmax"))
+    isnothing(st.pre) && throw(ArgumentError("the target's state has no chunk buffers: make it with ModelState(m, to_device; chunk, capture)"))
+    nmax < st.pre.chunk || throw(ArgumentError(lazy"nmax = $nmax drafts and the last token do not fit the state's chunk of $(st.pre.chunk)"))
+    st.nctx <= ds.ctx || throw(ArgumentError(lazy"the target's context of $(st.nctx) positions is longer than the drafter state's $(ds.ctx)"))
+    st.pre.chunk <= ds.chunk || throw(ArgumentError(lazy"the target's chunk of $(st.pre.chunk) is larger than the drafter state's $(ds.chunk)"))
+    isnothing(st.pre.cap) && throw(ArgumentError(lazy"the target's state captures no layer inputs; the drafter reads layers $(head.target_layers)"))
+    st.pre.capture == head.target_layers || throw(ArgumentError(lazy"the target's state captures layers $(st.pre.capture), the drafter reads $(head.target_layers)"))
+    head.embed === m.embed && head.output === m.output.w || throw(ArgumentError("the drafter was loaded for another target model"))
+    n_min >= 0 || throw(ArgumentError(lazy"n_min = $n_min must not be negative"))
+    0 <= p_min <= 1 || throw(ArgumentError(lazy"p_min = $p_min must be between 0 and 1"))
+    draft_sampling in (:greedy, :probabilistic) || throw(ArgumentError(lazy"draft_sampling = $(repr(draft_sampling)), not :greedy or :probabilistic"))
+    z(T, len) = fill!(similar(st.x, T, len), zero(T))
+    check_speculator_fits(st, m.output.w.M, 0, nmax)
+    enable_trail!(st, nmax + 1)
+    sp = Speculator(
+        m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, 0), z(Float32, 0), z(Int32, nmax + 1), z(Int32, max(nmax, 1)),
+        Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(block_max), 0, 0, 0, Int(n_min), Float64(p_min), draft_sampling === :probabilistic, false,
+    )
+    try
+        warm_chunks!(sp)
+        check_reserve(get_backend(st.x), "the speculator's warm-up")
+    catch
+        release!(sp)
+        settle_frees!(get_backend(st.x))
+        rethrow()
+    end
+    return configure!(sp, sampling, seed)
+end
+
+drafter_nctx(sp::Speculator, ::DFlashHead) = sp.ds.ctx
+drafter_sparse_start(::Speculator, ::DFlashHead) = 0
+
+# The target's captured layer inputs of the first `T` positions of its last chunk, as `inject!` reads them.
+captured_columns(st::ModelState, head::DFlashHead, T) = view(st.pre.cap, 1:(head.fc.K * T))
+
+# Every inject size (the kept rows of a cycle and a whole prompt chunk) at `p`, the positions before `p`,
+# and a block of `sp.mtp_max` masks at `p` with both walks; the drafter then holds no injected position.
+function warm_drafter!(sp::Speculator, head::DFlashHead, p)
+    (; st, ds, nmax) = sp
+    chunk = st.pre.chunk
+    for T in unique([1:(nmax + 1); chunk])
+        p + T <= ds.ctx && inject!(ds, head, captured_columns(st, head, T), p, T)
+    end
+    for c in Iterators.partition(0:(p - 1), chunk)
+        inject!(ds, head, captured_columns(st, head, length(c)), first(c), length(c))
+    end
+    b = sp.mtp_max
+    if b > 0
+        draft_block!(ds, head, 0, p, b)
+        drafts = zeros(Int, b)
+        select_drafts!(drafts, ds, b)
+        sample_drafts!(drafts, zeros(ds.topk, b), ds, b, 1, Returns(0.5))
+        k = ds.topk
+        scatter_values!(ds.blk.logits, view(ds.blk.cand, 1:k), view(ds.blk.probs, 1:k))
+    end
+    truncate_injected!(ds, 0)
+    return nothing
+end
+
+warm_drafter_prefix!(::Speculator, ::DFlashHead, tokens) = nothing
+
+function drafter_on_chunk(sp::Speculator, head::DFlashHead, tokens, pos)
+    ds = sp.ds
+    return function (st, c)
+        T = length(c)
+        return inject!(ds, head, captured_columns(st, head, T), pos + first(c) - firstindex(tokens), T)
+    end
+end
+
+drafter_begin!(::Speculator, ::DFlashHead) = nothing
+
+function drafter_catch_up!(sp::Speculator, ::DFlashHead)
+    v = sp.ds.valid[]
+    v >= sp.n || throw(
+        ArgumentError(
+            lazy"the DFlash drafter holds the target's layer inputs of positions 0:$(v - 1), but the sequence has $(sp.n): positions run without capture (forward! steps after settle!, or a target state restored without the drafter's) cannot be drafted from",
+        ),
+    )
+    return nothing
+end
+
+# One block of `sp.mtp_max` masks after the last token (fewer at the end of the context), walked to at most `nmax` tokens.
+function drafter_propose!(sp::Speculator, head::DFlashHead, nmax)
+    (; st, ds) = sp
+    n = min(sp.mtp_max, st.nctx - 1 - sp.n)
+    nmax > 0 && n > 0 || return Int[]
+    draft_block!(ds, head, sp.rows[end], sp.n, n)
+    drafts = zeros(Int, n)
+    r = sp.rejection
+    sampled = !isnothing(r) && sp.probabilistic
+    if sampled
+        probs = zeros(ds.topk, n)
+        count = sample_drafts!(drafts, probs, ds, n, r.target.params.temperature, () -> uniform!(r.draft); sp.p_min)
+    else
+        count = select_drafts!(drafts, ds, n; sp.p_min)
+    end
+    # As llama.cpp: the whole walk against `n_min` (at most the block's drafts), then the cycle's limit.
+    count < min(sp.n_min, head.block_size - 1) && (count = 0)
+    count = min(count, nmax)
+    resize!(drafts, count)
+    isnothing(r) && return drafts
+    if sampled
+        k = ds.topk
+        copyto!(view(ds.blk.probs, 1:(k * count)), Float32.(vec(view(probs, :, 1:count))))
+        for i in 1:count
+            rows = ((i - 1) * k + 1):(i * k)
+            propose_sparse!(r, i, view(ds.blk.cand, rows), view(ds.blk.probs, rows))
+        end
+    else
+        for (i, t) in enumerate(drafts)
+            propose_point!(r, i, t)
+        end
+    end
+    return drafts
+end
+
+drafter_checked!(::Speculator, ::DFlashHead, T) = nothing
+
+# The kept positions are the first `a + 1` of the check's chunk, whose captured inputs `rollback!` leaves in place.
+drafter_kept!(sp::Speculator, head::DFlashHead, a) = (inject!(sp.ds, head, captured_columns(sp.st, head, a + 1), sp.n, a + 1); nothing)
+
+# The kept rows are injected already; the positions after them are no longer the sequence's.
+drafter_settle!(sp::Speculator, ::DFlashHead, first_row, k) = (truncate_injected!(sp.ds, first_row + k); nothing)

@@ -17,9 +17,11 @@ A state's buffers for chunks of up to `chunk` positions: the residual stream `x`
 normalized copies `h` and a block's output `o` (`chunk` columns of `n` values each), the
 blocks' first outputs `y` and attention outputs `att`, the packed activations of
 `matmul!` (`packed`), the chunk's token ids and positions on the device, the blocks' scratch
-vectors by name (`buf`) and the slots of expert routing (`slots`, or `nothing`).
+vectors by name (`buf`) and the slots of expert routing (`slots`, or `nothing`). With layers to
+`capture` (0-based, ascending), `cap` holds `chunk` columns of `length(capture) * n` values:
+the residual stream entering each of those layers, in `capture` order; else `cap` is `nothing`.
 """
-struct PrefillBuffers{V, P, I, B <: NamedTuple, S}
+struct PrefillBuffers{V, P, I, B <: NamedTuple, S, C}
     x::V
     h::V
     o::V
@@ -32,10 +34,12 @@ struct PrefillBuffers{V, P, I, B <: NamedTuple, S}
     slots::S
     chunk::Int
     parts::Int
+    capture::Vector{Int}
+    cap::C
 end
 
 function free_arrays!(p::PrefillBuffers)
-    foreach(free_arrays!, (p.x, p.h, p.o, p.y, p.att, p.packed, p.rows, p.pos, values(p.buf)...))
+    foreach(free_arrays!, (p.x, p.h, p.o, p.y, p.att, p.packed, p.rows, p.pos, p.cap, values(p.buf)...))
     isnothing(p.slots) || free_arrays!(p.slots)
     return nothing
 end
@@ -112,7 +116,7 @@ function chunk_staging(blocks, chunk, parts, cache_k, cache_v)
     return (stage_k = (Float16, STAGE_POSITIONS * W), stage_v = (Float16, STAGE_POSITIONS * W), stage_acc = acc)
 end
 
-function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = F16Format(), cache_v = F16Format(), nctx::Int = 0)
+function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = F16Format(), cache_v = F16Format(), nctx::Int = 0, capture::Vector{Int} = Int[])
     blocks = [s.block for kind in m.kinds for layer in kind for s in layer]
     ncopies = max(1, maximum(s -> length(s.pre), (s for kind in m.kinds for layer in kind for s in layer)))
     rows = maximum(chunk_rows, blocks)
@@ -129,6 +133,7 @@ function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = 
     return PrefillBuffers(
         z(m.streams * n * chunk), z(ncopies * n * chunk), z(n * chunk), z(max(rows, 1) * chunk), z(max(att, 1) * chunk),
         to_device(zeros(Float16, packed)), to_device(zeros(Int32, chunk)), to_device(zeros(Int32, chunk)), buf, slots, chunk, parts,
+        capture, isempty(capture) ? nothing : z(length(capture) * n * chunk),
     )
 end
 
@@ -476,11 +481,43 @@ function chunk_layers!(st::ModelState, m::Model, p, T, head)
         chunk_head!(pre, s.block, T)
     end
     for i in eachindex(m.order)
+        capture_input!(pre, i - 1, T)
         with_layer((layer, ss) -> chunk_sublayers!(st, m, layer, ss, i, p, T, head), m, st.states, i)
     end
     c = m.output.softcap
     head && !iszero(c) && (st.logits .= c .* tanh.(st.logits ./ c))
     return nothing
+end
+
+# The chunk's residual stream `pre.x`, entering layer `L` (0-based), into that layer's rows of
+# the captured columns when the state captures it.
+capture_input!(pre::PrefillBuffers, L, T) = capture_input!(pre.cap, pre, L, T)
+capture_input!(::Nothing, pre, L, T) = nothing
+function capture_input!(_, pre, L, T)
+    j = findfirst(==(L), pre.capture)
+    isnothing(j) && return nothing
+    n = length(pre.x) ÷ pre.chunk
+    cols = reshape(pre.cap, length(pre.capture) * n, pre.chunk)
+    view(cols, ((j - 1) * n + 1):(j * n), 1:T) .= view(reshape(pre.x, n, pre.chunk), :, 1:T)
+    return nothing
+end
+
+"""
+    captured(st::ModelState, T) -> AbstractMatrix
+
+The layer inputs the state captures (`ModelState`'s `capture`) at the first `T` positions of
+the last chunk `prefill!` ran: one column per position of `length(capture) * nembd` values,
+the residual stream entering each captured layer before its first norm, one layer after
+another in `capture` order (for layer 0, the embedding after the model's embedding norm and
+scale). A `prefill!` of more than `chunk` tokens leaves its last chunk's; its `on_chunk`
+sees each chunk's. The matrix shares the state's memory, so the next chunk overwrites it.
+"""
+function captured(st::ModelState, T::Integer)
+    pre = st.pre
+    (isnothing(pre) || isnothing(pre.cap)) && throw(ArgumentError("the state captures no layer inputs: make it with ModelState(m, to_device; chunk, capture)"))
+    0 <= T <= pre.chunk || throw(ArgumentError(lazy"captured(st, $T): the state holds columns for chunks of at most $(pre.chunk) positions"))
+    rows = length(pre.cap) ÷ pre.chunk
+    return reshape(view(pre.cap, 1:(rows * T)), rows, T)
 end
 
 # Every one of the chunk's `T` positions' logits into `logits` (`vocabulary` values each,

@@ -72,6 +72,29 @@ function propose_point!(r::Rejection, i::Integer, token::Integer)
     return nothing
 end
 
+"""
+    propose_sparse!(r::Rejection, i, ids, probs)
+
+Records proposal `i`'s distribution as one that is `probs[c]` at token `ids[c]` (0-based, device
+vectors of equal length, the ids distinct) and zero at every other token: a drafter that
+proposes from a few candidates, as DFlash's selector does.
+"""
+function propose_sparse!(r::Rejection, i::Integer, ids, probs)
+    length(ids) == length(probs) || throw(DimensionMismatch(lazy"$(length(ids)) ids but $(length(probs)) probabilities"))
+    q = row(r, r.q, i)
+    fill!(q, 0.0f0)
+    scatter_values!(q, ids, probs)
+    return nothing
+end
+
+@kernel function scatter_kernel!(y, ids, vals)
+    c = @index(Global, Linear)
+    y[ids[c] + 1] = vals[c]
+end
+
+# `y[ids[c] + 1] = vals[c]` for every `c`, on the device.
+scatter_values!(y, ids, vals) = (scatter_kernel!(get_backend(y), 64)(y, ids, vals; ndrange = length(ids)); y)
+
 # A uniform number in [0, 1) from the stream of `s` (one per call).
 function uniform!(s::Sampler)
     s.step += 1

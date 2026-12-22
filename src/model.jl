@@ -262,7 +262,7 @@ with_kind(f, ::Tuple{}, ::Tuple{}, k, j) = throw(ArgumentError(lazy"layer kind o
 
 """
     ModelState(m::Model, to_device; nctx = 4096, cache_k = F16Format(), cache_v = F16Format(),
-               persistent = false, graphs, chunk = 0, prefill_parts = 1)
+               persistent = false, graphs, chunk = 0, prefill_parts = 1, capture = Int[])
 
 One sequence's state for `forward!` with model `m`, for positions `0:nctx-1`: each
 block's per-sequence state (key caches stored in format `cache_k`, value caches in
@@ -292,6 +292,11 @@ positions. The chunk's matrix products take `prefill_parts` `Float16` parts of e
 does a `chunk` above `COLS_MAX` on a backend without `has_chunk_matmul` (products of a
 whole chunk). Without `mma_tile`, such a chunk attends up to `COLS_MAX` positions per launch
 of `attention!`.
+
+With `capture`, 0-based layer indices in ascending order (each layer once), every chunk also
+copies the residual stream entering those layers into a buffer of the state, read with
+[`captured`](@ref) (recorded chunks include the copy). It needs `chunk > 0` and a model with
+one residual stream; `forward!` does not capture.
 
 One part rounds each weight and activation to 11 significant bits; two keep about 22, and a
 prompt takes 1.7–2.4 times as long (gemma-4-31B, gemma-4-26B-A4B, Qwen3.8-27B; DESIGN.md,
@@ -440,10 +445,18 @@ ModelState(m::Model, to_device; kwargs...) = freeing_on_error(td -> build_state(
 function build_state(
         m::Model, to_device; nctx::Integer = 4096, cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format(),
         persistent::Bool = false, graphs::Bool = has_graphs(get_backend(m.ids0)) && !persistent,
-        chunk::Integer = 0, prefill_parts::Integer = 1,
+        chunk::Integer = 0, prefill_parts::Integer = 1, capture::AbstractVector{<:Integer} = Int[],
     )
     nctx > 0 || throw(ArgumentError(lazy"nctx = $nctx must be positive"))
     chunk >= 0 || throw(ArgumentError(lazy"chunk = $chunk must not be negative"))
+    if !isempty(capture)
+        chunk > 0 || throw(ArgumentError("capture needs chunk > 0: layer inputs are captured on the chunk path only"))
+        isone(m.streams) || throw(ArgumentError(lazy"capture needs a model with one residual stream, not $(m.streams)"))
+        all(i -> capture[i] < capture[i + 1], firstindex(capture):(lastindex(capture) - 1)) ||
+            throw(ArgumentError(lazy"capture = $(repr(capture)) must be ascending, each layer once"))
+        all(L -> 0 <= L < nlayers(m), capture) ||
+            throw(ArgumentError(lazy"capture = $(repr(capture)) names layers outside 0:$(nlayers(m) - 1)"))
+    end
     prefill_parts in (1, 2) || throw(ArgumentError(lazy"prefill_parts must be 1 or 2, got $prefill_parts"))
     chunk <= COLS_MAX || has_chunk_matmul(get_backend(m.ids0)) ||
         throw(ArgumentError(lazy"chunk = $chunk needs has_chunk_matmul, which $(get_backend(m.ids0)) does not provide; without it a chunk holds at most $COLS_MAX positions"))
@@ -477,7 +490,7 @@ function build_state(
         states, buf, z(m.streams * m.nembd), z(ncopies * m.nembd), z(m.streams * m.nembd), z(m.output.w.M), to_device(Int32[0]), to_device(Int32[0]),
         z(GREEDY_GROUPS), to_device(zeros(Int32, GREEDY_GROUPS)), Int(nctx), persistent ? GridSync(to_device) : nothing,
         graphs ? StepGraphs(m, get_backend(m.ids0)) : nothing,
-        iszero(chunk) ? nothing : prefill_buffers(m, to_device, Int(chunk), Int(prefill_parts); cache_k, cache_v, nctx = Int(nctx)),
+        iszero(chunk) ? nothing : prefill_buffers(m, to_device, Int(chunk), Int(prefill_parts); cache_k, cache_v, nctx = Int(nctx), capture = collect(Int, capture)),
         make_aux(m.host, m, to_device, Int(nctx)),
     )
 end
