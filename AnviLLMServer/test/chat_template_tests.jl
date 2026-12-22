@@ -453,3 +453,32 @@ end
         @test n_checked[] > 50
     end
 end
+
+@testitem "the sameas test is identity: none, true and false are singletons" begin
+    using AnviLLMServer, JSON
+    r(src, ctx = Dict{String, Any}()) = render(ChatTemplate(src), ctx)
+
+    @test r("{{ false is sameas false }}|{{ true is sameas true }}|{{ none is sameas none }}") == "True|True|True"
+    @test r("{{ false is sameas true }}|{{ true is sameas false }}|{{ none is sameas false }}") == "False|False|False"
+    # 0 and "" are not false.
+    @test r("{{ 0 is sameas false }}|{{ '' is sameas false }}|{{ 0 is not sameas false }}|{{ '' is not sameas false }}") == "False|False|True|True"
+    @test r("{{ false is not sameas false }}|{{ (x is sameas false) }}", Dict("x" => false)) == "False|True"
+    @test r("{{ x is sameas(false) }}|{{ x is sameas y and true }}", Dict("x" => 0, "y" => 0)) == "False|True"
+    # A bare argument does not swallow the rest of the expression.
+    @test r("{{ 'a' if x is defined else 'b' }}|{{ x is string or x is none }}", Dict("x" => "s")) == "a|True"
+    @test_throws "takes one argument" r("{{ x is sameas }}", Dict("x" => 1))
+
+    # The lines of Muse Glimmer's template that compute the defer-loading flags.
+    glimmer = """{%- set flags = namespace(t=false, f=false) -%}
+    {%- for m in members -%}
+    {%- set d = (m.function if m.function is defined else m).defer_loading -%}
+    {%- set flags.t = flags.t or d is not sameas false -%}
+    {%- set flags.f = flags.f or d is sameas false -%}
+    {%- endfor -%}
+    {{ flags.t }}|{{ flags.f }}"""
+    ctx(members) = Dict{String, Any}("members" => members)
+    @test r(glimmer, ctx(Any[JSON.Object{String, Any}("defer_loading" => false)])) == "False|True"
+    @test r(glimmer, ctx(Any[JSON.Object{String, Any}("defer_loading" => true)])) == "True|False"
+    @test r(glimmer, ctx(Any[JSON.Object{String, Any}("name" => "x")])) == "True|False"          # undefined is not false
+    @test r(glimmer, ctx(Any[JSON.Object{String, Any}("function" => JSON.Object{String, Any}("defer_loading" => 0))])) == "True|False"    # 0 is not false
+end

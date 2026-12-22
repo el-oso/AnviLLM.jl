@@ -741,6 +741,13 @@ end
 
 no_call_args() = CallArgs(Ex[], Pair{String, Ex}[])
 
+# Whether the next token begins a bare test argument rather than the rest of the expression.
+function starts_test_argument(p::Parser)
+    t = peek_token(p)
+    t.kind in (TK_NUMBER, TK_STRING, TK_LBRACKET, TK_LBRACE) && return true
+    return t.kind == TK_IDENT && !(t.text in ("else", "or", "and", "is", "if", "in", "not"))
+end
+
 function parse_test!(p::Parser)
     operand = parse_filter!(p)
     while is_ident(p, "is")
@@ -751,7 +758,14 @@ function parse_test!(p::Parser)
             negate = true
         end
         name = expect!(p, TK_IDENT, "a test name").text
-        args = is_kind(p, TK_LPAREN) ? parse_args!(p) : no_call_args()
+        args = if is_kind(p, TK_LPAREN)
+            parse_args!(p)
+        elseif starts_test_argument(p)
+            # Jinja's `x is name arg`: one bare primary expression as the argument.
+            CallArgs(Ex[parse_primary!(p)], Pair{String, Ex}[])
+        else
+            no_call_args()
+        end
         operand = TestExpr(operand, negate, name, args)
     end
     return operand
@@ -1586,6 +1600,10 @@ end
 
 function evaluate(e::TestExpr, sc::Scope)
     v = evaluate(e.arg, sc)
+    if e.name == "sameas"
+        isempty(e.args.kw) && length(e.args.pos) == 1 || tplerror("test 'sameas' takes one argument")
+        return (v === evaluate(only(e.args.pos), sc)) != e.negate
+    end
     isempty(e.args.pos) && isempty(e.args.kw) || tplerror("test '", e.name, "' takes no arguments")
     e.name == "string" && note_string_test!(v)
     return run_test(e.name, v) != e.negate
