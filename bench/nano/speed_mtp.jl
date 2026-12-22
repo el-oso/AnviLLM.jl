@@ -8,11 +8,17 @@
 # Greedy speculative output must equal plain output token for token over the 192 tokens of the three passes.
 using AnviLLM, GGUFForge, AMDGPU, Printf
 
+# Device free memory, printed so that a log shows how close a stage came to the card's limit.
+function free_gib(stage)
+    @printf("MTP free device memory %s: %.2f GiB\n", stage, AnviLLM.free_device_memory(AMDGPU.ROCBackend()) / 2^30)
+    return flush(stdout)
+end
+
 function load(path)
     cal = get(ENV, "CAL", "0") == "1" ? string(first(splitext(path)), ".experts.toml") : nothing
     mib(k, d) = parse(Int, get(ENV, k, string(d)))
     f = read_gguf(path)
-    println("Threads.nthreads() = ", Threads.nthreads(), "; static ", mib("STATIC_MIB", 0), " MiB, cache ", mib("CACHE_MIB", 4096), " MiB, host ", mib("HOST_MIB", 0), " MiB, calibration ", cal)
+    println("Threads.nthreads() = ", Threads.nthreads(), "; static ", mib("STATIC_MIB", 0), " MiB, cache ", mib("CACHE_MIB", 4096), " MiB, host ", mib("HOST_MIB", 0), " MiB, calibration ", cal); flush(stdout)
     t0 = time()
     m = load_model(
         f, ROCArray; nctx = 9000, expert_cache_mib = mib("CACHE_MIB", 4096), expert_static_mib = mib("STATIC_MIB", 0),
@@ -20,7 +26,8 @@ function load(path)
     )
     head = AnviLLM.load_draft_head(f, ROCArray, m; shared = true)
     AMDGPU.synchronize()
-    @printf("load %.1f s\n", time() - t0)
+    @printf("load %.1f s\n", time() - t0); flush(stdout)
+    free_gib("after load")
     return f, m, head
 end
 
@@ -49,7 +56,7 @@ function plain_cell(m, prompt, ctx)
         pos += N
         s = offload_stats(m)
         rep > 1 && push!(rates, N / dt)
-        rep > 1 && @printf("MTP plain pass %d: %.2f tok/s; demand_misses/token %.1f\n", rep, N / dt, s.demand_misses / N)
+        rep > 1 && @printf("MTP plain pass %d: %.2f tok/s; demand_misses/token %.1f\n", rep, N / dt, s.demand_misses / N); flush(stdout)
     end
     release!(st)
     return out, rates
@@ -74,7 +81,7 @@ function spec_cell(sp, prompt, d)
         s = offload_stats(sp.m)
         c, dr, a = sp.cycles - c0, sp.drafted - d0, sp.accepted - a0
         rep > 1 && (push!(rates, emitted / dt); push!(acc, (; c, dr, a)))
-        rep > 1 && @printf("MTP d=%d pass %d: %.2f tok/s (%d tokens); accepted %d of %d drafted (%.3f), %.3f per cycle over %d cycles; demand_misses/token %.1f\n", d, rep, emitted / dt, emitted, a, dr, a / dr, a / c, c, s.demand_misses / emitted)
+        rep > 1 && @printf("MTP d=%d pass %d: %.2f tok/s (%d tokens); accepted %d of %d drafted (%.3f), %.3f per cycle over %d cycles; demand_misses/token %.1f\n", d, rep, emitted / dt, emitted, a, dr, a / dr, a / c, c, s.demand_misses / emitted); flush(stdout)
     end
     return out, rates, acc
 end
@@ -86,21 +93,22 @@ function main(path)
     corpus = Int32.(tokenize(tok, read(joinpath(src, "model.jl"), String); add_special = false))
     other = Int32.(tokenize(tok, read(joinpath(src, "offload.jl"), String); add_special = false))
     for (label, ctx) in (("1K", 1024), ("8K", 8192)), (kind, text) in (("same-prompt", corpus), ("other-prompt", other))
-        length(text) >= ctx + 1 || (println("MTP skip $kind $label: only $(length(text)) tokens"); continue)
+        length(text) >= ctx + 1 || (println("MTP skip $kind $label: only $(length(text)) tokens"); flush(stdout); continue)
         prompt = text[1:ctx]
         reset_offload_stats!(m)
         plain, prates = plain_cell(m, prompt, ctx)
-        @printf("MTP RESULT %s %s plain: passes %s tok/s\n", kind, label, join((@sprintf("%.2f", r) for r in prates), ", "))
+        @printf("MTP RESULT %s %s plain: passes %s tok/s\n", kind, label, join((@sprintf("%.2f", r) for r in prates), ", ")); flush(stdout)
         st = ModelState(m, ROCArray; nctx = ctx + 4N + 16, chunk = 512)
         ds = AnviLLM.DraftState(head, ROCArray; nctx = ctx + 4N + 16, chunk = 512)
         sp = AnviLLM.Speculator(m, head, st, ds; nmax = 3)
+        free_gib("after building the Speculator ($kind $label)")
         for d in 1:3
             out, rates, acc = spec_cell(sp, prompt, d)
             n = length(plain)
             same = length(out) >= n && out[1:n] == plain
             c, dr, a = sum(x -> x.c, acc), sum(x -> x.dr, acc), sum(x -> x.a, acc)
-            @printf("MTP RESULT %s %s d=%d: passes %s tok/s; accepted %d of %d drafted (%.3f), %.3f per cycle; tokens equal plain over %d: %s\n", kind, label, d, join((@sprintf("%.2f", r) for r in rates), ", "), a, dr, a / dr, a / c, n, same)
-            same || println("MTP MISMATCH at ", findfirst(i -> out[i] != plain[i], 1:min(n, length(out))), " (lengths ", length(out), " ", n, ")")
+            @printf("MTP RESULT %s %s d=%d: passes %s tok/s; accepted %d of %d drafted (%.3f), %.3f per cycle; tokens equal plain over %d: %s\n", kind, label, d, join((@sprintf("%.2f", r) for r in rates), ", "), a, dr, a / dr, a / c, n, same); flush(stdout)
+            same || println("MTP MISMATCH at ", findfirst(i -> out[i] != plain[i], 1:min(n, length(out))), " (lengths ", length(out), " ", n, ")"); flush(stdout)
             flush(stdout)
         end
         release!(sp)

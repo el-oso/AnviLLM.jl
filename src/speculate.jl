@@ -65,14 +65,29 @@ function Speculator(m::Model, head::Union{Nothing, DraftHead}, st::ModelState, d
     isnothing(head) || hidden_width(m) == hidden_width(head.model) || throw(DimensionMismatch("the draft head and the target have different hidden sizes"))
     isnothing(head) || length(ds.logits) == m.output.w.M || throw(DimensionMismatch(lazy"the draft head's logits have $(length(ds.logits)) values, the target's $(m.output.w.M)"))
     z(T, len) = fill!(similar(st.x, T, len), zero(T))
-    enable_trail!(st, nmax + 1)
     # Without a head nothing reads the hidden states.
     hw = isnothing(head) ? 0 : hidden_width(m)
+    check_speculator_fits(st, m.output.w.M, hw, nmax)
+    enable_trail!(st, nmax + 1)
     sp = Speculator(
         m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, hw * (nmax + 1)), z(Float32, hw),
         z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(mtp_max), 0, 0, 0,
     )
     return configure!(warm_chunks!(sp), sampling, seed)
+end
+
+# Throws before anything is allocated when the speculator's buffers (logits, hidden states, token rows) and the
+# `nmax + 1` slots of the target's trail leave less than `DEVICE_RESERVE` free.
+function check_speculator_fits(st::ModelState, vocab, hw, nmax)
+    buffers = sizeof(Float32) * ((vocab + hw) * (nmax + 1) + hw) + sizeof(Int32) * (nmax + 1 + max(nmax, 1))
+    trail = trail_bytes((st.states, st.aux), nmax + 1)
+    fits, free = fits_with_reserve(get_backend(st.x), buffers + trail)
+    fits && return nothing
+    gib(x) = round(x / 2^30; digits = 2)
+    error(
+        lazy"the speculator needs $(gib(buffers + trail)) GiB (logits and token rows $(gib(buffers)) GiB, trail of $(nmax + 1) slots $(gib(trail)) GiB); ",
+        lazy"$(gib(free)) GiB of device memory are free and $(gib(DEVICE_RESERVE)) GiB must stay free",
+    )
 end
 
 # Without a draft head: the drafts come from `lookup` alone.

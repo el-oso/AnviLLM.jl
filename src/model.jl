@@ -407,7 +407,7 @@ count_device_memory!(_) = nothing
 function charge!(t::Tracked, bytes::Integer)
     isnothing(t.free) && return nothing
     t.placed += bytes
-    t.placed <= t.free && return nothing
+    t.placed + DEVICE_RESERVE <= t.free && return nothing
     # What the backend keeps for reuse may cover it.
     GC.gc(true)
     reclaim_device_memory!(t.backend)
@@ -417,11 +417,11 @@ function charge!(t::Tracked, bytes::Integer)
         return nothing
     end
     t.free = free + t.placed - bytes
-    t.placed <= t.free && return nothing
+    t.placed + DEVICE_RESERVE <= t.free && return nothing
     gib(x) = round(x / 2^30; digits = 2)
     error(
         lazy"the state's arrays need at least $(gib(t.placed)) GiB (key/value caches $(gib(t.cache)) GiB, states, scratch and logits $(gib(t.placed - t.cache)) GiB); ",
-        lazy"$(gib(t.free)) GiB of device memory are free",
+        lazy"$(gib(t.free)) GiB of device memory are free and $(gib(DEVICE_RESERVE)) GiB must stay free",
     )
 end
 
@@ -901,16 +901,27 @@ function check_fits(f::GGUFForge.GGUFFile, backend; expert_bytes = nothing, sele
     weights = sum(t -> held(t) ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos; init = 0)
     experts = something(expert_bytes, (lru = 0, static = 0, spare = 0))
     need = weights + experts.lru + experts.static + experts.spare
-    free = free_device_memory(backend)
-    (isnothing(free) || free >= need) && return nothing
-    GC.gc(true)
-    reclaim_device_memory!(backend)
-    free = free_device_memory(backend)
-    (isnothing(free) || free >= need) && return nothing
+    fits, free = fits_with_reserve(backend, need)
+    fits && return nothing
     gib(x) = round(x / 2^30; digits = 2)
     parts = isnothing(expert_bytes) ? "" :
         lazy" (weights $(gib(weights)) GiB, expert slots filled by use $(gib(experts.lru)) GiB, static tier $(gib(experts.static)) GiB, spare slots $(gib(experts.spare)) GiB)"
-    error(lazy"$what take $(gib(need)) GiB$parts, before any state; $(gib(free)) GiB of device memory are free")
+    error(lazy"$what take $(gib(need)) GiB$parts, before any state; $(gib(free)) GiB of device memory are free and $(gib(DEVICE_RESERVE)) GiB must stay free")
+end
+
+# Free device memory that every allocation leaves untouched. Past it the driver evicts device buffers into host
+# memory instead of failing, and recorded launches and the runtime need room of their own.
+const DEVICE_RESERVE = 3 << 29   # 1.5 GiB
+
+# Whether `need` bytes leave `DEVICE_RESERVE` free (always, on a backend that does not report its memory), and the free
+# memory read last. Collects garbage and reclaims what the backend keeps before it answers no.
+function fits_with_reserve(backend, need)
+    free = free_device_memory(backend)
+    (isnothing(free) || free - need >= DEVICE_RESERVE) && return true, free
+    GC.gc(true)
+    reclaim_device_memory!(backend)
+    free = free_device_memory(backend)
+    return (isnothing(free) || free - need >= DEVICE_RESERVE), free
 end
 
 """

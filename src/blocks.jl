@@ -652,6 +652,12 @@ function enable_trail!(st::ModelState, n::Integer)
     return st
 end
 
+# The device bytes `grow_trail(x, n)` adds to the trails in `x`.
+trail_bytes(r::RecurrentState, n) = trail_slots(r) >= n ? 0 : n * (sizeof(r.conv) + sizeof(r.s)) - sizeof(r.conv_trail) - sizeof(r.s_trail)
+trail_bytes(::AbstractArray{<:Number}, n) = 0
+trail_bytes(t::Union{Tuple, AbstractArray}, n) = sum(x -> trail_bytes(x, n), t; init = 0)
+trail_bytes(_, n) = 0
+
 has_ring(c::KVCache, nctx) = c.nslots < nctx
 has_ring(t::Union{Tuple, AbstractArray}, nctx) = any(s -> has_ring(s, nctx), t)
 has_ring(_, nctx) = false

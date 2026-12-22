@@ -1279,7 +1279,7 @@ end
         st = ModelState(m, stub_device(Int[]); nctx = 4096)
         need = (1 << 40) - FREE[]
         release!(st)
-        FREE[] = need - 1
+        FREE[] = need + AnviLLM.DEVICE_RESERVE - 1
         t = AnviLLM.Tracked(stub_device(Int[]), Any[])
         AnviLLM.count_device_memory!(t)
         @test_throws "key/value caches" AnviLLM.build_state(m, t; nctx = 4096)
@@ -1312,9 +1312,9 @@ end
         need = weights + parts.lru + parts.static + parts.spare
 
         # Exactly enough passes; one byte less is refused.
-        FREE[] = need
+        FREE[] = need + AnviLLM.DEVICE_RESERVE
         @test isnothing(AnviLLM.check_fits(f, Small(); expert_bytes = parts))
-        FREE[] = need - 1
+        FREE[] = need + AnviLLM.DEVICE_RESERVE - 1
         @test_throws "GiB of device memory are free" AnviLLM.check_fits(f, Small(); expert_bytes = parts)
 
         # Without a device that reports its memory nothing is counted, and the model is the one loaded before.
@@ -1343,7 +1343,7 @@ end
         release!(ds)
 
         # The target-sized state inside the draft state fits; the draft's own rows and scratch do not.
-        FREE[] = need - 1
+        FREE[] = need + AnviLLM.DEVICE_RESERVE - 1
         @test_throws "the state's arrays need at least" DraftState(head, stub_device(Int[]); nctx = 64, chunk = 8)
         release!(head)
         release!(m)
@@ -1358,10 +1358,10 @@ end
     f = AnviLLM.qwen4exp_synthetic(16)
     weights = sum(t -> t.name == "per_layer_token_embd.weight" ? 0 : length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos)
     try
-        HOSTFREE[] = weights - 1
-        @test AnviLLM.free_device_memory(KernelAbstractions.get_backend(Array(UInt8[]))) == weights - 1
+        HOSTFREE[] = weights + AnviLLM.DEVICE_RESERVE - 1
+        @test AnviLLM.free_device_memory(KernelAbstractions.get_backend(Array(UInt8[]))) == weights + AnviLLM.DEVICE_RESERVE - 1
         @test_throws "GiB of device memory are free" load_model(f, Array; warm = false, nctx = 64)
-        HOSTFREE[] = weights
+        HOSTFREE[] = weights + AnviLLM.DEVICE_RESERVE
         m = load_model(f, Array; warm = false, nctx = 64)
         @test m isa Model
         release!(m)
@@ -1612,17 +1612,17 @@ end
     # The head's own tensors: its block's, since the embedding and the output head are the target's.
     need = sum(t -> startswith(t.name, "blk.6.") ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos)
     try
-        HOSTFREE[] = need - 1
+        HOSTFREE[] = need + AnviLLM.DEVICE_RESERVE - 1
         @test_throws "the draft head's tensors take" load_draft_head(f, Array, m; shared = true)
-        HOSTFREE[] = need
+        HOSTFREE[] = need + AnviLLM.DEVICE_RESERVE
         head = load_draft_head(f, Array, m; shared = true)
         @test head isa DraftHead
         release!(head)
         # Without `shared`, the head also holds the file's embedding and output, but none of the trunk's blocks.
         own = sum(t -> startswith(t.name, "blk.") && !startswith(t.name, "blk.6.") ? 0 : length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos)
-        HOSTFREE[] = own - 1
+        HOSTFREE[] = own + AnviLLM.DEVICE_RESERVE - 1
         @test_throws "the draft head's tensors take" load_draft_head(f, Array, m)
-        HOSTFREE[] = own
+        HOSTFREE[] = own + AnviLLM.DEVICE_RESERVE
         release!(load_draft_head(f, Array, m))
     finally
         HOSTFREE[] = nothing
@@ -1760,4 +1760,59 @@ end
         release!(head)
         release!(m)
     end
+end
+
+@testitem "a state that fits exactly with the reserve is built, and one byte less is refused" setup = [StubDevice] begin
+    using AnviLLM, GGUFForge
+
+    try
+        f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+        m = load_model(f, Array; warm = false, nctx = 64)
+        FREE[] = 1 << 40
+        release!(ModelState(m, stub_device(Int[]); nctx = 256))
+        need = (1 << 40) - FREE[]
+
+        FREE[] = need + AnviLLM.DEVICE_RESERVE - 1
+        @test_throws "GiB must stay free" ModelState(m, stub_device(Int[]); nctx = 256)
+        FREE[] = need + AnviLLM.DEVICE_RESERVE
+        st = ModelState(m, stub_device(Int[]); nctx = 256)
+        @test st isa ModelState
+        release!(st)
+        release!(m)
+    finally
+        FREE[] = 0
+    end
+end
+
+@testitem "a speculator whose buffers and trail would leave less than the reserve free is refused" setup = [StubDevice] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.qwen4exp_synthetic(16; mtp = true)
+    m = load_model(f, Array; warm = false, nctx = 64)
+    head = load_draft_head(f, Array, m; shared = true)
+    st = ModelState(m, Array; nctx = 64, chunk = 8)
+    ds = DraftState(head, Array; nctx = 64, chunk = 8)
+    nmax = 3
+    hw = AnviLLM.hidden_width(m)
+    buffers = 4 * ((m.output.w.M + hw) * (nmax + 1) + hw) + 4 * (nmax + 1 + nmax)
+    trail = AnviLLM.trail_bytes((st.states, st.aux), nmax + 1)
+    @test trail > 0
+    try
+        HOSTFREE[] = buffers + trail + AnviLLM.DEVICE_RESERVE - 1
+        err = try
+            Speculator(m, head, st, ds; nmax)
+        catch e
+            e
+        end
+        @test err isa ErrorException
+        @test occursin("the speculator needs", err.msg) && occursin("logits and token rows", err.msg) && occursin("trail of 4 slots", err.msg)
+        @test occursin("GiB must stay free", err.msg)
+        HOSTFREE[] = buffers + trail + AnviLLM.DEVICE_RESERVE
+        sp = Speculator(m, head, st, ds; nmax)
+        @test sp isa Speculator
+        release!(sp)
+    finally
+        HOSTFREE[] = nothing
+    end
+    foreach(release!, (ds, st, head, m))
 end

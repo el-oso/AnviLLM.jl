@@ -584,6 +584,7 @@ free_arrays!(a::HCAux) = (free_arrays!(a.hist); free_arrays!(a.hist_trail))
 clear_recurrent!(a::HCAux) = (fill!(a.hist, 0); fill!(a.tokens, -1); nothing)
 saved_state(a::HCAux, nctx, dup) = HCAux(dup(a.hist), a.tokens, a.emb)
 trail_slots(a::HCAux) = length(a.hist_trail) ÷ length(a.hist)
+trail_bytes(a::HCAux, n) = trail_slots(a) >= n ? 0 : n * sizeof(a.hist) - sizeof(a.hist_trail)
 
 function grow_trail(a::HCAux, n)
     trail_slots(a) >= n && return a

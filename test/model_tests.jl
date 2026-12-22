@@ -1627,7 +1627,7 @@ end
     AnviLLM.free_device_memory(::SmallDevice) = 400
     f = AnviLLM.synthetic_gguf(Dict{String, Any}("general.architecture" => "none"), [("a", :Q4_K, [256, 3])])
     @test_throws "GiB of device memory are free" AnviLLM.check_fits(f, SmallDevice())
-    AnviLLM.free_device_memory(::SmallDevice) = 432
+    AnviLLM.free_device_memory(::SmallDevice) = 432 + AnviLLM.DEVICE_RESERVE
     @test isnothing(AnviLLM.check_fits(f, SmallDevice()))
 end
 
