@@ -677,7 +677,7 @@ greedy!(st::ModelState) = greedy!(st.row, st.logits, st.bestv, st.besti)
     load_model(f::GGUFForge.GGUFFile, to_device; warm = true, nctx = 4096, cache_k = F16Format(),
                cache_v = F16Format(),
                expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing,
-               trace_experts = false, expert_prefetch = 0, expert_predict = true, expert_mtp = false, rope = RopeScaling()) -> Model
+               trace_experts = false, expert_prefetch = 0, expert_predict = false, expert_mtp = false, rope = RopeScaling()) -> Model
 
 The model in GGUF file `f`, its weights moved to the device by `to_device` (e.g.
 `ROCArray`), built by the recipe registered for its `general.architecture`. Throws
@@ -698,9 +698,9 @@ With `expert_cache_mib`, the experts of a mixture-of-experts model (recipes `qwe
 memory, in the mapped file, and the device holds that many MiB of expert slots filled as tokens
 choose experts (src/offload.jl); the results are those of a model with every expert on the device.
 It needs Julia to run with at least two threads. With `trace_experts`, the offload records every
-expert a break demanded (`m.offload.trace`). Each layer starts uploading the
+expert a break demanded (`m.offload.trace`). With `expert_predict = true`, each layer starts uploading the
 `expert_prefetch` experts its router ranks best for the next layer (at least the number the model
-routes to; 0: that number). With `expert_predict = false`, no layer predicts the next layer's experts or fetches them ahead.
+routes to; 0: that number). By default (`expert_predict = false`) no layer predicts the next layer's experts or fetches them ahead.
 
 With `expert_host_mib` or an `expert_calibration` (the path of a file [`write_calibration`](@ref) wrote for this model), the
 experts are kept in three tiers (src/expert_store.jl) instead of the mapped file, which is then not read at all: the experts
@@ -720,7 +720,7 @@ function load_model(
         f::GGUFForge.GGUFFile, to_device; warm::Bool = true, nctx::Integer = 4096,
         cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format(),
         expert_cache_mib::Union{Nothing, Integer} = nothing, expert_static_mib::Integer = 0, expert_host_mib::Integer = 0,
-        expert_calibration::Union{Nothing, AbstractString} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0, expert_predict::Bool = true,
+        expert_calibration::Union{Nothing, AbstractString} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0, expert_predict::Bool = false,
         expert_mtp::Bool = false,
         rope::RopeScaling = NO_ROPE_SCALING,
     )

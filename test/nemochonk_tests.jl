@@ -1266,7 +1266,7 @@ end
     cal = AnviLLM.write_calibration(joinpath(mktempdir(), "tier.experts.toml"), f, counts)
 
     # One MiB of static slots and one of host tier hold a few experts each; the rest of the 48 are on disk.
-    tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal)
+    tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal, expert_predict = true)
     mib = tiny_cache_mib(f, DevArray; tiers...)
     m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, tiers...)
     tier = m.offload.store.tier
@@ -1324,7 +1324,7 @@ end
     expected = hash_run(m, DevArray; graphs = true)
     release!(m)
     mib = tiny_cache_mib(f, DevArray)
-    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib)
+    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, expert_predict = true)
     off = m.offload
     # Each routed layer predicts the next one's experts with that layer's router and bias; the last predicts nothing.
     moes = AnviLLM.moe_blocks(m)
@@ -1339,8 +1339,8 @@ end
     end
     release!(m)
 
-    # Without prediction no layer predicts or fetches ahead, and the logits are the same.
-    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, expert_predict = false)
+    # By default no layer predicts or fetches ahead, and the logits are the same.
+    m = load_model(f, DevArray; warm = false, nctx = 256, expert_cache_mib = mib)
     @test !any(l -> l.has_next, m.offload.layers)
     reset_offload_stats!(m)
     @test hash_run(m, DevArray; graphs = true) == expected
@@ -1714,7 +1714,7 @@ end
         return f
     end
 
-    # A model of `f` with tiered experts (static, host and disk tiers, a calibration and the smallest cache) and a reserved layer
+    # A model of `f` with tiered experts (static, host and disk tiers, a calibration and the smallest cache), predicting, and a reserved layer
     # for its head's experts; `f` is written to a file, which the store reads.
     function load_tiered(f, DevArray, TierSetup; mtp = true)
         path = AnviLLM.write_synthetic_gguf(joinpath(mktempdir(), "tier.gguf"), f)
@@ -1723,7 +1723,7 @@ end
         counts = AnviLLM.record_expert_counts(m, [Int32.(mod.(7 .* (1:5) .+ 3, 500))]; tokens = 12)
         release!(m)
         cal = AnviLLM.write_calibration(joinpath(mktempdir(), "tier.experts.toml"), fm, counts)
-        tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal, expert_mtp = mtp)
+        tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal, expert_mtp = mtp, expert_predict = true)
         mib = TierSetup.tiny_cache_mib(fm, DevArray; tiers...)
         return fm, load_model(fm, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, tiers...)
     end

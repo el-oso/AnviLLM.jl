@@ -1602,13 +1602,13 @@ function expert_shape(f::GGUFForge.GGUFFile; mtp::Bool = false)
 end
 
 """
-    ExpertOffload(f, to_device, cache_bytes; trace = false, prefetch = 0, predict = true, store = nothing, mtp = false) -> (offload, plan)
+    ExpertOffload(f, to_device, cache_bytes; trace = false, prefetch = 0, predict = false, store = nothing, mtp = false) -> (offload, plan)
 
 The offload of the experts of GGUF file `f` (layers `blk.L.ffn_{gate,up,down}_exps.weight`, or `ffn_gate_up_exps.weight` and `ffn_down_exps.weight`,
 or `ffn_up_exps.weight` and `ffn_down_exps.weight`)
 with `cache_bytes` of device slots, shared among the layers whose experts have the same
 formats and sizes: each such class first gets the slots one prompt chunk needs, and the rest of the cache is split in proportion to the classes' layer counts. Each layer predicts the `prefetch` best experts of the next (at
-least the number it routes to; `0`: that number), once the recipe links the layers (`link_layers!`), and only with `predict`. `plan` lists each routed block and its tensors and pool,
+least the number it routes to; `0`: that number), once the recipe links the layers (`link_layers!`), and only with `predict`, which is off by default. `plan` lists each routed block and its tensors and pool,
 for `expert_layer!`.
 
 With an [`ExpertStore`](@ref) `store`, whose layers are the routed ones, the experts are read from it and not
@@ -1618,7 +1618,7 @@ served from its host tier or read from the file. The offload owns the store and 
 With `mtp`, the experts of the file's next-token-prediction block are one more routed layer after the model's own (the store's layers include it
 too): its pool class, tiers and slots are those of the other layers, and a draft head adds its layer to the offload with `expert_layer!`.
 """
-function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; trace::Bool = false, prefetch::Integer = 0, predict::Bool = true, store = nothing, mtp::Bool = false)
+function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; trace::Bool = false, prefetch::Integer = 0, predict::Bool = false, store = nothing, mtp::Bool = false)
     return try
         build_offload(f, to_device, cache_bytes, trace, prefetch, predict, store, mtp)
     catch
