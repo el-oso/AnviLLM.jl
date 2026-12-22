@@ -97,10 +97,13 @@ end
     using AnviLLM, GGUFForge
 
     m = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 256)
-    # A period-9 prompt: the lookup (key of 2 tokens, drafts of up to 7) proposes full drafts of 7
-    # tokens, so a cycle verifies a chunk of 8 positions, the state's whole chunk. The prompt alone
-    # is past the ring of 64 + 8 - 1 slots.
-    prompt = repeat(Int.(mod.(7 .* (1:9) .+ 3, 200)), 12)
+    # The synthetic weights are all zero, so the target always chooses token 0. The prompt repeats a
+    # period "0 0" + 7 other tokens and ends in a 0: after the target's first 0 the history ends in
+    # "0 0", the lookup (key of 2 tokens, drafts of up to 7) finds that pair at the start of the last
+    # period and proposes the 7 tokens after it, and the target rejects them at the first position.
+    # A cycle then verifies a chunk of 8 positions, the state's whole chunk, with a rejection. The
+    # prompt alone is past the ring of 64 + 8 - 1 slots.
+    prompt = [repeat([0, 0, 11, 22, 33, 44, 55, 66, 77], 12); 0]
     ntokens = 120
 
     ref = ModelState(m, DevArray; nctx = 256, chunk = 8)
@@ -119,9 +122,11 @@ end
     sp = Speculator(m, st; nmax = 7, lookup)
     out = [AnviLLM.start!(sp, prompt)]
     cycles = Tuple{Int, Int}[]    # (drafts, accepted) of each cycle
+    contexts = Int[]    # tokens of context at the start of each cycle
     settled = Ref(false)
     while length(out) < ntokens
         drafted, accepted = sp.drafted, sp.accepted
+        push!(contexts, sp.n)
         append!(out, AnviLLM.cycle!(sp))
         push!(cycles, (sp.drafted - drafted, sp.accepted - accepted))
         if !settled[] && last(cycles)[1] > 0 && iszero(last(cycles)[2])
@@ -141,7 +146,9 @@ end
     resize!(out, ntokens)
     @test out == want
     # A full chunk of 8 positions with a rejection is the binding case for a ring of 64 + 8 - 1 slots.
+    @test sum(first, cycles) > 0
     @test any(c -> c[1] == 7 && c[2] < 7, cycles)
+    @test any(i -> cycles[i][1] == 7 && cycles[i][2] < 7 && contexts[i] > 64 + 8 - 1, eachindex(cycles))
     @test settled[]
 
     # Prefilled chunks after speculation read the same keys as after plain decoding.
