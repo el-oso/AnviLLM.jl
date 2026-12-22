@@ -1052,18 +1052,33 @@ The host's part of one MoE block over `T` positions, after the router has writte
 experts' ids to `buf.ids`: reads them back, makes sure every one is in a slot of the
 layer's pool (waiting for uploads), writes the slots' numbers to `buf.sids` (for a chunk of
 more than `COLS_MAX` positions, the slot of each expert, to `buf.e2s`), and starts uploading
-the experts predicted for the next layer (`buf.pred`, when `predicts(layer, T)`).
+the experts predicted for the next layer (`buf.pred`, when `predicts(layer, T)`). It is
+[`start_break!`](@ref) followed by [`finish_break!`](@ref).
 """
 function run_break!(layer::ExpertLayer, buf, T::Integer)
+    start_break!(layer, buf, T)
+    finish_break!(layer, buf, T)
+    return nothing
+end
+
+"""
+    start_break!(layer::ExpertLayer, buf, T)
+
+The first half of [`run_break!`](@ref): waits for the stream, reads back the ids (and the
+prediction, which must be complete by then), and gives every chosen expert a slot, which starts
+the uploads of the missing ones. The device may then compute what reads neither the layer's pool
+nor `buf.sids` or `buf.e2s` before [`finish_break!`](@ref) waits for the uploads.
+"""
+function start_break!(layer::ExpertLayer, buf, T::Integer)
     off = layer.off::ExpertOffload
+    off.recording && throw(ArgumentError("a break cannot run on the host while launches are recorded"))
     off.marked = true
-    predicted = predicts(layer, T)
     t0 = time_ns()
     empty!(off.waiting)
     n = off.k * T
     hids = host_vector!(off, :hids, n)
     copy_to_host_async!(hids, view(buf.ids, 1:n), 4n)
-    if predicted
+    if predicts(layer, T)
         np = npredicted(layer, T)
         hpred = host_vector!(off, :hpred, np)
         copy_to_host_async!(hpred, view(buf.pred, 1:np), 4np)
@@ -1075,8 +1090,7 @@ function run_break!(layer::ExpertLayer, buf, T::Integer)
     off.epoch += 1
     off.stats.breaks += 1
     isone(T) && note_prediction!(off, layer, hids)
-    by_expert = T > COLS_MAX
-    if by_expert
+    if T > COLS_MAX
         he2s = host_vector!(off, :he2s, off.E)
         # A head's chunk re-ranks the pools but does not halve the counts again: the model's first layer did so for this prompt chunk.
         layer === first(off.layers) ? begin_chunk!(off) : any(h -> h === layer, off.heads) && begin_chunk!(off; decay = false)
@@ -1084,12 +1098,26 @@ function run_break!(layer::ExpertLayer, buf, T::Integer)
     else
         claim_slots!(off, layer, hids, host_vector!(off, :hsids, n), n)
     end
+    off.stats.break_ns += time_ns() - t0
+    return nothing
+end
+
+"""
+    finish_break!(layer::ExpertLayer, buf, T)
+
+The second half of [`run_break!`](@ref), after [`start_break!`](@ref) for the same `layer`,
+`buf` and `T`: waits for the uploads of the chosen experts, enqueues the copy of their slots
+to the device, and starts uploading the predicted experts.
+"""
+function finish_break!(layer::ExpertLayer, buf, T::Integer)
+    off = layer.off::ExpertOffload
     t1 = time_ns()
     wait_slots!(off)
     off.stats.wait_ns += time_ns() - t1
-    by_expert ? copy_to_device_async!(buf.e2s, 0, pointer(off.he2s), 4 * off.E) : copy_to_device_async!(buf.sids, 0, pointer(off.hsids), 4n)
-    predicted && prefetch_ahead!(off, layer, off.hpred, T)
-    off.stats.break_ns += time_ns() - t0
+    n = off.k * T
+    T > COLS_MAX ? copy_to_device_async!(buf.e2s, 0, pointer(off.he2s), 4 * off.E) : copy_to_device_async!(buf.sids, 0, pointer(off.hsids), 4n)
+    predicts(layer, T) && prefetch_ahead!(off, layer, off.hpred, T)
+    off.stats.break_ns += time_ns() - t1
     return nothing
 end
 
@@ -1781,6 +1809,8 @@ end
 # The host's bookkeeping handles layers whose types differ in their weights' types, and the
 # vectors it reads back are sized on first use.
 @strict_exempt :typestable run_break! reason = "indexes layers of different concrete types"
+@strict_exempt :typestable start_break! reason = "indexes layers of different concrete types"
+@strict_exempt :typestable finish_break! reason = "indexes layers of different concrete types"
 @strict_exempt :typestable acquire! reason = "reads the layer's untyped host-side tensors"
 @strict_exempt :typestable link_layers! reason = "links layers of different concrete types"
 @strict_exempt :typestable host_vector! reason = "replaces a field with a vector of another size"

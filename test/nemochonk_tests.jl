@@ -901,6 +901,39 @@ end
     @test !has_expr(def, field(:(buf.lm_ids)))
 end
 
+@testitem "chunked prefill with the tiered store publishes before the latent projection and waits after the shared FFN" begin
+    using AnviLLM
+
+    function find_def(e, name)
+        e isa Expr || return nothing
+        e.head === :function && e.args[1] isa Expr && (e.args[1].args[1] === name) && return e
+        for a in e.args
+            r = find_def(a, name)
+            isnothing(r) || return r
+        end
+        return nothing
+    end
+    has_expr(e, x) = e == x || (e isa Expr && any(a -> has_expr(a, x), e.args))
+    # The calls among `names` in source order (not those in their arguments), a product of `moe.latent_down` as `:latent_down`.
+    function calls_in_order!(out, e, names)
+        e isa Expr || return out
+        e.head === :call && e.args[1] in names && return push!(out, has_expr(e, :(moe.latent_down)) ? :latent_down : e.args[1])
+        foreach(a -> calls_in_order!(out, a, names), e.args)
+        return out
+    end
+    src = Meta.parseall(read(joinpath(pkgdir(AnviLLM), "src", "nano_blocks.jl"), String))
+    def = find_def(src, :chunk_latent_moe!)
+    @test !isnothing(def)
+    names = (:route_sigmoid_topk!, :start_break!, :chunk_matmul!, :relusq_ffn!, :finish_break!, :offload_break!, :remap_tiles!, :matmul_experts!)
+    # The latent projection and the shared FFN run while the uploads the break started go on; the experts' products after the wait.
+    @test calls_in_order!(Symbol[], def, names) == [
+        :route_sigmoid_topk!, :start_break!, :latent_down, :relusq_ffn!, :finish_break!, :remap_tiles!, :matmul_experts!, :matmul_experts!, :chunk_matmul!,
+    ]
+    # A direct break is the two halves in order.
+    def = find_def(Meta.parseall(read(joinpath(pkgdir(AnviLLM), "src", "offload.jl"), String)), :run_break!)
+    @test calls_in_order!(Symbol[], def, (:start_break!, :finish_break!, :wait_slots!, :stream_sync!)) == [:start_break!, :finish_break!]
+end
+
 @testitem "an indexed attention layer rejects a query, key or value norm" setup = [Dev, TIRef] begin
     using AnviLLM, Random
 
