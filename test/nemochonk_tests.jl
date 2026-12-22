@@ -1130,13 +1130,16 @@ end
         release!(st)
         return out, margins
     end
-    (want, margins), others = generate(1), [generate(c)[1] for c in (8, 64)]
+    (want, margins), others = generate(1), [c => generate(c)[1] for c in (8, 64)]
     @test length(unique(want)) > 3
-    # Chunk sizes split the prompt into different column counts, whose products round activations
-    # to Float16 once per part (relative 2^-11) differently; the tokens agree up to a first position
-    # whose top-2 logit gap, over the largest logit, is within the 2e-3 margin of two-part chunks.
-    for got in others
-        @test tokens_agree(got, want, margins, 2.0e-3)
+    # A chunk of at most COLS_MAX = 8 columns runs `matvec_cols!` in Float32, which differs from
+    # single-token steps by summation order only (at most 1.8e-6 of the largest logit, measured
+    # on the CPU backend; margin 1e-5). A chunk of 64 runs Float16 tile parts, two per value here:
+    # 2e-3 is the margin of the two-part chunk test above, 8 times the 2.4e-4 measured on real
+    # models (src/model.jl); the chunk-64 case runs only on a backend with `has_chunk_matmul`.
+    for (c, got) in others
+        tol = c <= 8 ? 1.0e-5 : 2.0e-3
+        @test tokens_agree(got, want, margins, tol; min_agree = 8)
     end
     release!(m)
 end
@@ -1663,13 +1666,18 @@ end
 @testmodule NanoSpec begin
     using AnviLLM, GGUFForge
 
-    export plain_decode, speculate, echo_mtp!, load_tiered, SPEC_TOL
+    export plain_decode, speculate, echo_mtp!, load_tiered, SPEC_TOL, SPEC_MIN_AGREE
 
-    # Speculation verifies chunks of columns whose products round activations to Float16
-    # (relative 2^-11), which single-token steps do not; its tokens are plain decoding's up to a
-    # first position whose top-2 logit gap, over the largest logit, is within this margin (the
-    # one-part chunk margin of the chunk tests).
-    const SPEC_TOL = 2.0e-2
+    # Speculation verifies at most nmax + 1 columns, which `chunk_matmul!` runs through
+    # `matvec_cols!` in Float32: the logits differ from single-token steps by summation order
+    # only. Measured on the CPU backend over chunks of 2, 4 and 8 columns at positions up to 62
+    # of the synthetic models (seeds 5 and 21): at most 1.8e-6 of the largest logit. The margin
+    # is 1e-5, 5.5 times that. The same kernel runs on the GPU backends below COLS_MAX columns.
+    const SPEC_TOL = 1.0e-5
+    # Tokens that must agree before any near tie is excused (`tokens_agree`); the tiered models of
+    # the speculation test have top-2 gaps of at least 2.8e-3 over their first 8 tokens (measured on
+    # the CPU backend with the resident model) and one gap of 5e-6 later.
+    const SPEC_MIN_AGREE = 8
 
     # Plain greedy decoding of `ntokens` tokens after `prompt`, and the top-2 gap of the logits
     # that chose each token over their largest magnitude.
@@ -1770,7 +1778,7 @@ end
     ntokens = 40
     want, margins = plain_decode(m, DevArray, prompt, ntokens)
     got, stats = speculate(m, head, DevArray, prompt, ntokens)
-    @test tokens_agree(got, want, margins, SPEC_TOL)
+    @test tokens_agree(got, want, margins, SPEC_TOL; min_agree = ntokens)    # every top-2 gap of this model's 40 tokens exceeds 7e-3
     @test stats.drafted > 0 && stats.cycles > 0
     # The head proposes the trunk's choice for most tokens, not all of them.
     @test 0 < stats.accepted < stats.drafted
@@ -1782,7 +1790,7 @@ end
     head = load_draft_head(f, DevArray, m; shared = true)
     want, margins = plain_decode(m, DevArray, prompt, ntokens)
     got, stats = speculate(m, head, DevArray, prompt, ntokens)
-    @test tokens_agree(got, want, margins, SPEC_TOL)
+    @test tokens_agree(got, want, margins, SPEC_TOL; min_agree = ntokens)    # every top-2 gap of this model's 40 tokens exceeds 7e-3
     @test stats.drafted > 0
     foreach(release!, (head, m))
 end
@@ -1802,9 +1810,9 @@ end
     @test all(isfinite, rows) && maximum(abs, rows) > 0
     AnviLLM.draft_rows!(ds, head, [5, 9], h, 0)
     pieces = Array(AnviLLM.draft_rows!(ds, head, [17], view(h, (2n + 1):(3n)), 2))
-    # Rows in one launch and in two cover different numbers of chunk columns; the margin is the one
-    # of the single-step comparison below.
-    @test maximum(abs, pieces .- rows) <= 1.0e-5 * maximum(abs, rows)
+    # A column's product with a row is summed in the same order whatever the number of columns
+    # `matvec_cols!` runs (src/quant/cols.jl), so rows in pieces are the rows in one launch.
+    @test pieces == rows
     step = Array(AnviLLM.draft_step!(ds, head, view(h, (2n + 1):(3n)), 2; token = 17))
     @test maximum(abs, step .- rows) <= 1.0e-5 * maximum(abs, rows)
     @test maximum(abs, Array(AnviLLM.step_hidden(ds.st, head.model)) .- hidden) <= 1.0e-5 * maximum(abs, hidden)
@@ -1980,7 +1988,7 @@ end
     # Random trunk and head: the tokens are plain decoding's, whatever the head proposes.
     want, margins = plain_decode(m, DevArray, prompt, 40)
     got, stats = speculate(m, head, DevArray, prompt, 40)
-    @test tokens_agree(got, want, margins, SPEC_TOL)
+    @test tokens_agree(got, want, margins, SPEC_TOL; min_agree = SPEC_MIN_AGREE)
     @test stats.drafted > 0
 
     # A head gives its layer up on release, and a head that fails to load leaves none: loading again works.
@@ -1993,7 +2001,7 @@ end
     @test isempty(off.heads)
     head = load_draft_head(fm, DevArray, m; shared = true)
     @test length(off.heads) == 1
-    @test tokens_agree(speculate(m, head, DevArray, prompt, 40)[1], want, margins, SPEC_TOL)
+    @test tokens_agree(speculate(m, head, DevArray, prompt, 40)[1], want, margins, SPEC_TOL; min_agree = SPEC_MIN_AGREE)
     foreach(release!, (head, m))
 
     # Speculation on a model whose head proposes mostly what the trunk chooses.
@@ -2004,7 +2012,7 @@ end
     want, margins = plain_decode(m, DevArray, prompt, 40)
     reset_offload_stats!(m)
     got, stats = speculate(m, head, DevArray, prompt, 40)
-    @test tokens_agree(got, want, margins, SPEC_TOL)
+    @test tokens_agree(got, want, margins, SPEC_TOL; min_agree = SPEC_MIN_AGREE)
     @test stats.drafted > 0 && 0 < stats.accepted < stats.drafted
     s = offload_stats(m)
     @test s.host_misses + s.disk_reads > 0
@@ -2017,7 +2025,7 @@ end
     head = load_draft_head(fm, DevArray, m; shared = true)
     want, margins = plain_decode(m, DevArray, prompt, 40)
     got, stats = speculate(m, head, DevArray, prompt, 40)
-    @test tokens_agree(got, want, margins, SPEC_TOL)
+    @test tokens_agree(got, want, margins, SPEC_TOL; min_agree = SPEC_MIN_AGREE)
     @test stats.drafted > 0
     foreach(release!, (head, m))
 end
