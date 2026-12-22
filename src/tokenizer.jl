@@ -166,7 +166,9 @@ same token ids as llama.cpp's `llama_tokenize`. The scheme follows the metadata:
   byte-level BPE within the words of llama.cpp's GPT-4o pattern (`word_end_llama4`);
 - `tokenizer.ggml.model == "gpt2"` with `tokenizer.ggml.pre == "tekken-num3"`: byte-level BPE
   within the words of llama.cpp's Tekken pattern with numbers in right-aligned groups of
-  three digits (`word_end_tekken_num3`), and `ignore_merges`.
+  three digits (`word_end_tekken_num3`), and `ignore_merges`;
+- `tokenizer.ggml.model == "gpt2"` with `tokenizer.ggml.pre == "inkling2"`: the same as llama4, with
+  `ignore_merges`.
 
 Throws `ArgumentError` for any other tokenizer model or pre-tokenizer. BOS (and EOS) are
 added as llama.cpp adds them: always for gemma4, otherwise as `tokenizer.ggml.add_bos_token`
@@ -209,7 +211,7 @@ struct GGUFTokenizer <: AbstractTokenizer
     pair_real::Vector{Int32}            # merge-order number + 1 => id
     pair_bufs::Tuple{HugeVector{UInt32}, HugeVector{UInt64}}
     short_bpe::Bool
-    # Byte-level with `ignore_merges` (pre "qwen4" or "tekken-num3"): the hash (`word_hash`) of the bytes of each
+    # Byte-level with `ignore_merges` (pre "qwen4", "tekken-num3" or "inkling2"): the hash (`word_hash`) of the bytes of each
     # normal token => its id; a word that is a token is that token, whatever the merges say.
     # Empty otherwise.
     word_ids::Dict{UInt64, Int32}
@@ -348,14 +350,14 @@ function GGUFTokenizer(md::AbstractDict{String})
     pre = get(md, "tokenizer.ggml.pre", nothing)
     scheme = if model == "gemma4"
         SCHEME_SPACE_MARKER
-    elseif model == "gpt2" && (pre == "qwen35" || pre == "qwen4" || pre == "llama4" || pre == "tekken-num3")
+    elseif model == "gpt2" && (pre == "qwen35" || pre == "qwen4" || pre == "llama4" || pre == "tekken-num3" || pre == "inkling2")
         SCHEME_BYTE_LEVEL
     elseif model == "gpt2"
         throw(ArgumentError(lazy"AnviLLM has no pre-tokenizer for tokenizer.ggml.pre = $(repr(pre)) (tokenizer.ggml.model = \"gpt2\")"))
     else
         throw(ArgumentError(lazy"AnviLLM has no tokenizer for tokenizer.ggml.model = $(repr(model))"))
     end
-    pretok = pre == "qwen35" || pre == "qwen4" ? PRE_QWEN35 : pre == "llama4" ? PRE_LLAMA4 : pre == "tekken-num3" ? PRE_TEKKEN_NUM3 : PRE_NONE
+    pretok = pre == "qwen35" || pre == "qwen4" ? PRE_QWEN35 : pre == "llama4" || pre == "inkling2" ? PRE_LLAMA4 : pre == "tekken-num3" ? PRE_TEKKEN_NUM3 : PRE_NONE
     tokens = md["tokenizer.ggml.tokens"]::Vector{String}
     types = md["tokenizer.ggml.token_type"]
     merges = md["tokenizer.ggml.merges"]::Vector{String}
@@ -476,7 +478,7 @@ function GGUFTokenizer(md::AbstractDict{String})
     eos = Int32(get(md, "tokenizer.ggml.eos_token_id", -1))
     add_bos && bos < 0 && throw(ArgumentError("the vocabulary adds BOS but has no tokenizer.ggml.bos_token_id"))
     add_eos && eos < 0 && throw(ArgumentError("the vocabulary adds EOS but has no tokenizer.ggml.eos_token_id"))
-    if pre == "qwen4" || pre == "tekken-num3"
+    if pre == "qwen4" || pre == "tekken-num3" || pre == "inkling2"
         for (i, a) in pairs(attr)
             iszero(a & ATTR_NORMAL) && continue
             get!(word_ids, word_hash(pieces, pieceoff[i], pieceoff[i + 1] - 1), Int32(i - 1))

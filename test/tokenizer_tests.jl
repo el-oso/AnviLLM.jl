@@ -420,3 +420,41 @@ end
     @test tokenize(tok, "[INST"; add_special = false) == id.(["[", "I", "N", "S", "T"])
     @test_throws "no pre-tokenizer" vocab("tekken")
 end
+
+@testitem "inkling2 tokenizer: GPT-4o words, whole words before merges, no BOS (synthetic)" begin
+    using AnviLLM
+
+    # Byte-level vocabulary: every byte, one special and the tokens "ba" and "qz"; the one merge makes "qz"
+    # and nothing builds "ba".
+    function vocab(pre; extra = Dict{String, Any}())
+        tokens = ["<|eos|>"]
+        types = Int32[3]
+        for c in AnviLLM.BYTE_CHARS
+            push!(tokens, string(c))
+            push!(types, 1)
+        end
+        append!(tokens, ["ba", "qz"])
+        append!(types, Int32[1, 1])
+        md = Dict{String, Any}(
+            "tokenizer.ggml.model" => "gpt2", "tokenizer.ggml.pre" => pre,
+            "tokenizer.ggml.tokens" => tokens, "tokenizer.ggml.token_type" => types,
+            "tokenizer.ggml.merges" => ["q z"], "tokenizer.ggml.eos_token_id" => UInt32(0),
+        )
+        return GGUFTokenizer(merge(md, extra)), tokens
+    end
+    tok, tokens = vocab("inkling2")
+    id(s) = Int32(findfirst(==(s), tokens) - 1)
+    @test tok.pre == AnviLLM.PRE_LLAMA4
+    @test !tok.add_bos
+    @test tokenize(tok, "ba") == [id("ba")]
+    @test tokenize(tok, "qz") == [id("qz")]
+    # " ba" is not a token: the word is cut into bytes, a space being 'Ġ'.
+    @test tokenize(tok, "ba ba") == [id("ba"), id(string(AnviLLM.BYTE_CHARS[0x20 + 1])), id("b"), id("a")]
+    # The same vocabulary under llama4 has no whole-word step: "ba" falls to its bytes.
+    other, _ = vocab("llama4")
+    @test tokenize(other, "ba") == [id("b"), id("a")]
+    @test tokenize(tok, "ba<|eos|>"; parse_special = true) == [id("ba"), id("<|eos|>")]
+    # BOS follows tokenizer.ggml.add_bos_token alone.
+    withbos, _ = vocab("inkling2"; extra = Dict{String, Any}("tokenizer.ggml.add_bos_token" => true, "tokenizer.ggml.bos_token_id" => UInt32(0)))
+    @test tokenize(withbos, "ba") == [id("<|eos|>"), id("ba")]
+end

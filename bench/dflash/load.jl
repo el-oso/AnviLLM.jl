@@ -5,8 +5,12 @@
 # The text prompt is rendered through the model's chat template and tokenized with the engine's own tokenizer.
 # The speed prompt is the first 1024 tokens of src/model.jl, prefilled as one sequence; decode is timed per step
 # (each step reads the chosen token back, so it includes the synchronization) after one untimed pass over the
-# preceding positions. With OUTDIR, the text prompt's ids and generated ids are written there, one id per line.
+# preceding positions. Before the model loads, the ids of four texts are compared with llama-tokenize's on the same
+# file; any mismatch is printed and fails the run at its end. With TOKENIZER_ONLY=1 only the tokenizer comparison runs, without the chat template's prompt, and
+# no model is loaded. With OUTDIR, the text prompt's ids and generated ids are written there, one id per line.
 using AnviLLM, AnviLLMServer, GGUFForge, AMDGPU, Printf, Statistics
+
+const LLAMA_TOKENIZE = "/home/el_oso/Documents/claude/llama.cpp-nano/build/bin/llama-tokenize"
 
 const PROMPT = joinpath(@__DIR__, "..", "nano", "prompts", "dispatch_types_03.txt")
 const CORPUS = joinpath(@__DIR__, "..", "..", "src", "model.jl")
@@ -24,6 +28,43 @@ function rendered_prompt(f, text)
 end
 
 vram_used_mb() = parse(Int, match(r"USED_VRAM:\s*(\d+)", read(`amd-smi metric -m`, String))[1])
+
+# The ids llama.cpp's llama-tokenize (vocabulary only) gives `text`, as the 0-based ids it prints.
+function llama_ids(path, text, parse_special)
+    file, io = mktemp()
+    write(io, text)
+    close(io)
+    flags = parse_special ? `--parse-special` : ``
+    cmd = addenv(`$LLAMA_TOKENIZE -m $path -f $file --no-escape --ids $flags`, "LD_LIBRARY_PATH" => dirname(LLAMA_TOKENIZE))
+    out = read(pipeline(cmd; stderr = devnull), String)
+    rm(file)
+    return Int32.(parse.(Int, split(strip(strip(out), ['[', ']']), ", ")))
+end
+
+# Compares the ids of AnviLLM's tokenizer with llama-tokenize's for four texts; returns the number that differ.
+function compare_tokenizers(path, f, tok, rendered)
+    words = [t for t in f.metadata["tokenizer.ggml.tokens"] if occursin(r"^[A-Za-z]{10,}$", t)]
+    word = argmax(ncodeunits, words)
+    texts = [
+        (isnothing(rendered) ? () : ("rendered prompt" => (rendered, true),))...,
+        "code with mixed whitespace and numbers" => ("function f(x::Int)\n\treturn  x^2 + 3.14159*1234567 - 0x1F  # 007\n  \t\n    y = [1,2,3]   \r\nend\n\n\n", false),
+        "non-ASCII" => ("Größe: 日本語のテキスト, naïve café — Ελληνικά, русский текст, 🙂🚀 \u00a0 \u200b end", false),
+        "whole vocabulary word '$word'" => (word, false),
+    ]
+    nbad = 0
+    for (label, (text, special)) in texts
+        mine = Int32.(tokenize(tok, text; parse_special = special, add_special = true))
+        theirs = llama_ids(path, text, special)
+        if mine == theirs
+            @printf("TOKENIZER %s: %d ids, identical\n", label, length(mine))
+        else
+            nbad += 1
+            i = something(findfirst(k -> k > min(length(mine), length(theirs)) || mine[k] != theirs[k], 1:(max(length(mine), length(theirs)) + 1)))
+            @printf("TOKENIZER %s: MISMATCH at index %d; AnviLLM %d ids, llama.cpp %d ids; AnviLLM %s, llama.cpp %s\n", label, i - 1, length(mine), length(theirs), get(mine, i, "(end)"), get(theirs, i, "(end)"))
+        end
+    end
+    return nbad
+end
 
 # The first `n` greedy tokens (0-based ids) after `ids`.
 function greedy(m, ids, n)
@@ -43,15 +84,20 @@ end
 function main(path, outdir)
     println("pathof(AnviLLM) = ", pathof(AnviLLM))
     f = read_gguf(path)
+    tok = GGUFTokenizer(f)
+    tokenizer_only = get(ENV, "TOKENIZER_ONLY", "0") == "1"
+    rendered = tokenizer_only ? nothing : rendered_prompt(f, read(PROMPT, String))
+    nbad = compare_tokenizers(path, f, tok, rendered)
+    flush(stdout)
+    tokenizer_only && return iszero(nbad) ? nothing : error("$nbad texts tokenize differently from llama.cpp")
     t0 = time()
     m = load_model(f, ROCArray; nctx = 2048)
     AMDGPU.synchronize()
     @printf("LOAD OK: %.1f s\n", time() - t0)
     @printf("VRAM used after load: %d MB (amd-smi)\n", vram_used_mb())
     flush(stdout)
-    tok = GGUFTokenizer(f)
 
-    ids = Int32.(tokenize(tok, rendered_prompt(f, read(PROMPT, String)); parse_special = true, add_special = true))
+    ids = Int32.(tokenize(tok, rendered; parse_special = true, add_special = true))
     gen = greedy(m, ids, 64)
     println("PROMPT tokens: ", length(ids))
     println("TEXT BEGIN\n", detokenize(tok, Int.(gen); special = true), "\nTEXT END")
@@ -90,7 +136,9 @@ function main(path, outdir)
     end
     @printf("VRAM used after decode: %d MB\n", vram_used_mb())
     release!(st)
-    return release!(m)
+    release!(m)
+    iszero(nbad) || error("$nbad texts tokenize differently from llama.cpp")
+    return nothing
 end
 
 main(ARGS[1], length(ARGS) >= 2 ? ARGS[2] : nothing)
