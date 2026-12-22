@@ -34,7 +34,7 @@ function llama_ids(path, text, parse_special)
     file, io = mktemp()
     write(io, text)
     close(io)
-    flags = parse_special ? `--parse-special` : ``
+    flags = parse_special ? `` : `--no-parse-special`  # llama-tokenize parses special tokens by default
     cmd = addenv(`$LLAMA_TOKENIZE -m $path -f $file --no-escape --ids $flags`, "LD_LIBRARY_PATH" => dirname(LLAMA_TOKENIZE))
     proc = run(pipeline(ignorestatus(cmd); stdout = file * ".out", stderr = file * ".err"))
     out, err = read(file * ".out", String), read(file * ".err", String)
