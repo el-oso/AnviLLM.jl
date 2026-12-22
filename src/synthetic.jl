@@ -33,7 +33,9 @@ end
 # `GGUFForge.tensor_meta` names BF16 tensors this.
 const BF16_DTYPE = Symbol("Core.BFloat16")
 
-# The quantized formats with kernels, in the order synthetic layers take them.
+# The quantized formats synthetic layers take, in order. Some recipes build one layer per entry
+# and others cycle through the tuple by layer, so a new entry changes the layer count or the
+# format assignment of every synthetic recipe, which is why FQ4_G256 is not among them.
 const SYNTHETIC_FORMATS = (:Q4_0, :Q4_K, :Q5_K, :Q6_K, :Q8_0)
 
 function synthetic_ggufs end
