@@ -189,9 +189,10 @@ function mode_dflash(target, drafter)
         sp = Speculator(m, head, st, ds; nmax = d)
         cycles = []
         for p in PROMPTS
-            want = [parse(Int, r["token"]) for r in ref if r["prompt"] == p]
-            gaps = [parse(Float64, r["gap"]) for r in ref if r["prompt"] == p]
-            margins = [parse(Float64, r["margin"]) for r in ref if r["prompt"] == p]
+            # The reference may run longer than NTOKENS; its first NTOKENS steps are compared.
+            want = [parse(Int, r["token"]) for r in ref if r["prompt"] == p && parse(Int, r["step"]) <= NTOKENS]
+            gaps = [parse(Float64, r["gap"]) for r in ref if r["prompt"] == p && parse(Int, r["step"]) <= NTOKENS]
+            margins = [parse(Float64, r["margin"]) for r in ref if r["prompt"] == p && parse(Int, r["step"]) <= NTOKENS]
             t0 = time()
             out = [AnviLLM.start!(sp, ids[p])]
             AMDGPU.synchronize()
