@@ -48,10 +48,13 @@ function kernels_of(f, backend)
     take_events!(backend)
     COUNT[] = true
     PROF[] = true
-    f()
-    KA.synchronize(backend)
-    COUNT[] = false
-    PROF[] = false
+    try
+        f()
+        KA.synchronize(backend)
+    finally
+        COUNT[] = false
+        PROF[] = false
+    end
     _, counts = take_events!(backend)
     isempty(counts) && return "none"
     return join(("$(replace(l, ' ' => '@'))x$n" for (l, n) in sort!(collect(counts))), ",")
@@ -65,6 +68,12 @@ function product_list(f, m, head, to_device)
         ("head", head.output), ("selector", head.selector.hidden),
     ]
     inject = [("fc", head.fc)]
+    # Inject's k and v, which the drafter set holds as its k: layer 1's v has its k's shape and every layer's k and v its (K, M).
+    (L.v.fmt, L.v.K, L.v.M) == (L.k.fmt, L.k.K, L.k.M) || error("the drafter's v is not the shape of its k")
+    for (i, l) in enumerate(head.layers), n in (:k, :v)
+        w = getproperty(l.mats, n)
+        (w.K, w.M) == (L.k.K, L.k.M) || error("layer $i's $n is $(w.K) by $(w.M), not the size of layer 1's k")
+    end
     q(name) = AnviLLM.QWeight(f, name, to_device)
     glimmer = [
         ("gate", q("blk.0.ffn_gate.weight")), ("down", q("blk.0.ffn_down.weight")), ("q", q("blk.0.attn_q.weight")),
@@ -83,7 +92,7 @@ function time_product(set, name, w, DevArray)
     y = DevArray(zeros(Float32, M * Tmax))
     packed = DevArray(zeros(Float16, AnviLLM.matmul_scratch_length(fmt, K, Tmax)))
     isdown = name == "down"
-    up = DevArray(randn(Float32, K * Tmax))
+    up = isdown ? DevArray(randn(Float32, K * Tmax)) : nothing
     glu = isdown ? AnviLLM.silu_glu.(x, up) : x
     bytes = sizeof(w.data)
     floor_us = bytes / (FLOOR_GBPS * 1.0e3)
@@ -100,8 +109,9 @@ function time_product(set, name, w, DevArray)
                 us = time_us(call, backend)
                 @printf("%s %s %.1f %d %.1f %.2f\n", prefix, kernels, us, bytes, floor_us, us / floor_us)
             catch e
-                e isa Union{ArgumentError, MethodError, DimensionMismatch} || rethrow()
-                println(prefix, " UNAVAILABLE ", replace(first(sprint(showerror, e), 200), r"\s+" => " "))
+                # Only `matvec_cols!` rejecting a multi-matrix weight is an unavailable path; anything else aborts.
+                path == "cols" && e isa ArgumentError && occursin("takes a weight of one matrix", e.msg) || rethrow()
+                println(prefix, " UNAVAILABLE ", e.msg)
             end
             flush(stdout)
         end
