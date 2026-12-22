@@ -411,6 +411,10 @@ end
     @test isnothing(e.error) && e.draft == fs.drafter && e.draft_max == 2
     e = entry(fs, Dict("draft" => fs.drafter, "spec_type" => "ngram-simple"))
     @test isnothing(e.error) && isnothing(e.draft)
+    # `draft_max = 0` turns speculation off: no drafter and no lookup.
+    e = entry(fs, Dict("draft" => fs.drafter, "draft_max" => 0, "spec_type" => "draft-dflash,ngram-simple"))
+    @test isnothing(e.error) && isnothing(e.draft) && isnothing(e.spec_type)
+    @test occursin("draft_max must be a non-negative integer", entry(fs, Dict("draft_max" => -1)).error)
     e = entry(fs, Dict("draft" => false, "spec_type" => "draft-dflash"))
     @test e.error == "spec_type names a DFlash drafter, but $(e.path) has no draft file (set draft in the override file)"
     plain = D.files(mktempdir(); block = 4, selector = false)

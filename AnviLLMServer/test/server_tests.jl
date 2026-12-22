@@ -497,7 +497,8 @@ end
     @test S.parse_serve_args(["m.gguf", "--chat-template-kwargs", "5"])[2][:chat_template_kwargs] == JSON.Object("" => 5)
     @test_throws "error while handling argument \"--chat-template-kwargs\"" S.parse_serve_args(["m.gguf", "--chat-template-kwargs", "notjson"])
     @test_throws "--chat-template-kwargs needs a value" S.parse_serve_args(["m.gguf", "--chat-template-kwargs"])
-    @test_throws "--draft-max needs a positive integer" S.parse_serve_args(["m.gguf", "--draft-max", "0"])
+    @test S.parse_serve_args(["m.gguf", "--draft-max", "0"])[2][:draft_max] == 0
+    @test_throws "--draft-max needs an integer of at least 0" S.parse_serve_args(["m.gguf", "--draft-max", "-1"])
     @test_throws "unknown option --bogus" S.parse_serve_args(["m.gguf", "--bogus", "1"])
     @test_throws "--port needs a positive integer" S.parse_serve_args(["m.gguf", "--port", "abc"])
     @test_throws "--port needs a value" S.parse_serve_args(["m.gguf", "--port"])

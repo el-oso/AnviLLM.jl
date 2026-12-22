@@ -440,7 +440,7 @@ function clamp_draft_max(draft, draft_max, origin = "--draft-max")
     return block - 1
 end
 
-# llama.cpp's `--spec-draft-n-max 0` turns speculation off: no draft file and no lookup, whatever the other options name.
+# llama.cpp's `--spec-draft-n-max 0` (`--draft-max 0`) turns speculation off: no draft file and no lookup, whatever the other options name.
 speculation_options(draft, draft_max, spec_type, lookup_options) = iszero(draft_max) ? (nothing, 1, nothing, (;)) : (draft, draft_max, spec_type, lookup_options)
 
 # The lookup drafters `spec_type` names (llama.cpp's `--spec-type`), `nothing` when it names none. The draft file's type
@@ -621,8 +621,8 @@ options:
   --ssl-key FILE   the certificate's PEM private key (needs --ssl-cert)
   --draft FILE     GGUF file to draft with: the model's next-token-prediction block, or a DFlash drafter
                    (architecture dflash); also -md, --spec-draft-model, --model-draft
-  --draft-max N    tokens proposed per step with --draft (default 2); also --spec-draft-n-max, where 0 turns
-                   speculation off. A DFlash
+  --draft-max N    tokens proposed per step with --draft (default 2; 0 turns speculation off); also
+                   --spec-draft-n-max. A DFlash
                    drafter proposes at most its block size less one; more is clamped with a warning
   --spec-draft-n-min N      a DFlash block's drafts are dropped below N (default 0)
   --spec-draft-p-min P      a DFlash block's drafts stop before a token less likely than P (default 0; also --draft-p-min)
@@ -848,7 +848,7 @@ function parse_serve_args(args)
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 0) && throw(ArgumentError("$name needs a non-negative integer, got \"$value\""))
                 options[key] = n
-            elseif key === :draft_max && name == "--spec-draft-n-max" # as in llama.cpp, 0 turns speculation off
+            elseif key === :draft_max # as in llama.cpp, 0 turns speculation off
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 0) && throw(ArgumentError("$name needs an integer of at least 0, got \"$value\""))
                 options[key] = n

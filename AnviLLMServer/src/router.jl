@@ -526,7 +526,8 @@ function read_override(path::AbstractString)
         k in OVERRIDE_KEYS || bad("unknown key $k (known: $(join(OVERRIDE_KEYS, ", ")))")
     end
     haskey(t, "alias") && !(t["alias"] isa String && !isempty(t["alias"])) && bad("alias must be a non-empty string")
-    for k in ("ctx", "draft_max", "expert_cache_mib")
+    haskey(t, "draft_max") && !(t["draft_max"] isa Integer && t["draft_max"] >= 0) && bad("draft_max must be a non-negative integer (0: no speculation)")
+    for k in ("ctx", "expert_cache_mib")
         haskey(t, k) && !(t[k] isa Integer && t[k] >= 1) && bad("$k must be a positive integer")
     end
     if haskey(t, "draft")
@@ -720,6 +721,8 @@ function discover_models!(
         # `spec_type` picks the sources of drafts as `--spec-type` does: the head only with `draft-mtp`.
         spec_type = get(o, "spec_type", nothing)
         lookup_options = (; (Symbol(k) => o[k] for k in (LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS...) if haskey(o, k))...)
+        # `draft_max = 0` turns speculation off, lookups included.
+        iszero(get(o, "draft_max", 1)) && ((spec_type, lookup_options) = (nothing, (;)))
         lookup_max = 0
         if !isnothing(spec_type)
             types, mtp, dflash = AnviLLM.spec_types_from_names(spec_type)
