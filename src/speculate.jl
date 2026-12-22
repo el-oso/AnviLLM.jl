@@ -20,7 +20,9 @@ unless `sampling` is a [`SamplingParams`](@ref) with a temperature above zero, i
 the tokens are draws from `sample!`'s distribution for the target, by the rule of
 [`verify!`](@ref), reproducible from `seed`. The constructor runs every chunk size a cycle
 takes once, so that decoding does not wait for their kernels' compilation; this clears
-`st`'s recurrent state and overwrites `nmax + 2` positions of both caches.
+`st`'s recurrent state and overwrites `nmax + 2` positions of both caches. When less than
+`DEVICE_RESERVE` of the device memory is free after that, it frees its own buffers and throws;
+the trail it gave `st` stays with `st`.
 
 A cycle proposes at most `nmax` tokens. With a [`Lookup`](@ref) as `lookup`, a cycle takes
 the draft the lookup makes from the token history when it has one, as llama.cpp's n-gram
@@ -73,7 +75,14 @@ function Speculator(m::Model, head::Union{Nothing, DraftHead}, st::ModelState, d
         m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, hw * (nmax + 1)), z(Float32, hw),
         z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(mtp_max), 0, 0, 0,
     )
-    return configure!(warm_chunks!(sp), sampling, seed)
+    try
+        warm_chunks!(sp)
+        check_reserve(get_backend(st.x), "the speculator's warm-up")
+    catch
+        release!(sp)
+        rethrow()
+    end
+    return configure!(sp, sampling, seed)
 end
 
 # Throws before anything is allocated when the speculator's buffers (logits, hidden states, token rows) and the

@@ -626,11 +626,21 @@ function launch_step!(g::StepGraphs, ::typeof(no_observe), st, m, pos)
     backend = get_backend(m.ids0)
     key = map(k -> grid_key(k, pos), g.keys)
     if isnothing(g.exec) || key != g.key
+        first_recording = isnothing(g.exec)
         launch_step!(st, m, pos, no_observe)
         # A recording that fails leaves the executable graph half updated: no key names it.
         g.key = map(_ -> -1, key)
         g.exec = record_step(() -> launch_step!(st, m, pos, no_observe), backend, m.offload, g.exec)
         g.key = key
+        if first_recording
+            try
+                check_reserve(backend, "the state's first recorded step")
+            catch
+                exec, g.exec, g.key = g.exec, nothing, map(_ -> -1, key)
+                finalize(exec)
+                rethrow()
+            end
+        end
     else
         counting(m) && throw(ArgumentError(COUNTING_NEEDS_NO_GRAPHS))
         replay_step!(g.exec, backend, m.offload, 1)
@@ -922,6 +932,15 @@ function fits_with_reserve(backend, need)
     reclaim_device_memory!(backend)
     free = free_device_memory(backend)
     return (isnothing(free) || free - need >= DEVICE_RESERVE), free
+end
+
+# Throws when less than `DEVICE_RESERVE` of the device memory is free now, `what` naming what has run: allocations
+# made by a run (compiled kernels, recorded launches, the runtime's own) are not known before it.
+function check_reserve(backend, what)
+    fits, free = fits_with_reserve(backend, 0)
+    fits && return nothing
+    gib(x) = round(x / 2^30; digits = 2)
+    error(lazy"after $what, $(gib(free)) GiB of device memory are free and $(gib(DEVICE_RESERVE)) GiB must stay free")
 end
 
 """

@@ -1467,9 +1467,10 @@ end
     const FREE = Ref(0)
     AnviLLM.free_device_memory(::Small) = FREE[]
 
-    # The host backend reports `HOSTFREE[]` bytes free while a test sets it (`nothing`: not known, as everywhere else).
-    const HOSTFREE = Ref{Union{Nothing, Int}}(nothing)
-    AnviLLM.free_device_memory(::typeof(KernelAbstractions.get_backend(zeros(1)))) = HOSTFREE[]
+    # The host backend reports `HOSTFREE[]` bytes free while a test sets it (`nothing`: not known, as everywhere else), or
+    # what `HOSTFREE[]()` returns at each reading when it is a function.
+    const HOSTFREE = Ref{Union{Nothing, Int, Function}}(nothing)
+    AnviLLM.free_device_memory(::typeof(KernelAbstractions.get_backend(zeros(1)))) = (h = HOSTFREE[]; h isa Function ? h() : h)
 
     function stub_device(placed)
         return x -> isempty(x) ? Handle{eltype(x)}() : (push!(placed, sizeof(x)); FREE[] -= sizeof(x); x)
@@ -2039,7 +2040,7 @@ end
     end
 end
 
-@testitem "a speculator whose buffers and trail would leave less than the reserve free is refused" setup = [StubDevice] begin
+@testitem "a speculator whose buffers and trail, or whose warm-up, would leave less than the reserve free is refused" setup = [StubDevice] begin
     using AnviLLM, GGUFForge
 
     f = AnviLLM.qwen4exp_synthetic(16; mtp = true)
@@ -2062,6 +2063,23 @@ end
         @test err isa ErrorException
         @test occursin("the speculator needs", err.msg) && occursin("logits and token rows", err.msg) && occursin("trail of 4 slots", err.msg)
         @test occursin("GiB must stay free", err.msg)
+        HOSTFREE[] = buffers + trail + AnviLLM.DEVICE_RESERVE
+        sp = Speculator(m, head, st, ds; nmax)
+        @test sp isa Speculator
+        release!(sp)
+        # The estimate fits, but the warm-up leaves less than the reserve free: the first reading is the estimate's, each
+        # later one a byte below the reserve.
+        readings = Ref(0)
+        HOSTFREE[] = () -> (readings[] += 1; isone(readings[]) ? buffers + trail + AnviLLM.DEVICE_RESERVE : AnviLLM.DEVICE_RESERVE - 1)
+        err = try
+            Speculator(m, head, st, ds; nmax)
+        catch e
+            e
+        end
+        @test err isa ErrorException
+        @test occursin("after the speculator's warm-up", err.msg) && occursin("GiB must stay free", err.msg)
+        @test readings[] == 3
+        # The state the refused speculator was made for still makes one.
         HOSTFREE[] = buffers + trail + AnviLLM.DEVICE_RESERVE
         sp = Speculator(m, head, st, ds; nmax)
         @test sp isa Speculator
