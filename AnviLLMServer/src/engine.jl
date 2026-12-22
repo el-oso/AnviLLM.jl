@@ -267,6 +267,9 @@ unmap!(f::GGUFForge.GGUFFile) = unmap_data!(f.data)
 unmap_data!(data::AbstractVector{UInt8}) = finalize(parent(data).ref.mem)
 unmap_data!(data::AnviLLM.ShardedBytes) = foreach(unmap_data!, data.shards)
 
+# Whether the model's offload reserves a layer for a head whose experts the store serves: the head comes from the model's own file.
+engine_expert_mtp(f, path, draft, expert_cache_mib) = !isnothing(expert_cache_mib) && !isnothing(draft) && samefile(draft, path) && AnviLLM.mtp_in_store(f)
+
 function Engine(
         path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4,
         draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2, lookup::Union{Nothing, AnviLLM.Lookup} = nothing, draft_vocab::Union{Nothing, AbstractString} = nothing,
@@ -305,7 +308,7 @@ function Engine(
     template = ChatTemplate(template_source)
     offloaded = isnothing(expert_cache_mib) ? GGUFForge.GGUFFile[] : [f]
     model = try
-        load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, rope)
+        load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, expert_mtp = engine_expert_mtp(f, path, draft, expert_cache_mib), rope)
     catch
         foreach(unmap!, offloaded)
         rethrow()

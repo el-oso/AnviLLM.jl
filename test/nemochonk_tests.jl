@@ -1476,6 +1476,16 @@ end
     # The head proposes the trunk's choice for most tokens, not all of them.
     @test 0 < stats.accepted < stats.drafted
     foreach(release!, (head, m))
+
+    # Random trunk and head: the tokens are plain decoding's, whatever the head proposes.
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 21)
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    head = load_draft_head(f, DevArray, m; shared = true)
+    want = plain_decode(m, DevArray, prompt, ntokens)
+    got, stats = speculate(m, head, DevArray, prompt, ntokens)
+    @test got == want
+    @test stats.drafted > 0
+    foreach(release!, (head, m))
 end
 
 @testitem "nemochonk's draft head on rows equals the same rows in pieces and one step at a time" setup = [Dev] begin
@@ -1608,6 +1618,12 @@ end
         head = load_draft_head(f, Array, m; shared = true)
         @test head isa DraftHead
         release!(head)
+        # Without `shared`, the head also holds the file's embedding and output, but none of the trunk's blocks.
+        own = sum(t -> startswith(t.name, "blk.") && !startswith(t.name, "blk.6.") ? 0 : length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos)
+        HOSTFREE[] = own - 1
+        @test_throws "the draft head's tensors take" load_draft_head(f, Array, m)
+        HOSTFREE[] = own
+        release!(load_draft_head(f, Array, m))
     finally
         HOSTFREE[] = nothing
     end
@@ -1656,7 +1672,26 @@ end
     s = offload_stats(m)
     @test s.demand_misses > 0 && s.host_misses + s.disk_reads > 0
     @test any(>(0), view(off.uses, (layer.base + 1):(layer.base + off.E)))
-    foreach(release!, (ds, head, m))
+    release!(ds)
+
+    # Random trunk and head: the tokens are plain decoding's, whatever the head proposes.
+    want = plain_decode(m, DevArray, prompt, 40)
+    got, stats = speculate(m, head, DevArray, prompt, 40)
+    @test got == want
+    @test stats.drafted > 0
+
+    # A head gives its layer up on release, and a head that fails to load leaves none: loading again works.
+    release!(head)
+    @test isempty(off.heads)
+    kv = fm.metadata["nemochonk.attention.head_count_kv"]
+    kv[end] = 0
+    @test_throws "expected a nemochonk MTP attention and MoE layer" load_draft_head(fm, DevArray, m; shared = true)
+    kv[end] = 1
+    @test isempty(off.heads)
+    head = load_draft_head(fm, DevArray, m; shared = true)
+    @test length(off.heads) == 1
+    @test speculate(m, head, DevArray, prompt, 40)[1] == want
+    foreach(release!, (head, m))
 
     # Speculation on a model whose head proposes mostly what the trunk chooses.
     fe = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 34, experts = 16)
@@ -1672,6 +1707,25 @@ end
     @test s.host_misses + s.disk_reads > 0
     @test any(>(0), view(m.offload.uses, (only(m.offload.heads).base + 1):(only(m.offload.heads).base + m.offload.E)))
     foreach(release!, (head, m))
+
+    # Random trunk and head.
+    fr = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 35, experts = 16)
+    fm, m = load_tiered(fr, DevArray, TierSetup)
+    head = load_draft_head(fm, DevArray, m; shared = true)
+    want = plain_decode(m, DevArray, prompt, 40)
+    got, stats = speculate(m, head, DevArray, prompt, 40)
+    @test got == want
+    @test stats.drafted > 0
+    foreach(release!, (head, m))
+end
+
+@testitem "expert_mtp is refused for an architecture whose head the store does not serve" setup = [Dev] begin
+    using AnviLLM
+
+    @test AnviLLM.mtp_in_store(AnviLLM.nemochonk_synthetic_gguf(; mtp = true))
+    f = AnviLLM.qwen4exp_synthetic(; mtp = true)
+    @test !AnviLLM.mtp_in_store(f)
+    @test_throws "not served by the expert store" load_model(f, DevArray; warm = false, nctx = 64, expert_cache_mib = 8, expert_mtp = true)
 end
 
 @testitem "a head of a model whose experts are offloaded without the head's layer is refused" setup = [Dev, TierSetup, NanoSpec] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin

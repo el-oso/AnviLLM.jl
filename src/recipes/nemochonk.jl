@@ -197,6 +197,7 @@ function draft_recipe(::Val{:nemochonk}, f::GGUFForge.GGUFFile, to_device, targe
     return DraftHead(head, v32(p * "nextn.enorm.weight"), v32(p * "nextn.hnorm.weight"), q(p * "nextn.eh_proj.weight"), ids)
 end
 
+store_serves_head(::Val{:nemochonk}) = true
 draft_experts_in_store(::Val{:nemochonk}, target) = target isa Model && !isnothing(target.offload)
 
 # --- A synthetic model -----------------------------------------------------------------------

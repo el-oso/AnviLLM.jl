@@ -1361,6 +1361,21 @@ end
     @test S.sampling_params(parse("""{"top_k":1e300,"mirostat":1e300,"temperature":1e300}""")).top_k == typemax(Int32)
 end
 
+@testitem "an engine reserves the expert layer of a nemochonk head loaded from its own file" begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+
+    nano = AnviLLM.nemochonk_synthetic_gguf(; mtp = true)
+    path = tempname()
+    other = tempname()
+    touch(path); touch(other)
+    @test S.engine_expert_mtp(nano, path, path, 64)
+    @test !S.engine_expert_mtp(nano, path, path, nothing)
+    @test !S.engine_expert_mtp(nano, path, nothing, 64)
+    @test !S.engine_expert_mtp(nano, path, other, 64)
+    @test !S.engine_expert_mtp(AnviLLM.qwen4exp_synthetic(; mtp = true), path, path, 64)
+end
+
 @testitem "memory layout of a qwen4exp model counts its indexers and per-layer embedding" begin
     using AnviLLMServer, AnviLLM, GGUFForge
     const S = AnviLLMServer

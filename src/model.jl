@@ -735,6 +735,7 @@ function load_model(
     cache_bytes = isnothing(expert_cache_mib) ? nothing : Int(expert_cache_mib) << 20
     backend = get_backend(to_device(UInt8[]))
     counts = nothing
+    expert_mtp && !mtp_in_store(f) && throw(ArgumentError("expert_mtp: the draft head of this architecture is not served by the expert store"))
     expert_mtp && isnothing(cache_bytes) && throw(ArgumentError("expert_mtp needs expert_cache_mib: it reserves a layer of the expert offload"))
     if tiered
         counts = if isnothing(expert_calibration)

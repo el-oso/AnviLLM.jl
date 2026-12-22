@@ -54,8 +54,13 @@ function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; sha
     backend = get_backend(to_device(UInt8[]))
     settle_frees!(backend)
     nall = get(f.metadata, "$arch.block_count", nothing)
-    # A file shared with `target` holds the trunk too: only the head's block is the head's.
-    own = shared && !isnothing(nall) ? startswith("blk.$(Int(nall) - 1).") : Returns(true)
+    # A file may hold the trunk too: only its last block is the head's, and its embedding and output unless `target` supplies them.
+    own = if isnothing(nall)
+        Returns(true)
+    else
+        name -> (m = match(r"^blk\.(\d+)\.", name); isnothing(m) ? !shared : parse(Int, m[1]) == Int(nall) - 1)
+    end
+    nheads = head_layer_count(target)
     check_fits(
         f, backend; select = own, what = "the draft head's tensors",
         expert_bytes = draft_experts_in_store(Val(Symbol(arch)), target) ? (; lru = 0, static = 0, spare = 0) : nothing,
@@ -66,14 +71,34 @@ function load_draft_head(f::GGUFForge.GGUFFile, to_device, target = nothing; sha
     catch
         # What the recipe allocated before it failed. Arrays shared with `target` are not the loader's.
         foreach(free_arrays!, loader.allocated)
+        drop_head_layers!(target, nheads)
         rethrow()
     end
 end
 
 draft_recipe(::Val{A}, f, to_device, target, shared, vocab) where {A} = throw(ArgumentError(lazy"no draft head recipe for architecture $A"))
 
+# The number of draft-head layers in `target`'s expert offload, and dropping those after the first `n` (a head that failed to load).
+head_layer_count(target) = 0
+head_layer_count(target::Model) = isnothing(target.offload) ? 0 : length(target.offload.heads)
+drop_head_layers!(target, n) = nothing
+function drop_head_layers!(target::Model, n)
+    isnothing(target.offload) || resize!(target.offload.heads, n)
+    return nothing
+end
+
 # Whether the head's routed experts are a layer of `target`'s expert offload, and so take no device memory of their own.
 draft_experts_in_store(::Val, target) = false
+
+# Whether the expert store can serve the head's experts of architecture `A` (`load_model`'s `expert_mtp`).
+store_serves_head(::Val) = false
+"""
+    mtp_in_store(f) -> Bool
+
+Whether the head of the file `f` has its experts in its target's expert offload when that has one: `load_model` reserves the
+layer for it with `expert_mtp = true`.
+"""
+mtp_in_store(f::GGUFForge.GGUFFile) = store_serves_head(Val(Symbol(get(f.metadata, "general.architecture", ""))))
 
 """
     read_draft_vocab(path) -> Vector{Int32}
@@ -146,13 +171,16 @@ end
     release!(head::DraftHead) -> nothing
 
 Frees the device memory of the head's weights now, including any it took from its target
-model; neither may be used afterwards.
+model; neither may be used afterwards. A head whose experts are a layer of its target's offload gives the layer up, so
+another head can be loaded.
 """
 function release!(head::DraftHead)
     seen = IdSet{Any}()
     # The slots of the head's experts belong to the target's offload, which frees them with the target.
     for b in moe_blocks(head.model)
-        b.offload isa ExpertLayer && push!(seen, b.offload.pool.gu, b.offload.pool.down)
+        b.offload isa ExpertLayer || continue
+        push!(seen, b.offload.pool.gu, b.offload.pool.down)
+        filter!(!=(b.offload), b.offload.off.heads)
     end
     free_reachable!(head, seen)
     settle_frees!(get_backend(head.eh.data))

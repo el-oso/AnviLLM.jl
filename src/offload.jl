@@ -859,9 +859,9 @@ end
 
 # Ranks the slots of every pool by the use counts of their experts, after halving the counts so
 # that older uses weigh less, and restarts the scratch ring and the resident cursor.
-function begin_chunk!(off::ExpertOffload)
+function begin_chunk!(off::ExpertOffload; decay::Bool = true)
     uses = off.uses
-    uses .>>= 1
+    decay && (uses .>>= 1)
     for pool in off.pools
         score = [k < 0 ? Int32(-1) : uses[k + 1] for k in pool.key_of]
         pool.rank = sortperm(score; alg = MergeSort)
@@ -1060,7 +1060,8 @@ function run_break!(layer::ExpertLayer, buf, T::Integer)
     by_expert = T > COLS_MAX
     if by_expert
         he2s = host_vector!(off, :he2s, off.E)
-        (layer === first(off.layers) || any(h -> h === layer, off.heads)) && begin_chunk!(off)
+        # A head's chunk re-ranks the pools but does not halve the counts again: the model's first layer did so for this prompt chunk.
+        layer === first(off.layers) ? begin_chunk!(off) : any(h -> h === layer, off.heads) && begin_chunk!(off; decay = false)
         claim_chunk!(off, layer, hids, n, view(he2s, 1:(off.E)))
     else
         claim_slots!(off, layer, hids, host_vector!(off, :hsids, n), n)
