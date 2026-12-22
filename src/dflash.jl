@@ -162,7 +162,7 @@ function check_dflash(f::GGUFForge.GGUFFile, target::Model)
     for name in ("selector_predecessor.weight", "selector_successor.weight")
         fmt = quant_format(GGUFForge.tensor_meta(f, name).dtype)
         fmt isa BF16Format || iszero(rank % block_elems(fmt)) ||
-            throw(ArgumentError(lazy"$name is $fmt, whose blocks of $(block_elems(fmt)) values do not divide selector_rank = $rank; such a table must be BF16"))
+            throw(ArgumentError(lazy"$name is $(nameof(typeof(fmt)))(), whose blocks of $(block_elems(fmt)) values do not divide selector_rank = $rank; such a table must be BF16"))
     end
     kernel, group = Int(key("conv_kernel_size")), Int(key("conv_group_size"))
     (group > 0 && iszero(E % group)) || throw(ArgumentError(lazy"conv_group_size = $group does not divide the embedding width $E"))
