@@ -632,15 +632,7 @@ function launch_step!(g::StepGraphs, ::typeof(no_observe), st, m, pos)
         g.key = map(_ -> -1, key)
         g.exec = record_step(() -> launch_step!(st, m, pos, no_observe), backend, m.offload, g.exec)
         g.key = key
-        if first_recording
-            try
-                check_reserve(backend, "the state's first recorded step")
-            catch
-                exec, g.exec, g.key = g.exec, nothing, map(_ -> -1, key)
-                finalize(exec)
-                rethrow()
-            end
-        end
+        first_recording && check_recording(g, backend, "the state's first recorded step")
     else
         counting(m) && throw(ArgumentError(COUNTING_NEEDS_NO_GRAPHS))
         replay_step!(g.exec, backend, m.offload, 1)
@@ -708,7 +700,7 @@ With `expert_cache_mib`, the experts of a mixture-of-experts model (recipes `qwe
 memory, in the mapped file, and the device holds that many MiB of expert slots filled as tokens
 choose experts (src/offload.jl); the results are those of a model with every expert on the device.
 It needs Julia to run with at least two threads. With `trace_experts`, the offload records every
-expert a break demanded (`m.offload.trace`). Each layer starts uploading the
+expert a break demanded (`m.offload.trace`) and the times of each read from the disk tier (`offload_stats`). Each layer starts uploading the
 `expert_prefetch` experts its router ranks best for the next layer (at least the number the model
 routes to; 0: that number). With `expert_predict = false`, no layer predicts the next layer's experts or fetches them ahead.
 
@@ -932,6 +924,19 @@ function fits_with_reserve(backend, need)
     reclaim_device_memory!(backend)
     free = free_device_memory(backend)
     return (isnothing(free) || free - need >= DEVICE_RESERVE), free
+end
+
+# After the first recording into `g` (`StepGraphs` or `Recorded`), throws as `check_reserve` does, having dropped and
+# finalized the graph.
+function check_recording(g, backend, what)
+    try
+        check_reserve(backend, what)
+    catch
+        exec, g.exec, g.key = g.exec, nothing, map(_ -> -1, g.key)
+        finalize(exec)
+        rethrow()
+    end
+    return nothing
 end
 
 # Throws when less than `DEVICE_RESERVE` of the device memory is free now, `what` naming what has run: allocations

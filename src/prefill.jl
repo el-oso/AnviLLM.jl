@@ -411,10 +411,12 @@ function launch_chunk!(g::StepGraphs, st, m, p, T, head)
     c = g.chunks[T]
     key = (Int(head), map(k -> grid_key(k, p + T - 1), g.keys)...)
     if isnothing(c.exec) || key != c.key
+        first_recording = isnothing(c.exec)
         chunk_launches!(st, m, p, T, head)
         c.key = map(_ -> -1, key)
         c.exec = record_step(() -> chunk_launches!(st, m, p, T, head), backend, m.offload, c.exec)
         c.key = key
+        first_recording && check_recording(c, backend, "the state's first recorded chunk of $T positions")
     else
         replay_step!(c.exec, backend, m.offload, T)
     end
