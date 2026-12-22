@@ -531,7 +531,7 @@ end
 # A synthetic drafter on a synthetic target with the features of `pos0` positions injected, and the
 # drafter's weights as Float64 matrices for `DFlashRef`.
 @testmodule DFlashDraftFixture begin
-    export draft_case, embedding_rows, glimmer_file, glimmer_layer_inputs
+    export draft_case, embedding_rows, glimmer_file, glimmer_layer_inputs, randomize!
     using AnviLLM, GGUFForge, Random
     include(joinpath(pkgdir(AnviLLM), "test", "ggml_ref.jl"))
 
@@ -1080,4 +1080,408 @@ end
     @test size(captured(st, 3)) == (m.nembd, 3)
     release!(st)
     release!(m)
+end
+
+# A synthetic target that is a bigram over 15 tokens and a drafter whose selector encodes it.
+@testmodule DFlashSpecFixture begin
+    export rigged_pair, tokens_agree, top2_margin, plain_greedy
+    using AnviLLM, GGUFForge, Random
+
+    bf16(x) = UInt16(reinterpret(UInt32, Float32(x)) >> 16)
+
+    # The synthetic muse-glimmer target with Float32 embedding and output matrices: its layers are zero, so the
+    # stream is the normalized embedding row and the target is a bigram. Token `C[d]` has the embedding `e_d`, the
+    # mask token 511 `e_16`; output row `f(C[d])` is `e_d` and every token of `C` has `e_16` too, so after `C[d]`
+    # the target's logit is that of one product (16, times the logit scale) for `f(C[d])` and zero for every other token.
+    function rigged_target(C, f)
+        g = first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer"))))
+        big = ("token_embd.weight", "output.weight")
+        ts = [(i.name, i.name in big ? :Float32 : GGUFForge.tensor_meta(g, i.name).dtype, collect(Int, i.dims)) for i in g.tensor_infos]
+        t = AnviLLM.synthetic_gguf(g.metadata, ts)
+        E = reshape(reinterpret(Float32, GGUFForge.raw_tensor_bytes(t, "token_embd.weight")), 256, :)
+        O = reshape(reinterpret(Float32, GGUFForge.raw_tensor_bytes(t, "output.weight")), 256, :)
+        fill!(E, 0)
+        fill!(O, 0)
+        for (d, c) in enumerate(C)
+            E[d, c + 1] = 1
+            O[d, f[c] + 1] = 1
+            O[16, c + 1] = 1
+        end
+        E[16, 511 + 1] = 1
+        return t
+    end
+
+    # The synthetic drafter with top-k 15 and zero layers: every row of its block is the mask's embedding, so its
+    # candidates are `C` (all with the same logit) in every row. Its selector's gate is 1 in each of the 16 ranks,
+    # the predecessor row of `C[d]` is `e_d` and successor `f(C[d])` has 4 in rank `d`: the score of `f(c)` after
+    # `c` is 4 above the others, except after `wrong`, whose successors all score equally.
+    function rigged_drafter(C, f; wrong = nothing)
+        df = AnviLLM.dflash_synthetic()
+        df.metadata["dflash.selector_top_k"] = UInt32(length(C))
+        H = reshape(reinterpret(UInt16, GGUFForge.raw_tensor_bytes(df, "selector_hidden.weight")), 256, :)
+        P = reshape(reinterpret(UInt16, GGUFForge.raw_tensor_bytes(df, "selector_predecessor.weight")), 16, :)
+        S = reshape(reinterpret(UInt16, GGUFForge.raw_tensor_bytes(df, "selector_successor.weight")), 16, :)
+        H[16, :] .= bf16(1 / 16)
+        for (d, c) in enumerate(C)
+            P[d, c + 1] = bf16(1)
+            c == wrong || (S[d, f[c] + 1] = bf16(4))
+        end
+        return df
+    end
+
+    # The target, the drafter, the 15 tokens `C`, the bigram `f` and the cycle `cyc` it runs through (`f(cyc[i]) = cyc[i + 1]`).
+    # With `wrong`, the drafter's selector does not know `f` after the first token of `cyc` whose successor is not the
+    # lowest id of `C` (the candidate the walk then takes).
+    function rigged_pair(DevArray; seed = 1, nctx = 256, wrong = false)
+        rng = Xoshiro(seed)
+        C = randperm(rng, 500)[1:15] .- 1
+        cyc = shuffle(rng, C)
+        f = Dict(cyc[i] => cyc[mod1(i + 1, 15)] for i in 1:15)
+        m = load_model(rigged_target(C, f), DevArray; warm = false, nctx)
+        bad = wrong ? cyc[findfirst(c -> f[c] != minimum(C), cyc)] : nothing
+        head = load_dflash(rigged_drafter(C, f; wrong = bad), DevArray, m)
+        return (; m, head, C, f, cyc)
+    end
+
+    # Plain greedy decoding of `n` tokens after `prompt` with `forward!` steps, and each step's logits' top-2 gap over
+    # its largest logit.
+    function plain_greedy(m, DevArray, prompt, n; nctx)
+        st = ModelState(m, DevArray; nctx, chunk = 8)
+        prefill!(st, m, prompt)
+        out, margins = Int[], Float64[]
+        for p in length(prompt):(length(prompt) + n - 1)
+            l = Array(st.logits)
+            push!(margins, top2_margin(l) / maximum(abs, l))
+            greedy!(st)
+            push!(out, Int(only(Array(st.row))))
+            p < length(prompt) + n - 1 && forward!(st, m, Int32(out[end]), p)
+        end
+        release!(st)
+        return out, margins
+    end
+
+    # Gap between the largest and the second-largest value of `v`.
+    function top2_margin(v)
+        i = argmax(v)
+        return v[i] - maximum(v[j] for j in eachindex(v) if j != i)
+    end
+
+    # Greedy token sequences from two paths whose logits each lie within `tol` (relative to the largest logit) of
+    # the exact ones. The tokens differ legitimately only where the reference logits' top-2 gap, `margins[i]` over
+    # the largest logit, is at most `2tol`: each path may be `tol` off in opposite directions. The first `min_agree`
+    # tokens must agree whatever their gaps. Past a legitimate difference the sequences are different texts and are
+    # not compared.
+    function tokens_agree(got, want, margins, tol; min_agree)
+        length(got) == length(want) || return false
+        min_agree <= length(want) || throw(ArgumentError("min_agree = $min_agree exceeds the $(length(want)) tokens"))
+        got[1:min_agree] == want[1:min_agree] || return false
+        i = findfirst(i -> got[i] != want[i], eachindex(want))
+        return isnothing(i) || margins[i] <= 2tol
+    end
+end
+
+@testitem "greedy DFlash speculation gives the target-alone tokens for 200 tokens with drafts accepted" setup = [Dev, DFlashSpecFixture] begin
+    using AnviLLM
+    for wrong in (false, true)
+        r = rigged_pair(DevArray; nctx = 256, wrong)
+        prompt = [r.cyc[3], r.cyc[9]]
+        want, margins = plain_greedy(r.m, DevArray, prompt, 200; nctx = 256)
+        st = ModelState(r.m, DevArray; nctx = 256, chunk = 8, capture = r.head.target_layers)
+        ds = DFlashState(r.head, r.m; ctx = 256, chunk = 8)
+        sp = Speculator(r.m, r.head, st, ds; nmax = 7)
+        blocks = Int[]
+        got = [AnviLLM.start!(sp, prompt)]
+        while length(got) < 200
+            append!(got, AnviLLM.cycle!(sp))
+            push!(blocks, ds.last_n[])
+        end
+        resize!(got, 200)
+        # Each logit is one product of exact weights and a normalized one-hot row (a few Float32 roundings in the
+        # norm, the scale and the soft cap), so both paths are within 1e-5 of the exact logits; every reference
+        # gap is the whole largest logit, so no difference is a near-tie.
+        tol = 1.0e-5
+        @test minimum(margins) > 2tol
+        @test tokens_agree(got, want, margins, tol; min_agree = 1)
+        # The block is a full one (7 masks) in every cycle away from the context's end.
+        @test all(==(7), blocks)
+        if !wrong
+            @test sp.drafted > 0 && sp.accepted == sp.drafted
+        else
+            # After the token the drafter does not know, its choice is the first candidate, not the target's: some drafts are kept, some not.
+            @test 0 < sp.accepted < sp.drafted
+        end
+        foreach(release!, (sp, st, ds))
+        release!(r.head)
+        release!(r.m)
+    end
+    # Sampled decoding with probabilistic drafts is reproducible from the seed.
+    r = rigged_pair(DevArray; nctx = 256)
+    st = ModelState(r.m, DevArray; nctx = 256, chunk = 8, capture = r.head.target_layers)
+    ds = DFlashState(r.head, r.m; ctx = 256, chunk = 8)
+    sampling = SamplingParams(temperature = 0.2, top_k = 0, top_p = 1, min_p = 0)
+    sp = Speculator(r.m, r.head, st, ds; nmax = 7, sampling, seed = 5, draft_sampling = :probabilistic)
+    runs = [(generate!(sp, [r.cyc[3], r.cyc[9]], 60), sp.drafted, sp.accepted) for _ in 1:2]
+    @test runs[1] == runs[2]
+    @test runs[1][3] > 0
+    foreach(release!, (sp, st, ds))
+    release!(r.head)
+    release!(r.m)
+end
+
+@testitem "drafts after a rejection equal those of a fresh state injected with only the committed positions" setup = [Dev, DFlashDraftFixture, DFlashSpecFixture] begin
+    using AnviLLM, Random
+    # The rigged bigram target with a drafter of random weights, a sliding layer and a full one: its drafts are
+    # rejected at once, and its lattice depends on the injected context. A lookup proposes from the prompt's
+    # "y x f(x) f(f(x))" and then wrong tokens, so a cycle keeps part of its draft.
+    r = rigged_pair(DevArray; nctx = 256)
+    df = AnviLLM.dflash_synthetic(; sliding = (true, false))
+    randomize!(df, Xoshiro(5), [i.name for i in df.tensor_infos])
+    head = load_dflash(df, DevArray, r.m)
+    nmax = 7
+    x = r.cyc[1]
+    y = r.cyc[15]
+    prompt = [y, x, r.f[x], r.f[r.f[x]], 500, 501, 502, 503, 504, 505, 506, 507, y]
+    lookup = AnviLLM.Lookup(["ngram-simple"]; spec_ngram_simple_size_n = 2, spec_ngram_simple_size_m = 7)
+    st = ModelState(r.m, DevArray; nctx = 256, chunk = 8, capture = head.target_layers)
+    ds = DFlashState(head, r.m; ctx = 256, chunk = 8)
+    sp = Speculator(r.m, head, st, ds; nmax, lookup)
+    fst = ModelState(r.m, DevArray; nctx = 256, chunk = 8, capture = head.target_layers)
+    fds = DFlashState(head, r.m; ctx = 256, chunk = 8)
+    k = head.topk
+    row = k + k * k
+    scores(lat) = reduce(vcat, (lat[(i * row + k + 1):((i + 1) * row)] for i in 0:(nmax - 1)))
+    # A fresh state injected with `tokens` (the committed ones), and its block after them.
+    function fresh(tokens, anchor)
+        reset!(fst)
+        truncate_injected!(fds, 0)
+        prefill!(fst, r.m, tokens; on_chunk = (s, c) -> inject!(fds, head, AnviLLM.captured_columns(s, head, length(c)), first(c) - 1, length(c)))
+        draft_block!(fds, head, anchor, length(tokens), nmax)
+        drafts = zeros(Int, nmax)
+        return drafts[1:select_drafts!(drafts, fds, nmax)], Array(fds.blk.lat)
+    end
+    # Walks of lattices within `tol` of each other may differ only where a step's best two scores are within `2tol`.
+    function walk_gaps(lat, drafts)
+        pred = 0
+        gaps = Float64[]
+        for i in 0:(length(drafts) - 1)
+            s = lat[(i * row + k + pred * k + 1):(i * row + k + pred * k + k)]
+            push!(gaps, top2_margin(s))
+            pred = argmax(s) - 1
+        end
+        return gaps
+    end
+    AnviLLM.start!(sp, prompt)
+    kept = Int[]
+    for _ in 1:12
+        d0, a0 = sp.drafted, sp.accepted
+        AnviLLM.cycle!(sp)
+        nd, a = sp.drafted - d0, sp.accepted - a0
+        a < nd || continue
+        push!(kept, a)
+        drafts = AnviLLM.drafter_propose!(sp, head, nmax)
+        got = Array(ds.blk.lat)
+        want_drafts, want = fresh(sp.history[1:sp.n], sp.rows[end])
+        # Each position's cells come from the same target inputs through the same kernels in both states, the
+        # positions only falling in other chunks; the tolerance is an empirical margin (measured difference: 0 on
+        # the CPU). Replacing either of the last two committed tokens moves the scores by more than ten times it.
+        tol = 1.0e-5 * maximum(abs, scores(want))
+        @test maximum(abs, scores(got) .- scores(want)) <= tol
+        @test got[1:k] == want[1:k]
+        i = findfirst(j -> drafts[j] != want_drafts[j], 1:min(length(drafts), length(want_drafts)))
+        @test (isnothing(i) && drafts == want_drafts) || walk_gaps(want, want_drafts)[something(i, 1)] <= 2tol
+        if length(kept) == 1
+            for back in 1:2
+                tokens = sp.history[1:sp.n]
+                tokens[end - back + 1] = 505
+                @test maximum(abs, scores(last(fresh(tokens, sp.rows[end]))) .- scores(want)) > 10tol
+            end
+        end
+    end
+    # Both a whole rejection and a partial keep were compared.
+    @test 0 in kept
+    @test any(>(0), kept)
+    foreach(release!, (sp, st, ds, fst, fds))
+    release!(head)
+    release!(r.head)
+    release!(r.m)
+end
+
+@testitem "sparse-q verification accepts and replaces as `verify!`'s rule says" setup = [Dev, DFlashSpecFixture] begin
+    using AnviLLM, Random
+    r = rigged_pair(DevArray; nctx = 64)
+    ds = DFlashState(r.head, r.m; ctx = 64, chunk = 8)
+    k = ds.topk
+    V = r.m.output.w.M
+    row = k + k * k
+    rng = MersenneTwister(4)
+    # A hand-made lattice of two rows: distinct candidate ids per row, and scores per predecessor.
+    n = 2
+    cand = [randperm(rng, V)[1:k] .- 1 for _ in 1:n]
+    lat = zeros(Float32, n * row)
+    for i in 0:(n - 1)
+        lat[(i * row + 1):(i * row + k)] .= cand[i + 1]
+        lat[(i * row + k + 1):((i + 1) * row)] .= 1.5f0 .* randn(rng, Float32, k * k)
+    end
+    copyto!(ds.blk.lat, 1, DevArray(lat), 1, length(lat))
+    copyto!(ds.blk.cand, 1, DevArray(Int32.(reduce(vcat, cand))), 1, n * k)
+    ds.last_n[] = n
+    temperature = 0.8
+    params = SamplingParams(; temperature, top_k = 0, top_p = 1, min_p = 0)
+    softmax(x) = (e = exp.(Float64.(x) .- maximum(x)); e ./ sum(e))
+    target = [randn(rng, Float32, V) .* 1.5f0 for _ in 1:(n + 1)]
+    # Put some of the target's mass on the candidates, so that proposals are kept and rejected.
+    for i in 1:n
+        target[i][cand[i][1:3] .+ 1] .+= 4.0f0
+    end
+    p = [softmax(t ./ temperature) for t in target]
+    rj = Rejection(params, DevArray(target[1]), n; seed = 9)
+    out = devzeros(Int32, 1)
+    tdev = DevArray(reduce(vcat, target))
+    drafts = zeros(Int, n)
+    probs = zeros(k, n)
+    q1 = softmax(lat[(k + 1):(2k)] ./ temperature)
+    # The first row's q is the softmax at the temperature of the anchor's row (predecessor 0), on its candidates.
+    @test sample_drafts!(drafts, probs, ds, n, temperature, Returns(0.3)) == n
+    @test probs[:, 1] ≈ q1 rtol = 1.0e-12
+    for i in 1:n
+        AnviLLM.propose_sparse!(rj, i, DevArray(Int32.(cand[i])), DevArray(Float32.(probs[:, i])))
+    end
+    # Data movement: the row holds the probabilities at the candidates' ids and zero elsewhere.
+    q = Array(AnviLLM.row(rj, rj.q, 1))
+    @test q[cand[1] .+ 1] == Float32.(probs[:, 1])
+    @test count(!iszero, q) == k
+    N = 40_000
+    urng = MersenneTwister(11)
+    first_draft, first_token, second_token = zeros(Int, V), zeros(Int, V), zeros(Int, V)
+    kept1 = Ref(0)
+    for _ in 1:N
+        sample_drafts!(drafts, probs, ds, n, temperature, () -> rand(urng))
+        for i in 1:n
+            AnviLLM.propose_sparse!(rj, i, DevArray(Int32.(cand[i])), DevArray(Float32.(probs[:, i])))
+        end
+        kept, token = verify!(out, rj, copy(tdev), drafts, Int[])
+        tokens = [drafts[1:kept]; token]
+        first_draft[drafts[1] + 1] += 1
+        first_token[tokens[1] + 1] += 1
+        kept1[] += kept >= 1
+        length(tokens) >= 2 && (second_token[tokens[2] + 1] += 1)
+    end
+    # Pearson's statistic against the distribution, within five standard deviations of its mean.
+    function agrees(pr, counts)
+        e = pr .* sum(counts)
+        used = e .> 5
+        rest = sum(counts[.!used])
+        df = count(used) - 1 + (iszero(rest) ? 0 : 1)
+        stat = sum((counts[used] .- e[used]) .^ 2 ./ e[used]) + (iszero(rest) ? 0.0 : (rest - sum(e[.!used]))^2 / sum(e[.!used]))
+        return stat < df + 5 * sqrt(2df)
+    end
+    qfull = zeros(V)
+    qfull[cand[1] .+ 1] .= q1
+    # The first draft follows q, the tokens chosen follow the target's p, and the first draft is kept with
+    # probability sum(min(p, q)).
+    @test agrees(qfull, first_draft)
+    @test agrees(p[1], first_token)
+    @test agrees(p[2], second_token)
+    pk = sum(min.(p[1], qfull))
+    @test abs(kept1[] / N - pk) < 5 * sqrt(pk * (1 - pk) / N)
+    release!(ds)
+    release!(r.head)
+    release!(r.m)
+end
+
+@testitem "a block near the end of the context drafts fewer tokens and writes nothing past it" setup = [Dev, DFlashSpecFixture] begin
+    using AnviLLM
+    nctx, nmax = 40, 7
+    r = rigged_pair(DevArray; nctx)
+    st = ModelState(r.m, DevArray; nctx, chunk = 8, capture = r.head.target_layers)
+    ds = DFlashState(r.head, r.m; ctx = nctx, chunk = 8)
+    sp = Speculator(r.m, r.head, st, ds; nmax)
+    AnviLLM.start!(sp, [r.cyc[2], r.cyc[5]])
+    seen = Tuple{Int, Int, Int}[]   # position of the last token, drafts, masks of the cycle's block
+    while sp.n < nctx
+        n0, d0 = sp.n, sp.drafted
+        ds.last_n[] = 0
+        AnviLLM.cycle!(sp)
+        push!(seen, (n0, sp.drafted - d0, ds.last_n[]))
+    end
+    @test all(((n0, nd, b),) -> nd == min(nmax, nctx - 1 - n0) && b == nd, seen)
+    @test any(((n0, nd, b),) -> 0 < nd < nmax, seen)
+    @test sp.accepted == sp.drafted
+    # Every position was injected once kept, and no cell past the context was recorded.
+    @test ds.valid[] == nctx
+    @test maximum(maximum, ds.slot_pos) == nctx - 1
+    foreach(release!, (sp, st, ds))
+    release!(r.head)
+    release!(r.m)
+end
+
+@testitem "settle! keeps the drafter's injected positions to the target's, and a cycle after uncaptured steps refuses" setup = [Dev, DFlashSpecFixture] begin
+    using AnviLLM
+    r = rigged_pair(DevArray; nctx = 128)
+    st = ModelState(r.m, DevArray; nctx = 128, chunk = 8, capture = r.head.target_layers)
+    ds = DFlashState(r.head, r.m; ctx = 128, chunk = 8)
+    plain = ModelState(r.m, DevArray; nctx = 128, chunk = 8)
+    @test_throws "the target's state captures no layer inputs" Speculator(r.m, r.head, plain, ds; nmax = 7)
+    other = ModelState(r.m, DevArray; nctx = 128, chunk = 8, capture = [0, 1, 3])
+    @test_throws "captures layers [0, 1, 3], the drafter reads [0, 2, 3]" Speculator(r.m, r.head, other, ds; nmax = 7)
+    @test_throws "do not fit the drafter's block of 8" Speculator(r.m, r.head, st, ds; nmax = 8)
+    small = DFlashState(r.head, r.m; ctx = 64, chunk = 8)
+    @test_throws "longer than the drafter state's 64" Speculator(r.m, r.head, st, small; nmax = 7)
+    foreach(release!, (plain, other, small))
+    sp = Speculator(r.m, r.head, st, ds; nmax = 7)
+    prompt = [r.cyc[2], r.cyc[5]]
+    want, margins = plain_greedy(r.m, DevArray, prompt, 60; nctx = 128)
+    AnviLLM.start!(sp, prompt)
+    AnviLLM.cycle!(sp)
+    AnviLLM.cycle!(sp)
+    # Settling inside the last cycle forgets the injected positions after it.
+    len = sp.n - 3
+    AnviLLM.settle!(sp, len)
+    @test ds.valid[] == len
+    @test maximum(maximum, ds.slot_pos) == len - 1
+    # The engine's next turn: the last token chosen runs as a prompt chunk from `len`, and decoding goes on.
+    AnviLLM.prefill_prompt!(sp, sp.history[(len + 1):(len + 1)], len)
+    @test ds.valid[] == len + 1
+    out = sp.history[1:(len + 1)]
+    push!(out, AnviLLM.first_token!(sp, out))
+    while length(out) < length(prompt) + 40
+        append!(out, AnviLLM.cycle!(sp))
+    end
+    # As in the 200-token item, no reference gap is a near-tie for these exact logits.
+    @test tokens_agree(out[(length(prompt) + 1):(length(prompt) + 40)], want[1:40], margins[1:40], 1.0e-5; min_agree = 1)
+    # Plain steps after settle! capture nothing: a cycle after the next prompt chunk refuses.
+    AnviLLM.settle!(sp, sp.n)
+    tokens = sp.history[1:(sp.n + 1)]
+    v = sp.n
+    for p in v:(v + 2)
+        forward!(st, r.m, Int32(tokens[p + 1]), p)
+        greedy!(st)
+        push!(tokens, Int(only(Array(st.row))))
+    end
+    AnviLLM.prefill_prompt!(sp, tokens[(v + 4):(v + 4)], v + 3)
+    @test ds.valid[] == v
+    AnviLLM.first_token!(sp, tokens)
+    @test_throws "holds the target's layer inputs of positions 0:$(v - 1), but the sequence has $(v + 4)" AnviLLM.cycle!(sp)
+    foreach(release!, (sp, st, ds))
+    release!(r.head)
+    release!(r.m)
+end
+
+@testitem "a DFlash cycle makes no device allocations once warm" setup = [Dev, DFlashSpecFixture] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM, AMDGPU
+    r = rigged_pair(DevArray; nctx = 256, wrong = true)
+    st = ModelState(r.m, DevArray; nctx = 256, chunk = 8, capture = r.head.target_layers)
+    ds = DFlashState(r.head, r.m; ctx = 256, chunk = 8)
+    allocations(f) = (n0 = AMDGPU.alloc_stats.alloc_count; f(); AMDGPU.synchronize(); AMDGPU.alloc_stats.alloc_count - n0)
+    @test allocations(() -> DevArray(zeros(Float32, 1000))) > 0
+    for (sampling, draft_sampling) in ((nothing, :greedy), (SamplingParams(temperature = 0.2, top_k = 0, top_p = 1, min_p = 0), :probabilistic))
+        sp = Speculator(r.m, r.head, st, ds; nmax = 7, sampling, seed = 3, draft_sampling)
+        AnviLLM.start!(sp, [r.cyc[2], r.cyc[5]])
+        AnviLLM.cycle!(sp)
+        @test all(iszero, [allocations(() -> AnviLLM.cycle!(sp)) for _ in 1:6])
+        release!(sp)
+    end
+    foreach(release!, (st, ds))
+    release!(r.head)
+    release!(r.m)
 end

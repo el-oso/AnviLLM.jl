@@ -27,7 +27,8 @@ the draft the lookup makes from the token history when it has one, as llama.cpp'
 types come before its model drafts, and otherwise the head's chain of at most `mtp_max`
 tokens. A lookup draft may be longer than the chain: `nmax` is the longer of the two.
 `Speculator(m, st; nmax, lookup, ...)` has no draft head: every draft comes from `lookup`, and no
-hidden states are kept.
+hidden states are kept. `Speculator(m, head::DFlashHead, st, ds::DFlashState; ...)` drafts with a
+DFlash drafter (see its method).
 """
 mutable struct Speculator{M <: Model, H, S <: ModelState, D, V, I}
     m::M
@@ -53,6 +54,9 @@ mutable struct Speculator{M <: Model, H, S <: ModelState, D, V, I}
     lookup_cycles::Int   # cycles that checked a lookup draft
     lookup_drafted::Int
     lookup_accepted::Int
+    n_min::Int       # a drafter's draft shorter than this (at most the cycle's `nmax`) is dropped
+    p_min::Float64   # a DFlash walk stops before a token less likely than this
+    probabilistic::Bool   # a DFlash draft is sampled from the selector's scores, not walked greedily
 end
 
 function Speculator(m::Model, head::Union{Nothing, DraftHead}, st::ModelState, ds::Union{Nothing, DraftState}; nmax::Integer = 2, mtp_max::Integer = isnothing(head) ? 0 : nmax, lookup::Union{Nothing, Lookup} = nothing, sampling::Union{Nothing, SamplingParams} = nothing, seed::Integer = 0)
@@ -71,7 +75,7 @@ function Speculator(m::Model, head::Union{Nothing, DraftHead}, st::ModelState, d
     enable_trail!(st, nmax + 1)
     sp = Speculator(
         m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, hw * (nmax + 1)), z(Float32, hw),
-        z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(mtp_max), 0, 0, 0,
+        z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(mtp_max), 0, 0, 0, 0, 0.0, false,
     )
     return configure!(warm_chunks!(sp), sampling, seed)
 end
@@ -129,7 +133,8 @@ end
 
 # The drafter hooks. A cycle's draft, the drafter's view of the target's chunks, and the start
 # and end of decoding are methods of these functions on the type of `sp.head`: `Nothing` for
-# drafts from the lookup alone, `DraftHead` for an MTP head. A drafter type adds a method of each.
+# drafts from the lookup alone, `DraftHead` for an MTP head, `DFlashHead` (in dflash.jl) for a DFlash
+# drafter. A drafter type adds a method of each.
 #
 #     drafter_nctx(sp, head)                    positions the drafter's cache holds
 #     drafter_sparse_start(sp, head)            where its sparse attention starts, 0 for none
