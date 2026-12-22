@@ -97,11 +97,20 @@ draft_experts_in_store(::Val, target) = false
 # Whether the expert store can serve the head's experts of architecture `A` (`load_model`'s `expert_mtp`).
 store_serves_head(::Val) = false
 
-# The device bytes a draft head of `f` whose experts the store serves takes beside its target's, with a speculator of up to
-# `nmax` drafts per cycle: the head's own tensors (`weights`), the speculator's buffers and the trail of `nmax + 1` copies of
-# the target's recurrent states (those `check_speculator_fits` counts). The head's `DraftState` is not included.
-mtp_device_bytes(f::GGUFForge.GGUFFile, nmax::Integer) = mtp_device_bytes(Val(Symbol(get(f.metadata, "general.architecture", ""))), f, Int(nmax))::@NamedTuple{weights::Int, buffers::Int, trail::Int}
-mtp_device_bytes(::Val{A}, f, nmax) where {A} = throw(ArgumentError(lazy"no estimate of the draft head's device memory for architecture $A"))
+"""
+    mtp_device_bytes(f, backend; nmax, nctx, chunk, cache_k, cache_v, npred, vocab = nothing) -> (; weights, vocab, buffers, trail, state)
+
+The device bytes on `backend` that a draft head of `f`, its experts served by the store, takes beside its target's: the
+head's own tensors (`weights`) and, for a draft `vocab`, its copy of those rows of the output weight and their ids
+(`vocab`), the buffers of a
+[`Speculator`](@ref) of up to `nmax` drafts per cycle and the trail of `nmax + 1` copies of the target's recurrent states
+(what `check_speculator_fits` counts), and the head's [`DraftState`](@ref) of `nctx` positions with prompt chunks of
+`chunk`, caches in `cache_k` and `cache_v`, beside an offload whose layers predict `npred` experts (`state`). Allocations a
+first run makes (compiled kernels, the runtime's own) are not known before it and are not included.
+"""
+mtp_device_bytes(f::GGUFForge.GGUFFile, backend; nmax::Integer, nctx::Integer, chunk::Integer, cache_k::KVFormat, cache_v::KVFormat, npred::Integer, vocab = nothing) =
+    mtp_device_bytes(Val(Symbol(get(f.metadata, "general.architecture", ""))), f, backend; nmax = Int(nmax), nctx = Int(nctx), chunk = Int(chunk), cache_k, cache_v, npred = Int(npred), vocab)::@NamedTuple{weights::Int, vocab::Int, buffers::Int, trail::Int, state::Int}
+mtp_device_bytes(::Val{A}, f, backend; kwargs...) where {A} = throw(ArgumentError(lazy"no estimate of the draft head's device memory for architecture $A"))
 """
     mtp_in_store(f) -> Bool
 

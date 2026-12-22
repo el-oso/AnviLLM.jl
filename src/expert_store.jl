@@ -154,13 +154,14 @@ function check_counts(f, counts)
 end
 
 """
-    write_calibration(path, f::GGUFFile, counts) -> path
+    write_calibration(path, f::GGUFFile, counts; nmax = nothing) -> path
 
 Writes `counts` (layers × experts, from [`record_expert_counts`](@ref)) as TOML with the keys `file_size` (bytes of the
 file's tensor data), `tensor_data_hash`, `layers`, `experts` and `counts` (one array per layer of the model's own). Rows of
-the draft head's layers after those (`record_expert_counts` with a `head`) go to `head_counts`.
+the draft head's layers after those (`record_expert_counts` with a `head`) go to `head_counts`, and `nmax`, the drafts per
+cycle they were counted with, to `head_nmax`; it is required with them and refused without them.
 """
-function write_calibration(path::AbstractString, f::GGUFForge.GGUFFile, counts::AbstractMatrix{<:Integer})
+function write_calibration(path::AbstractString, f::GGUFForge.GGUFFile, counts::AbstractMatrix{<:Integer}; nmax::Union{Nothing, Integer} = nothing)
     check_counts(f, counts)
     L = first(calibration_shape(f))
     rows(r) = [Int.(counts[l, :]) for l in r]
@@ -168,19 +169,23 @@ function write_calibration(path::AbstractString, f::GGUFForge.GGUFFile, counts::
         "file_size" => length(f.data), "tensor_data_hash" => tensor_data_hash(f),
         "layers" => L, "experts" => size(counts, 2), "counts" => rows(1:L),
     )
-    size(counts, 1) > L && (d["head_counts"] = rows((L + 1):size(counts, 1)))
+    head = size(counts, 1) > L
+    head == !isnothing(nmax) || throw(ArgumentError(head ? "the draft head's counts need the nmax they were counted with" : "nmax is that of the draft head's counts, and there are none"))
+    head && (nmax >= 1 || throw(ArgumentError(lazy"nmax = $nmax must be positive")))
+    head && (d["head_counts"] = rows((L + 1):size(counts, 1)); d["head_nmax"] = Int(nmax))
     open(io -> TOML.print(io, d), path, "w")
     return path
 end
 
 """
-    read_calibration(path, f::GGUFFile; model_path, mtp = false) -> Matrix{Int}
+    read_calibration(path, f::GGUFFile; model_path, mtp = false, nmax = nothing) -> Matrix{Int}
 
 The counts of a calibration file, which must be the one of `f` (read from `model_path`, which error messages name): another
-model, quantization or shape is an error. With `mtp`, the rows of the draft head's layers follow: the file's `head_counts`,
-or zeros (with a warning) for a file that has none, which rank the head's experts last.
+model, quantization or shape is an error. With `mtp`, the rows of the draft head's layers follow, the file's `head_counts`;
+a file without them is an `ArgumentError`, and so is one whose `head_nmax` is not `nmax` (unless `nothing`): the head's
+counts per generated token depend on the drafts per cycle.
 """
-@strict_exempt reason = "reads the calibration file, whose TOML values are untyped" function read_calibration(path::AbstractString, f::GGUFForge.GGUFFile; model_path::AbstractString, mtp::Bool = false)
+@strict_exempt reason = "reads the calibration file, whose TOML values are untyped" function read_calibration(path::AbstractString, f::GGUFForge.GGUFFile; model_path::AbstractString, mtp::Bool = false, nmax::Union{Nothing, Integer} = nothing)
     d = TOML.parsefile(path)
     key(k) = haskey(d, k) ? d[k] : throw(ArgumentError(lazy"$path has no key $k"))
     want = (length(f.data), tensor_data_hash(f))
@@ -194,14 +199,23 @@ or zeros (with a warning) for a file that has none, which rank the head's expert
     mtp || return counts
     nh = head_rows(f)
     nh > 0 || throw(ArgumentError(lazy"mtp: $model_path has no next-token-prediction block with experts"))
-    if haskey(d, "head_counts")
-        counts = vcat(counts, matrix(d["head_counts"]))
-        check_counts(f, counts)
-        size(counts, 1) == layers + nh || throw(DimensionMismatch(lazy"$path: head_counts has $(size(counts, 1) - layers) rows; the draft head has $nh routed layers"))
-        return counts
-    end
-    @warn "$path has no counts of the draft head's experts (head_counts): they rank last" maxlog = 1
-    return vcat(counts, zeros(Int, nh, experts))
+    haskey(d, "head_counts") || throw(
+        ArgumentError(
+            lazy"$path has no counts of the draft head's experts (head_counts), which expert_mtp ranks them by: record them with the head " *
+                "(record_expert_counts with head; bench/nano/accept.jl calibrate with MTP=1)",
+        ),
+    )
+    fn = key("head_nmax")
+    isnothing(nmax) || fn == nmax || throw(
+        ArgumentError(
+            lazy"$path counted the draft head's experts with $fn drafts per cycle, and the head drafts $nmax: record them again with " *
+                lazy"nmax = $nmax (bench/nano/accept.jl: NMAX=$nmax), or draft $fn",
+        ),
+    )
+    counts = vcat(counts, matrix(d["head_counts"]))
+    check_counts(f, counts)
+    size(counts, 1) == layers + nh || throw(DimensionMismatch(lazy"$path: head_counts has $(size(counts, 1) - layers) rows; the draft head has $nh routed layers"))
+    return counts
 end
 
 # --- The tiers of an offloaded model's experts --------------------------------------------------------------------

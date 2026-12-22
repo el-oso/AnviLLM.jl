@@ -615,8 +615,9 @@ options:
                    device slots for the experts --expert-calibration ranks highest (default 0), and N MiB of
                    pinned host memory for the next ones (default 0); the rest are read from the file.
                    Linux only; needs 2 or more Julia threads; --expert-static-mib needs one of the others.
-                   With the model's own draft head, its tensors, the speculator's buffers and trail come out
-                   of --expert-static-mib, which must then cover them
+                   With the model's own draft head, its tensors, its state, the speculator's buffers and trail
+                   come out of --expert-static-mib: a value above 0 must cover them, and with 0 they are on top
+                   of the tiers; --expert-calibration must then count the head with --draft-max drafts per cycle
   --expert-calibration PATH   a file AnviLLM.write_calibration wrote for this model: the experts' use counts that rank
                    them for the tiers (with --models-dir, set it in the model's .anvillm.toml file)
   --host-budget-mib N   host memory the expert host tier and --cache-ram may take together (default 16384);

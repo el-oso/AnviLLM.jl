@@ -157,14 +157,20 @@ latent_size(moe::LatentMoE) = moe.latent_down.M
 
 # Scratch for `tokens` positions at once: the router's logits, the experts' choice, the latent vector, the
 # experts' activations and outputs, their weighted sum, and the shared block's activations and output.
-function buffers(moe::LatentMoE, ::Nothing; tokens::Integer = 1)
-    E, n, d, F, k = moe.router.M, moe.router.K, latent_size(moe), moe.up_exps.M, moe.k
+buffers(moe::LatentMoE, ::Nothing; tokens::Integer = 1) = latent_moe_buffers(
+    moe.router.M, moe.router.K, latent_size(moe), moe.up_exps.M, moe.k, moe.shared.up.M,
+    isnothing(moe.offload) ? nothing : moe.offload.npred; tokens,
+)
+
+# `buffers` of a layer of `E` experts of `F` rows, `k` of them routed, on streams of `n` values, latents of `d` and a shared
+# block of `shared` rows; `npred` is the experts an offloaded layer predicts (`nothing`: the layer is on the device).
+function latent_moe_buffers(E, n, d, F, k, shared, npred; tokens::Integer = 1)
     base = (
         lm_logits = E * tokens, lm_ids = (Int32, k * tokens), lm_rw = k * tokens, lm_latent = d * tokens, lm_act = F * k * tokens,
-        lm_stage = d * k * tokens, lm_acc = d * tokens, lm_sact = moe.shared.up.M * tokens, lm_shared = n * tokens,
+        lm_stage = d * k * tokens, lm_acc = d * tokens, lm_sact = shared * tokens, lm_shared = n * tokens,
     )
-    isnothing(moe.offload) && return base
-    np = moe.offload.npred * min(tokens, COLS_MAX)
+    isnothing(npred) && return base
+    np = npred * min(tokens, COLS_MAX)
     return merge(base, (lm_sids = (Int32, k * tokens), lm_e2s = (Int32, E), lm_pred = (Int32, np), lm_pred_rw = np, lm_pred_x = n))
 end
 

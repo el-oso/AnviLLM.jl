@@ -1,17 +1,18 @@
 # Where Nano's decode waits for experts: every demanded upload of the tiered store by tier, layer and cause, each read from
 # the disk tier with its time split into waiting, `pread` and upload, the host's wait per layer, and the free device memory.
 #
-#   MTP=0|1 STATIC_MIB=20480 CACHE_MIB=4096 HOST_MIB=11264 CAL=1 julia -t 4 --project=bench bench/nano/miss_attrib.jl MODEL.gguf
+#   MTP=0|1 NMAX=2 STATIC_MIB=20480 CACHE_MIB=4096 HOST_MIB=11264 CAL=1 julia -t 4 --project=bench bench/nano/miss_attrib.jl MODEL.gguf
 #
 # The protocol is that of bench/nano/speed_mtp.jl: the first 1K and 8K tokens of src/model.jl ("same-prompt") and of
 # src/offload.jl ("other-prompt"), then three passes of 64 decoded tokens, pass 1 discarded. The states launch directly
 # (`graphs = false`), so every break is a direct one and its wait is the host's (`wait_layer_ns`). `MTP=1` loads the model
-# with `expert_mtp = true` and adds one `cycle1` cell: a speculator with one draft per cycle on the same-prompt 1K text,
-# three passes of 64 tokens, one row per cycle. The model is loaded with `trace_experts = true`, which also keeps the times
+# with `expert_mtp = true` and adds one `cycleN` cell: a speculator with N = NMAX drafts per cycle (default 2, the server's)
+# on the same-prompt 1K text, three passes of 64 tokens, one row per cycle; the calibration must have counted the head's
+# experts with the same NMAX. The model is loaded with `trace_experts = true`, which also keeps the times
 # of each read from the disk tier.
 #
 # Written to OUT (default bench/results/miss_attrib/mtpMTP), one file each:
-#   steps.csv  one row per token (per cycle in `cycle1`) and routed layer, and a row with layer -1 holding the token's
+#   steps.csv  one row per token (per cycle in `cycleN`) and routed layer, and a row with layer -1 holding the token's
 #              totals and the counts that have no layer;
 #   reads.csv  every read from the disk tier: its expert and its waiting, `pread` and upload times (ns);
 #   trace.csv  the demanded experts of each pass, as counts per layer and expert.
@@ -135,6 +136,7 @@ end
 
 function main(path)
     mtp = get(ENV, "MTP", "0") == "1"
+    nmax = parse(Int, get(ENV, "NMAX", "2"))
     cal = get(ENV, "CAL", "0") == "1" ? string(first(splitext(path)), ".experts.toml") : nothing
     mib(k, d) = parse(Int, get(ENV, k, string(d)))
     out = get(ENV, "OUT", joinpath(@__DIR__, "..", "results", "miss_attrib", "mtp$(Int(mtp))"))
@@ -148,6 +150,7 @@ function main(path)
     m = load_model(
         f, ROCArray; nctx = 9000, expert_cache_mib = mib("CACHE_MIB", 4096), expert_static_mib = mib("STATIC_MIB", 20480),
         expert_host_mib = mib("HOST_MIB", 11264), expert_calibration = cal, expert_mtp = mtp, trace_experts = true,
+        draft_max = nmax, chunk = 512,
     )
     head = mtp ? AnviLLM.load_draft_head(f, ROCArray, m; shared = true) : nothing
     AMDGPU.synchronize()
@@ -206,7 +209,7 @@ function main(path)
             st = ModelState(m, ROCArray; nctx, chunk = 512, graphs = false)
             ds = AnviLLM.DraftState(head, ROCArray; nctx, chunk = 512)
             sp = try
-                AnviLLM.Speculator(m, head, st, ds; nmax = 1)
+                AnviLLM.Speculator(m, head, st, ds; nmax)
             catch e
                 refused(e, "the speculator")
                 free_gib("after the refused speculator")
@@ -214,12 +217,12 @@ function main(path)
             end
             if !isnothing(sp)
                 AnviLLM.start!(sp, text)
-                AnviLLM.cycle!(sp; nmax = 1)
+                AnviLLM.cycle!(sp; nmax)
                 AMDGPU.synchronize()
                 free_gib("after the speculator and its first cycle")
                 c0 = sp.cycles
-                passes(io, "cycle1", m, () -> length(AnviLLM.cycle!(sp; nmax = 1)))
-                sayf("cycle1: %d cycles, accepted %d of %d drafted", sp.cycles - c0, sp.accepted, sp.drafted)
+                passes(io, "cycle$nmax", m, () -> length(AnviLLM.cycle!(sp; nmax)))
+                sayf("cycle$nmax: %d cycles, accepted %d of %d drafted", sp.cycles - c0, sp.accepted, sp.drafted)
                 release!(sp)
             end
             foreach(release!, (ds, st, head))

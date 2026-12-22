@@ -169,8 +169,9 @@ With `expert_host_mib` or an `expert_calibration` (the path of a file `AnviLLM.w
 are held in tiers (`AnviLLM.load_model`): `expert_static_mib` MiB of device slots hold the experts the calibration ranks highest,
 the next `expert_host_mib` MiB live in pinned host memory, and the rest are read from the file. The tiers need `expert_cache_mib`,
 Linux, and 2 or more Julia threads. When the model's own draft head drafts and its experts are in the tiers, they are ranked
-with the model's, and the head's tensors, the speculator's buffers and its trail come out of `expert_static_mib`: an
-`expert_static_mib` above 0 must cover them.
+with the model's by the calibration's counts of the head, which must have been recorded with `draft_max` drafts per cycle,
+and the head's tensors, its state of `ctx` positions, the speculator's buffers and its trail come out of `expert_static_mib`
+(`AnviLLM.mtp_device_bytes`): an `expert_static_mib` above 0 must cover them, and with 0 they are on top of the tiers.
 
 With `context_shift`, a reply that fills the context does not end: when the state holds `ctx - 1`
 tokens, the engine discards half of those after the first `keep` (`-1`: the whole prompt; a
@@ -309,8 +310,13 @@ function Engine(
     template_source = String(md["tokenizer.chat_template"])
     template = ChatTemplate(template_source)
     offloaded = isnothing(expert_cache_mib) ? GGUFForge.GGUFFile[] : [f]
+    vocab = isnothing(draft) || isnothing(draft_vocab) ? nothing : AnviLLM.read_draft_vocab(draft_vocab)
     model = try
-        load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, expert_mtp = engine_expert_mtp(f, path, draft, expert_cache_mib), draft_max = max(nspec, 1), rope)
+        load_model(
+            f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration,
+            expert_mtp = engine_expert_mtp(f, path, draft, expert_cache_mib), draft_max = max(nspec, 1), mtp_max = draft_max, chunk,
+            draft_vocab = vocab, rope,
+        )
     catch
         foreach(unmap!, offloaded)
         rethrow()
@@ -321,7 +327,6 @@ function Engine(
     own = !isnothing(draft) && samefile(draft, path)
     try
         if !isnothing(draft)
-            vocab = isnothing(draft_vocab) ? nothing : AnviLLM.read_draft_vocab(draft_vocab)
             head = AnviLLM.load_draft_head(own ? f : AnviLLM.read_split_gguf(draft), DEVICE[], model; shared = own, vocab, rope, rope_md = md)
             progress!(false)
         end

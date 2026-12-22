@@ -14,7 +14,8 @@
 # Tier sizes (MiB) come from the environment: STATIC_MIB, CACHE_MIB, HOST_MIB; CAL=1 reads the calibration file beside MODEL.
 # PREDICT=0 loads the model without next-layer expert prediction (`expert_predict = false`).
 # MTP=1 loads it with a layer for its draft head's experts (`expert_mtp`); `calibrate` then also counts the head's experts in a
-# speculative decode of every prompt with NMAX (1) drafts per cycle and writes them as the file's `head_counts`.
+# speculative decode of every prompt with NMAX (2, the server's default) drafts per cycle and writes them as the file's
+# `head_counts`; with CAL=1 the calibration must have been recorded with the same NMAX.
 # The memory counters are those of the cgroup the process runs in.
 # Prompts are rendered through the model's chat template (thinking on, generation prompt added) and tokenized as the server
 # does, with BOS; `agree` feeds the BOS-less sequence llama.cpp's prompts are, so both implementations see identical ids.
@@ -66,6 +67,7 @@ function load(path)
     m = load_model(
         f, ROCArray; nctx = 9000, expert_cache_mib = mib("CACHE_MIB", 4096), expert_static_mib = mib("STATIC_MIB", 0),
         expert_host_mib = mib("HOST_MIB", 0), expert_calibration = cal, expert_predict = predict, expert_mtp = get(ENV, "MTP", "0") == "1",
+        draft_max = parse(Int, get(ENV, "NMAX", "2")),
     )
     AMDGPU.synchronize()
     @printf("load %.1f s\n", time() - t0)
@@ -106,7 +108,7 @@ function mode_calibrate(path)
     E = size(c512, 2)
     bytes = [(length(t[1][1]) + length(t[2][1]) + length(t[3][1])) ÷ E for t in tensors]
     mtp = get(ENV, "MTP", "0") == "1"
-    nmax = parse(Int, get(ENV, "NMAX", "1"))
+    nmax = parse(Int, get(ENV, "NMAX", "2"))
     head = mtp ? AnviLLM.load_draft_head(f, ROCArray, m; shared = true) : nothing
     heads = mtp ? AnviLLM.moe_blocks(head.model) : AnviLLM.LatentMoE[]
     hc = zeros(Int, length(heads), E)
@@ -162,7 +164,7 @@ function mode_calibrate(path)
             @printf("calibrate %s head: %.0f s for %d speculated tokens, %d head expert choices\n", p, time() - t1, g, sum(h))
         end
         written = mtp ? vcat(c512, AnviLLM.per_model_tokens(hc, generated, 512 * k)) : c512
-        out = AnviLLM.write_calibration(AnviLLM.calibration_path(path), f, written)
+        out = AnviLLM.write_calibration(AnviLLM.calibration_path(path), f, written; nmax = mtp ? nmax : nothing)
         println("wrote ", out, " after ", k, " prompts; total ", sum(c512), " zero-count experts ", count(iszero, c512), " max ", maximum(c512))
         flush(stdout)
     end
