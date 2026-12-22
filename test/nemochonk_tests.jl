@@ -1453,6 +1453,83 @@ end
     release!(m)
 end
 
+@testitem "the draft head's expert counts are a calibration row that round-trips and ranks with the model's per byte" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    path = AnviLLM.nemochonk_synthetic(; mtp = true, seed = 21)
+    f = read_gguf(path)
+    m = load_model(f, DevArray; warm = false, nctx = 64)
+    head = load_draft_head(f, DevArray, m; shared = true)
+    hmoes = AnviLLM.moe_blocks(head.model)
+    k = first(hmoes).k
+    L, E = AnviLLM.calibration_shape(f)
+    prompts = [Int32.(mod.(7 .* (1:5) .+ 3, 500)), Int32.(mod.(13 .* (1:9) .+ 1, 500))]
+    ntok = 6
+    n = length(prompts) * ntok
+
+    plain = AnviLLM.record_expert_counts(m, prompts; tokens = ntok)
+    counts = AnviLLM.record_expert_counts(m, prompts; tokens = ntok, head)
+    @test size(counts) == (L + 1, E)
+    # The model's rows are those of a run without the head, and a run is repeatable.
+    @test counts[1:L, :] == plain
+    @test counts == AnviLLM.record_expert_counts(m, prompts; tokens = ntok, head)
+    @test all(b -> isnothing(b.counts[]), hmoes)
+    # With one draft per cycle the head runs between 1 and 2 rows per decoded token (a cycle that keeps `a` drafts decodes
+    # `a + 1` tokens and the next one runs `a + 2` rows), each choosing `k` experts; rounding each of the `E` entries moves
+    # the sum by at most E / 2.
+    @test k * n - E / 2 <= sum(counts[end, :]) <= 2k * n + E / 2
+
+    dir = mktempdir()
+    cal = AnviLLM.write_calibration(joinpath(dir, "head.experts.toml"), f, counts)
+    @test AnviLLM.read_calibration(cal, f; model_path = path) == plain
+    @test AnviLLM.read_calibration(cal, f; model_path = path, mtp = true) == counts
+    old = AnviLLM.write_calibration(joinpath(dir, "trunk.experts.toml"), f, plain)
+    @test AnviLLM.read_calibration(old, f; model_path = path) == plain
+    got = @test_logs (:warn, r"no counts of the draft head's experts") AnviLLM.read_calibration(old, f; model_path = path, mtp = true)
+    @test got == vcat(plain, zeros(Int, 1, E))
+    @test_throws "or $(L + 1) × $E with its draft head's" AnviLLM.write_calibration(cal, f, vcat(counts, plain[1:1, :]))
+    # A file without a head has no head rows to write or read.
+    fplain = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16))
+    @test_throws "the file's routed layers are" AnviLLM.write_calibration(joinpath(dir, "x.toml"), fplain, zeros(Int, 4, 16))
+
+    # Ranked per byte across all layers: a head expert with one call outranks every trunk expert with none.
+    _, layers = AnviLLM.expert_layers(f; mtp = true)
+    bytes = [(length(l[1][1]) + length(l[2][1]) + length(l[3][1])) ÷ E for l in layers]
+    c = zeros(Int, L + 1, E)
+    c[end, 3] = 1
+    tier = AnviLLM.assign_tiers(c, bytes, bytes[end], 0)
+    @test tier[end, 3] == AnviLLM.TIER_STATIC && isone(count(==(AnviLLM.TIER_STATIC), tier))
+    @test AnviLLM.assign_tiers(c[1:L, :], bytes[1:L], bytes[end], 0)[1, 1] == AnviLLM.TIER_STATIC
+    foreach(release!, (head, m))
+end
+
+@testitem "with expert_mtp the draft head's tensors, speculator buffers and trail come out of the static tier" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true, seed = 21)
+    m = load_model(f, DevArray; warm = false, nctx = 64)
+    st = ModelState(m, DevArray; nctx = 64, chunk = 8, graphs = false)
+    nall = Int(f.metadata["nemochonk.block_count"])
+    own = filter(t -> startswith(t.name, "blk.$(nall - 1)."), f.tensor_infos)
+    block = sum(t -> length(GGUFForge.raw_tensor_bytes(f, t.name)), own)
+    exps = sum(t -> contains(t.name, "_exps.weight") ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, own)
+    for nmax in 1:3
+        h = AnviLLM.mtp_device_bytes(f, nmax)
+        # What the speculator's own fit check counts, from a state of the model.
+        @test h.trail == AnviLLM.trail_bytes((st.states, st.aux), nmax + 1)
+        @test h.buffers == AnviLLM.speculator_buffer_bytes(m.output.w.M, AnviLLM.hidden_width(m), nmax)
+        @test h.weights == block - exps > 0
+    end
+    release!(st)
+    release!(m)
+
+    h = AnviLLM.mtp_device_bytes(f, 2)
+    @test AnviLLM.static_beside_head(f, 4 << 20, 2) == ((4 << 20) - sum(h), h)
+    @test iszero(first(AnviLLM.static_beside_head(f, 0, 2)))
+    @test_throws "expert_static_mib = 1 does not cover the draft head's" AnviLLM.static_beside_head(f, 1 << 20, 2)
+    @test_throws "draft_max = 0 must be positive" AnviLLM.static_beside_head(f, 4 << 20, 0)
+end
+
 @testmodule TierSetup begin
     using AnviLLM
 
@@ -1751,6 +1828,31 @@ end
     end
 end
 
+@testitem "a load with expert_mtp counts the speculator, and a static tier that cannot hold the draft head is refused" setup = [StubDevice] begin
+    using AnviLLM, GGUFForge
+
+    try
+        path = AnviLLM.nemochonk_synthetic(; seed = 21, mtp = true)
+        f = read_gguf(path)
+        L, E = AnviLLM.calibration_shape(f)
+        cal = AnviLLM.write_calibration(joinpath(mktempdir(), "stub.experts.toml"), f, reshape(collect(1:((L + 1) * E)), L + 1, E))
+        kw = (expert_cache_mib = 64, expert_host_mib = 1, expert_calibration = cal, expert_mtp = true, draft_max = 2)
+        placed = Int[]
+        FREE[] = 1000
+        err = try
+            load_model(f, stub_device(placed); warm = false, nctx = 64, expert_static_mib = 4, kw...)
+        catch e
+            e
+        end
+        @test err isa ErrorException
+        @test occursin("static tier", err.msg) && occursin("a speculator's buffers and trail", err.msg)
+        @test_throws "expert_static_mib = 1 does not cover the draft head's" load_model(f, stub_device(placed); warm = false, nctx = 64, expert_static_mib = 1, kw...)
+        @test isempty(placed)
+    finally
+        FREE[] = 0
+    end
+end
+
 @testitem "a state whose KV and scratch would not fit is refused" setup = [StubDevice] begin
     using AnviLLM, GGUFForge
 
@@ -1947,10 +2049,15 @@ end
         path = AnviLLM.write_synthetic_gguf(joinpath(mktempdir(), "tier.gguf"), f)
         fm = read_gguf(path)
         m = load_model(fm, DevArray; warm = false, nctx = 256)
-        counts = AnviLLM.record_expert_counts(m, [Int32.(mod.(7 .* (1:5) .+ 3, 500))]; tokens = 12)
+        # With `mtp` the calibration counts the head's experts too, and the head's bytes come out of the static tier: 1 MiB
+        # or a little more is left to the experts.
+        head = mtp ? load_draft_head(fm, DevArray, m; shared = true) : nothing
+        counts = AnviLLM.record_expert_counts(m, [Int32.(mod.(7 .* (1:5) .+ 3, 500))]; tokens = 12, head)
+        isnothing(head) || release!(head)
         release!(m)
         cal = AnviLLM.write_calibration(joinpath(mktempdir(), "tier.experts.toml"), fm, counts)
-        tiers = (expert_static_mib = 1, expert_host_mib = 1, expert_calibration = cal, expert_mtp = mtp)
+        static = mtp ? 1 + cld(sum(AnviLLM.mtp_device_bytes(fm, 1)), 1 << 20) : 1
+        tiers = (expert_static_mib = static, expert_host_mib = 1, expert_calibration = cal, expert_mtp = mtp)
         mib = TierSetup.tiny_cache_mib(fm, DevArray; tiers...)
         return fm, load_model(fm, DevArray; warm = false, nctx = 256, expert_cache_mib = mib, tiers...)
     end

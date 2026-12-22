@@ -168,7 +168,9 @@ dropped one only when it happens to run.
 With `expert_host_mib` or an `expert_calibration` (the path of a file `AnviLLM.write_calibration` wrote for this model), the experts
 are held in tiers (`AnviLLM.load_model`): `expert_static_mib` MiB of device slots hold the experts the calibration ranks highest,
 the next `expert_host_mib` MiB live in pinned host memory, and the rest are read from the file. The tiers need `expert_cache_mib`,
-Linux, and 2 or more Julia threads.
+Linux, and 2 or more Julia threads. When the model's own draft head drafts and its experts are in the tiers, they are ranked
+with the model's, and the head's tensors, the speculator's buffers and its trail come out of `expert_static_mib`: an
+`expert_static_mib` above 0 must cover them.
 
 With `context_shift`, a reply that fills the context does not end: when the state holds `ctx - 1`
 tokens, the engine discards half of those after the first `keep` (`-1`: the whole prompt; a
@@ -308,7 +310,7 @@ function Engine(
     template = ChatTemplate(template_source)
     offloaded = isnothing(expert_cache_mib) ? GGUFForge.GGUFFile[] : [f]
     model = try
-        load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, expert_mtp = engine_expert_mtp(f, path, draft, expert_cache_mib), rope)
+        load_model(f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, expert_mtp = engine_expert_mtp(f, path, draft, expert_cache_mib), draft_max = max(nspec, 1), rope)
     catch
         foreach(unmap!, offloaded)
         rethrow()

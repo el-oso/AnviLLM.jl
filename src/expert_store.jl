@@ -43,16 +43,27 @@ The calibration file of a GGUF file: `NAME.experts.toml` beside it.
 calibration_path(gguf_path::AbstractString) = string(first(splitext(gguf_path)), ".experts.toml")
 
 """
-    record_expert_counts(m::Model, prompts; tokens = 4096, tokenizer) -> Matrix{Int}
+    record_expert_counts(m::Model, prompts; tokens = 4096, tokenizer, head = nothing, nmax = 1) -> Matrix{Int}
 
 How often each expert of each routed layer (rows in layer order, columns the experts) is chosen over `tokens` greedily
 generated positions per prompt. `prompts` are token-id vectors, or strings that `tokenizer` (a [`GGUFTokenizer`](@ref))
 encodes. The prompt's own positions are not counted, only the steps that run a generated token. The experts of `m` may be offloaded: the tally reads the routed ids, wherever the weights live.
+
+With `head`, a [`DraftHead`](@ref) of `m`, each prompt is decoded once more by a [`Speculator`](@ref) with `nmax` drafts per
+cycle until it has at least `tokens` tokens, and the experts the head's layers choose there (every row and draft step the
+head runs) are rows after the model's. Those rows are scaled by the model's generated tokens over the speculator's, so
+that, like the model's rows, they count choices per generated token: the expert store then ranks both per byte.
 """
-function record_expert_counts(m::Model, prompts::AbstractVector{<:AbstractVector{<:Integer}}; tokens::Integer = 4096, to_device = x -> copyto!(similar(m.ids0, eltype(x), size(x)), x))
+function record_expert_counts(
+        m::Model, prompts::AbstractVector{<:AbstractVector{<:Integer}}; tokens::Integer = 4096, head::Union{Nothing, DraftHead} = nothing,
+        nmax::Integer = 1, to_device = x -> copyto!(similar(m.ids0, eltype(x), size(x)), x),
+    )
     blocks = moe_blocks(m)
     isempty(blocks) && throw(ArgumentError("the model has no mixture-of-experts layer"))
     tokens >= 1 || throw(ArgumentError(lazy"tokens = $tokens must be positive"))
+    nmax >= 1 || throw(ArgumentError(lazy"nmax = $nmax must be positive"))
+    heads = isnothing(head) ? LatentMoE[] : moe_blocks(head.model)
+    isnothing(head) || !isempty(heads) || throw(ArgumentError("the draft head has no mixture-of-experts layer"))
     counts = zeros(Int, length(blocks), blocks[1].router.M)
     for p in prompts
         isempty(p) && throw(ArgumentError("a prompt has no tokens"))
@@ -75,16 +86,70 @@ function record_expert_counts(m::Model, prompts::AbstractVector{<:AbstractVector
             release!(st)
         end
     end
-    return counts
+    isnothing(head) && return counts
+    hc, generated = head_counts(m, head, heads, prompts, tokens, nmax, to_device)
+    return vcat(counts, per_model_tokens(hc, generated, tokens * length(prompts)))::Matrix{Int}
+end
+
+# Head counts `hc` over `generated` speculated tokens, scaled to the model's `n` generated tokens and rounded to the nearest
+# count.
+per_model_tokens(hc, generated, n) = div.(2 .* hc .* n .+ generated, 2 * generated)
+
+# The experts the layers `heads` of `head` choose while a speculator with `nmax` drafts per cycle decodes at least `tokens`
+# tokens after each prompt, and the number of tokens its cycles decoded in all.
+function head_counts(m, head, heads, prompts, tokens, nmax, to_device)
+    hc = zeros(Int, length(heads), heads[1].router.M)
+    generated = 0
+    # A cycle's head rows: the tokens kept, the target's own and the last token of the cycle before.
+    chunk = max(nmax + 2, COLS_MAX)
+    for p in prompts
+        nctx = length(p) + tokens + nmax + 2
+        st = ModelState(m, to_device; nctx, chunk, graphs = false)
+        ds = sp = nothing
+        try
+            ds = DraftState(head, to_device; nctx, chunk)
+            sp = Speculator(m, head, st, ds; nmax)
+            start!(sp, p)
+            foreach(b -> count_experts!(b, true), heads)
+            g = 0
+            while g < tokens
+                g += length(cycle!(sp))
+            end
+            generated += g
+            for (l, b) in enumerate(heads)
+                hc[l, :] .+= expert_counts(b)
+            end
+        finally
+            foreach(b -> count_experts!(b, false), heads)
+            isnothing(sp) || release!(sp)
+            isnothing(ds) || release!(ds)
+            release!(st)
+        end
+    end
+    return hc, generated::Int
 end
 
 function record_expert_counts(m::Model, prompts::AbstractVector{<:AbstractString}; tokenizer, kwargs...)
     return record_expert_counts(m, [tokenize(tokenizer, p) for p in prompts]; kwargs...)
 end
 
+# The routed layers of the next-token-prediction blocks of `f`, which a calibration may count after the model's own.
+function head_rows(f::GGUFForge.GGUFFile)
+    md = f.metadata
+    nall = Int(qwen35_key(md, "block_count"))
+    nextn = Int(qwen35_key(md, "nextn_predict_layers", 0))
+    return count(L -> !isnothing(expert_tensors(f, L)), (nall - nextn):(nall - 1))::Int
+end
+
 function check_counts(f, counts)
     shape = calibration_shape(f)
-    size(counts) == shape || throw(DimensionMismatch(lazy"the counts are $(size(counts, 1)) layers × $(size(counts, 2)) experts; the file's routed layers are $(shape[1]) × $(shape[2])"))
+    nh = head_rows(f)
+    size(counts, 2) == shape[2] && size(counts, 1) in (shape[1], shape[1] + nh) || throw(
+        DimensionMismatch(
+            lazy"the counts are $(size(counts, 1)) layers × $(size(counts, 2)) experts; the file's routed layers are $(shape[1]) × $(shape[2])" *
+                (iszero(nh) ? "" : lazy", or $(shape[1] + nh) × $(shape[2]) with its draft head's"),
+        ),
+    )
     return nothing
 end
 
@@ -92,35 +157,51 @@ end
     write_calibration(path, f::GGUFFile, counts) -> path
 
 Writes `counts` (layers × experts, from [`record_expert_counts`](@ref)) as TOML with the keys `file_size` (bytes of the
-file's tensor data), `tensor_data_hash`, `layers`, `experts` and `counts` (one array per layer).
+file's tensor data), `tensor_data_hash`, `layers`, `experts` and `counts` (one array per layer of the model's own). Rows of
+the draft head's layers after those (`record_expert_counts` with a `head`) go to `head_counts`.
 """
 function write_calibration(path::AbstractString, f::GGUFForge.GGUFFile, counts::AbstractMatrix{<:Integer})
     check_counts(f, counts)
+    L = first(calibration_shape(f))
+    rows(r) = [Int.(counts[l, :]) for l in r]
     d = Dict{String, Any}(
         "file_size" => length(f.data), "tensor_data_hash" => tensor_data_hash(f),
-        "layers" => size(counts, 1), "experts" => size(counts, 2), "counts" => [Int.(counts[l, :]) for l in axes(counts, 1)],
+        "layers" => L, "experts" => size(counts, 2), "counts" => rows(1:L),
     )
+    size(counts, 1) > L && (d["head_counts"] = rows((L + 1):size(counts, 1)))
     open(io -> TOML.print(io, d), path, "w")
     return path
 end
 
 """
-    read_calibration(path, f::GGUFFile; model_path) -> Matrix{Int}
+    read_calibration(path, f::GGUFFile; model_path, mtp = false) -> Matrix{Int}
 
-The counts of a calibration file, which must be the one of `f` (read from `model_path`, which error messages name): another model, quantization or shape is an error.
+The counts of a calibration file, which must be the one of `f` (read from `model_path`, which error messages name): another
+model, quantization or shape is an error. With `mtp`, the rows of the draft head's layers follow: the file's `head_counts`,
+or zeros (with a warning) for a file that has none, which rank the head's experts last.
 """
-@strict_exempt reason = "reads the calibration file, whose TOML values are untyped" function read_calibration(path::AbstractString, f::GGUFForge.GGUFFile; model_path::AbstractString)
+@strict_exempt reason = "reads the calibration file, whose TOML values are untyped" function read_calibration(path::AbstractString, f::GGUFForge.GGUFFile; model_path::AbstractString, mtp::Bool = false)
     d = TOML.parsefile(path)
     key(k) = haskey(d, k) ? d[k] : throw(ArgumentError(lazy"$path has no key $k"))
     want = (length(f.data), tensor_data_hash(f))
     got = (key("file_size"), key("tensor_data_hash"))
     got == want || throw(ArgumentError(lazy"$path belongs to another file than $model_path: it has file_size $(got[1]) and tensor_data_hash $(got[2]); the model file has $(want[1]) and $(want[2]). Record the counts again for this file."))
-    rows = key("counts")
-    counts = reduce(vcat, (permutedims(Int.(r)) for r in rows))
+    matrix(rows) = reduce(vcat, (permutedims(Int.(r)) for r in rows))
+    counts = matrix(key("counts"))
     layers, experts = key("layers"), key("experts")
     size(counts) == (layers, experts) || throw(DimensionMismatch(lazy"$path: counts are $(size(counts, 1)) × $(size(counts, 2)); the file says $layers × $experts"))
     check_counts(f, counts)
-    return counts
+    mtp || return counts
+    nh = head_rows(f)
+    nh > 0 || throw(ArgumentError(lazy"mtp: $model_path has no next-token-prediction block with experts"))
+    if haskey(d, "head_counts")
+        counts = vcat(counts, matrix(d["head_counts"]))
+        check_counts(f, counts)
+        size(counts, 1) == layers + nh || throw(DimensionMismatch(lazy"$path: head_counts has $(size(counts, 1) - layers) rows; the draft head has $nh routed layers"))
+        return counts
+    end
+    @warn "$path has no counts of the draft head's experts (head_counts): they rank last" maxlog = 1
+    return vcat(counts, zeros(Int, nh, experts))
 end
 
 # --- The tiers of an offloaded model's experts --------------------------------------------------------------------

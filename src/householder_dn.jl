@@ -84,9 +84,12 @@ end
 spec(d::HouseholderDeltaNet) = d.spec
 
 state_for(d::HouseholderDeltaNet, nctx::Int, cache, to_device, chunk::Int = 1) =
-let S = spec(d)
-    RecurrentState(to_device(zeros(Float32, (S.conv - 1) * hdn_channels(S))), to_device(zeros(Float32, S.heads * S.dk * S.dv)))
+let (nconv, ns) = hdn_state_lengths(spec(d))
+    RecurrentState(to_device(zeros(Float32, nconv)), to_device(zeros(Float32, ns)))
 end
+
+# The Float32 values of a layer's convolution state and of its recurrent state.
+hdn_state_lengths(S::HDNSpec) = ((S.conv - 1) * hdn_channels(S), S.heads * S.dk * S.dv)
 
 # `x / sqrt(sum(x²) + eps)` per group of `N` values (ggml's `rms_norm(eps / n) / sqrt(n)`).
 @kernel function hdn_l2norm_kernel!(y, x, eps, ::Val{N}, ::Val{WG}, ::Val{W}, backend) where {N, WG, W}

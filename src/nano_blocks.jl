@@ -73,6 +73,7 @@ nc_chunk_ffn!(u, f::ReluSqFFN, h, shortcut, st, m, T) =
     relusq_ffn!(u, f, h, view(st.pre.buf.lm_sact, 1:(f.up.M * T)), (y, w, x) -> chunk_matmul!(st.pre, y, w, x, T))
 function nc_chunk_ffn!(u, f::LatentMoE, h, shortcut, st, m, T)
     isnothing(shortcut) && throw(ArgumentError("a LatentMoE reads the layer's moe_read: the block has none"))
+    isnothing(f.counts[]) || isnothing(st.graphs) || throw(ArgumentError(COUNTING_NEEDS_NO_GRAPHS))
     return chunk_latent_moe!(u, f, h, shortcut, st, m, T)
 end
 
@@ -141,10 +142,15 @@ function chunk_latent_moe!(out, moe::LatentMoE, h, shortcut, st, m, T)
         throw(ArgumentError("prompt chunks of more than $COLS_MAX positions with offloaded experts need the tile multiplies"))
     end
     if T <= COLS_MAX || !mma_products(get_backend(out))
-        isnothing(moe.offload) || return latent_moe_offloaded!(out, moe, h, shortcut, pre.x, b, m.eps, m.ids0, T)
+        if !isnothing(moe.offload)
+            latent_moe_offloaded!(out, moe, h, shortcut, pre.x, b, m.eps, m.ids0, T)
+            tally_positions!(moe, b.lm_ids, T)
+            return out
+        end
         for t in 0:(T - 1)
             col = (t * n + 1):((t + 1) * n)
             latent_moe_column!(view(out, col), moe, view(h, col), view(shortcut, col), b, m.eps, m.ids0)
+            tally_experts!(moe, view(b.lm_ids, 1:k))
         end
         return out
     end
@@ -154,6 +160,7 @@ function chunk_latent_moe!(out, moe::LatentMoE, h, shortcut, st, m, T)
     ids = view(b.lm_ids, 1:S)
     rw = view(b.lm_rw, 1:S)
     route_sigmoid_topk!(ids, rw, logits, moe.bias, moe.scale; n = E)
+    tally_positions!(moe, ids, T)
     isnothing(moe.offload) || start_break!(moe.offload, (; ids = b.lm_ids, e2s = b.lm_e2s), T)
     latent = view(b.lm_latent, 1:(d * T))
     chunk_matmul!(pre, latent, moe.latent_down, shortcut, T)

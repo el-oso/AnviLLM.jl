@@ -89,7 +89,7 @@ end
 # Throws before anything is allocated when the speculator's buffers (logits, hidden states, token rows) and the
 # `nmax + 1` slots of the target's trail leave less than `DEVICE_RESERVE` free.
 function check_speculator_fits(st::ModelState, vocab, hw, nmax)
-    buffers = sizeof(Float32) * ((vocab + hw) * (nmax + 1) + hw) + sizeof(Int32) * (nmax + 1 + max(nmax, 1))
+    buffers = speculator_buffer_bytes(vocab, hw, nmax)
     trail = trail_bytes((st.states, st.aux), nmax + 1)
     fits, free = fits_with_reserve(get_backend(st.x), buffers + trail)
     fits && return nothing
@@ -99,6 +99,10 @@ function check_speculator_fits(st::ModelState, vocab, hw, nmax)
         lazy"$(gib(free)) GiB of device memory are free and $(gib(DEVICE_RESERVE)) GiB must stay free",
     )
 end
+
+# The bytes of a speculator's logits, hidden states and token rows (the arrays the constructor makes), for a vocabulary of
+# `vocab` tokens, hidden states of `hw` values and `nmax` drafts.
+speculator_buffer_bytes(vocab, hw, nmax) = sizeof(Float32) * ((vocab + hw) * (nmax + 1) + hw) + sizeof(Int32) * (nmax + 1 + max(nmax, 1))
 
 # Without a draft head: the drafts come from `lookup` alone.
 Speculator(m::Model, st::ModelState; kwargs...) = Speculator(m, nothing, st, nothing; kwargs...)

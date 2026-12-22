@@ -258,7 +258,7 @@ end
 """
     count_experts!(moe::LatentMoE, on::Bool) -> moe
 
-With `on`, the block tallies the experts each decode step chooses, from a zeroed tally; without, it drops the tally. A
+With `on`, the block tallies the experts each decode step and each position of a chunk chooses, from a zeroed tally; without, it drops the tally. A
 step with a tally makes one more small launch; a state with step graphs refuses to step while a block counts, so count with `graphs = false`.
 """
 function count_experts!(moe::LatentMoE, on::Bool)
@@ -291,5 +291,16 @@ function tally_experts!(moe::LatentMoE, ids)
     c = moe.counts[]
     isnothing(c) && return nothing
     count_experts_kernel!(get_backend(c), length(ids))(c, ids; ndrange = length(ids))
+    return nothing
+end
+
+# Adds the experts of `T` positions, `moe.k` ids each from the start of `ids`, one launch per position: an expert may
+# recur across positions.
+function tally_positions!(moe::LatentMoE, ids, T)
+    isnothing(moe.counts[]) && return nothing
+    k = moe.k
+    for t in 0:(T - 1)
+        tally_experts!(moe, view(ids, (t * k + 1):((t + 1) * k)))
+    end
     return nothing
 end

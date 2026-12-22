@@ -24,6 +24,19 @@ function nemochonk_per_layer(md, key, n)
     return Int.(v)
 end
 
+# The spec of the delta net layers, from the file's metadata `md`.
+function nemochonk_hdn_spec(md)
+    key(k) = qwen35_key(md, k)
+    heads = Int(key("ssm.group_count"))
+    inner = Int(key("ssm.inner_size"))
+    iszero(inner % heads) || throw(ArgumentError(lazy"ssm.inner_size = $inner is not a multiple of ssm.group_count = $heads"))
+    Int(key("ssm.time_step_rank")) == heads || throw(ArgumentError("ssm.time_step_rank must equal ssm.group_count: the decay and the gates have one value per head"))
+    return HDNSpec(;
+        heads, dk = Int(key("ssm.state_size")), dv = inner ÷ heads, r = NANO_HOUSEHOLDER_COUNT, conv = Int(key("ssm.conv_kernel")),
+        eps_norm = Float32(key("attention.layer_norm_rms_epsilon")), decay_min = Float32(qwen35_key(md, "ssm.decay_min", 0.0f0)),
+    )
+end
+
 function nemochonk_parts(f::GGUFForge.GGUFFile, to_device; offload = offload_of(to_device))
     md = f.metadata
     key(k) = qwen35_key(md, k)
@@ -50,14 +63,7 @@ function nemochonk_parts(f::GGUFForge.GGUFFile, to_device; offload = offload_of(
     eps = Float32(key("attention.layer_norm_rms_epsilon"))
     ln_eps = Float32(key("attention.layer_norm_epsilon"))
 
-    heads = Int(key("ssm.group_count"))
-    inner = Int(key("ssm.inner_size"))
-    iszero(inner % heads) || throw(ArgumentError(lazy"ssm.inner_size = $inner is not a multiple of ssm.group_count = $heads"))
-    Int(key("ssm.time_step_rank")) == heads || throw(ArgumentError("ssm.time_step_rank must equal ssm.group_count: the decay and the gates have one value per head"))
-    hdn = HDNSpec(;
-        heads, dk = Int(key("ssm.state_size")), dv = inner ÷ heads, r = NANO_HOUSEHOLDER_COUNT, conv = Int(key("ssm.conv_kernel")),
-        eps_norm = eps, decay_min = Float32(qwen35_key(md, "ssm.decay_min", 0.0f0)),
-    )
+    hdn = nemochonk_hdn_spec(md)
     hd = Int(key("attention.key_length"))
     hd == Int(key("attention.value_length")) || throw(ArgumentError("attention.key_length and attention.value_length must be equal"))
     rope_base = Float32(key("rope.freq_base"))
@@ -208,6 +214,21 @@ function draft_recipe(::Val{:nemochonk}, f::GGUFForge.GGUFFile, to_device, targe
 end
 
 store_serves_head(::Val{:nemochonk}) = true
+
+function mtp_device_bytes(::Val{:nemochonk}, f::GGUFForge.GGUFFile, nmax)
+    md = f.metadata
+    nall = Int(qwen35_key(md, "block_count"))
+    nl = nall - Int(qwen35_key(md, "nextn_predict_layers", 0))
+    kv = nemochonk_per_layer(md, "attention.head_count_kv", nall)
+    # The head's block, without the experts the store holds; its embedding and output are the trunk's.
+    own = "blk.$(nall - 1)."
+    weights = sum(t -> startswith(t.name, own) && !contains(t.name, "_exps.weight") ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos; init = 0)
+    # The trunk's output head reads one stream (`HCHead`), so a hidden state is `embedding_length` values.
+    buffers = speculator_buffer_bytes(tensor_layout(f, "output.weight")[5], Int(qwen35_key(md, "embedding_length")), nmax)
+    # A delta net layer is one where `head_count_kv` is 0.
+    state = sizeof(Float32) * sum(hdn_state_lengths(nemochonk_hdn_spec(md))) * count(iszero, view(kv, 1:nl))
+    return (; weights, buffers, trail = (nmax + 1) * state)
+end
 draft_experts_in_store(::Val{:nemochonk}, target) = target isa Model && !isnothing(target.offload)
 
 # --- A synthetic model -----------------------------------------------------------------------

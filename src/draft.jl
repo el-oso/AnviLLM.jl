@@ -96,6 +96,12 @@ draft_experts_in_store(::Val, target) = false
 
 # Whether the expert store can serve the head's experts of architecture `A` (`load_model`'s `expert_mtp`).
 store_serves_head(::Val) = false
+
+# The device bytes a draft head of `f` whose experts the store serves takes beside its target's, with a speculator of up to
+# `nmax` drafts per cycle: the head's own tensors (`weights`), the speculator's buffers and the trail of `nmax + 1` copies of
+# the target's recurrent states (those `check_speculator_fits` counts). The head's `DraftState` is not included.
+mtp_device_bytes(f::GGUFForge.GGUFFile, nmax::Integer) = mtp_device_bytes(Val(Symbol(get(f.metadata, "general.architecture", ""))), f, Int(nmax))::@NamedTuple{weights::Int, buffers::Int, trail::Int}
+mtp_device_bytes(::Val{A}, f, nmax) where {A} = throw(ArgumentError(lazy"no estimate of the draft head's device memory for architecture $A"))
 """
     mtp_in_store(f) -> Bool
 
