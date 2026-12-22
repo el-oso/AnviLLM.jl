@@ -1612,6 +1612,60 @@ code instead of 74, three times as slow, and its first call 18 s instead of 4) a
 4-bit codes, per-value index and shift arithmetic that keeps the byte loads from merging,
 64-bit integer conversions, and shifts checked for widths past 8.
 
+### 3.21 Mistral 5 Nano on the tiered expert store (2026-12-22)
+
+Model `Mistral-5-Nano-95B-A7B-IQ3_M.gguf` (45 GB) on the R9700 (31.86 GiB), static tier 22528 MiB,
+LRU 4096 MiB, host tier 11264 MiB, calibrated expert counts, `bench/nano/accept.jl` modes `decode`
+and `speed` (greedy, logits read back every step, `-t 4`). The process ran in a scope with
+`MemoryMax=20G`.
+
+**Memory** (4096 greedy tokens of lessons_07): the scope's `memory.peak` is 12.926 GiB after load
+and 12.99 GiB at the end; `low`, `high`, `max`, `oom` and `oom_kill` events are all 0. File
+cache is 11.525 GiB after load and 11.157 to 11.175 GiB at every 512-token report (flat), anon
+1.30 to 1.38 GiB. The `speed` run (prompts of 1K and 8K tokens) peaks at 15.521 GiB with file
+cache 13.4 GiB, also with zero events.
+
+**Speed** (`speed` mode; decode passes of 64 tokens, pass 1 discarded, passes 2 and 3 listed;
+the "8K" context is 8192 tokens). "same" prefills text from `src/model.jl`, "other" text from
+`src/offload.jl`. The first row's prompt time includes first-use compilation.
+
+| context | prompt | prompt tok/s | decode pass 2 tok/s | decode pass 3 tok/s |
+|---|---|---|---|---|
+| 1K | same | 58.3 | 50.57 | 57.83 |
+| 1K | other | 214.8 | 44.56 | 54.59 |
+| 8K | same | 226.0 | 47.27 | 55.53 |
+| 8K | other | 224.5 | 46.03 | 41.87 |
+
+Per decoded token:
+
+| context, prompt, pass | ms/token | demand misses | host misses | disk reads | wait ms | sync ms | ms/token minus wait |
+|---|---|---|---|---|---|---|---|
+| 1K same, 2 | 19.77 | 2.8 | 2.2 | 0.6 | 4.82 | 17.41 | 14.95 |
+| 1K same, 3 | 17.29 | 2.3 | 2.0 | 0.2 | 2.19 | 14.70 | 15.10 |
+| 1K other, 2 | 22.44 | 6.7 | 5.8 | 1.0 | 6.34 | 20.06 | 16.10 |
+| 1K other, 3 | 18.32 | 3.3 | 2.9 | 0.3 | 2.83 | 15.77 | 15.48 |
+| 8K same, 2 | 21.16 | 3.6 | 3.2 | 0.5 | 4.24 | 18.42 | 16.91 |
+| 8K same, 3 | 18.01 | 1.5 | 1.3 | 0.1 | 1.62 | 15.52 | 16.39 |
+| 8K other, 2 | 21.72 | 4.6 | 4.0 | 0.6 | 4.76 | 19.29 | 16.96 |
+| 8K other, 3 | 23.88 | 5.2 | 4.2 | 0.9 | 6.94 | 21.10 | 16.94 |
+
+Static-tier hits are 248 to 268 per token; prefetch and prediction counters are 0. Demand waits
+are 1.6 to 6.9 ms of the 17 to 24 ms per token. The remainder (15 to 17 ms) varies little with
+context or prompt; the 4096-token run's totals give `sync_ns` 14.5 ms and `wait_ns` 1.36 ms per
+token. The counters do not separate device compute from host launch time inside that remainder.
+Pass-to-pass spread is large (41.9 to 57.8 tok/s) and follows the number of misses per token.
+
+llama.cpp's greedy transcripts ran at 26.7 to 27.1 tok/s (`bench/nano/llamacpp/RUNS.md`) and its
+server at 30.6 tok/s; every pass here is 1.4 to 1.9 times 30.6.
+
+Strata's published single-GPU Nano base decode (upstream
+`docs/benchmarks/2026-12-17-nemochonk-nano-95b-rtx3090-pl280w.md`, section 3A; RTX 3090 at 280 W,
+Q4_K_M) is 58.34 tok/s at 512 tokens of context, 66.91 at 2K and 62.32 at 32K. This engine's
+41.9 to 57.8 tok/s at 1K and 8K is below those figures in every pass. The setups differ: Strata
+had 125 GiB of host RAM (51.89 GiB of experts in host memory, 76 to 84 percent of expert accesses
+hit VRAM) and Q4_K_M weights; this run has a 20 GiB scope and IQ3_M weights, with part of the
+experts read from disk. It is not a like-for-like comparison.
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,
