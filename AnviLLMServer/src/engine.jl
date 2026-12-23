@@ -307,6 +307,7 @@ function Engine(
     check_cache_format(cache_k)
     check_cache_format(cache_v)
     keep >= -1 || throw(ArgumentError(lazy"keep = $keep must be at least -1 (-1 keeps the whole prompt)"))
+    device() # fails before the file is read when no device package is loaded
     f = AnviLLM.read_split_gguf(path)
     md = f.metadata
     ctx = slot_ctx(md, ctx, rope)
@@ -327,7 +328,7 @@ function Engine(
     vocab = isnothing(draft) || isnothing(draft_vocab) ? nothing : AnviLLM.read_draft_vocab(draft_vocab)
     model = try
         load_model(
-            f, DEVICE[]; nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration,
+            f, device(); nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration,
             expert_mtp = engine_expert_mtp(f, path, draft, expert_cache_mib), draft_max = max(nspec, 1), mtp_max = draft_max, chunk,
             draft_vocab = vocab, rope,
         )
@@ -344,14 +345,14 @@ function Engine(
         dflash = !isnothing(dfile) && get(dfile.metadata, "general.architecture", nothing) == "dflash"
         if dflash
             isnothing(draft_vocab) || throw(ArgumentError("draft_vocab restricts an MTP head's tokens; the DFlash drafter $draft has none to restrict"))
-            head = AnviLLM.load_dflash(dfile, DEVICE[], model)
+            head = AnviLLM.load_dflash(dfile, device(), model)
             draft_max < head.block_size ||
                 throw(ArgumentError(lazy"draft_max = $draft_max drafts and the last token do not fit the DFlash drafter's block of $(head.block_size); the most is $(head.block_size - 1)"))
             progress!(false)
         elseif !isnothing(draft)
             (iszero(draft_min) && iszero(draft_p_min) && draft_sampling === :greedy) ||
                 throw(ArgumentError("draft_min, draft_p_min and draft_sampling apply to a DFlash drafter; $draft is a draft head"))
-            head = AnviLLM.load_draft_head(dfile, DEVICE[], model; shared = own, vocab, rope, rope_md = md)
+            head = AnviLLM.load_draft_head(dfile, device(), model; shared = own, vocab, rope, rope_md = md)
             progress!(false)
         end
         if isnothing(fit_ctx)
@@ -362,7 +363,7 @@ function Engine(
             reason = context_shift ? shift_unsupported(md, ctx, chunk) : nothing
             isnothing(reason) || throw(ArgumentError(reason))
         end
-        state = ModelState(model, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v, capture = dflash ? head.target_layers : Int[])
+        state = ModelState(model, device(); nctx = ctx, chunk, cache_k, cache_v, capture = dflash ? head.target_layers : Int[])
         AnviLLM.warm_prompt!(state, model)
         progress!(false)
         reason = context_shift ? AnviLLM.shift_refusal(state, model) : nothing
@@ -374,7 +375,7 @@ function Engine(
             ds = AnviLLM.DFlashState(head, model; ctx, chunk)
             drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, block_max = draft_max, n_min = draft_min, p_min = draft_p_min, draft_sampling, lookup), nspec)
         elseif !isnothing(head)
-            ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
+            ds = AnviLLM.DraftState(head, device(); nctx = ctx, chunk, cache_k, cache_v)
             drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, mtp_max = draft_max, lookup), nspec)
         elseif !isnothing(lookup)
             drafting = Drafting(nothing, AnviLLM.Speculator(model, state; nmax = nspec, lookup), nspec)

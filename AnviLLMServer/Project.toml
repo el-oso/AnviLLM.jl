@@ -4,7 +4,6 @@ version = "0.1.0"
 authors = ["el-oso <15278831+el-oso@users.noreply.github.com>"]
 
 [deps]
-AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
 AnviLLM = "45591fc9-6922-4e16-a14a-6bc36f7a8639"
 GGUFForge = "89730939-f9c1-4f5e-8c07-c188a4890faa"
 HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
@@ -14,17 +13,24 @@ Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 
 [weakdeps]
+AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 Metal = "dde4c033-4e86-420c-a63e-0dd931031962"
 
-[sources]
-AnviLLM = {path = ".."}
-GGUFForge = {path = "../../GGUFForge.jl"}
+[sources.AnviLLM]
+path = ".."
+
+[sources.GGUFForge]
+path = "../../GGUFForge.jl"
 
 [extensions]
+AnviLLMServerAMDGPUExt = "AMDGPU"
+AnviLLMServerCUDAExt = "CUDA"
 AnviLLMServerMetalExt = "Metal"
 
 [compat]
 AMDGPU = "2.12.0"
+CUDA = "6.6"
 GGUFForge = "0.1"
 HTTP = "1.10"
 JSON = "1.7"

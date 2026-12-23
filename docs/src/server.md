@@ -14,6 +14,10 @@ pkg> app develop /path/to/AnviLLM.jl/AnviLLMServer
 anvillm serve model.gguf --port 8080 --ctx 32768
 ```
 
+The environment variable `ANVILLM_DEVICE` chooses the device: `amdgpu` (the default), `cuda` or `metal`. The server loads
+that package (AMDGPU.jl, CUDA.jl or Metal.jl) at startup, so it must be installed in the environment the app runs in; the
+server stops at startup, naming the variable and its value, when the value is none of the three or its package cannot be loaded.
+
 `anvillm --help` lists the options: `--host`, `--port`, `--ctx`, `--chunk`, `--draft`, `--draft-max` (see below), `--alias` (the
 model name in the API, by default the file name without `.gguf`), `--api-key` (then
 required as a bearer token or `x-api-key` header) or `--api-key-file` (the key read from a
