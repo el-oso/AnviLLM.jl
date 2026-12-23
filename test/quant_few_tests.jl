@@ -164,6 +164,13 @@ end
         @test AnviLLM.product_route(w, T, FewBackend()) === r.route
         @test AnviLLM.product_route(w, T, CPU()) === (r.route === :few ? (T <= AnviLLM.COLS_MAX ? :cols : :tile) : r.route)
     end
+    # Every measured shape has an entry at each T in 1:16, the output head's (Q4_K, 6656 × 202048) among them.
+    shapes = unique((k[1], k[2], k[3]) for k in keys(AnviLLM.PRODUCT_ROUTES))
+    @test length(AnviLLM.PRODUCT_ROUTES) == 16 * length(shapes)
+    @test all(s -> all(T -> haskey(AnviLLM.PRODUCT_ROUTES, (s..., T)), 1:16), shapes)
+    @test (:Q4KFormat, 6656, 202048) in shapes
+    # `cols_project!` at 9 to 16 columns (X5b) is faster than the tile product on the BF16 6656 × 256 weight.
+    @test all(T -> (r = AnviLLM.PRODUCT_ROUTES[(:BF16Format, 6656, 256, T)]; r.route === :cols && r.log === :X5b), 9:16)
     # Shapes and column counts with no entry: cols up to COLS_MAX, then the tile product.
     @test AnviLLM.product_route(q4k(256, 512), 8, FewBackend()) === :cols
     @test AnviLLM.product_route(q4k(256, 512), 9, FewBackend()) === :tile

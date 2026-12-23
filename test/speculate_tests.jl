@@ -135,13 +135,14 @@ end
     end
 end
 
-@testitem "prefill! of up to SHORT_MAX positions gives every position's logits within rounding of the output head's Float64 product" setup = [Dev, GGMLRef] begin
-    using AnviLLM, GGUFForge
+@testitem "prefill! of up to SHORT_MAX positions gives every position's logits within rounding of the output head's Float64 product" setup = [Dev, GGMLRef, ProductBound] begin
+    using AnviLLM, GGUFForge, KernelAbstractions
 
     # Random weights. Each position's logits against the Float64 product of the output head's
     # dequantized rows (ggml's) with the position's normalized output, which `prefill!` leaves in
-    # `pre.h`: a Q6_K value is `d * sc * q` rounded once, as ggml rounds it, so the bound is the
-    # product's, |l - W h| <= γ(n + 4) Σ |w h| (see the `cols_project!` item).
+    # `pre.h`. On `cols_project!` a Q6_K value is `d * sc * q` rounded once, as ggml rounds it, so
+    # the bound is the product's, |l - W h| <= γ(n + 4) Σ |w h| (see the `cols_project!` item); the
+    # tile product's is `ProductBound`'s, in its kernel's order.
     f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 5))
     m = load_model(f, DevArray; warm = false, nctx = 128)
     raw, dtype, fmt, n, V = AnviLLM.tensor_layout(f, "output.weight")
@@ -151,19 +152,27 @@ end
     u = eps(Float32) / 2
     γ(k) = k * u / (1 - k * u)
     st = ModelState(m, DevArray; nctx = 128, chunk = AnviLLM.SHORT_MAX)
+    backend = get_backend(st.logits)
+    mma = AnviLLM.has_mma_tile(backend) && AnviLLM.default_reduction_width(backend) == 32
+    tb = ProductBound.weight_tables(m.output.w)
+    @test maximum(abs, tb.W .- W) <= 1.0e-12 * maximum(abs, W)
     # Chunks past `COLS_MAX`, a whole `SHORT_MAX`, and one of at most `COLS_MAX`.
     sizes = (9, 12, AnviLLM.SHORT_MAX, 3)
     for (T, p) in zip(sizes, cumsum((0, sizes[1:(end - 1)]...)))
         toks = Int32.(mod.(7 .* (p .+ (1:T)) .+ 3, 500))
         logits = devzeros(Float32, V * T)
         prefill!(st, m, toks, p; logits)
-        got = Array(logits)
-        h = Float64.(Array(st.pre.h)[1:(n * T)])
-        for t in 1:T
-            ht = h[((t - 1) * n + 1):(t * n)]
-            @test all(abs.(got[((t - 1) * V + 1):(t * V)] .- W * ht) .<= γ(n + 4) .* (abs.(W) * abs.(ht)))
+        got = reshape(Array(logits), V, T)
+        h = reshape(Float64.(Array(st.pre.h)[1:(n * T)]), n, T)
+        route = AnviLLM.has_chunk_matmul(backend) ? AnviLLM.product_route(m.output.w, T, backend) : :cols
+        if route === :cols
+            @test all(abs.(got .- W * h) .<= γ(n + 4) .* (abs.(W) * abs.(h)))
+        elseif mma
+            @test all(abs.(got .- W * h) .<= ProductBound.product_bound(route, tb, nothing, backend, h))
         end
-        @test got[((T - 1) * V + 1):(T * V)] == Array(st.logits)
+        # A backend's own `packed_matmul!` (`has_chunk_matmul` without `mma_tile`) has no documented order of
+        # operations, so its logits have no bound here; they are still the last position's `st.logits` below.
+        @test got[:, T] == Array(st.logits)
     end
     release!(st)
     release!(m)

@@ -125,7 +125,9 @@ function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = 
     ncopies = max(1, maximum(s -> length(s.pre), (s for kind in m.kinds for layer in kind for s in layer)))
     rows = maximum(chunk_rows, blocks)
     att = maximum(chunk_att, blocks)
-    packed = max(maximum(b -> chunk_packed(b, chunk, parts), blocks), head_packed(m.output.pre, chunk, parts))
+    # The output head's tile product takes `packed` for chunks of up to `SHORT_MAX` positions (`chunk_logits!`).
+    out = matmul_scratch_length(m.output.w.fmt, m.output.w.K, min(chunk, SHORT_MAX); parts)
+    packed = max(maximum(b -> chunk_packed(b, chunk, parts), blocks), head_packed(m.output.pre, chunk, parts), out)
     spec(s) = s isa Integer ? (Float32, Int(s)) : (s[1], Int(s[2]))
     named = foldl(merge_buffers, (chunk_buffers(b, chunk, nctx) for b in blocks); init = (;))
     named = merge_buffers(named, chunk_staging(blocks, chunk, parts, cache_k, cache_v))
@@ -549,14 +551,10 @@ function captured(st::ModelState, T::Integer)
     return reshape(view(pre.cap, 1:(rows * T)), rows, T)
 end
 
-# The logits of a chunk of `T <= SHORT_MAX` positions: `matmul_few!` where the route table has it, else
-# `cols_project!`.
-function chunk_logits!(y, w::QWeight, x, T)
-    backend = get_backend(y)
-    if has_chunk_matmul(backend) && product_route(w, T, backend) === :few
-        return dflash_product!(y, w, x, T, (; packed = nothing, act = nothing, few = nothing))
-    end
-    return cols_project!(y, w, x, T)
+# The logits of a chunk of `T <= SHORT_MAX` positions, on the path `product_route` gives.
+function chunk_logits!(pre::PrefillBuffers, y, w::QWeight, x, T)
+    has_chunk_matmul(get_backend(y)) || return cols_project!(y, w, x, T)
+    return dflash_product!(y, w, x, T, (; packed = pre.packed, act = nothing, few = nothing); parts = pre.parts)
 end
 
 # Every one of the chunk's `T` positions' logits into `logits` (`vocabulary` values each,
@@ -567,7 +565,7 @@ function all_logits!(logits, st::ModelState, m::Model, T::Integer, head::Bool)
     V = m.output.w.M
     length(logits) >= V * T || throw(DimensionMismatch(lazy"logits has $(length(logits)) values, $T positions need $(V * T)"))
     if T <= SHORT_MAX
-        chunk_logits!(view(logits, 1:(T * V)), m.output.w, view(st.pre.h, 1:(T * n)), T)
+        chunk_logits!(st.pre, view(logits, 1:(T * V)), m.output.w, view(st.pre.h, 1:(T * n)), T)
     else
         for t in 1:(T - 1)
             matvec!(view(logits, ((t - 1) * V + 1):(t * V)), m.output.w, view(st.pre.h, ((t - 1) * n + 1):(t * n)), m.ids0)
