@@ -168,7 +168,7 @@ end
         if route === :cols
             @test all(abs.(got .- W * h) .<= γ(n + 4) .* (abs.(W) * abs.(h)))
         elseif mma
-            @test all(abs.(got .- W * h) .<= ProductBound.product_bound(route, tb, nothing, backend, h))
+            @test all(abs.(got .- W * h) .<= ProductBound.product_bound(route, tb, nothing, backend, h; parts = st.pre.parts))
         end
         # A backend's own `packed_matmul!` (`has_chunk_matmul` without `mma_tile`) has no documented order of
         # operations, so its logits have no bound here; they are still the last position's `st.logits` below.

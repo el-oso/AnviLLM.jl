@@ -171,6 +171,7 @@ end
 
     const U32 = FEW_U
     const U16SQ = FEW_U16SQ
+    const U16 = 2.0^-11
     const SUBNORMAL = 2.0^-25
 
     # A computed value's exact counterpart and a bound on their distance: arrays of the output's shape.
@@ -224,12 +225,13 @@ end
     end
 
     """
-        product_bound(route, tb, dec, backend, xv) -> e
+        product_bound(route, tb, dec, backend, xv; parts = 2) -> e
 
     A bound on the distance of the device's `Float32` product `W * xv` on `route` from the Float64 product, with exactly `xv`
-    (`K × T`) as the activations. `tb` is `weight_tables` of the weight; `dec` its `q4k_decode` for `:few`.
+    (`K × T`) as the activations. `tb` is `weight_tables` of the weight; `dec` its `q4k_decode` for `:few`; `parts` the
+    `Float16` parts the tile product (`matmul!`) takes.
     """
-    function product_bound(route, tb, dec, backend, xv)
+    function product_bound(route, tb, dec, backend, xv; parts = 2)
         (; fmt, K, M) = tb
         T = size(xv, 2)
         if route === :few
@@ -243,7 +245,7 @@ end
             end
             return e
         elseif A.has_mma_tile(backend) && A.default_reduction_width(backend) == 32
-            return tile_bound(tb, xv)
+            return tile_bound(tb, xv; parts)
         elseif A.has_chunk_matmul(backend)
             throw(ArgumentError("no bound for `packed_matmul!` of $(nameof(typeof(backend)))"))
         end
@@ -329,23 +331,28 @@ end
         return row_bound(chunk, z0, sched.L, sched.Lphys, sched.SK)
     end
 
-    # `mm_kernel!` with two `Float16` parts: the activations and the weights (formed in `Float32`, then split) enter as
-    # `hi + lo`, losing at most `u16²` of the value and `2^-25` each; the products of `lo` parts are left out. The values of a
-    # pass (64 positions in `mm_kpos`'s order) are multiplied 16 at a time by three tile multiplies, each adding at most
-    # `4 u32 (|C| + Σ |a b|)`; the pass's sum starts from zero, and the passes are added in order in `Float32`.
-    function tile_bound(tb, X)
+    # `mm_kernel!` with `parts` `Float16` parts. The activations and the weights (formed in `Float32`) enter as one
+    # `Float16` (`parts = 1`, losing at most `u16 = 2^-11` of the value and `2^-25`) or as `hi + lo` (`parts = 2`, losing at
+    # most `u16²` and `2^-25` each, with the product of the `lo` parts left out). The values of a pass (`mm_kp(parts)`
+    # positions in `mm_kpos`'s order) are multiplied 16 at a time by `mma_parts_sum`'s tile multiplies (1 with one part, 3
+    # with two), each adding at most `4 u32 (|C| + Σ |a b|)`; the pass's sum starts from zero, and the passes are added in
+    # order in `Float32`.
+    function tile_bound(tb, X; parts = 2)
         (; fmt, K, M) = tb
         T = size(X, 2)
-        P = 2
+        P = parts
+        P in (1, 2) || throw(ArgumentError("parts must be 1 or 2, got $P"))
         KP = A.mm_kp(P)
         nch = A.mm_chunks(fmt, K)
         KT = A.mm_packed_length(fmt, K, P)
         NP = KT ÷ KP
         tail = cld(nch * A.mm_chunk_values(fmt) % KP, 16)
+        nmul = count(((i, j),) -> i + j <= P + 1, Iterators.product(1:P, 1:P))
         absW, absX = abs.(tb.W), abs.(X)
-        δW = tb.Wd .+ U16SQ .* absW .+ SUBNORMAL
-        δX = U16SQ .* absX .+ SUBNORMAL
-        inputs = δW * absX .+ absW * δX .+ δW * δX .+ U16SQ .* (absW * absX)
+        rep = P == 1 ? U16 : U16SQ
+        δW = tb.Wd .+ rep .* absW .+ SUBNORMAL
+        δX = rep .* absX .+ SUBNORMAL
+        inputs = δW * absX .+ absW * δX .+ δW * δX .+ (P == 2 ? U16SQ .* (absW * absX) : 0.0)
         acc = (zeros(M, T), zeros(M, T))
         for p in 0:(NP - 1)
             z, e = zeros(M, T), zeros(M, T)
@@ -360,7 +367,7 @@ end
                 zs = tb.W[:, ks] * X[ks, :]
                 S = (absW[:, ks] .+ δW[:, ks]) * (absX[ks, :] .+ δX[ks, :])
                 # Each multiply takes the sum before the slice, which cancellation can leave as large as `|z| + S`.
-                for _ in 1:3
+                for _ in 1:nmul
                     e = e .+ 4 .* U32 .* (abs.(z) .+ e .+ S)
                 end
                 z = z .+ zs
