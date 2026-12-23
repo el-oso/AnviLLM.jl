@@ -1514,7 +1514,7 @@ end
 
 # A synthetic target that is a bigram over 15 tokens and a drafter whose selector encodes it.
 @testmodule DFlashSpecFixture begin
-    export rigged_pair, tokens_agree, top2_margin, plain_greedy
+    export rigged_pair, tokens_agree, top2_margin, plain_greedy, walk_values, cut_threshold, stop_rule_decode
     using AnviLLM, GGUFForge, Random
 
     bf16(x) = UInt16(reinterpret(UInt32, Float32(x)) >> 16)
@@ -1543,32 +1543,36 @@ end
 
     # The synthetic drafter with top-k 15 and zero layers: every row of its block is the mask's embedding, so its
     # candidates are `C` (all with the same logit) in every row. Its selector's gate is 1 in each of the 16 ranks,
-    # the predecessor row of `C[d]` is `e_d` and successor `f(C[d])` has 4 in rank `d`: the score of `f(c)` after
-    # `c` is 4 above the others, except after `wrong`, where `f(f(wrong))` has it instead.
-    function rigged_drafter(C, f; wrong = nothing)
-        df = AnviLLM.dflash_synthetic()
+    # the predecessor row of `C[d]` is `e_d` and successor `f(C[d])` has `lift(C[d])` (4) in rank `d`: the score of
+    # `f(c)` after `c` is `lift(c)` above the others, except after `wrong`, where `f(f(wrong))` has it instead.
+    function rigged_drafter(C, f; wrong = nothing, lift = Returns(4), block_size = nothing, sliding = (true, true))
+        df = AnviLLM.dflash_synthetic(; sliding)
         df.metadata["dflash.selector_top_k"] = UInt32(length(C))
+        isnothing(block_size) || (df.metadata["dflash.block_size"] = UInt32(block_size))
         H = reshape(reinterpret(UInt16, GGUFForge.raw_tensor_bytes(df, "selector_hidden.weight")), 256, :)
         P = reshape(reinterpret(UInt16, GGUFForge.raw_tensor_bytes(df, "selector_predecessor.weight")), 16, :)
         S = reshape(reinterpret(UInt16, GGUFForge.raw_tensor_bytes(df, "selector_successor.weight")), 16, :)
         H[16, :] .= bf16(1 / 16)
         for (d, c) in enumerate(C)
             P[d, c + 1] = bf16(1)
-            S[d, (c == wrong ? f[f[c]] : f[c]) + 1] = bf16(4)
+            S[d, (c == wrong ? f[f[c]] : f[c]) + 1] = bf16(lift(c))
         end
         return df
     end
 
     # The target, the drafter, the 15 tokens `C`, the bigram `f` and the cycle `cyc` it runs through (`f(cyc[i]) = cyc[i + 1]`).
-    # With `wrong`, the drafter's selector proposes `cyc[6]` after `cyc[4]`, where the target takes `cyc[5]`.
-    function rigged_pair(DevArray; seed = 1, nctx = 256, wrong = false)
+    # With `wrong`, the drafter's selector proposes `cyc[6]` after `cyc[4]`, where the target takes `cyc[5]`. With
+    # `lifts`, the score of the drafter's choice after `cyc[i]` is `lifts[i]` above the others. `edit!` may change the
+    # target's file before it is loaded; `block_size` and `sliding` set the drafter's.
+    function rigged_pair(DevArray; seed = 1, nctx = 256, wrong = false, lifts = fill(4, 15), edit! = identity, block_size = nothing, sliding = (true, true))
         rng = Xoshiro(seed)
         C = randperm(rng, 500)[1:15] .- 1
         cyc = shuffle(rng, C)
         f = Dict(cyc[i] => cyc[mod1(i + 1, 15)] for i in 1:15)
-        m = load_model(rigged_target(C, f), DevArray; warm = false, nctx)
+        m = load_model(edit!(rigged_target(C, f)), DevArray; warm = false, nctx)
         bad = wrong ? cyc[4] : nothing
-        head = load_dflash(rigged_drafter(C, f; wrong = bad), DevArray, m)
+        lift = Dict(zip(cyc, lifts))
+        head = load_dflash(rigged_drafter(C, f; wrong = bad, lift = c -> lift[c], block_size, sliding), DevArray, m)
         return (; m, head, C, f, cyc)
     end
 
@@ -1606,6 +1610,46 @@ end
         got[1:min_agree] == want[1:min_agree] || return false
         i = findfirst(i -> got[i] != want[i], eachindex(want))
         return isnothing(i) || margins[i] <= 2tol
+    end
+
+    # The greedy walk of the last `n`-row block of `ds`, read from its lattice on the host: per row the token and the
+    # probability `1 / Σ exp(score - best)` of the chosen successor.
+    function walk_values(ds, n)
+        k = ds.topk
+        row = k + k * k
+        lat = Float64.(Array(ds.blk.lat)[1:(n * row)])
+        tokens, probs = Int[], Float64[]
+        pred = 0
+        for i in 0:(n - 1)
+            s = lat[(i * row + k + pred * k + 1):(i * row + k + pred * k + k)]
+            best = argmax(s)
+            push!(tokens, Int(lat[i * row + best]))
+            push!(probs, 1 / sum(exp.(s .- s[best])))
+            pred = best - 1
+        end
+        return tokens, probs
+    end
+
+    # A threshold that stops a walk whose row values are `vals` (each at most 1) before row `j + 1`, or `nothing`
+    # when no threshold does: row `j + 1` must be below every row before it.
+    function cut_threshold(vals, j)
+        j == length(vals) && return minimum(vals) / 2
+        head = iszero(j) ? 1.0 : minimum(vals[1:j])
+        return vals[j + 1] < head ? (vals[j + 1] + head) / 2 : nothing
+    end
+
+    # Greedy decoding of `n` tokens with the rigged pair `r` and a block of 15 masks walked with `p_min`, and plain
+    # decoding: `(got, want, margins, sp)`.
+    function stop_rule_decode(DevArray, r, prompt, n, p_min; nctx)
+        want, margins = plain_greedy(r.m, DevArray, prompt, n; nctx)
+        st = ModelState(r.m, DevArray; nctx, chunk = 16, capture = r.head.target_layers)
+        ds = DFlashState(r.head, r.m; ctx = nctx, chunk = 16)
+        sp = Speculator(r.m, r.head, st, ds; nmax = 15, p_min)
+        got = [AnviLLM.start!(sp, prompt)]
+        while length(got) < n
+            append!(got, AnviLLM.cycle!(sp))
+        end
+        return resize!(got, n), want, margins, sp
     end
 end
 
@@ -1655,6 +1699,137 @@ end
     @test runs[1] == runs[2]
     @test runs[1][3] > 0
     foreach(release!, (sp, st, ds))
+    release!(r.head)
+    release!(r.m)
+end
+
+@testitem "a walk cut at row j drafts exactly the first j tokens" setup = [Dev, DFlashSpecFixture] begin
+    using AnviLLM
+    n = 15
+    r = rigged_pair(DevArray; nctx = 64, lifts = range(7, 0.1; length = 15), block_size = 16)
+    st = ModelState(r.m, DevArray; nctx = 64, chunk = 16, capture = r.head.target_layers)
+    ds = DFlashState(r.head, r.m; ctx = 64, chunk = 16)
+    sp = Speculator(r.m, r.head, st, ds; nmax = n)
+    # The prompt's next token is `cyc[1]`, so the walk runs through `cyc[1:15]` and its rows' values fall from the first
+    # to the last: every length 0 to 15 has a threshold that cuts the walk there.
+    AnviLLM.start!(sp, [r.cyc[3], r.cyc[15]])
+    draft_block!(ds, r.head, sp.rows[end], sp.n, n)
+    full, probs = walk_values(ds, n)
+    drafts = zeros(Int, n)
+    @test select_drafts!(drafts, ds, n) == n
+    @test drafts == full
+    @test issorted(probs; rev = true) && allunique(probs)
+    for j in 0:n
+        fill!(drafts, 0)
+        count = select_drafts!(drafts, ds, n; p_min = cut_threshold(probs, j))
+        @test count == j
+        @test drafts[1:count] == full[1:j]
+    end
+    foreach(release!, (sp, st, ds))
+    release!(r.head)
+    release!(r.m)
+end
+
+@testitem "a cut draft verifies and rolls back like a short block" setup = [Dev, DFlashDraftFixture, DFlashSpecFixture] begin
+    using AnviLLM, Random
+    # The target's attention inputs are random and its attention output zero: its tokens stay the bigram's, and each
+    # position's keys and values depend on its token and position.
+    nctx, chunk, n = 512, 16, 15
+    attention_inputs!(t) = randomize!(t, Xoshiro(3), [i.name for i in t.tensor_infos if occursin(r"\.attn_(norm|k|v|k_norm)\.weight$", i.name)])
+    caches(s) = [c for kind in s.states for layer in kind for c in layer if c isa AnviLLM.KVCache]
+    # Both states store Float16 keys and values computed in Float32 by paths that agree to a few Float32 roundings of
+    # the position's largest value, which may move a stored value by one Float16 spacing at that largest value.
+    near(x, y) = maximum(abs.(Float32.(x) .- Float32.(y))) <= eps(maximum(abs, y))
+    # Positions before `sp.n` whose cells differ between the states, of those that no chunk of up to `chunk` positions
+    # from `sp.n - 1` on has overwritten in a ring.
+    function differing(sp, plain)
+        bad = Tuple{Int, Int}[]
+        for (l, (a, b)) in enumerate(zip(caches(sp.st), caches(plain)))
+            E = length(a.k) ÷ a.nslots
+            Ka, Va, Kb, Vb = Array(a.k), Array(a.v), Array(b.k), Array(b.v)
+            for p in max(0, sp.n + chunk - 1 - a.nslots):(sp.n - 1)
+                cells = ((p % a.nslots) * E + 1):((p % a.nslots + 1) * E)
+                near(view(Ka, cells), view(Kb, cells)) && near(view(Va, cells), view(Vb, cells)) || push!(bad, (l, p))
+            end
+        end
+        return bad
+    end
+    # With `wrong`, the drafter proposes a wrong token after `cyc[4]`, so a cycle whose walk passes it keeps part of its
+    # draft and rolls the rest back. Its walk then skips `cyc[5]`, so its rows fall for at most 14 rows: no threshold
+    # cuts it at 14.
+    for (wrong, lengths) in ((false, 1:n), (true, [1:13; n]))
+        r = rigged_pair(DevArray; nctx, wrong, lifts = range(7, 0.1; length = 15), block_size = 16, edit! = attention_inputs!)
+        st = ModelState(r.m, DevArray; nctx, chunk, capture = r.head.target_layers)
+        ds = DFlashState(r.head, r.m; ctx = nctx, chunk)
+        sp = Speculator(r.m, r.head, st, ds; nmax = n)
+        plain = ModelState(r.m, DevArray; nctx, chunk)
+        prompt = [r.cyc[3], r.cyc[15]]
+        AnviLLM.start!(sp, prompt)
+        prefill!(plain, r.m, prompt)
+        # Each length in turn: a cycle whose walk can be cut there is cut there by `p_min`, set from the walk's
+        # probabilities read beforehand (the cycle drafts the same block again); any other cycle is cut to no draft.
+        todo = collect(lengths)
+        rolled = Ref(0)
+        for _ in 1:300
+            isempty(todo) && break
+            sp.p_min = 0
+            AnviLLM.drafter_propose!(sp, r.head, n)
+            _, probs = walk_values(ds, n)
+            θ = cut_threshold(probs, first(todo))
+            j = isnothing(θ) ? 0 : popfirst!(todo)
+            sp.p_min = something(θ, cut_threshold(probs, 0))
+            pos0, d0, a0 = sp.n, sp.drafted, sp.accepted
+            AnviLLM.cycle!(sp)
+            k, a = sp.drafted - d0, sp.accepted - a0
+            @test k == j
+            @test sp.n == pos0 + a + 1
+            @test ds.valid[] == sp.n
+            for (i, t) in pairs(sp.history[(pos0 + 1):(pos0 + a + 1)])
+                forward!(plain, r.m, Int32(t), pos0 + i - 1)
+            end
+            @test isempty(differing(sp, plain))
+            0 < k && a < k && (rolled[] += 1)
+        end
+        @test isempty(todo)
+        @test wrong == (rolled[] > 0)
+        @test all(c -> maximum(abs, Array(c.k)) > 0 && maximum(abs, Array(c.v)) > 0, caches(st))
+        # The drafter's sliding ring wrapped.
+        @test sp.n > 2 * ds.caches[1].nslots
+        foreach(release!, (sp, st, ds, plain))
+        release!(r.head)
+        release!(r.m)
+    end
+end
+
+# 0.5 is the `p_min` that bench/dflash/stop_rule.jl chose on Muse Glimmer 1.5's recorded cycles, on a plateau where
+# 0.45 and 0.55 score within 2%. The rigged drafter's rows have probabilities from 0.99 down to 0.07.
+@testitem "greedy DFlash tokens equal plain decoding with the stop rule on" setup = [Dev, DFlashSpecFixture] begin
+    using AnviLLM
+    # Full-attention drafter layers: the drafter's cache does not wrap.
+    r = rigged_pair(DevArray; nctx = 256, lifts = range(7, 0.1; length = 15), block_size = 16, sliding = (false, false))
+    got, want, margins, sp = stop_rule_decode(DevArray, r, [r.cyc[3], r.cyc[9]], 200, 0.5; nctx = 256)
+    tol = 1.0e-5
+    @test minimum(margins) > 2tol
+    @test tokens_agree(got, want, margins, tol; min_agree = 1)
+    # The rule cut walks: the mean verify length is below the full block's 16.
+    @test 0 < sp.accepted && 1 + sp.drafted / sp.cycles < 16
+    @test all(c -> c.nslots == 256, sp.ds.caches)
+    foreach(release!, (sp, sp.st, sp.ds))
+    release!(r.head)
+    release!(r.m)
+end
+
+@testitem "the stop rule changes no token across a ring wrap" setup = [Dev, DFlashSpecFixture] begin
+    using AnviLLM
+    r = rigged_pair(DevArray; nctx = 256, lifts = range(7, 0.1; length = 15), block_size = 16)
+    got, want, margins, sp = stop_rule_decode(DevArray, r, [r.cyc[3], r.cyc[9]], 200, 0.5; nctx = 256)
+    tol = 1.0e-5
+    @test minimum(margins) > 2tol
+    @test tokens_agree(got, want, margins, tol; min_agree = 1)
+    @test 0 < sp.accepted && 1 + sp.drafted / sp.cycles < 16
+    # The drafter's sliding rings wrapped several times.
+    @test all(c -> sp.n > 4 * c.nslots, sp.ds.caches)
+    foreach(release!, (sp, sp.st, sp.ds))
     release!(r.head)
     release!(r.m)
 end
