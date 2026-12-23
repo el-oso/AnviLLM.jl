@@ -378,6 +378,7 @@ function route_topk!(ids::DenseVec{Int32}, rw::DenseVec{Float32}, logits::DenseV
     isnothing(escale) || length(escale) == E || throw(DimensionMismatch(lazy"escale has $(length(escale)) values for $E experts"))
     backend = get_backend(logits)
     wg = max(nextpow(2, E), default_reduction_width(backend))
+    check_workgroup_memory("route_topk_kernel!", 4 * (2 * wg + 2 * k), backend)
     route_topk_kernel!(backend, wg)(ids, rw, logits, escale, Val(E), Val(k), Val(wg); ndrange = wg * T)
     return ids
 end
@@ -524,6 +525,7 @@ function expert_slots!(s::ExpertSlots, ids::DenseVec{Int32}, E::Integer, k::Inte
     E <= 1024 || throw(ArgumentError(lazy"$E experts; expert_slots! takes at most 1024"))
     backend = get_backend(ids)
     nb = cld(n, SLOT_BATCH)
+    check_workgroup_memory("expert_count_kernel!", 4 * (SLOT_BATCH + Int(E)), backend)
     expert_count_kernel!(backend, SLOT_BATCH)(s.slot, s.counts, ids, Int(n), Val(Int(E)), Val(SLOT_BATCH); ndrange = nb * SLOT_BATCH)
     wg = clamp(nextpow(2, E), 256, 1024)
     expert_tiles_kernel!(backend, wg)(s.tiles, s.counts, Int(n), Val(Int(E)), Val(tn), Val(SLOT_BATCH), Val(wg); ndrange = wg)
@@ -796,6 +798,7 @@ function launch_attn_heads!(q, k, v, qo, ko, vo, S, kcache, vcache, qw, kw, fact
     backend = get_backend(q)
     W = default_reduction_width(backend)
     wg = 256
+    check_workgroup_memory("attn_heads_kernel!", 4 * (Int(hd) + wg + 32), backend)
     attn_heads_kernel!(backend, wg)(
         q, k, v, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), qw, kw, factors, positions,
         Float32(base), Float32(mscale), Float32(eps), Float32(qscale), Int(qo), Int(ko), Int(vo), Int(S), Val(vnorm),
@@ -1904,8 +1907,8 @@ end
 # key/value head: block caches with `hd` a multiple of 256, key rows of whole 16-byte loads
 # (`load_row`), a value cache whose byte offsets fit 32 bits (`tile_codes8`), and at most
 # 2048 query values per workgroup (`G * hd`), whose `G * hd ÷ 32` value sums per lane stay in
-# registers (Gemma 4's 16 × 512 does not). `attention!` also needs `block_token_bytes` to fit
-# the backend's workgroup memory.
+# registers (Gemma 4's 16 × 512 does not). That bound also keeps its workgroup memory, `block_token_bytes`,
+# near 27 KiB at 256 lanes, within every backend's limit.
 block_token_attention(kcache, vcache, hd, G) = false
 # The workgroup memory of `attention_block_token_kernel!` with `WG` lanes.
 block_token_bytes(hd, G, WG) = 4 * (2 * G * hd + G * WG + 3G + G * hd ÷ 4 + 2 * (G * hd ÷ 32))
@@ -2375,8 +2378,8 @@ function attention!(
             out, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), scratch, lastp, win, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK),
             Val(wg), Val(W), Val(Int(hd) ÷ W), Val(wg ÷ W * Int(hd)), backend; ndrange = wg * nh
         )
-    elseif isone(tokens) && block_token_attention(kcache, vcache, hd, G) && block_token_bytes(Int(hd), G, wg) <= workgroup_memory_bytes(backend) &&
-            mma_attention(backend, W, G, (q, kcache, vcache))
+    elseif isone(tokens) && block_token_attention(kcache, vcache, hd, G) && mma_attention(backend, W, G, (q, kcache, vcache))
+        check_workgroup_memory("attention_block_token_kernel!", block_token_bytes(Int(hd), G, wg), backend)
         kern = attention_block_token_kernel!(backend, (wg, 1))
         args = (
             scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), lastp, win, 1,
@@ -2948,6 +2951,7 @@ function delta_step!(
     jb = gcd(dv, 32)
     ic = gcd(dk, 256 ÷ jb)
     backend = get_backend(o)
+    check_workgroup_memory("delta_step_kernel!", 4 * (2 * Int(dk) + jb * ic), backend)
     delta_step_kernel!(backend, jb * ic)(
         o, state, q, k, v, alpha, beta, dt_bias, a, Val(Int(nk)), Val(Int(nv)), Val(Int(dk)), Val(Int(dv)), Val(jb), Val(ic);
         ndrange = jb * ic * nv * (dv ÷ jb)

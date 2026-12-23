@@ -735,6 +735,7 @@ function qsa_index_keys!(s::QSAState, i::QSAIndexer, b, kraw, positions, T, eps)
     nbmax = cld(T, i.kpool) + 1
     qsa_pool_mean_kernel!(backend, 256)(b.idx_pool, cache_data(s.ik), cache_block_format(s.ik), positions, T, Val(D), Val(i.kpool); ndrange = nbmax * D)
     W = default_reduction_width(backend)
+    check_workgroup_memory("qsa_pool_key_kernel!", 4 * (D + 128 + 32), backend)
     qsa_pool_key_kernel!(backend, 128)(cache_data(s.pk), cache_block_format(s.pk), b.idx_pool, i.k_norm, positions, T, i.rope_base, Float32(eps), Val(D), Val(i.kpool), Val(i.rot), Val(128), Val(W), backend; ndrange = 128 * nbmax)
     return nothing
 end
@@ -745,13 +746,16 @@ function qsa_choose!(s::QSAState, i::QSAIndexer, b, qraw, positions, T, njmax, e
     backend = get_backend(qraw)
     D, NH = i.dim, i.nh
     W = default_reduction_width(backend)
+    check_workgroup_memory("qsa_query_kernel!", 4 * (D + 128 + 32), backend)
     qsa_query_kernel!(backend, 128)(b.idx_qn, qraw, i.q_norm, positions, i.rope_base, Float32(eps), Val(NH), Val(D), Val(i.rot), Val(128), Val(W), backend; ndrange = 128 * NH * T)
     LD = cache_length(s.pk) ÷ D
     nj = min(njmax, LD)
     sc = 1.0f0 / sqrt(Float32(D))
     if T < QSA_SCORE_TILE
+        check_workgroup_memory("qsa_score_kernel!", 4 * NH * D, backend)
         qsa_score_kernel!(backend, 128)(b.idx_sc, b.idx_qn, cache_data(s.pk), cache_block_format(s.pk), positions, sc, LD, nj, Val(NH), Val(D), Val(i.kpool), Val(128); ndrange = 128 * T * cld(nj, 128))
     else
+        check_workgroup_memory("qsa_score_tile_kernel!", 4 * QSA_SCORE_TILE * NH * D, backend)
         qsa_score_tile_kernel!(backend, 128)(b.idx_sc, b.idx_qn, cache_data(s.pk), cache_block_format(s.pk), positions, sc, LD, nj, T, Val(NH), Val(D), Val(i.kpool), Val(128), Val(QSA_SCORE_TILE); ndrange = 128 * cld(T, QSA_SCORE_TILE) * cld(nj, 128))
     end
     if T <= QSA_MULTI_T && nj >= QSA_MULTI_NJ
@@ -777,6 +781,7 @@ function qsa_attend!(att, q, qstride, c::KVCache, kpool, top, sp::AttentionSpec,
     CH = cld(kpool * top + kpool - 1, SPLIT)
     (HD % 8 == 0 && 256 % (HD ÷ 8) == 0) ||
         throw(ArgumentError(lazy"QSA attention needs a head size of 8 to 256 values with 256 divisible by its eighth, not $HD"))
+    check_workgroup_memory("qsa_attn_part_kernel!", 4 * (NH ÷ NKV * (HD + CH) + 256 + 32), backend)
     qsa_attn_part_kernel!(backend, 256)(
         pm, pl, pacc, q, cache_data(c.k), cache_data(c.v), cache_block_format(c.k), cache_block_format(c.v), sel, positions, qstride, Val(NH ÷ NKV), Val(NKV), Val(HD), Val(c.nslots), Val(CH), Val(SPLIT), Val(kpool), Val(top), Val(256), Val(W), backend;
         ndrange = 256 * T * NKV * SPLIT,

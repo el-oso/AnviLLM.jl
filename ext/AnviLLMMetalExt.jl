@@ -58,6 +58,10 @@ function __init__()
     throw(MISCOMPILED[])
 end
 
+# A threadgroup holds 32 KiB of threadgroup memory (Apple's documented limit); kernels whose
+# `@localmem` needs more take their smaller path or throw before launching.
+AnviLLM.workgroup_memory_bytes(::MetalBackend) = 32768
+
 # Every Apple GPU runs SIMD-groups of 32 threads.
 AnviLLM.default_reduction_width(::MetalBackend) = 32
 

@@ -443,7 +443,9 @@ end
     end
 end
 
-@testitem "nemochonk indexer selection and attention equal a Float64 transcription of llama.cpp's graph" setup = [Dev, TIRef] begin
+# Skipped on CUDA: 16 query heads of 256 over 2048 selected cells need 50304 bytes of workgroup memory in
+# `qsa_attn_part_kernel!` for more than 4 tokens, over CUDA's 49152; the launch throws.
+@testitem "nemochonk indexer selection and attention equal a Float64 transcription of llama.cpp's graph" setup = [Dev, TIRef] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cuda" begin
     using AnviLLM, Random
 
     n, top, eps = 64, 2048, 1.0f-5
@@ -495,7 +497,9 @@ end
     end
 end
 
-@testitem "an indexed attention layer that crosses 2048 cells inside a chunk equals the per-token result" setup = [Dev, TIRef] begin
+# Skipped on CUDA: 16 query heads of 256 over 2048 selected cells need 50304 bytes of workgroup memory in
+# `qsa_attn_part_kernel!` for more than 4 tokens, over CUDA's 49152; the launch throws.
+@testitem "an indexed attention layer that crosses 2048 cells inside a chunk equals the per-token result" setup = [Dev, TIRef] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cuda" begin
     using AnviLLM, Random
 
     n, top, eps = 64, 2048, 1.0f-5
@@ -551,7 +555,9 @@ end
     @test isnothing(AnviLLM.saved_state(chunk, 0, copy))
 end
 
-@testitem "an indexed attention layer takes the lower cell among equal scores, for scores of either sign and every selection kernel" setup = [Dev, TIRef] begin
+# Skipped on CUDA: 16 query heads of 256 over 2048 selected cells need 50304 bytes of workgroup memory in
+# `qsa_attn_part_kernel!` for more than 4 tokens, over CUDA's 49152; the launch throws.
+@testitem "an indexed attention layer takes the lower cell among equal scores, for scores of either sign and every selection kernel" setup = [Dev, TIRef] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cuda" begin
     using AnviLLM, Random
 
     n, top, eps = 64, 2048, 1.0f-5

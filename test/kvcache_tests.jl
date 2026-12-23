@@ -481,7 +481,7 @@ end
     using AnviLLM: workgroup_memory_bytes, check_workgroup_memory, attention_scratch_length
 
     limit = workgroup_memory_bytes(DEV_BACKEND)
-    @test limit in (49152, 65536)
+    @test limit == get(Dict("cuda" => 49152, "metal" => 32768), get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu"), 65536)
     @test isnothing(check_workgroup_memory("kernel", limit, DEV_BACKEND))
     @test_throws "kernel needs $(limit + 1) bytes of workgroup memory, over the $limit bytes" check_workgroup_memory("kernel", limit + 1, DEV_BACKEND)
     # One head of 4096 values: the value sums of one wavefront per 32 or 64 lanes alone need
@@ -489,6 +489,12 @@ end
     hd = 4096
     c = devzeros(Float32, hd * 2)
     @test_throws "attention_head_kernel! needs" attention!(devzeros(Float32, hd), devzeros(Float32, hd), c, c, devzeros(Float32, attention_scratch_length(2, 1, hd)), 0, 1, hd, 1, 1, 2)
+    # A key head of 16384 values: the delta rule's two query/key vectors alone need 128 KiB.
+    n = 16384
+    @test_throws "delta_step_kernel! needs" AnviLLM.delta_step!(
+        devzeros(Float32, 1), devzeros(Float32, n), devzeros(Float32, n), devzeros(Float32, n), devzeros(Float32, 1),
+        devzeros(Float32, 1), devzeros(Float32, 1), devzeros(Float32, 1), devzeros(Float32, 1), 1, 1, n, 1,
+    )
 end
 
 @testitem "Kernels decode every FP8 byte as ggml does" setup = [Dev] begin

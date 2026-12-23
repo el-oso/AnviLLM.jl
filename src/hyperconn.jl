@@ -368,6 +368,7 @@ function hc_down!(x, b, eps, mix::HCMix, prev, o)
     S, n = mix.streams, mix.n
     backend = get_backend(x)
     g = hc_mv_geometry(mix.down, backend)
+    check_workgroup_memory("hc_down_kernel!", 4 * (S * n + 2 * g.WG), backend)
     hc_down_kernel!(backend, g.WG)(
         b.hc_act, b.hc_injn, b.hc_gprev, b.hc_scale, x, something(o, b.hc_act), b.hc_inj, mix.norm, mix.down.data, mix.down.fmt, Float32(eps), 1.0f0 / S,
         Val(!isnothing(prev)), Val(S), Val(n), Val(S * n), Val(mix.down.M), Val(hc_rank(mix)), Val(g.Lphys), Val(g.nreps), Val(g.WG), Val(g.R), Val(g.SK), Val(g.PF),

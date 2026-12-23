@@ -650,6 +650,7 @@ function launch_q_heads!(q, qw, kcache, vcache, positions, head)
     W = default_reduction_width(backend)
     wg = 256
     nh, hd = head.nheads, head.headdim
+    check_workgroup_memory("attn_heads_kernel!", 4 * (Int(hd) + wg + 32), backend)
     attn_heads_kernel!(backend, wg)(
         q, q, q, cache_data(kcache), cache_data(vcache), nothing, nothing, qw, nothing, nothing, positions, head.rope_base, 1.0f0, head.eps, 1.0f0,
         0, 0, 0, nh * hd, Val(false), Val(hd), Val(hd), Val(nh), Val(0), Val(1), Val(wg), Val(W), backend; ndrange = wg * nh * length(positions)
@@ -805,6 +806,7 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
         mm!(vb, L.mats.v, o)
         launch_q_heads!(q, L.vecs.q_norm, c.k, c.v, positions, head)
         launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, nkv, hd, false, 1.0f0)
+        check_workgroup_memory("block_attention_kernel!", 8 * hd, get_backend(att))
         block_attention_kernel!(get_backend(att), hd)(
             att, q, c.k, c.v, Int(pos0), L.window, Int(pos0 + n), head.causal, 1.0f0 / sqrt(Float32(hd)), Val(c.nslots), Val(hd), Val(nh), Val(nkv);
             ndrange = hd * nh * T,

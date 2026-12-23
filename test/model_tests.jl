@@ -2280,6 +2280,10 @@ end
 
 @testitem "fits_with_reserve refuses what would leave less than DEVICE_RESERVE free" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cpu" begin
     using AnviLLM
+    # `fits_with_reserve` reclaims the pool's cache before it reads the free memory; do the same first
+    # so that the cache of earlier items does not count as used.
+    GC.gc(true)
+    AnviLLM.reclaim_device_memory!(DEV_BACKEND)
     free = AnviLLM.free_device_memory(DEV_BACKEND)
     @test free isa Integer && free > AnviLLM.DEVICE_RESERVE
     @test !AnviLLM.fits_with_reserve(DEV_BACKEND, free - AnviLLM.DEVICE_RESERVE + 2^20)[1]
