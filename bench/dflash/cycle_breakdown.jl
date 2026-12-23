@@ -16,6 +16,10 @@
 #   pass 3  NPROF (20) phased cycles with a timing event pair around every launch: device time per kernel label and
 #           phase. A replayed graph's kernels do not pass through the launch call, so a replayed verify shows none.
 #
+# With NVERIFY = n (> 0), in place of the passes and plain decoding, per prompt phased cycles whose verify chunks take
+# every length T = 1 to draft_max + 1 in turn, n rounds, with each T's verify median per path (replayed, recorded or
+# direct): the cost of a walk cut to T - 1 drafts, the block still drafted in full.
+#
 # Then plain decoding for reference: `forward!` steps with graphs (ms per token, launches per token: none while a
 # recorded step replays), and with a second state made without graphs, the launches of one `forward!` and of one
 # verify chunk of draft_max + 1 positions.
@@ -32,6 +36,8 @@ const KA = AnviLLM.KernelAbstractions
 include(joinpath(@__DIR__, "accept.jl"))
 
 const NPROF = parse(Int, get(ENV, "NPROF", "20"))
+# With NVERIFY > 0, `verify_sweep` of NVERIFY rounds replaces the passes and plain decoding.
+const NVERIFY = parse(Int, get(ENV, "NVERIFY", "0"))
 const LAUNCHES = Ref(0)
 const PROF = Ref(false)
 const COUNT = Ref(false)
@@ -141,11 +147,13 @@ function phased_cycle!(sp, nmax; prof = false)
     k = length(drafts)
     chunk = [last_token; drafts]
     T = k + 1
+    # `launch_chunk!`'s choice for a verify chunk (every position's logits, so `head` is false).
     g = st.graphs
-    graphed = !isnothing(g) && T <= AnviLLM.COLS_MAX
+    key = isnothing(g) ? nothing : AnviLLM.chunk_key(g.keys, sp.n, T, false)
+    graphed = !isnothing(key) && T <= AnviLLM.SHORT_MAX && (T <= AnviLLM.COLS_MAX || isnothing(m.offload))
     before = graphed ? (g.chunks[T].exec, g.chunks[T].key) : nothing
     prefill!(st, m, chunk, sp.n; logits = sp.logits)
-    path = !graphed ? :direct : isnothing(before[1]) || before[2] != g.chunks[T].key ? :recorded : :replayed
+    path = !graphed ? :direct : isnothing(before[1]) || before[2] != key ? :recorded : :replayed
     mark!(:verify)
     for j in 1:(k + 1)
         row = view(sp.logits, ((j - 1) * V + 1):(j * V))
@@ -276,6 +284,26 @@ function breakdown(sp, tok, name, prompt, d, n)
     return out
 end
 
+# Phased cycles from one `start!` whose verify chunks take every length T = 1 to d + 1 in turn (T - 1 of the walk's
+# drafts of a block of `d` masks; T = 1 drafts no block), NVERIFY rounds. Per T and verify path: the cycles, the
+# verify median and the median of the other phases' sum.
+function verify_sweep(sp, name, prompt, d, rounds)
+    AnviLLM.start!(sp, prompt)
+    rows = []
+    for _ in 1:rounds, T in 1:(d + 1)
+        sp.n + d + 1 < sp.st.nctx || error("the sweep needs more than the context's $(sp.st.nctx) positions")
+        _, times, _, path, Tv, _ = phased_cycle!(sp, T - 1)
+        Tv == T || error("a cycle limited to $(T - 1) drafts verified $Tv positions")
+        push!(rows, (; T, path, verify = times[:verify], other = sum(values(times)) - times[:verify]))
+    end
+    for T in 1:(d + 1), path in (:replayed, :direct, :recorded)
+        rs = [r for r in rows if r.T == T && r.path == path]
+        isempty(rs) && continue
+        @printf("VERIFY %s d=%d T=%d %s: %d cycles, verify median %.2f ms, other phases median %.2f ms\n", name, d, T, path, length(rs), med([r.verify for r in rs]) / 1.0e3, med([r.other for r in rs]) / 1.0e3)
+    end
+    return flush(stdout)
+end
+
 # One line per few-routed product (K, M, T) with the largest |activation| seen.
 function report_ranges(what)
     for ((K, M, T), v) in sort!(collect(RANGES))
@@ -354,10 +382,14 @@ function main(target, drafter)
     for d in DRAFT_MAX
         println("DRAFT_MAX = $d")
         sp = Speculator(m, head, st, ds; nmax = d)
-        for p in names
-            breakdown(sp, tok, p, ids[p], d, NTOKENS)
+        if NVERIFY > 0
+            foreach(p -> verify_sweep(sp, p, ids[p], d, NVERIFY), names)
+        else
+            for p in names
+                breakdown(sp, tok, p, ids[p], d, NTOKENS)
+            end
+            plain_reference(sp, bare, ids[first(names)], d + 1, 64)
         end
-        plain_reference(sp, bare, ids[first(names)], d + 1, 64)
         release!(sp)
     end
     report("at the end")

@@ -9,6 +9,8 @@ end
 const PROMPT_DIR = get(ENV, "PROMPT_DIR", "/home/el_oso/Documents/claude/AnviLLM-nano/bench/nano/prompts")
 const OUT = get(ENV, "OUT", joinpath(@__DIR__, "..", "results", "dflash"))
 const NTOKENS = parse(Int, get(ENV, "NTOKENS", "1024"))
+# `dflash` decodes after the prompt and the first START tokens of the plain reference.
+const START = parse(Int, get(ENV, "START", "0"))
 const PREFILL_TOKENS = parse(Int, get(ENV, "PREFILL_TOKENS", "7800"))
 const DRAFT_MAX = parse.(Int, split(get(ENV, "DRAFT_MAX", "3,7,15"), ','))
 const TOL = parse(Float64, get(ENV, "TOL", "1e-3"))
@@ -42,11 +44,12 @@ end
 
 # The greedy walk of a DFlash selector lattice of rows of `k + k^2` values (`select_drafts!`'s layout), for its
 # first `count` rows: the tokens and, per row, the gap between the best and second-best successor score in the row
-# of the predecessor chosen, and that gap over the largest magnitude among those scores.
+# of the predecessor chosen, that gap over the largest magnitude among those scores, and the probability
+# `1 / Σ exp(score - best)` of the chosen successor (`select_drafts!`'s `p_min` test).
 function walk_margins(lat, k, count)
     Base.require_one_based_indexing(lat)
     row = k + k * k
-    tokens, gaps, margins = Int[], Float64[], Float64[]
+    tokens, gaps, margins, probs = Int[], Float64[], Float64[], Float64[]
     pred = 0
     for i in 0:(count - 1)
         s = Float64.(lat[(i * row + k + pred * k + 1):(i * row + k + pred * k + k)])
@@ -55,9 +58,10 @@ function walk_margins(lat, k, count)
         push!(tokens, Int(lat[i * row + best]))
         push!(gaps, g)
         push!(margins, r)
+        push!(probs, 1 / sum(x -> exp(x - s[best]), s))
         pred = best - 1
     end
-    return tokens, gaps, margins
+    return tokens, gaps, margins, probs
 end
 
 # The rows of a CSV file with a header line and no quoted fields, as Dicts of strings.
@@ -94,7 +98,7 @@ end
 # The ids accept.jl wrote to DIR/ids for prompt `name`.
 read_ids(dir, name) = parse.(Int, readlines(joinpath(dir, "ids", name * ".txt")))
 
-# Positions every state holds: the longest of the prompts and NTOKENS, or the long prompt and a few tokens.
-context_length(ids) = max(maximum(length(ids[p]) for p in ALL_PROMPTS) + NTOKENS + 16, PREFILL_TOKENS + 64)
+# Positions every state holds: the longest of the prompts, START and NTOKENS, or the long prompt and a few tokens.
+context_length(ids) = max(maximum(length(ids[p]) for p in ALL_PROMPTS) + START + NTOKENS + 16, PREFILL_TOKENS + 64)
 
 vram_used_mb() = parse(Int, match(r"USED_VRAM:\s*(\d+)", read(`amd-smi metric -m`, String))[1])

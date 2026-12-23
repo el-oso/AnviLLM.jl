@@ -14,7 +14,9 @@
 #   dflash   the target with DRAFTER, one Speculator per entry of DRAFT_MAX (3,7,15): per prompt the first cycle's
 #            draft with the selector's margin at each of its tokens, the tokens against the reference, prefill and
 #            decode times, and the drafting cycles and accepted drafts. With PREFILL=1, the prefill of the long
-#            prompt with injection into the drafter, twice (the second is reported).
+#            prompt with injection into the drafter, twice (the second is reported). With START = s, each prompt is
+#            followed by the reference's first s tokens and the reference's next NTOKENS are compared; P_MIN sets
+#            the speculators' `p_min` (0).
 #   compare  (no model) the first drafts and the accepted drafts per cycle against those bench/dflash/llamacpp.jl
 #            recorded for the same files.
 #
@@ -150,17 +152,20 @@ function peek_draft(sp, d)
 end
 
 # With CYCLES=1, `dflash` writes every cycle to OUT/<target>/cycles_<drafter>_d<d>.csv: the position of the cycle's
-# last accepted token (pos0, as llama.cpp's LLAMA_DRAFT_LOG lines), its drafts and their selector margins, read back
-# from the lattice of the block the cycle drafted. The read is a device-to-host copy per cycle.
+# last accepted token (pos0, as llama.cpp's LLAMA_DRAFT_LOG lines), its drafts and their selector margins and
+# probabilities (`walk_margins`), read back from the lattice of the block the cycle drafted. The read is a
+# device-to-host copy per cycle.
 const CYCLES = get(ENV, "CYCLES", "0") == "1"
+# The speculators' `p_min`.
+const P_MIN = parse(Float64, get(ENV, "P_MIN", "0"))
 
 function cycle_record(sp, prompt, pos0, k, a, new)
     ds = sp.ds
     t = ds.topk
     lat = Array(ds.blk.lat)[1:(ds.last_n[] * (t + t * t))]
-    drafts, _, margins = iszero(k) ? (Int[], Float64[], Float64[]) : walk_margins(lat, t, k)
+    drafts, _, margins, probs = iszero(k) ? (Int[], Float64[], Float64[], Float64[]) : walk_margins(lat, t, k)
     new[1:a] == drafts[1:a] || error("the lattice walk [$(ids_string(drafts))] does not give the cycle's accepted tokens [$(ids_string(new[1:a]))]")
-    return (prompt, pos0, ids_string(drafts), ids_string(round.(margins; sigdigits = 4)))
+    return (prompt, pos0, ids_string(drafts), ids_string(round.(margins; sigdigits = 4)), ids_string(round.(probs; sigdigits = 4)))
 end
 
 function mode_dflash(target, drafter)
@@ -186,15 +191,20 @@ function mode_dflash(target, drafter)
     nbad = 0
     sp = nothing
     for d in DRAFT_MAX
-        sp = Speculator(m, head, st, ds; nmax = d)
+        sp = Speculator(m, head, st, ds; nmax = d, p_min = P_MIN)
         cycles = []
         for p in PROMPTS
-            # The reference may run longer than NTOKENS; its first NTOKENS steps are compared.
-            want = [parse(Int, r["token"]) for r in ref if r["prompt"] == p && parse(Int, r["step"]) <= NTOKENS]
-            gaps = [parse(Float64, r["gap"]) for r in ref if r["prompt"] == p && parse(Int, r["step"]) <= NTOKENS]
-            margins = [parse(Float64, r["margin"]) for r in ref if r["prompt"] == p && parse(Int, r["step"]) <= NTOKENS]
+            # The decode follows the prompt and the reference's first START tokens; the reference may run longer
+            # than START + NTOKENS, and its steps START + 1 to START + NTOKENS are compared.
+            rs = [r for r in ref if r["prompt"] == p]
+            length(rs) > START || error("the reference of $p has $(length(rs)) tokens, START is $START")
+            window = [r for r in rs if START < parse(Int, r["step"]) <= START + NTOKENS]
+            want = [parse(Int, r["token"]) for r in window]
+            gaps = [parse(Float64, r["gap"]) for r in window]
+            margins = [parse(Float64, r["margin"]) for r in window]
+            prompt = [ids[p]; [parse(Int, r["token"]) for r in rs if parse(Int, r["step"]) <= START]]
             t0 = time()
-            out = [AnviLLM.start!(sp, ids[p])]
+            out = [AnviLLM.start!(sp, prompt)]
             AMDGPU.synchronize()
             tp = time() - t0
             draft, _, dmargins = peek_draft(sp, d)
@@ -227,12 +237,12 @@ function mode_dflash(target, drafter)
             acc = sp.accepted / max(ncycles, 1)
             push!(
                 rows, (
-                    d, p, length(ids[p]), length(out), round(tp; digits = 4), round(td; digits = 4), round((length(out) - 1) / td; digits = 3), sp.cycles, ncycles,
+                    d, p, length(prompt), length(out), round(tp; digits = 4), round(td; digits = 4), round((length(out) - 1) / td; digits = 3), sp.cycles, ncycles,
                     sp.drafted, sp.accepted, round(acc; digits = 4), ids_string(draft), ids_string(round.(dmargins; sigdigits = 4)), verdict, i, gi, mi, cg, rd,
                 )
             )
             update_csv(out_csv, header, rows)
-            CYCLES && write_csv(joinpath(dir, "cycles_$(name_of(drafter))_d$d.csv"), "prompt,pos0,drafts,margins", cycles)
+            CYCLES && write_csv(joinpath(dir, "cycles_$(name_of(drafter))_d$d.csv"), "prompt,pos0,drafts,margins,probs", cycles)
             @printf(
                 "DFLASH d=%d %s: %d tokens; prefill %.2f s; decode %.2f tok/s; %d drafting cycles, %d of %d drafts accepted, %.3f per cycle; first draft [%s]; tokens %s",
                 d, p, length(out), tp, (length(out) - 1) / td, ncycles, sp.accepted, sp.drafted, acc, ids_string(draft), verdict

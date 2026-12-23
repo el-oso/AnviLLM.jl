@@ -26,10 +26,11 @@ using Test
     # predecessor 1's scores and takes candidate 1 (score 3 over 1).
     k = 2
     lat = Float32[10, 11, 4, 5, 9, 9, 20, 21, 0, 0, 3, 1]
-    tokens, gaps, ms = walk_margins(lat, k, 2)
+    tokens, gaps, ms, ps = walk_margins(lat, k, 2)
     @test tokens == [11, 20]
     @test gaps == [1.0, 2.0]
     @test ms ≈ [1 / 5, 2 / 3]
+    @test ps ≈ [1 / (1 + exp(-1)), 1 / (1 + exp(-2))]
     @test walk_margins(lat, k, 1)[1] == [11]
 
     mktempdir() do dir
