@@ -13,7 +13,9 @@
 #
 # Environment: LLAMA_COMPLETION (default ~/Documents/claude/ext-build/llama.cpp/build/bin/llama-completion),
 # TOL (1e-4, the relative tolerance of the speculation tests at chunks up to COLS_MAX), AGREE_DEVICE
-# (cuda, or cpu for a check on a synthetic model), AGREE_PROMPTS (a directory; default bench/nano/prompts).
+# (cuda, amdgpu, or cpu for a check on a synthetic model), AGREE_PROMPTS (a directory; default bench/nano/prompts),
+# AGREE_OUT (a directory: when set, NAME.llama.txt gets llama.cpp's generated text and NAME.ids two lines of
+# comma-separated ids, the prompt and AnviLLM's generated tokens).
 # llama.cpp runs first for every prompt and exits, so the two engines never hold the card together.
 using AnviLLM, GGUFForge, Printf
 
@@ -21,11 +23,14 @@ const DEVICE = get(ENV, "AGREE_DEVICE", "cuda")
 if DEVICE == "cuda"
     using CUDA
     const DevArray = CuArray
+elseif DEVICE == "amdgpu"
+    using AMDGPU
+    const DevArray = ROCArray
 elseif DEVICE == "cpu"
     using KernelAbstractions
     const DevArray = Array
 else
-    error("AGREE_DEVICE is $(repr(DEVICE)), not \"cuda\" or \"cpu\"")
+    error("AGREE_DEVICE is $(repr(DEVICE)), not \"cuda\", \"amdgpu\" or \"cpu\"")
 end
 
 const PROMPTS = ["dispatch_types_03", "performance_05", "metaprogramming_02", "strings_io_dates_04", "lessons_07", "linalg_sparse_02"]
@@ -125,6 +130,10 @@ function main(model, n, tol)
         t0 = time()
         gen, gaps = greedy_run(m, DevArray, Int32.(ids), n, eog)
         pieces = [detokenize!(UInt8[], tok, (t,); special = false) for t in gen]
+        if haskey(ENV, "AGREE_OUT")
+            write(joinpath(ENV["AGREE_OUT"], name * ".llama.txt"), text_llama)
+            write(joinpath(ENV["AGREE_OUT"], name * ".ids"), join(ids, ',') * "\n" * join(gen, ',') * "\n")
+        end
         k = first_divergence(pieces, text_llama)
         if isnothing(k)
             @printf("AGREE %s: prompt tokens %d; %d generated tokens equal; %.1f s\n", name, length(ids), length(gen), time() - t0)
