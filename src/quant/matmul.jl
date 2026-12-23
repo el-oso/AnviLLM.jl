@@ -33,6 +33,9 @@ mm_kp(P) = P == 1 ? 128 : 64
 # Each stored weight row is padded by 8 values (16 bytes), so that the 16 rows a tile reads
 # at once start in different local-memory banks.
 mm_kpad(P) = mm_kp(P) + 8
+# The bytes of workgroup memory `mm_kernel!` and `mm_experts_kernel!` hold: one `Float16` plane
+# of `TM` rows per part (one value for the unused second plane).
+mm_local_bytes(TM, P) = 2 * (TM * mm_kpad(P) + (P == 2 ? TM * mm_kpad(P) : 1))
 
 # Values of one chunk, and of one of its sub-groups.
 mm_chunk_values(fmt) = nsubgroups(fmt) * words_per_subgroup(fmt) * elems_per_word(fmt)
@@ -339,6 +342,7 @@ function matmul!(
         if mma
             mm_pack_kernel!(backend, 256)(xp, x, pair, nothing, Int(T), fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
             WG = mm_workgroup(MM_TM, MM_TN, MM_NTW)
+            check_workgroup_memory("mm_kernel!", mm_local_bytes(MM_TM, Int(parts)), backend)
             mm_kernel!(backend, (WG, 1))(
                 y, w, xp, nothing, nothing, fmt, Int(T), Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN), Val(MM_NTW), backend;
                 ndrange = (cld(M, MM_TM) * WG, cld(T, MM_TN)),
@@ -392,6 +396,7 @@ function matmul_experts!(
     pair = isnothing(glu) ? nothing : GLUHalves{Int(K)}(glu)
     mm_pack_kernel!(backend, 256)(packed, x, pair, nothing, ncols, fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = ncols * KT)
     WG = mm_workgroup(MM_TM, slots.tn, MM_NTW_E)
+    check_workgroup_memory("mm_experts_kernel!", mm_local_bytes(MM_TM, Int(parts)), backend)
     mm_experts_kernel!(backend, (WG, 1))(
         y, w, packed, gather ? slots.tok : nothing, slots.tiles, fmt, S, ncols, Int(M), 0, Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(slots.tn), Val(MM_NTW_E), backend;
         ndrange = (cld(M, MM_TM) * WG, max_tiles(slots)),

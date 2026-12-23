@@ -435,6 +435,62 @@ end
         @test_throws "must hold at least" chunk_attention!(devzeros(Float32, 256 * 8 * 37), devzeros(Float32, (256 * 8 + 48) * 37), 256 * 8 + 48, 0, kc, kc, 0, 256, 8, 4; parts = 1, staging = tiny)
     end
 end
+@testitem "attention with 16 query heads of 512 per KV head runs within the backend's workgroup memory" setup = [Dev, AttnRef] begin
+    using AnviLLM, GGUFForge, Random
+    using AnviLLM: BlockRows, quantize_kv_row!, kv_row_bytes, attention_scratch_length
+
+    rng = MersenneTwister(41)
+    # Gemma 4's global layers: 16 query heads of 512 per key/value head.
+    hd, nh, nkv, ns = 512, 32, 2, 200
+    G = nh ÷ nkv
+    floats(n) = DevArray(randn(rng, Float32, hd * n))
+    blocks(f, n) = BlockRows(f, DevArray(reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, randn(rng, Float32, hd)) for _ in 1:n])))
+    # Rounding bound for a softmax over `n` positions of dot products of `hd` terms, as a
+    # multiple of the largest value: the scores' error `γ(hd) Σ|q k|` moves each weight by
+    # about twice that, and the weighted sum adds `γ(n + 8)`. The unit roundoff is 2^-22,
+    # four times Float32's, which covers a backend that multiplies through 22-bit parts.
+    γ(n) = n * 2.0^-22 / (1 - n * 2.0^-22)
+    for (kc, vc) in ((floats(nkv * ns), floats(nkv * ns)), (blocks(Q8_0Format(), nkv * ns), blocks(Q8_0Format(), nkv * ns)))
+        kv, vv = held_values(kc), held_values(vc)
+        scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd; tokens = 3))
+        # One chunk, several chunks, and several chunks wrapping the ring.
+        @testset "$(typeof(kc).name.name) caches, positions $first:$last" for (first, last) in ((0, 40), (0, 199), (150, 330))
+            q = randn(rng, Float32, hd * nh) ./ 4
+            out = devzeros(Float32, hd * nh)
+            attention!(out, DevArray(q), kc, vc, scratch, first, last, hd, nh, nkv, ns)
+            ref = exact_attention(q, kv, vv, first, last, hd, nh, nkv, ns)
+            n = last - first + 1
+            sbound = maximum(sum(abs(q[h * hd + d]) * abs(kv[(((p % ns) * nkv + h ÷ G) * hd) + d]) for d in 1:hd) for h in 0:(nh - 1) for p in first:last)
+            @test maximum(abs.(Array(out) .- ref)) <= (2 * γ(hd) * sbound + γ(n + 8)) * maximum(abs, vv)
+        end
+        # Three tokens.
+        q = randn(rng, Float32, hd * nh * 3) ./ 4
+        out = devzeros(Float32, hd * nh * 3)
+        attention!(out, DevArray(q), kc, vc, scratch, 0, 102, hd, nh, nkv, ns; last_from = DevArray(Int32[100, 101, 102]), tokens = 3)
+        for t in 0:2
+            qt = q[(t * hd * nh + 1):((t + 1) * hd * nh)]
+            ref = exact_attention(qt, kv, vv, 0, 100 + t, hd, nh, nkv, ns)
+            sbound = maximum(sum(abs(qt[h * hd + d]) * abs(kv[(((p % ns) * nkv + h ÷ G) * hd) + d]) for d in 1:hd) for h in 0:(nh - 1) for p in 0:102)
+            @test maximum(abs.(Array(out)[(t * hd * nh + 1):((t + 1) * hd * nh)] .- ref)) <= (2 * γ(hd) * sbound + γ(110)) * maximum(abs, vv)
+        end
+    end
+end
+
+@testitem "kernels refuse launches whose workgroup memory exceeds the backend's limit" setup = [Dev] begin
+    using AnviLLM
+    using AnviLLM: workgroup_memory_bytes, check_workgroup_memory, attention_scratch_length
+
+    limit = workgroup_memory_bytes(DEV_BACKEND)
+    @test limit in (49152, 65536)
+    @test isnothing(check_workgroup_memory("kernel", limit, DEV_BACKEND))
+    @test_throws "kernel needs $(limit + 1) bytes of workgroup memory, over the $limit bytes" check_workgroup_memory("kernel", limit + 1, DEV_BACKEND)
+    # One head of 4096 values: the value sums of one wavefront per 32 or 64 lanes alone need
+    # more than 64 KiB.
+    hd = 4096
+    c = devzeros(Float32, hd * 2)
+    @test_throws "attention_head_kernel! needs" attention!(devzeros(Float32, hd), devzeros(Float32, hd), c, c, devzeros(Float32, attention_scratch_length(2, 1, hd)), 0, 1, hd, 1, 1, 2)
+end
+
 @testitem "Kernels decode every FP8 byte as ggml does" setup = [Dev] begin
     using AnviLLM, KernelAbstractions
     using AnviLLM: BlockRows, f8_e4m3_decode, cache_value, cache_load8

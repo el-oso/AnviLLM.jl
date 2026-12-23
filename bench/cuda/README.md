@@ -34,3 +34,8 @@ The `matvec launches trap` item reads a 35B model file, which wintermute does no
 synthetic Q4_K expert tensor with out-of-range ids shows what such a kernel throws on this card
 under `--check-bounds=yes`: `CUDACore.KernelException`, repeatedly, without poisoning the
 context. `DEV_TRAP` is that type.
+
+The tests that compare against ggml need a `libggml-base.so` at
+`~/Documents/claude/llama.cpp/build/bin` (and `llama.cpp-v1/build/bin` for FP8). `wm_ggml.sh`
+compiles a CPU-only one from the ggml sources there (`GGML_SOVERSION=0` or `1`; run it through
+xcjob, 8 s).
