@@ -1664,6 +1664,36 @@ end
     @test ModelState(m, Array; nctx = 128, chunk = AnviLLM.COLS_MAX).pre.chunk == AnviLLM.COLS_MAX
 end
 
+@testitem "a 21-token prompt in chunks of COLS_MAX equals step-by-step decoding where a chunk of 512 is refused" setup = [Dev, RandomQwen4] begin
+    using AnviLLM, GGUFForge, Random
+
+    if AnviLLM.has_chunk_matmul(DEV_BACKEND)
+        @test_skip "$DEV_BACKEND has_chunk_matmul: chunks above COLS_MAX run there, so this item tests nothing new"
+    else
+        # Random weights: the zeros of the plain synthetic file make every logit zero.
+        f = randomize!(first(AnviLLM.synthetic_ggufs(Val(:qwen35))), Xoshiro(3))
+        m = load_model(f, DevArray; warm = false, nctx = 64)
+        toks = Int32.(mod.(7 .* (1:21) .+ 3, 500))
+        ref = ModelState(m, DevArray; nctx = 64)
+        for (p, t) in enumerate(toks)
+            forward!(ref, m, t, p - 1)
+        end
+        want = Array(ref.logits)
+        @test maximum(abs, want) > 0.1
+        @test_throws "chunk = 512 needs has_chunk_matmul" ModelState(m, DevArray; nctx = 64, chunk = 512)
+        # Three chunks of at most COLS_MAX = 8 columns, the last one partial: `matvec_cols!` sums in
+        # Float32 in another order than `forward!`; the margin 1e-4 of the largest logit is far below
+        # what a wrong position, mask or recurrent state moves.
+        st = ModelState(m, DevArray; nctx = 64, chunk = AnviLLM.COLS_MAX)
+        got = Array(prefill!(st, m, toks))
+        @test all(isfinite, got)
+        @test relmax(got, want) <= 1.0e-4
+        release!(st)
+        release!(ref)
+        release!(m)
+    end
+end
+
 @testitem "expert offload (Ornith-1.5-35B, real GGUF): prefill and decode logits equal the all-on-device model's bit for bit" tags = [:real_model] setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
     using AnviLLM, GGUFForge, Random
 

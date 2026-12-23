@@ -39,3 +39,27 @@ The tests that compare against ggml need a `libggml-base.so` at
 `~/Documents/claude/llama.cpp/build/bin` (and `llama.cpp-v1/build/bin` for FP8). `wm_ggml.sh`
 compiles a CPU-only one from the ggml sources there (`GGML_SOVERSION=0` or `1`; run it through
 xcjob, 8 s).
+
+## Full suite on CUDA (Julia 1.13.5, CUDA.jl 6.6.0, 2026-12-23)
+
+One job, 1193 s (the written estimate was 28 min, timeout 35 min), peak 4065 MiB, rc 0:
+144787 passed, 27 broken, no failures or errors. Per-file jobs ran 89 to 426 s with peaks of at most 3507 MiB.
+
+The 27 broken results are skips. `skip` expressions that read `ANVILLM_TEST_BACKEND` skip every
+backend but the one named:
+
+| Items | Count | Reason |
+|---|---|---|
+| model_tests: `tune_attention!` persistence, cache arrays 256 bytes past 512, `warm_mailbox!` | 3 | the item's `skip` admits AMDGPU only |
+| dflash_tests: replayed chunk graph, allocation-free DFlash cycle | 2 | the item's `skip` admits AMDGPU only |
+| kvcache_tests: Metal's attention kernels read block caches as Float16 | 1 | Metal only |
+| qwen4exp_tests: expert offload, bit for bit | 1 | the item's `skip` admits AMDGPU only |
+| nemochonk_tests: decode steps allocate nothing (2 items), tiered store, predicted uploads, host tier allocation failure, short disk read, cache smaller than a class's share, cache-size error, `record_expert_counts` offloaded, hidden state on another device, tiered speculation, head without its layer | 12 | the item's `skip` admits AMDGPU only |
+| nemochonk_tests: prompt chunks run every block kind (chunks 16 and 70, two parts each), greedy decoding across chunk sizes (chunk 64) | 5 | chunks above `COLS_MAX` need `has_chunk_matmul`, which CUDA does not provide; chunks of 8 run |
+| nemochonk_tests: indexer selection and attention, a layer crossing 2048 cells inside a chunk, the lower cell among equal scores | 3 | `qsa_attn_part_kernel!` for 16 heads of 256 and 2048 selected cells needs 50304 bytes of workgroup memory, over CUDA's 49152; the launch throws `ArgumentError` |
+| Total | 27 | |
+
+Against the CPU (POCL) backend on galen the pass/skip set differs in six items: CUDA runs
+model_tests "fits_with_reserve" and "check_fits" (they skip on cpu) and the quant_tests "matvec launches
+trap" item, and it skips the three QSA items above, which run on POCL. The two chunk items that failed on
+POCL before the chunk sizes were capped pass on both.
