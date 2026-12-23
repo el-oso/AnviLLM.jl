@@ -17,6 +17,7 @@ include(joinpath(@__DIR__, "drafter_products.jl"))
 const ALL_T = 1:16
 # TS: the T to time and SETS: the `product_list` sets to time; comma lists, default all.
 const TS = haskey(ENV, "TS") ? parse.(Int, split(ENV["TS"], ',')) : ALL_T
+all(in(ALL_T), TS) || throw(ArgumentError("TS = $TS has a T outside $ALL_T, the range the device buffers are sized for"))
 const SETS = haskey(ENV, "SETS") ? String.(split(ENV["SETS"], ',')) : nothing
 
 function time_routes(set, name, w, DevArray; Ts = TS, paths = (:tile, :cols, :few))
@@ -53,7 +54,10 @@ function main(target, drafter)
     AMDGPU.synchronize()
     @printf("LOAD %s: %.1f s\n", basename(drafter), time() - t0)
     report("after loading the drafter")
-    for (set, name, w) in product_list(f, m, head, ROCArray)
+    products = product_list(f, m, head, ROCArray)
+    valid = unique(first.(products))
+    isnothing(SETS) || all(in(valid), SETS) || throw(ArgumentError("SETS = $SETS names a set outside $valid"))
+    for (set, name, w) in products
         isnothing(SETS) || set in SETS || continue
         time_routes(set, name, w, ROCArray)
     end
