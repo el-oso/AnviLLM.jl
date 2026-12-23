@@ -84,3 +84,17 @@ order dispatch_types_03, performance_05, metaprogramming_02, strings_io_dates_04
 linalg_sparse_02) with top-2 gaps of 3.1e-3, 4.5e-4, 5.4e-3, 4.8e-2, 6.4e-3 and 3.6e-3 of the largest
 logit. All exceed 2 TOL = 2e-4, so by the criterion none is a near-tie; whether they are a defect or the
 difference between llama.cpp's quantized activations and AnviLLM's is not settled.
+
+gemma-4-12b-it-qat-q4_0 (same harness; the job hit its 840 s timeout during the sixth prompt, so linalg_sparse_02 has no
+result; load 21 s, llama.cpp 8 s per prompt): the prompt tokens are equal for the five prompts compared, and all five diverge:
+
+| prompt | first divergence (generated token) | top-2 gap / largest logit |
+|---|---|---|
+| dispatch_types_03 | 107 | 9.1e-3 |
+| performance_05 | 40 | 3.8e-2 |
+| metaprogramming_02 | 0 | 4.4e-3 |
+| strings_io_dates_04 | 50 | 7.7e-3 |
+| lessons_07 | 1 | 2.9e-2 |
+
+All exceed 2 TOL = 2e-4. The generated texts of this base-style model repeat the prompt, so the divergences near token 0 and 1 are
+at the start of the repeated text.
