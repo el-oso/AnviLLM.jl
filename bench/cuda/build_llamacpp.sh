@@ -45,7 +45,7 @@ stdcxx="$ext/libstdcxx-15"
 rm -rf "$stdcxx"
 cp -r /usr/include/c++/15 "$stdcxx"
 sed -i 's/^#if __has_builtin(__builtin_operator_new) >= 201802L/#if 0/' "$stdcxx/bits/new_allocator.h" "$stdcxx/bits/stl_tempbuf.h"
-[[ $(grep -c "^#if 0" "$stdcxx/bits/new_allocator.h" "$stdcxx/bits/stl_tempbuf.h" | grep -c ":1") -eq 2 ]] || { echo "build_llamacpp.sh: libstdc++ headers do not hold the expected __builtin_operator_new tests" >&2; exit 1; }
+[[ $(grep -c "^#if 0" "$stdcxx/bits/new_allocator.h" "$stdcxx/bits/stl_tempbuf.h" | grep -c ":1$") -eq 2 ]] || { echo "build_llamacpp.sh: libstdc++ headers do not hold the expected __builtin_operator_new tests" >&2; exit 1; }
 # The one host intrinsic the CUDA sources use is `_mm_pause`; gcc 15's intrinsics headers do not parse in nvcc's front end.
 stubs="$ext/nvcc-stubs"
 mkdir -p "$stubs"

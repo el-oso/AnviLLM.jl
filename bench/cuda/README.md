@@ -76,37 +76,61 @@ headers to accept gcc 15 and glibc 2.42 (see the script).
 `agree.jl` (on wintermute through `wm_bench.sh agree MODEL` and `gpu_job.sh`; on galen with
 `AGREE_DEVICE=amdgpu`) runs the six prompts of `bench/nano/prompts`, raw text with BOS as the vocabulary
 asks, 256 greedy tokens, `llama-completion --temp 0` against AnviLLM with chunk 8, after checking that both
-fed the same prompt token ids. The comparison of a prompt ends at the first divergence, which is judged
-against a Float64 forward pass (`bench/remeasure/qwen35_f64_math.jl`, `gemma4_f64_math.jl`; other
-architectures are refused): it passes when AnviLLM's token is the Float64 argmax, or when the Float64 lead
-of the argmax over AnviLLM's token is at most twice the largest error AnviLLM makes, at that position, on
-the 64 competing tokens of largest Float64 logit (the rule is stated in the script's header).
+fed the same prompt token ids.
+
+llama.cpp's generated token ids come from the session file of `--prompt-cache FILE --prompt-cache-all`
+(magic, version 11, count, then the prompt and generated ids); llama-completion prints no ids otherwise.
+The session file makes it decode the prompt in two parts (all but the last token, then the last) to save
+the state between them. The ids are compared; the texts are compared too, as a cross-check, after removing
+what llama-completion writes to stdout after the text (`" [end of text]\n"` after an end-of-generation
+token, the session-file line, a blank line), and the ids must detokenize to that text. llama-server's
+`/completion` can also return ids (`"return_tokens": true`), but it is a different program with its own
+batching, so it would not report the ids of the run whose text is compared.
+
+The comparison of a prompt ends at the first differing id, which is judged against a Float64 forward pass
+(`bench/remeasure/qwen35_f64_math.jl`, `gemma4_f64_math.jl`; other architectures are refused): it passes
+when AnviLLM's token is the Float64 argmax, or when the Float64 lead of the argmax over AnviLLM's token is at
+most B, twice the largest error AnviLLM makes at that position on the 64 competing tokens of largest Float64
+logit. B is measured, not derived, so it grows with AnviLLM's own error; a divergence with B above 1 logit
+fails whatever the tokens. The rule is stated in the script's header.
 
 A gap-only criterion (a divergence is a near-tie when AnviLLM's top-2 gap is at most 2e-4 of its largest
-logit) does not work against llama.cpp: at these divergences llama.cpp's token is 0.01 to 10 logits below
-the Float64 top, its CUDA, ROCm and CPU backends choose differently from each other, and on gemma-12B its
-choice changes with run settings. AnviLLM's tokens are the same on CUDA, AMDGPU and the CPU backend.
+logit) does not work against llama.cpp: at these divergences llama.cpp's token is 0.01 to more than 1 logit
+below the Float64 top, its CUDA, ROCm and CPU backends choose differently from each other, and on
+gemma-12B its choice changes with run settings (`-fa off`). AnviLLM's tokens are the same on CUDA, AMDGPU
+and the CPU backend.
 
 ### galen, AMDGPU, llama.cpp ca6e2e460 for ROCm (2026-12-23)
 
 llama.cpp ca6e2e460 built for gfx1201 in `~/Documents/claude/ext-build/llama.cpp-ca6e2e460` (galen's
-`~/Documents/claude/llama.cpp` build is the older f280b26). One gpu_safe step per model, 8 threads:
-Ornith 404 s (estimate 450 s), gemma 510 s (estimate 640 s); about 40-80 s of each per Float64 pass.
+`~/Documents/claude/llama.cpp` build is the older f280b26). One gpu_safe step per model, 8 threads; about
+40-80 s of each per Float64 pass.
 
-| model | prompt | first divergence (= tokens matched) | AnviLLM | verdict | bound (logits) |
+Ornith-1.5-9B-Q4_K_M with the id comparison (359 s, estimate 420 s). The session file's two-part prefill moves
+llama.cpp's divergences against the text-only run (210, 32, 16, 24, 117, 138), as any change of its batching
+can; AnviLLM's tokens are unchanged.
+
+| prompt | first divergence (= tokens matched) | AnviLLM | llama.cpp | verdict | measured bound (logits) |
 |---|---|---|---|---|---|
-| Ornith-1.5-9B-Q4_K_M | dispatch_types_03 | 210 | `"No"` | PASS, Float64 argmax | 0.017 |
-| | performance_05 | 32 | `")"` | PASS, Float64 argmax | 0.007 |
-| | metaprogramming_02 | 16 | `":"` | PASS, Float64 argmax | 0.006 |
-| | strings_io_dates_04 | 24 | `" +"` | PASS, Float64 argmax | 0.010 |
-| | lessons_07 | 117 | `" ("` | PASS, Float64 argmax | 0.005 |
-| | linalg_sparse_02 | 138 | `" sub"` | PASS, Float64 argmax | 0.005 |
-| gemma-4-12b-it-qat-q4_0 | dispatch_types_03 | 103 | `" a"` | PASS, Float64 argmax | 0.556 |
-| | performance_05 | 40 | `" single"` | PASS, Float64 argmax | 0.026 |
-| | metaprogramming_02 | 4 | `" single"` | PASS, Float64 argmax | 0.191 |
-| | strings_io_dates_04 | 10 | `"1"` | PASS, Float64 argmax | 0.051 |
-| | lessons_07 | 3 | `` " `" `` | PASS, Float64 argmax | 0.165 |
-| | linalg_sparse_02 | 87 | `"."` | PASS, Float64 argmax | 0.216 |
+| dispatch_types_03 | 175 | `" →"` | `" ("` | PASS, Float64 argmax | 0.006 |
+| performance_05 | 32 | `")"` | `" normalization"` | PASS, Float64 argmax | 0.007 |
+| metaprogramming_02 | 131 | `" evaluates"` | `":"` | PASS, Float64 argmax | 0.004 |
+| strings_io_dates_04 | 24 | `" +"` | `" ?"` | PASS, Float64 argmax | 0.010 |
+| lessons_07 | none: all 256 tokens match | | | | |
+| linalg_sparse_02 | 50 | `"Return"` | `"Reply"` | PASS, Float64 argmax | 0.005 |
+
+gemma-4-12b-it-qat-q4_0 with the earlier byte comparison and no ceiling on the bound (510 s); not rerun:
+
+| prompt | first divergence (= tokens matched) | AnviLLM | verdict | measured bound (logits) |
+|---|---|---|---|---|
+| dispatch_types_03 | 103 | `" a"` | PASS, Float64 argmax | 0.556 |
+| performance_05 | 40 | `" single"` | PASS, Float64 argmax | 0.026 |
+| metaprogramming_02 | 4 | `" single"` | PASS, Float64 argmax | 0.191 |
+| strings_io_dates_04 | 10 | `"1"` | PASS, Float64 argmax | 0.051 |
+| lessons_07 | 3 | `` " `" `` | PASS, Float64 argmax | 0.165 |
+| linalg_sparse_02 | 87 | `"."` | PASS, Float64 argmax | 0.216 |
+
+All gemma bounds are under the 1-logit ceiling.
 
 ### wintermute, CUDA (2026-12-23, before the Float64 verdicts)
 
@@ -114,5 +138,6 @@ Ornith-1.5-9B-Q4_K_M (job 440 s; load 24 s; llama.cpp 6 s per prompt) diverged a
 73, 24, 74 and 152, gemma-4-12b-it-qat-q4_0 (job cut at its 840 s timeout during linalg_sparse_02; load 21 s,
 llama.cpp 8 s per prompt) at 107, 40, 0, 50 and 1 (prompt order as above). At each of these positions
 AnviLLM's token is the Float64 argmax, checked on galen's CPU with the same references along AnviLLM's
-tokens (AnviLLM's CPU backend gives the same tokens as CUDA there). The CUDA rerun of the current `agree.jl` waits for a later wintermute window; it needs
-`ANVILLM_LIBGGML_BASE`, which `wm_bench.sh agree` sets to the ext-build llama.cpp's libggml-base.
+tokens (AnviLLM's CPU backend gives the same tokens as CUDA there). The CUDA rerun of the current `agree.jl`
+waits for a later wintermute window; it needs `ANVILLM_LIBGGML_BASE`, which `wm_bench.sh agree` sets to the
+ext-build llama.cpp's libggml-base.
