@@ -62,8 +62,9 @@ case "$1" in
         [[ $# -eq 2 ]] || { echo "usage: wm_bench.sh agree MODEL" >&2; exit 2; }
         cd "$root/AnviLLM.jl"
         # The Float64 verdicts dequantize with the libggml-base of the same llama.cpp build.
-        ANVILLM_LIBGGML_BASE="$root/ext-build/llama.cpp/build/bin/libggml-base.so" \
-            exec julia +1.13 --threads=4 --project="$root/anvillm-cuda-env" bench/cuda/agree.jl "$2"
+        export ANVILLM_LIBGGML_BASE="$root/ext-build/llama.cpp/build/bin/libggml-base.so"
+        julia +1.13 --project="$root/anvillm-cuda-env" bench/cuda/agree_selftest.jl
+        exec julia +1.13 --threads=4 --project="$root/anvillm-cuda-env" bench/cuda/agree.jl "$2"
         ;;
     *)
         echo "usage: wm_bench.sh server-env|server-smoke|agree MODEL" >&2

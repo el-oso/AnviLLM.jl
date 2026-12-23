@@ -32,8 +32,9 @@
 # Environment: LLAMA_COMPLETION (default ~/Documents/claude/ext-build/llama.cpp/build/bin/llama-completion),
 # AGREE_DEVICE (cuda, amdgpu, or cpu), AGREE_PROMPTS (a directory; default bench/nano/prompts), AGREE_OUT (a
 # directory: when set, NAME.llama.txt gets llama.cpp's generated text and NAME.ids three lines of comma-separated
-# ids: the prompt, AnviLLM's generated tokens and llama.cpp's), ANVILLM_LIBGGML_BASE (the libggml-base the Float64 passes dequantize
-# with; see `AnviLLM.libggml_base`).
+# ids: the prompt, AnviLLM's generated tokens and llama.cpp's), ANVILLM_LIBGGML_BASE (the libggml-base the
+# Float64 passes dequantize with; see `AnviLLM.libggml_base`).
+# bench/cuda/agree_selftest.jl tests the comparison and the verdict without a model.
 # llama.cpp runs first for every prompt and exits, so the two engines never hold the card together.
 using AnviLLM, GGUFForge, LinearAlgebra, Printf, Statistics
 
@@ -81,6 +82,7 @@ function session_ids(path)
         magic == SESSION_MAGIC && version == SESSION_VERSION ||
             error("$path is not a llama.cpp session file of version $SESSION_VERSION (magic $(repr(magic)), version $version)")
         n = read(io, UInt32)
+        4 * Int(n) <= filesize(path) - 12 || error("$path claims $n token ids, more than its $(filesize(path)) bytes hold")
         Int.(read!(io, Vector{Int32}(undef, n)))
     end
 end
