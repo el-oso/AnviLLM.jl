@@ -49,12 +49,15 @@ kernel_label(ker) = get!(KERNEL_LABELS, typeof(ker)) do
 end
 
 # Records the largest |activation| of a `few_kernel!` launch from its arguments: the arrays y, w and the activations (`Float32`,
-# or the `Int8` scratch holding `Float32` values), the first `Int` T, and the `Val`s of K and M. Synchronizes the device.
+# or the `Int8` scratch holding `Float32` values), the `Int`s T, ldy and yoff, and the integer `Val`s K, M and H (`Val(6656)` is
+# a `Val` whose parameter is an `Int` value, not a `Val{<:Integer}`). Synchronizes the device.
 function note_range(args)
     arrays = filter(a -> a isa AbstractArray, args)
     ints = filter(a -> a isa Int, args)
-    vals = filter(a -> a isa Val{<:Integer}, args)
-    K, M = only(typeof(vals[1]).parameters), only(typeof(vals[2]).parameters)
+    vals = map(a -> only(typeof(a).parameters), filter(a -> a isa Val && only(typeof(a).parameters) isa Integer, args))
+    length(arrays) == 3 && length(ints) == 3 && length(vals) == 3 ||
+        error("note_range: a few_kernel! launch with arguments $(map(typeof, args)), not y, w, x, T, ldy, yoff, Val(K), Val(M), Val(H)")
+    K, M = vals[1], vals[2]
     T = ints[1]
     AMDGPU.synchronize()
     xs = Array(arrays[3])
