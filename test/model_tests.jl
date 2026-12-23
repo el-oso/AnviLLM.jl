@@ -1656,41 +1656,76 @@ end
     @test isnothing(AnviLLM.check_fits(f, SmallDevice()))
 end
 
-@testitem "ModelState refuses a chunk above COLS_MAX on a backend without has_chunk_matmul" begin
+@testitem "ModelState caps a chunk above COLS_MAX on a backend without has_chunk_matmul" begin
     using AnviLLM
 
     m = load_model(first(AnviLLM.synthetic_ggufs(Val(:qwen35))), Array; warm = false)
-    @test_throws "chunk = 64 needs has_chunk_matmul" ModelState(m, Array; nctx = 128, chunk = 64)
-    @test ModelState(m, Array; nctx = 128, chunk = AnviLLM.COLS_MAX).pre.chunk == AnviLLM.COLS_MAX
+    try
+        for (requested, capped) in ((64, AnviLLM.COLS_MAX), (AnviLLM.COLS_MAX + 1, AnviLLM.COLS_MAX), (AnviLLM.COLS_MAX, AnviLLM.COLS_MAX), (3, 3))
+            st = ModelState(m, Array; nctx = 128, chunk = requested)
+            @test st.pre.chunk == capped
+            release!(st)
+        end
+    finally
+        release!(m)
+    end
 end
 
-@testitem "a 21-token prompt in chunks of COLS_MAX equals step-by-step decoding where a chunk of 512 is refused" setup = [Dev, RandomQwen4] begin
+# The Float64 qwen35 forward pass of bench/remeasure, for the output of the final norm.
+@testmodule Qwen35F64 begin
+    using AnviLLM, GGUFForge
+    include(joinpath(pkgdir(AnviLLM), "bench", "remeasure", "qwen35_f64_math.jl"))
+end
+
+@testitem "a 21-token prompt with chunk = 512 equals the Float64 forward pass where chunks above COLS_MAX are capped" setup = [Dev, RandomQwen4, Qwen35F64] begin
     using AnviLLM, GGUFForge, Random
 
     if AnviLLM.has_chunk_matmul(DEV_BACKEND)
-        @test_skip "$DEV_BACKEND has_chunk_matmul: chunks above COLS_MAX run there, so this item tests nothing new"
+        @test_skip "$DEV_BACKEND has_chunk_matmul: a chunk of 512 runs whole there, so this item tests nothing new"
     else
         # Random weights: the zeros of the plain synthetic file make every logit zero.
         f = randomize!(first(AnviLLM.synthetic_ggufs(Val(:qwen35))), Xoshiro(3))
         m = load_model(f, DevArray; warm = false, nctx = 64)
-        toks = Int32.(mod.(7 .* (1:21) .+ 3, 500))
-        ref = ModelState(m, DevArray; nctx = 64)
-        for (p, t) in enumerate(toks)
-            forward!(ref, m, t, p - 1)
+        st = ModelState(m, DevArray; nctx = 64, chunk = 512)
+        st1 = ModelState(m, DevArray; nctx = 64, chunk = 1)
+        try
+            @test st.pre.chunk == AnviLLM.COLS_MAX
+            toks = Int32.(mod.(7 .* (1:21) .+ 3, 500))
+            n = m.nembd
+            V = m.output.w.M
+            # Float64 reference: the final norm's output at the last position, and the logits from it.
+            h64 = Qwen35F64.reference_hidden(f, toks; verbose = false)[:, end]
+            W = Qwen35F64.weight_rows(f, haskey(f.index, "output.weight") ? "output.weight" : "token_embd.weight", 0:(V - 1))   # n × V
+            want = W' * h64
+            @test maximum(abs, want) > 0.1
+
+            # A chunk of 512 requested runs as three chunks of at most COLS_MAX = 8 positions, the last one partial;
+            # `st.pre.h` then holds the last chunk's hidden states. A chunk of one position is the reference path.
+            got = Array(prefill!(st, m, toks))
+            nlast = length(toks) % AnviLLM.COLS_MAX
+            h = Float64.(Array(view(st.pre.h, ((nlast - 1) * n + 1):(nlast * n))))
+            got1 = Array(prefill!(st1, m, toks))
+            h1 = Float64.(Array(view(st1.pre.h, 1:n)))
+
+            # Bounded: the output head's product from the hidden state the run produced,
+            #   |logit_v - W_v . h64| <= sum_k |W_vk| |h_k - h64_k| + gamma sum_k |W_vk h_k|,
+            # gamma = (n + 8) u / (1 - (n + 8) u), u = 2^-24: the n products and sums in Float32, and up to eight more
+            # roundings per weight, which the kernels form from a block's scale and quantized values (the reference
+            # dequantizes the same bytes in Float32). Not bounded: the error of the hidden state itself through the
+            # layers (the delta nets' recurrence and attention). It is measured, and required to be at most twice that
+            # of the one-position path, which the chunk kernels' summation order does not change by more than rounding.
+            u = 2.0^-24
+            gamma = (n + 8) * u / (1 - (n + 8) * u)
+            head_bound(hrun) = abs.(W)' * abs.(hrun .- h64) .+ gamma .* (abs.(W)' * abs.(hrun))
+            @test all(isfinite, got)
+            @test all(abs.(Float64.(got) .- want) .<= head_bound(h))
+            @test all(abs.(Float64.(got1) .- want) .<= head_bound(h1))
+            @test maximum(abs.(h .- h64)) <= 2 * maximum(abs.(h1 .- h64)) + 4 * gamma * maximum(abs, h64)
+        finally
+            release!(st)
+            release!(st1)
+            release!(m)
         end
-        want = Array(ref.logits)
-        @test maximum(abs, want) > 0.1
-        @test_throws "chunk = 512 needs has_chunk_matmul" ModelState(m, DevArray; nctx = 64, chunk = 512)
-        # Three chunks of at most COLS_MAX = 8 columns, the last one partial: `matvec_cols!` sums in
-        # Float32 in another order than `forward!`; the margin 1e-4 of the largest logit is far below
-        # what a wrong position, mask or recurrent state moves.
-        st = ModelState(m, DevArray; nctx = 64, chunk = AnviLLM.COLS_MAX)
-        got = Array(prefill!(st, m, toks))
-        @test all(isfinite, got)
-        @test relmax(got, want) <= 1.0e-4
-        release!(st)
-        release!(ref)
-        release!(m)
     end
 end
 

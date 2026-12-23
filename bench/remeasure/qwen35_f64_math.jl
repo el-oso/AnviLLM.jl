@@ -180,13 +180,12 @@ function feed_forward(f, p, H, md)
 end
 
 """
-    reference_forward(f, ids; targets = nothing) -> (top2, target_logprob)
+    reference_hidden(f, ids; verbose = true) -> Matrix{Float64}
 
-The Float64 forward pass of tokens `ids` (positions 0, 1, ...). Returns, per position, the
-two best next tokens `((id1, logit1), (id2, logit2))` (ids 0-based) and, when `targets` is
-given, the log-probability of each target.
+The Float64 output of the final norm, one column per token of `ids` (positions 0, 1, ...):
+the input of the output head.
 """
-function reference_forward(f, ids; targets = nothing)
+function reference_hidden(f, ids; verbose = true)
     md = f.metadata
     eps = Float64(key(md, "attention.layer_norm_rms_epsilon"))
     recurrent = AnviLLM.qwen35_recurrent(md)
@@ -198,9 +197,20 @@ function reference_forward(f, ids; targets = nothing)
         X .+= recurrent[L + 1] ? delta_net(f, p, H, md, eps) : gated_attention(f, p, H, md, eps)
         H = rmsnorm(X, vec64(f, p * "post_attention_norm.weight"), eps)
         X .+= feed_forward(f, p, H, md)
-        @printf("  layer %2d done\n", L); flush(stdout)
+        verbose && (@printf("  layer %2d done\n", L); flush(stdout))
     end
-    H = rmsnorm(X, vec64(f, "output_norm.weight"), eps)
+    return rmsnorm(X, vec64(f, "output_norm.weight"), eps)
+end
+
+"""
+    reference_forward(f, ids; targets = nothing) -> (top2, target_logprob)
+
+The Float64 forward pass of tokens `ids` (positions 0, 1, ...). Returns, per position, the
+two best next tokens `((id1, logit1), (id2, logit2))` (ids 0-based) and, when `targets` is
+given, the log-probability of each target.
+"""
+function reference_forward(f, ids; targets = nothing)
+    H = reference_hidden(f, ids)
     N = size(H, 2)
     head = haskey(f.index, "output.weight") ? "output.weight" : "token_embd.weight"
     vocab = f.tensor_infos[f.index[head]].dims[2]

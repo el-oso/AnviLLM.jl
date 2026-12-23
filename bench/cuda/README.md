@@ -42,8 +42,8 @@ xcjob, 8 s).
 
 ## Full suite on CUDA (Julia 1.13.5, CUDA.jl 6.6.0, 2026-12-23)
 
-One job, 1193 s (the written estimate was 28 min, timeout 35 min), peak 4065 MiB, rc 0:
-144787 passed, 27 broken, no failures or errors. Per-file jobs ran 89 to 426 s with peaks of at most 3507 MiB.
+One job, 1297 s (the written estimate was 28 min, timeout 35 min), peak 4105 MiB, rc 0:
+144791 passed, 27 broken, no failures or errors. Per-file jobs ran 89 to 426 s with peaks of at most 3507 MiB.
 
 The 27 broken results are skips. `skip` expressions that read `ANVILLM_TEST_BACKEND` skip every
 backend but the one named:
@@ -61,5 +61,5 @@ backend but the one named:
 
 Against the CPU (POCL) backend on galen the pass/skip set differs in six items: CUDA runs
 model_tests "fits_with_reserve" and "check_fits" (they skip on cpu) and the quant_tests "matvec launches
-trap" item, and it skips the three QSA items above, which run on POCL. The two chunk items that failed on
-POCL before the chunk sizes were capped pass on both.
+trap" item, and it skips the three QSA items above, which run on POCL. Both backends cap a state's chunk
+at `COLS_MAX` (`st.pre.chunk`), and the qwen4exp and nemochonk chunk items run chunks of 8 on both.
