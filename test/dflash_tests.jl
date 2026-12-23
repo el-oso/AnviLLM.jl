@@ -1331,6 +1331,34 @@ end
             @test Array(vals)[((col - 1) * k + 1):(col * k)] == logits[expected .+ 1, col]
         end
     end
+    # The drafter's vocabulary spans many partitions. Each column has a pair of equal best values in two
+    # partitions and 2k equal values just below them, scattered over the row, so the cut falls inside a tie.
+    # k = 4 is the fixture drafter's head.topk.
+    for V in (202048, 1000), n in (1, 3, 15), k in (8, 4)
+        logits = randn(rng, Float32, V, n)
+        for col in 1:n
+            top = maximum(view(logits, :, col))
+            spots = randperm(rng, V)[1:(2k + 2)]
+            logits[spots[1:2], col] .= top + 2
+            logits[spots[3:end], col] .= top + 1
+        end
+        if V > 4096
+            # The best pair of column 1 at ids 5000 and 9 * 4096 + 1: the second partition and the tenth.
+            logits[:, 1] .= min.(logits[:, 1], 0.0f0)
+            logits[[5001, 9 * 4096 + 2], 1] .= 3.0f0
+        end
+        ids = devzeros(Int32, n * k)
+        vals = devzeros(Float32, n * k)
+        AnviLLM.topk_rows!(ids, vals, DevArray(vec(logits)), V, k)
+        got_ids, got_vals = Array(ids), Array(vals)
+        for col in 1:n
+            expected = sortperm(view(logits, :, col); rev = true, alg = MergeSort)[1:k]
+            r = ((col - 1) * k + 1):(col * k)
+            @test got_ids[r] == expected .- 1
+            @test reinterpret(UInt32, got_vals[r]) == reinterpret(UInt32, logits[expected, col])
+        end
+        V > 4096 && @test got_ids[1:2] == [5000, 9 * 4096 + 1]
+    end
     @test_throws "cannot select 8 of 7 values" AnviLLM.topk_rows!(devzeros(Int32, 8), devzeros(Float32, 8), devzeros(Float32, 7), 7, 8)
 end
 

@@ -510,7 +510,8 @@ end
 # feed-forward gate and up activations; the final hidden rows `res` of rows 1..n, their `logits`, the
 # top-k candidates `cand` with their logits `unary`, the selector's `sgate`, the predecessor ids `pids`
 # (the anchor, then the candidates of rows 1..n-1) with their table rows `prows`, the successors' `srows`,
-# and the lattice `lat` of `k + k^2` values per row; `probs`, the probabilities of a sampled draft's candidates.
+# and the lattice `lat` of `k + k^2` values per row; `probs`, the probabilities of a sampled draft's candidates;
+# `tids` and `tvals`, the best `k` of each span of the vocabulary that `topk_rows!` merges.
 function block_buffers(td, head::DFlashHead)
     T, E, k, r = head.block_size, head.nembd, head.topk, head.rank
     n = T - 1
@@ -522,13 +523,14 @@ function block_buffers(td, head::DFlashHead)
     scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, T), weights)
     ff_in = maximum(L -> L.mats.down.K, head.layers)
     few = maximum(L -> few_scratch_length(L.mats.down, T, FEW_VARIANT), head.layers)
+    nspan = cld(head.output.M, TOPK_SPAN)
     f32(len) = td(zeros(Float32, len))
     i32(len) = td(zeros(Int32, len))
     return (;
         tok = i32(T), bpos = i32(T), x = f32(E * T), h = f32(E * T), o = f32(E * T), dyn = f32(cd * T), q = f32(nq * T), kb = f32(nk * T),
         vb = f32(nk * T), att = f32(nq * T), gate = f32(ff * T), up = f32(ff * T), res = f32(E * n), logits = f32(head.output.M * n),
         cand = i32(k * n), unary = f32(k * n), sgate = f32(r * n), pids = i32(npred), prows = f32(r * npred), srows = f32(r * k * n),
-        lat = f32(n * (k + k * k)), probs = f32(k * n), packed = td(zeros(Float16, scratch)),
+        lat = f32(n * (k + k * k)), probs = f32(k * n), tids = i32(k * n * nspan), tvals = f32(k * n * nspan), packed = td(zeros(Float16, scratch)),
         act = f32(ff_in * T), few = td(zeros(Int8, few)),
     )
 end
@@ -658,12 +660,20 @@ function launch_q_heads!(q, qw, kcache, vcache, positions, head)
     return q
 end
 
-# The `k` best of each of the `n` columns of `V` values of `logits`: ids (0-based) to `ids[(row - 1) * k + 1 : row * k]`
-# and their values to `vals`, best first, the lower id first among equal values. One workgroup takes a row and
+# Values per workgroup of `topk_rows!`'s first launch.
+const TOPK_SPAN = 4096
+
+# The `k` best of each span of `S` values of each column of `L` values of `src`, `P = cld(L, S)` spans per column:
+# workgroup `g` (0-based) takes span `g % P` of column `g ÷ P` and writes its ids to `ids[g * k + 1 : (g + 1) * k]`
+# and their values to `vals`, best first, the lower id first among equal values. The ids are `srcids`' entries
+# beside the values, or with `srcids === nothing` the 0-based positions in the column. A span of fewer than `k`
+# values fills the rest with `-Inf32` at id `typemax(Int32)`, which any value of the column beats. The workgroup
 # finds the best value after the previous one in that order, `k` times.
-@kernel function topk_rows_kernel!(ids, vals, logits, V, k, ::Val{WG}) where {WG}
+@kernel function topk_rows_kernel!(ids, vals, src, srcids, L, S, P, k, ::Val{WG}) where {WG}
     li = @index(Local, Linear)
-    row = @index(Group, Linear) - 1
+    g = @index(Group, Linear) - 1
+    row, part = divrem(g, P)
+    hi = min(L, (part + 1) * S)
     bv = @localmem Float32 (WG,)
     bi = @localmem Int32 (WG,)
     pv = Inf32
@@ -671,10 +681,10 @@ end
     for r in 0:(k - 1)
         v = -Inf32
         idx = Int32(typemax(Int32))
-        i = li
-        while i <= V
-            a = logits[row * V + i]
-            j = (i - 1) % Int32
+        i = part * S + li
+        while i <= hi
+            a = src[row * L + i]
+            j = isnothing(srcids) ? (i - 1) % Int32 : srcids[row * L + i]
             if (a < pv || (a == pv && j > pj)) && better(v, idx, a, j)
                 v = a
                 idx = j
@@ -695,27 +705,45 @@ end
         pv = bv[1]
         pj = bi[1]
         if li == 1
-            ids[row * k + r + 1] = pj
-            vals[row * k + r + 1] = pv
+            ids[g * k + r + 1] = pj
+            vals[g * k + r + 1] = pv
         end
         @synchronize
     end
 end
 
 """
-    topk_rows!(ids, vals, logits, V, k) -> ids
+    topk_rows!(ids, vals, logits, V, k; part_ids, part_vals) -> ids
 
 The `k` largest values of each of the `length(logits) ÷ V` columns of `V` logits: their 0-based ids to `ids` and
 the values to `vals` (`k` per column, largest first, the lower id first among equal values). Any `V`, unlike
 [`route_topk!`](@ref), which takes at most 1024.
+
+Columns longer than `TOPK_SPAN` values take two launches: the `k` best of each span of `TOPK_SPAN`, to `part_ids`
+and `part_vals` (at least `k * cld(V, TOPK_SPAN)` values per column; allocated when not given), then the `k` best
+of those.
 """
-function topk_rows!(ids::DenseVec{Int32}, vals::DenseVec{Float32}, logits::DenseVec{Float32}, V::Integer, k::Integer)
+function topk_rows!(
+        ids::DenseVec{Int32}, vals::DenseVec{Float32}, logits::DenseVec{Float32}, V::Integer, k::Integer;
+        part_ids = nothing, part_vals = nothing,
+    )
     V > 0 && iszero(length(logits) % V) || throw(ArgumentError(lazy"length(logits) = $(length(logits)) is not a multiple of V = $V"))
     n = length(logits) ÷ V
     1 <= k <= V || throw(ArgumentError(lazy"cannot select $k of $V values"))
     length(ids) == k * n && length(vals) == k * n || throw(DimensionMismatch(lazy"ids and vals need $k values for each of $n columns, got $(length(ids)) and $(length(vals))"))
-    wg = 256
-    topk_rows_kernel!(get_backend(logits), wg)(ids, vals, logits, Int(V), Int(k), Val(wg); ndrange = wg * n)
+    backend, wg = get_backend(logits), 256
+    P = cld(Int(V), TOPK_SPAN)
+    if P == 1
+        topk_rows_kernel!(backend, wg)(ids, vals, logits, nothing, Int(V), Int(V), 1, Int(k), Val(wg); ndrange = wg * n)
+        return ids
+    end
+    L = P * Int(k)
+    tids = isnothing(part_ids) ? similar(ids, L * n) : part_ids
+    tvals = isnothing(part_vals) ? similar(vals, L * n) : part_vals
+    length(tids) >= L * n && length(tvals) >= L * n ||
+        throw(DimensionMismatch(lazy"part_ids and part_vals need $L values for each of $n columns, got $(length(tids)) and $(length(tvals))"))
+    topk_rows_kernel!(backend, wg)(tids, tvals, logits, nothing, Int(V), TOPK_SPAN, P, Int(k), Val(wg); ndrange = wg * n * P)
+    topk_rows_kernel!(backend, wg)(ids, vals, tvals, tids, L, L, 1, Int(k), Val(wg); ndrange = wg * n)
     return ids
 end
 
@@ -831,7 +859,7 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
     logits = prefix(b.logits, V * n)
     mm!(logits, head.output, res, n)
     cand, unary = prefix(b.cand, k * n), prefix(b.unary, k * n)
-    topk_rows!(cand, unary, logits, V, k)
+    topk_rows!(cand, unary, logits, V, k; part_ids = b.tids, part_vals = b.tvals)
     sgate = prefix(b.sgate, head.rank * n)
     mm!(sgate, head.selector.hidden, res, n)
     # Predecessors: the anchor for row 1, then the candidates of the row before.
