@@ -53,6 +53,13 @@ using Test
     end
 end
 
+@testset "shape_suffix" begin
+    few = "HIPKernel{typeof(gpu_few_kernel!), Tuple{ROCDeviceVector{Float32, 1}, Val{6656}, Val{19968}, Val{16}, Int64}}"
+    @test shape_suffix(few) == " K=6656 M=19968 H=16"
+    @test shape_suffix("HIPKernel{typeof(gpu_rmsnorm_kernel!), Tuple{ROCDeviceVector{Float32, 1}, Int64}}") == ""
+    @test shape_suffix("HIPKernel{typeof(gpu_x!), Tuple{Val{4}, Val{8}}}") == " V1=4 V2=8"
+end
+
 @testset "llamacpp.jl log parsing" begin
     log = """
     srv  log_server_r: done request: POST /completion 127.0.0.1 200

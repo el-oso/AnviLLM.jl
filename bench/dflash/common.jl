@@ -86,6 +86,15 @@ function update_csv(path, header, rows)
     return write(path, join([header; kept; [join(r, ',') for r in rows]], '\n'), '\n')
 end
 
+# The integer `Val` parameters of a launch's argument-type string, as " K=… M=… H=…" for the three of a `few_kernel!` and
+# " V1=… V2=…" otherwise, in argument order; "" when there are none.
+function shape_suffix(typestr::AbstractString)
+    vals = [m.captures[1] for m in eachmatch(r"Val\{(\d+)\}", typestr)]
+    isempty(vals) && return ""
+    names = length(vals) == 3 && occursin("few_kernel", typestr) ? ["K", "M", "H"] : ["V$i" for i in eachindex(vals)]
+    return join(" $n=$v" for (n, v) in zip(names, vals))
+end
+
 ids_string(v) = join(v, ' ')
 parse_ids(s) = isempty(strip(s)) ? Int[] : parse.(Int, split(s))
 

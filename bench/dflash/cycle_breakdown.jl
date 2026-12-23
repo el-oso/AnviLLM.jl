@@ -45,6 +45,8 @@ const COUNT = Ref(false)
 const EVENTS = Tuple{String, HIP.HIPEvent, HIP.HIPEvent}[]
 const KERNEL_LABELS = Dict{Any, String}()
 const RANGE = Ref(false)
+# With SHAPE_LABELS=1 a kernel label ends with the integer `Val` parameters of the launch (`shape_suffix`).
+const SHAPE_LABELS = get(ENV, "SHAPE_LABELS", "0") == "1"
 # Largest |activation| entering a `few_kernel!` launch, by (K, M, T) of the product.
 const RANGES = Dict{Tuple{Int, Int, Int}, Float64}()
 
@@ -52,7 +54,7 @@ kernel_label(ker) = get!(KERNEL_LABELS, typeof(ker)) do
     s = string(typeof(ker))
     mt = match(r"gpu_[A-Za-z0-9_!]+", s)
     fmt = match(r"AnviLLM\.([A-Za-z0-9_]+Format)", s)
-    string(isnothing(mt) ? first(s, 60) : mt.match, isnothing(fmt) ? "" : " " * fmt.captures[1])
+    string(isnothing(mt) ? first(s, 60) : mt.match, isnothing(fmt) ? "" : " " * fmt.captures[1], SHAPE_LABELS ? shape_suffix(s) : "")
 end
 
 # Records the largest |activation| of a `few_kernel!` launch from its arguments: the arrays y, w and the activations (`Float32`,

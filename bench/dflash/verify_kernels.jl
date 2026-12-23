@@ -21,8 +21,9 @@
 #                                                  calls first); only on a backend with graphs
 include(joinpath(@__DIR__, "drafter_products.jl"))
 
-const DEPTHS = (300, 1024)
-const VERIFY_T = (1, 4, 8, 16)
+# DEPTHS and VERIFY_T are comma lists in the environment.
+const DEPTHS = Tuple(parse.(Int, split(get(ENV, "DEPTHS", "300,1024"), ',')))
+const VERIFY_T = Tuple(parse.(Int, split(get(ENV, "VERIFY_T", "1,4,8,16"), ',')))
 const VERIFY_WARM = 3
 const VERIFY_PROFILED = 20
 

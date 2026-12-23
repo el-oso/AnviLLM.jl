@@ -15,8 +15,11 @@
 include(joinpath(@__DIR__, "drafter_products.jl"))
 
 const ALL_T = 1:16
+# TS: the T to time and SETS: the `product_list` sets to time; comma lists, default all.
+const TS = haskey(ENV, "TS") ? parse.(Int, split(ENV["TS"], ',')) : ALL_T
+const SETS = haskey(ENV, "SETS") ? String.(split(ENV["SETS"], ',')) : nothing
 
-function time_routes(set, name, w, DevArray; Ts = ALL_T, paths = (:tile, :cols, :few))
+function time_routes(set, name, w, DevArray; Ts = TS, paths = (:tile, :cols, :few))
     (; fmt, K, M) = w
     backend = KA.get_backend(w.data)
     Tmax = maximum(ALL_T)
@@ -51,6 +54,7 @@ function main(target, drafter)
     @printf("LOAD %s: %.1f s\n", basename(drafter), time() - t0)
     report("after loading the drafter")
     for (set, name, w) in product_list(f, m, head, ROCArray)
+        isnothing(SETS) || set in SETS || continue
         time_routes(set, name, w, ROCArray)
     end
     return nothing
