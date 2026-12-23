@@ -281,6 +281,11 @@ function dflash_layout(draft, f, chunk::Integer, snapshots::Integer)
     output = haskey(f.index, "output.weight") ? "output.weight" : "token_embd.weight"
     names = ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down", "attn_conv_proj", "ffn_conv_proj")
     block += packed(T, [fmt(f, output); fmt(draft, "selector_hidden.weight"); reduce(vcat, mats.(names))])
+    # The feed-forward activations the down product reads, and its few-column scratch.
+    down = mats("ffn_down")
+    block += 4 * T * maximum(last, down) + maximum(((fm, K),) -> AnviLLM.few_scratch_length((; fmt = fm, K), T, AnviLLM.FEW_VARIANT), down)
+    # The best `k` of each span of the vocabulary, as ids and values.
+    block += 2 * 4 * k * n * cld(V, AnviLLM.TOPK_SPAN)
     return per_position, sliding * kv * ring * (1 + snapshots) + capture + inject + block, snapshot
 end
 

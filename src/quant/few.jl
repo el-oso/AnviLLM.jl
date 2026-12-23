@@ -57,15 +57,15 @@ kernel, on a backend with `mma_tile` and `mma_tile_i8` and 32-lane wavefronts.
 has_few(backend, fmt) = few_format(fmt) && has_mma_tile(backend) && has_mma_tile_i8(backend) && default_reduction_width(backend) == 32
 
 """
-    few_scratch_length(w::QWeight, T, variant) -> Int
+    few_scratch_length(w, T, variant) -> Int
 
 Length of the activation scratch `matmul_few!` needs: for `Val(:int8)`, `Int8` values holding
 the activations rounded per 32 values with their scales and sums; for `Val(:f16x2)`, `Int8`
 values holding the `T` columns of activations as `Float32`, which a call with a `pair` needs.
 """
-few_scratch_length(w::QWeight, T::Integer, ::Val{:int8}) = w.K ÷ block_elems(w.fmt) * FEW_UNIT_BYTES
-few_scratch_length(w::QWeight, T::Integer, ::Val{:f16x2}) = 4 * T * w.K
-few_scratch_length(w::QWeight, T::Integer, v::Val) = throw(ArgumentError(lazy"unknown few-column variant $v: use Val(:int8) or Val(:f16x2)"))
+few_scratch_length(w, T::Integer, ::Val{:int8}) = w.K ÷ block_elems(w.fmt) * FEW_UNIT_BYTES
+few_scratch_length(w, T::Integer, ::Val{:f16x2}) = 4 * T * w.K
+few_scratch_length(w, T::Integer, v::Val) = throw(ArgumentError(lazy"unknown few-column variant $v: use Val(:int8) or Val(:f16x2)"))
 
 # --- Per-lane pieces, shared with the host emulation in the tests ------------------------
 
