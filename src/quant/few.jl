@@ -525,9 +525,14 @@ the fastest path measured for it (`PRODUCT_ROUTES`) when `backend` can run it; a
 takes `:cols` for `T <= COLS_MAX` and `:tile` (`matmul!`) beyond.
 """
 function product_route(w::QWeight, T::Integer, backend)
+    r = measured_route(w, T, backend)
+    return isnothing(r) ? (T <= COLS_MAX ? :cols : :tile) : r
+end
+
+# The route `PRODUCT_ROUTES` measured for `w` at `T` columns when `backend` can run it, else `nothing`.
+function measured_route(w::QWeight, T::Integer, backend)
     r = get(PRODUCT_ROUTES, (nameof(typeof(w.fmt)), Int(w.K), Int(w.M), Int(T)), nothing)
-    isnothing(r) || route_available(r.route, w, T, backend) || (r = nothing)
-    return isnothing(r) ? (T <= COLS_MAX ? :cols : :tile) : r.route
+    return !isnothing(r) && route_available(r.route, w, T, backend) ? r.route : nothing
 end
 
 # The path `dflash_product!` takes: `prefer` where `w` and `T` allow it, else `product_route`.

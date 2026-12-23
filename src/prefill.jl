@@ -551,10 +551,14 @@ function captured(st::ModelState, T::Integer)
     return reshape(view(pre.cap, 1:(rows * T)), rows, T)
 end
 
-# The logits of a chunk of `T <= SHORT_MAX` positions, on the path `product_route` gives.
+# The logits of a chunk of `T <= SHORT_MAX` positions: the measured route of the head's shape
+# (`measured_route`), else `cols_project!`. An unmeasured head does not take the tile product's
+# default: at `prefill_parts = 1` it keeps 11 bits of each value, and the logits decide acceptance.
 function chunk_logits!(pre::PrefillBuffers, y, w::QWeight, x, T)
-    has_chunk_matmul(get_backend(y)) || return cols_project!(y, w, x, T)
-    return dflash_product!(y, w, x, T, (; packed = pre.packed, act = nothing, few = nothing); parts = pre.parts)
+    backend = get_backend(y)
+    route = has_chunk_matmul(backend) ? measured_route(w, T, backend) : nothing
+    isnothing(route) && return cols_project!(y, w, x, T)
+    return dflash_product!(y, w, x, T, (; packed = pre.packed, act = nothing, few = nothing); parts = pre.parts, prefer = route)
 end
 
 # Every one of the chunk's `T` positions' logits into `logits` (`vocabulary` values each,
