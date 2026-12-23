@@ -74,4 +74,14 @@ export AbstractTokenizer, GGUFTokenizer, tokenize, tokenize!, detokenize, detoke
 
 @strict_policy :default
 
+# The CPU backend's POCL (pocl_standalone_jll 7.2.3) miscompiles kernels such as `attn_heads_kernel!` writing
+# block caches, whose workgroup-uniform branches each hold barriers, under its "loopvec" (default) and "loops"
+# work-group methods: a loop runs past its bound and accesses memory far outside the kernel's buffers. Its "cbs"
+# method compiles them correctly. POCL reads the variable when it compiles a kernel, so it must be set before the
+# first launch; an explicit setting is kept.
+function __init__()
+    get!(ENV, "POCL_WORK_GROUP_METHOD", "cbs")
+    return nothing
+end
+
 end # module AnviLLM

@@ -368,20 +368,11 @@ end
     # number) a token has at most `top` blocks, so a QSA layer attends densely and no sparse selection runs. These
     # positions check that path against a file whose `top_k` never selects, for each cache format; the chunk and
     # `forward!` comparison above, over 80 positions, covers sparse selection.
-    # On the CPU backend (pocl_standalone_jll 7.2.3, KernelAbstractions 0.10.10) `attn_heads_kernel!` crashes with
-    # Q8_0 or Q4_0 caches for both keys and values. POCL crashes on a kernel that quantizes a block (scale, codes,
-    # then the NaN scale of a non-finite block) after workgroup barriers in two branches; every access there is in
-    # bounds and bounds-checked, and POCL kernels throw a `BoundsError` on an out-of-bounds store. Those formats are
-    # skipped there.
     reach = 19
     toks = toks[1:reach]
     dense = load_model(randomize!(AnviLLM.qwen4exp_synthetic(4096), Xoshiro(11)), DevArray; warm = false, nctx = 256)
     sparse = load_model(f, DevArray; warm = false, nctx = 256)
     for fmt in (F16Format(), Q8_0Format(), Q4_0Format()), chunk in (1, 8)
-        if DEV_BACKEND isa AnviLLM.KernelAbstractions.CPU && !(fmt isa F16Format)
-            @test_skip "POCL crashes in attn_heads_kernel! with $fmt caches"
-            continue
-        end
         sd = ModelState(dense, DevArray; nctx = 256, chunk, cache_k = fmt, cache_v = fmt)
         ss = ModelState(sparse, DevArray; nctx = 256, chunk, cache_k = fmt, cache_v = fmt)
         if chunk == 1
