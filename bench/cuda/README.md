@@ -64,3 +64,23 @@ Against the CPU (POCL) backend on galen the pass/skip set differs in six items: 
 model_tests "fits_with_reserve" and "check_fits" (they skip on cpu) and the quant_tests "matvec launches
 trap" item, and it skips the three QSA items above, which run on POCL. Both backends cap a state's chunk
 at `COLS_MAX` (`st.pre.chunk`), and the qwen4exp and nemochonk chunk items run chunks of 8 on both.
+
+## llama.cpp and greedy agreement (2026-12-23)
+
+`build_llamacpp.sh` builds llama.cpp ca6e2e460 (`llama-cli`, `llama-completion`, `llama-bench`,
+`llama-server`) for sm_89 into `~/Documents/claude/ext-build/llama.cpp/build`: 14.5 min with `-j 4`,
+peak 2.6 GiB. `llama-cli` of this version only runs chat sessions; the raw-text greedy runs use
+`llama-completion`. nvcc 12.9 needs the build script's mirror of the toolkit and of libstdc++'s
+headers to accept gcc 15 and glibc 2.42 (see the script).
+
+`wm_bench.sh agree MODEL` (through `gpu_job.sh`) runs `agree.jl`: the six prompts of `bench/nano/prompts`,
+raw text with BOS as the vocabulary asks, 256 greedy tokens, `llama-completion --temp 0` against AnviLLM on
+CUDA with chunk 8, after checking that both fed the same prompt token ids. A first divergence is a near-tie
+when AnviLLM's top-2 logit gap over its largest logit is at most 2 TOL (TOL 1e-4).
+
+Ornith-1.5-9B-Q4_K_M (job 440 s, estimate 20 min; load 24 s; llama.cpp 6 s per prompt): the prompt tokens
+are equal for all six prompts, and all six diverge, at generated token 175, 32, 73, 24, 74 and 152 (in the
+order dispatch_types_03, performance_05, metaprogramming_02, strings_io_dates_04, lessons_07,
+linalg_sparse_02) with top-2 gaps of 3.1e-3, 4.5e-4, 5.4e-3, 4.8e-2, 6.4e-3 and 3.6e-3 of the largest
+logit. All exceed 2 TOL = 2e-4, so by the criterion none is a near-tie; whether they are a defect or the
+difference between llama.cpp's quantized activations and AnviLLM's is not settled.
