@@ -1,0 +1,3 @@
+Write a macro `@timed_value expr` that evaluates `expr` exactly once and returns the tuple `(value, elapsed_ns)`, where `elapsed_ns` is an `Integer` number of nanoseconds. It must see the caller's local variables.
+
+Reply with a single ```julia code block containing the complete code.

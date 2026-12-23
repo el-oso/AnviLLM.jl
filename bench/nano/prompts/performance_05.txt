@@ -1,0 +1,8 @@
+Power iteration calls `power_step` thousands of times and it allocates two fresh vectors per call. Write `power_step!(y, A, x)` that stores `normalize(A * x)` (2-norm) into the preallocated `y`, returns `y`, and performs zero allocations for dense `Float64` inputs. Keep `power_step` as a thin allocating wrapper if you like.
+
+```julia
+using LinearAlgebra
+power_step(A, x) = (y = A * x; y ./ norm(y))
+```
+
+Reply with a single ```julia code block containing the complete code.
