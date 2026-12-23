@@ -2,8 +2,8 @@
 # wm_bench.sh MODE [ARG]
 #   server-env    creates the server's environment, ~/Documents/claude/anvillm-server-cuda-env
 #                 (once; an xcjob job without the GPU lock).
-#   agree MODEL   greedy agreement of AnviLLM on CUDA with llama.cpp (agree.jl; needs the llama.cpp build of
-#                 build_llamacpp.sh); meant to run through gpu_job.sh.
+#   agree MODEL   greedy agreement of AnviLLM on CUDA with llama.cpp, judged against a Float64 reference
+#                 (agree.jl; needs the llama.cpp build of build_llamacpp.sh); meant to run through gpu_job.sh.
 #   server-smoke  starts `anvillm serve` with ANVILLM_DEVICE=cuda on a free port with a
 #                 synthetic qwen35 model, sends one /v1/chat/completions request, requires a
 #                 200 whose content is "defghijk", and stops the server by its PID. Meant to run
@@ -61,7 +61,9 @@ case "$1" in
     agree)
         [[ $# -eq 2 ]] || { echo "usage: wm_bench.sh agree MODEL" >&2; exit 2; }
         cd "$root/AnviLLM.jl"
-        exec julia +1.13 --threads=4 --project="$root/anvillm-cuda-env" bench/cuda/agree.jl "$2"
+        # The Float64 verdicts dequantize with the libggml-base of the same llama.cpp build.
+        ANVILLM_LIBGGML_BASE="$root/ext-build/llama.cpp/build/bin/libggml-base.so" \
+            exec julia +1.13 --threads=4 --project="$root/anvillm-cuda-env" bench/cuda/agree.jl "$2"
         ;;
     *)
         echo "usage: wm_bench.sh server-env|server-smoke|agree MODEL" >&2
