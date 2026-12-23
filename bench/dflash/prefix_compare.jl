@@ -4,7 +4,7 @@
 #
 # Needs no GPU and loads no model. Reads, under OUT/<target>/:
 #   plain.csv                           AnviLLM's plain greedy tokens;
-#   llamacpp_<drafter>.csv              llama.cpp's first step unlike plain (`vs_anvillm_plain`) per (d, prompt);
+#   llamacpp_<drafter>.csv              llama.cpp's first step unlike plain (`vs_anvillm_plain`, 0 when equal) per (d, prompt);
 #   llamacpp_<drafter>_d<d>.log         its server log, with a `DRAFT pos0 = P: ids` line per cycle (LLAMA_DRAFT_LOG=1);
 #   cycles_<drafter>_d<d>.csv           AnviLLM's cycles (`accept.jl dflash` with CYCLES=1), when present;
 #   dflash_<drafter>.csv                AnviLLM's DFlash verdict and first step unlike plain (`div_step`) per (d, prompt).
@@ -59,7 +59,10 @@ function main(target, drafter)
         for (i, p) in enumerate(ALL_PROMPTS)
             row = only(filter(r -> r["prompt"] == p && parse(Int, r["d"]) == d, theirs))
             P = parse(Int, row["prompt_tokens"])
+            want = [parse(Int, r["token"]) for r in plain if r["prompt"] == p]
+            # 0 in the CSV means llama.cpp's text equals plain's; the prefix then runs to the end of plain's tokens.
             div = parse(Int, row["vs_anvillm_plain"])
+            iszero(div) && (div = length(want) + 1)
             dflash_row = only(filter(r -> r["prompt"] == p && parse(Int, r["d"]) == d, dflash))
             verdict = dflash_row["verdict"]
             verdict in ("equal", "near_tie") || error("d=$d $p: DFlash text is $verdict against plain")
@@ -69,7 +72,6 @@ function main(target, drafter)
                 tie = @sprintf("; DFlash near-tie at step %d (reference margin %.3e)", step, parse(Float64, dflash_row["ref_margin"]))
                 div = min(div, step)
             end
-            want = [parse(Int, r["token"]) for r in plain if r["prompt"] == p]
             first(logs[i])[1] == P || error("d=$d $p: request $i of the log starts at pos0 $(first(logs[i])[1]), not $P")
             ll = prefix_cycles(logs[i], P, want, div)
             tot[1] += length(ll)
