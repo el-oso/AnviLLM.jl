@@ -6,11 +6,13 @@
 #   plain.csv                           AnviLLM's plain greedy tokens;
 #   llamacpp_<drafter>.csv              llama.cpp's first step unlike plain (`vs_anvillm_plain`) per (d, prompt);
 #   llamacpp_<drafter>_d<d>.log         its server log, with a `DRAFT pos0 = P: ids` line per cycle (LLAMA_DRAFT_LOG=1);
-#   cycles_<drafter>_d<d>.csv           AnviLLM's cycles (`accept.jl dflash` with CYCLES=1), when present.
+#   cycles_<drafter>_d<d>.csv           AnviLLM's cycles (`accept.jl dflash` with CYCLES=1), when present;
+#   dflash_<drafter>.csv                AnviLLM's DFlash verdict and first step unlike plain (`div_step`) per (d, prompt).
 #
 # A cycle at pos0 P holds the last accepted token at position P and drafts the next ones. It belongs to the common
 # prefix when the tokens it drafts and the one it adds all come before the first step where llama.cpp's text leaves
-# plain's (AnviLLM's DFlash text equals plain's there). In the prefix both engines see the same context at the same P,
+# plain's and before the first step where AnviLLM's DFlash text does (a recorded near-tie; any other verdict but
+# `equal` is an error). In the prefix both engines see the same context at the same P,
 # so equal drafters give equal drafts at every P both visit. Per d and prompt the script prints both engines' accepted
 # drafts per cycle over the prefix, and for each P both visit whether the drafts are equal; the first unequal one is
 # printed with AnviLLM's selector margins. llama.cpp's accepted count is the step to its next pos0, checked against plain.
@@ -47,6 +49,7 @@ function main(target, drafter)
     dir = joinpath(OUT, name_of(target))
     plain = read_csv(joinpath(dir, "plain.csv"))
     theirs = read_csv(joinpath(dir, "llamacpp_$(name_of(drafter)).csv"))
+    dflash = read_csv(joinpath(dir, "dflash_$(name_of(drafter)).csv"))
     for d in DRAFT_MAX
         logs = llama_cycles(read(joinpath(dir, "llamacpp_$(name_of(drafter))_d$d.log"), String))
         mine_path = joinpath(dir, "cycles_$(name_of(drafter))_d$d.csv")
@@ -57,12 +60,21 @@ function main(target, drafter)
             row = only(filter(r -> r["prompt"] == p && parse(Int, r["d"]) == d, theirs))
             P = parse(Int, row["prompt_tokens"])
             div = parse(Int, row["vs_anvillm_plain"])
+            dflash_row = only(filter(r -> r["prompt"] == p && parse(Int, r["d"]) == d, dflash))
+            verdict = dflash_row["verdict"]
+            verdict in ("equal", "near_tie") || error("d=$d $p: DFlash text is $verdict against plain")
+            tie = ""
+            if verdict == "near_tie"
+                step = parse(Int, dflash_row["div_step"])
+                tie = @sprintf("; DFlash near-tie at step %d (reference margin %.3e)", step, parse(Float64, dflash_row["ref_margin"]))
+                div = min(div, step)
+            end
             want = [parse(Int, r["token"]) for r in plain if r["prompt"] == p]
             first(logs[i])[1] == P || error("d=$d $p: request $i of the log starts at pos0 $(first(logs[i])[1]), not $P")
             ll = prefix_cycles(logs[i], P, want, div)
             tot[1] += length(ll)
             tot[2] += sum(c -> c[3], ll; init = 0)
-            line = @sprintf("PREFIX d=%d %s: first unshared step %d; llama.cpp %d cycles, %.3f per cycle", d, p, div, length(ll), sum(c -> c[3], ll; init = 0) / max(length(ll), 1))
+            line = @sprintf("PREFIX d=%d %s: prefix ends before step %d%s; llama.cpp %d cycles, %.3f per cycle", d, p, div, tie, length(ll), sum(c -> c[3], ll; init = 0) / max(length(ll), 1))
             if !isnothing(mine)
                 rs = filter(r -> r["prompt"] == p, mine)
                 cyc = [(parse(Int, r["pos0"]), parse_ids(r["drafts"])) for r in rs]
