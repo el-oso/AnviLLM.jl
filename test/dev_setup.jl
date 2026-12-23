@@ -1,7 +1,7 @@
 # The device the tests run on, chosen by the environment variable ANVILLM_TEST_BACKEND:
 # "amdgpu" (the default), "cuda", "metal" or "cpu" (KernelAbstractions' CPU backend, in an
 # environment without the GPU packages). The chosen GPU package must be in the test
-# environment; the other need not be. ANVILLM_TEST_MODELS is the directory of the GGUF files
+# environment; the others need not be. ANVILLM_TEST_MODELS is the directory of the GGUF files
 # the tests read.
 @testmodule Dev begin
     export DevArray, devzeros, devones, devfill, devsync, DEV_BACKEND, DEV_TRAP, MODELS, relmax, top2_margin, tokens_agree
@@ -25,7 +25,7 @@
         const devfill = CUDA.fill
         const devsync = CUDA.synchronize
         const DEV_BACKEND = CUDABackend()
-        const DEV_TRAP = parentmodule(CuArray).KernelException  # CUDACore's; what a kernel that traps throws
+        const DEV_TRAP = CUDA.CUDACore.KernelException  # what a kernel that traps throws
     elseif NAME == "metal"
         using Metal
         const DevArray = MtlArray

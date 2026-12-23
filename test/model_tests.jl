@@ -2288,11 +2288,18 @@ end
 
 @testitem "check_fits names the free memory and the reserve" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cpu" begin
     using AnviLLM
-    f = AnviLLM.synthetic_gguf(Dict{String, Any}(), [("a", :Q4_K, [256, 7]), ("b", :Q8_0, [64, 5])])
-    # The tensors are tiny; `speculator` makes the need exceed the free memory, so no reserve can be left.
+    # 272 MB of tensors: uploading them would drop the free memory by far more than the tolerance below.
+    f = AnviLLM.synthetic_gguf(Dict{String, Any}(), [("a", :Q4_K, [256, 7]), ("b", :Q8_0, [64, 4_000_000])])
+    # `speculator` makes the need exceed the free memory, so no reserve can be left.
+    # `check_fits` collects garbage and reclaims the pool's cache before it answers no; do the same first so that
+    # the memory it frees does not count as a change.
+    GC.gc(true)
+    AnviLLM.reclaim_device_memory!(DEV_BACKEND)
     before = AnviLLM.free_device_memory(DEV_BACKEND)
     @test_throws "must stay free" AnviLLM.check_fits(f, DEV_BACKEND; speculator = before + 2^20)
     @test_throws "$(round(AnviLLM.DEVICE_RESERVE / 2^30; digits = 2)) GiB must stay free" AnviLLM.check_fits(f, DEV_BACKEND; speculator = before + 2^20)
     # Nothing was uploaded; the tolerance covers other processes' allocations in between.
+    GC.gc(true)
+    AnviLLM.reclaim_device_memory!(DEV_BACKEND)
     @test abs(before - AnviLLM.free_device_memory(DEV_BACKEND)) < 64 * 2^20
 end
