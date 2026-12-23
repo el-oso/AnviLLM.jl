@@ -31,11 +31,12 @@ end
 const PROMPTS = ["dispatch_types_03", "performance_05", "metaprogramming_02", "strings_io_dates_04", "lessons_07", "linalg_sparse_02"]
 
 # The ids listed under "number of tokens in prompt = N" in `llama-completion --verbose-prompt`'s log.
+# Each line has a timestamp and level prefix (`0.04.170.620 I `) in the log.
 function verbose_prompt_ids(log::AbstractString)
     m = match(r"number of tokens in prompt = (\d+)\n", log)
     isnothing(m) && error("the llama.cpp log has no \"number of tokens in prompt\" line")
     n = parse(Int, m[1])
-    ids = [parse(Int, c[1]) for c in eachmatch(r"^ *(\d+) -> '"m, SubString(log, m.offset + ncodeunits(m.match)))]
+    ids = [parse(Int, c[1]) for c in eachmatch(r"^(?:\S+ [A-Z] )? *(\d+) -> '"m, SubString(log, m.offset + ncodeunits(m.match)))]
     length(ids) >= n || error("the llama.cpp log lists $(length(ids)) prompt tokens, not $n")
     return ids[1:n]
 end
