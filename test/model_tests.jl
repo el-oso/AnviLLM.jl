@@ -2277,3 +2277,22 @@ end
     end
     @test reinterpret(UInt8, AnviLLM.upload(l, UInt32, pieces)) == bytes
 end
+
+@testitem "fits_with_reserve refuses what would leave less than DEVICE_RESERVE free" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cpu" begin
+    using AnviLLM
+    free = AnviLLM.free_device_memory(DEV_BACKEND)
+    @test free isa Integer && free > AnviLLM.DEVICE_RESERVE
+    @test !AnviLLM.fits_with_reserve(DEV_BACKEND, free - AnviLLM.DEVICE_RESERVE + 2^20)[1]
+    @test AnviLLM.fits_with_reserve(DEV_BACKEND, 0)[1]
+end
+
+@testitem "check_fits names the free memory and the reserve" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cpu" begin
+    using AnviLLM
+    f = AnviLLM.synthetic_gguf(Dict{String, Any}(), [("a", :Q4_K, [256, 7]), ("b", :Q8_0, [64, 5])])
+    # The tensors are tiny; `speculator` makes the need exceed the free memory, so no reserve can be left.
+    before = AnviLLM.free_device_memory(DEV_BACKEND)
+    @test_throws "must stay free" AnviLLM.check_fits(f, DEV_BACKEND; speculator = before + 2^20)
+    @test_throws "$(round(AnviLLM.DEVICE_RESERVE / 2^30; digits = 2)) GiB must stay free" AnviLLM.check_fits(f, DEV_BACKEND; speculator = before + 2^20)
+    # Nothing was uploaded; the tolerance covers other processes' allocations in between.
+    @test abs(before - AnviLLM.free_device_memory(DEV_BACKEND)) < 64 * 2^20
+end
