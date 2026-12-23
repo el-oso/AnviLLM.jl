@@ -42,8 +42,8 @@ xcjob, 8 s).
 
 ## Full suite on CUDA (Julia 1.13.5, CUDA.jl 6.6.0, 2026-12-23)
 
-One job, 1297 s (the written estimate was 28 min, timeout 35 min), peak 4105 MiB, rc 0:
-144791 passed, 27 broken, no failures or errors. Per-file jobs ran 89 to 426 s with peaks of at most 3507 MiB.
+One job, 1269 s (the written estimate was 28 min, timeout 35 min), peak 4217 MiB, rc 0:
+144795 passed, 27 broken, no failures or errors. Per-file jobs ran 89 to 426 s with peaks of at most 3507 MiB.
 
 The 27 broken results are skips. `skip` expressions that read `ANVILLM_TEST_BACKEND` skip every
 backend but the one named:

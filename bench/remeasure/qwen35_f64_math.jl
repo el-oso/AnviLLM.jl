@@ -5,7 +5,7 @@
 # dequantized by ggml's own C code (libggml-base); a sequence goes through one layer at a
 # time, all positions together, the delta-net recurrence and the causal convolution position
 # by position. Included by qwen35_f64_reference.jl and hf_forward_cmp.jl.
-using AnviLLM, GGUFForge, LinearAlgebra, Libdl, Printf, Statistics
+using AnviLLM, GGUFForge, LinearAlgebra, Libdl
 
 const LIBGGML_BASE = AnviLLM.libggml_base()
 
@@ -54,7 +54,7 @@ vec64(f, name) = Float64.(reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, nam
 # Metadata key `k` of the file's architecture (qwen35 or qwen35moe).
 key(md, k, default...) = AnviLLM.qwen35_key(md, k, default...)
 
-rmsnorm(x, w, eps) = x ./ sqrt.(mean(abs2, x; dims = 1) .+ eps) .* w
+rmsnorm(x, w, eps) = x ./ sqrt.((sum(abs2, x; dims = 1) / size(x, 1)) .+ eps) .* w
 sigmoid(x) = 1 / (1 + exp(-x))
 silu(x) = x * sigmoid(x)
 softplus(x) = x > 20 ? x : log1p(exp(x))
@@ -87,7 +87,7 @@ function gated_attention(f, p, H, md, eps)
     for t in 1:N
         for h in 0:(nkv - 1)
             k = view(K, (h * hd + 1):((h + 1) * hd), t)
-            k .= rope!(k ./ sqrt(mean(abs2, k) + eps) .* kn, rot, base, t - 1)
+            k .= rope!(k ./ sqrt((sum(abs2, k) / length(k)) + eps) .* kn, rot, base, t - 1)
         end
     end
     for h in 0:(nh - 1)
@@ -96,7 +96,7 @@ function gated_attention(f, p, H, md, eps)
         Vh = view(V, (kv * hd + 1):((kv + 1) * hd), :)
         for t in 1:N
             q = QF[(h * 2hd + 1):(h * 2hd + hd), t]
-            q = rope!(q ./ sqrt(mean(abs2, q) + eps) .* qn, rot, base, t - 1)
+            q = rope!(q ./ sqrt((sum(abs2, q) / length(q)) + eps) .* qn, rot, base, t - 1)
             s = (Kh[:, 1:t]' * q) ./ sqrt(hd)
             w = exp.(s .- maximum(s))
             w ./= sum(w)
@@ -141,7 +141,7 @@ function delta_net(f, p, H, md, eps)
             S[h + 1] .+= kk * d'
             o = (S[h + 1]' * qq) ./ sqrt(dk)
             z = Z[(h * dv + 1):((h + 1) * dv), t]
-            O[(h * dv + 1):((h + 1) * dv), t] = o ./ sqrt(mean(abs2, o) + eps) .* nw .* silu.(z)
+            O[(h * dv + 1):((h + 1) * dv), t] = o ./ sqrt((sum(abs2, o) / length(o)) + eps) .* nw .* silu.(z)
         end
     end
     return weight(f, p * "ssm_out.weight")' * O
@@ -197,7 +197,7 @@ function reference_hidden(f, ids; verbose = true)
         X .+= recurrent[L + 1] ? delta_net(f, p, H, md, eps) : gated_attention(f, p, H, md, eps)
         H = rmsnorm(X, vec64(f, p * "post_attention_norm.weight"), eps)
         X .+= feed_forward(f, p, H, md)
-        verbose && (@printf("  layer %2d done\n", L); flush(stdout))
+        verbose && (println("  layer ", lpad(L, 2), " done"); flush(stdout))
     end
     return rmsnorm(X, vec64(f, "output_norm.weight"), eps)
 end

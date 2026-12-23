@@ -8,6 +8,7 @@
 #   julia -t 12 --project=. bench/remeasure/hf_equivalence.jl
 #
 # The converted tensor data goes to `converted/` beside the checkpoint.
+using Printf, Statistics
 include("qwen35_f64_math.jl")
 
 const HFDIR = "/home/el_oso/Documents/claude/ornith15/models/hf/Qwen3.5-4B"

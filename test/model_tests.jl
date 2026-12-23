@@ -1361,13 +1361,14 @@ end
         push!(held, a)
         return a
     end
-    # A freed ROCArray's buffer reference throws when read.
+    # A freed device array's reference to its memory throws when read: `buf` of a ROCArray, `data` of a CuArray or MtlArray.
     isfreed(a) = try
-        a.buf[]
+        getfield(a, hasfield(typeof(a), :buf) ? :buf : :data)[]
         false
     catch
         true
     end
+    DevArray === Array || @test !isfreed(DevArray(zeros(Float32, 4)))
     free() = (devsync(); AnviLLM.reclaim_device_memory!(DEV_BACKEND); AnviLLM.free_device_memory(DEV_BACKEND))
     # A load that succeeds shows how much device memory the weights take, and how many
     # allocations the recipe makes.
@@ -1410,13 +1411,14 @@ end
         push!(held, a)
         return a
     end
-    # A freed ROCArray's buffer reference throws when read.
+    # A freed device array's reference to its memory throws when read: `buf` of a ROCArray, `data` of a CuArray or MtlArray.
     isfreed(a) = try
-        a.buf[]
+        getfield(a, hasfield(typeof(a), :buf) ? :buf : :data)[]
         false
     catch
         true
     end
+    DevArray === Array || @test !isfreed(DevArray(zeros(Float32, 4)))
     # Fails the `k`th allocation, or runs `build` to its end when `k` is `nothing`.
     function attempt(build, k)
         empty!(held)
@@ -1686,8 +1688,8 @@ end
         # Random weights: the zeros of the plain synthetic file make every logit zero.
         f = randomize!(first(AnviLLM.synthetic_ggufs(Val(:qwen35))), Xoshiro(3))
         m = load_model(f, DevArray; warm = false, nctx = 64)
-        st = ModelState(m, DevArray; nctx = 64, chunk = 512)
-        st1 = ModelState(m, DevArray; nctx = 64, chunk = 1)
+        st = ModelState(m, DevArray; nctx = 64, chunk = 512, cache_k = F32Format(), cache_v = F32Format())
+        st1 = ModelState(m, DevArray; nctx = 64, cache_k = F32Format(), cache_v = F32Format())
         try
             @test st.pre.chunk == AnviLLM.COLS_MAX
             toks = Int32.(mod.(7 .* (1:21) .+ 3, 500))
@@ -1700,20 +1702,23 @@ end
             @test maximum(abs, want) > 0.1
 
             # A chunk of 512 requested runs as three chunks of at most COLS_MAX = 8 positions, the last one partial;
-            # `st.pre.h` then holds the last chunk's hidden states. A chunk of one position is the reference path.
+            # `st.pre.h` then holds the last chunk's hidden states. `forward!` runs the same tokens one position at a time.
             got = Array(prefill!(st, m, toks))
             nlast = length(toks) % AnviLLM.COLS_MAX
             h = Float64.(Array(view(st.pre.h, ((nlast - 1) * n + 1):(nlast * n))))
-            got1 = Array(prefill!(st1, m, toks))
-            h1 = Float64.(Array(view(st1.pre.h, 1:n)))
+            for (p, t) in enumerate(toks)
+                forward!(st1, m, t, p - 1)
+            end
+            got1 = Array(st1.logits)
+            h1 = Float64.(Array(AnviLLM.step_hidden(st1, m)))
 
             # Bounded: the output head's product from the hidden state the run produced,
             #   |logit_v - W_v . h64| <= sum_k |W_vk| |h_k - h64_k| + gamma sum_k |W_vk h_k|,
             # gamma = (n + 8) u / (1 - (n + 8) u), u = 2^-24: the n products and sums in Float32, and up to eight more
             # roundings per weight, which the kernels form from a block's scale and quantized values (the reference
             # dequantizes the same bytes in Float32). Not bounded: the error of the hidden state itself through the
-            # layers (the delta nets' recurrence and attention). It is measured, and required to be at most twice that
-            # of the one-position path, which the chunk kernels' summation order does not change by more than rounding.
+            # layers (the delta nets' recurrence and attention): it is required to be at most twice the one-position path's error,
+            # a measured margin (the two paths differ in summation order only), not a derived bound.
             u = 2.0^-24
             gamma = (n + 8) * u / (1 - (n + 8) * u)
             head_bound(hrun) = abs.(W)' * abs.(hrun .- h64) .+ gamma .* (abs.(W)' * abs.(hrun))
@@ -2266,13 +2271,14 @@ end
         push!(held, a)
         return a
     end
-    # A freed ROCArray's buffer reference throws when read.
+    # A freed device array's reference to its memory throws when read: `buf` of a ROCArray, `data` of a CuArray or MtlArray.
     isfreed(a) = try
-        a.buf[]
+        getfield(a, hasfield(typeof(a), :buf) ? :buf : :data)[]
         false
     catch
         true
     end
+    DevArray === Array || @test !isfreed(DevArray(zeros(Float32, 4)))
     AnviLLM.warm_mailbox!(m.offload, to_device)
     @test !isempty(held)
     @test all(isfreed, held)

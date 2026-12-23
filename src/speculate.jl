@@ -69,6 +69,8 @@ function Speculator(m::Model, head::Union{Nothing, DraftHead}, st::ModelState, d
     isnothing(head) == isnothing(ds) || throw(ArgumentError("the draft head and its state go together"))
     isnothing(head) && (isnothing(lookup) ? throw(ArgumentError("a speculator without a draft head needs a lookup")) : iszero(mtp_max) || throw(ArgumentError("mtp_max must be 0 without a draft head")))
     isnothing(head) || ds.chunk >= st.pre.chunk || throw(ArgumentError(lazy"the draft state's chunk ($(ds.chunk)) is smaller than the target's ($(st.pre.chunk))"))
+    # A cycle that keeps all `nmax` drafts hands the head `nmax + 2` rows (`drafter_kept!`).
+    isnothing(head) || ds.chunk >= nmax + 2 || throw(ArgumentError(lazy"nmax = $nmax drafts need $(nmax + 2) rows of the draft state, which holds a chunk of $(ds.chunk); a chunk is capped at COLS_MAX = $COLS_MAX on a backend without has_chunk_matmul, so nmax is at most $(COLS_MAX - 2) there"))
     isnothing(head) || hidden_width(m) == hidden_width(head.model) || throw(DimensionMismatch("the draft head and the target have different hidden sizes"))
     isnothing(head) || length(ds.logits) == m.output.w.M || throw(DimensionMismatch(lazy"the draft head's logits have $(length(ds.logits)) values, the target's $(m.output.w.M)"))
     z(T, len) = fill!(similar(st.x, T, len), zero(T))
