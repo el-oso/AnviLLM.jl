@@ -99,11 +99,12 @@ value `z` contributes `u * (|z| + 2E)`, with `z` exact and `E` the bound so far 
 error bound, Higham §3.3). Terms per variant:
 
 - `Val(:f16x2)`: each activation's split `x ≈ hi + lo` loses at most `u16² |x| + 2^-25`
-  (Float16 denormals kept); each sub-block's four tile multiplies, and each unit's two
-  minimum-term ones, err by at most `4u (|C| + Σ |a b|)` per output (assumed of the
-  hardware: products exact, at most two roundings per tile multiply, or one truncation);
-  the lanes' 16-value sums of each sub-block (15 roundings) and the split of the sums divided
-  by 16, which loses at most `u16² |p| + 16 * 2^-25` of a sum `p`.
+  (Float16 denormals kept); each sub-block's four tile multiplies err by at most
+  `4u (|C| + Σ |a b|)` per output (assumed of the hardware: products exact, at most two
+  roundings per tile multiply, or one truncation). The minimum term is `dmin Σ_s m_s S_s`
+  with `S_s` the `Float32` sum of the sub-block's 32 activations added in pairs (5 roundings
+  deep: at most `5.01u Σ |x|`) and the sum over `s` 8 chained multiply-adds (at most
+  `8.01u Σ_s m_s |S_s|` of the computed `S_s`, fused or not).
 - `Val(:int8)`: rounding each 32 values to `Int8` with scale `s` loses at most
   `s (1/2 + 2^-12)` per value, times `Σ |w|`, and a block of scale 0 (below `floatmin`) all
   of its values, `Σ |w| |x|`; the tile products are exact `Int32`; the scales
@@ -140,11 +141,9 @@ end
 function few_terms(::Val{:f16x2}, dec, x, x64)
     K, T = size(x)
     ax = abs.(x64)
-    h0 = [(k - 1) % 16 < 8 for k in 1:K]  # values lane half 0 sums: 8h .+ (0:7) of each 16
     return (;
         C = few_subsums(dec.q, x64), Q = few_subsums(dec.q, ax), SQ = few_subsums(dec.q, ones(K, 1)),
-        P0 = few_subsums(ones(1, K), x64 .* h0)[1, :, :], P1 = few_subsums(ones(1, K), x64 .* .!h0)[1, :, :],
-        X = few_subsums(ones(1, K), ax)[1, :, :],
+        S = few_subsums(ones(1, K), x64)[1, :, :], X = few_subsums(ones(1, K), ax)[1, :, :],
     )
 end
 
@@ -157,16 +156,15 @@ function few_unit_bound(::Val{:f16x2}, sub, dec, i, t, u, acc, e)
         acc += z
         e += FEW_U * (abs(z) + abs(acc) + 2e)
     end
-    cm = ab = xa = ms = 0.0
+    cm = ab = xa = 0.0
     for s in (8u + 1):(8u + 8)
         m = dec.m[i, s]
-        cm += m * (sub.P0[s, t] + sub.P1[s, t])
-        ab += m * (abs(sub.P0[s, t]) + abs(sub.P1[s, t]))
+        cm += m * sub.S[s, t]
+        ab += m * abs(sub.S[s, t])
         xa += m * sub.X[s, t]
-        ms += m
     end
     dmin = dec.dmin[i, u + 1]
-    e += dmin * (15.01 * FEW_U * xa * (1 + 2FEW_U16SQ) + FEW_U16SQ * ab + 2 * 2.0^-21 * ms + 8 * FEW_U * (ab + 15.01 * FEW_U * xa) * (1 + 2.0^-10))
+    e += dmin * (5.01 * FEW_U * xa + 8.01 * FEW_U * (ab + 5.01 * FEW_U * xa))
     z = dmin * cm
     acc -= z
     e += FEW_U * (abs(z) + abs(acc) + 2e)
@@ -259,7 +257,7 @@ AnviLLM.mma_tile_i8(a::NTuple{2, UInt32}, b::NTuple{2, UInt32}, c::NTuple{8, Int
 
 `matmul_few!`'s result computed on the host by the kernel's own per-lane functions
 (`few_lane`, `few_park!`, `few_total`, `few_store!`, for `Val(:int8)` `few_quant_sub!`, and for
-`Val(:f16x2)` with a `pair = (u, f)` `few_pre_store!`), with every wavefront's 32 lanes run as
+`Val(:f16x2)` `few_pre_sub!`), with every wavefront's 32 lanes run as
 tasks around a host tile multiply.
 """
 function few_emulate(variant::Val, w::Vector{UInt32}, x::Matrix{Float32}, M; pair = nothing)
@@ -274,16 +272,16 @@ function few_emulate(variant::Val, w::Vector{UInt32}, x::Matrix{Float32}, M; pai
             AnviLLM.few_quant_sub!(q, xv, pair, t, u, s, K)
         end
         q
-    elseif isnothing(pair)
-        xv
     else
         p = zeros(Int8, AnviLLM.few_scratch_length(AnviLLM.QWeight(w, fmt, K, M), T, variant))
-        GC.@preserve p for i in eachindex(xv)
-            AnviLLM.few_pre_store!(p, xv, pair, i)
+        nsub = T * K ÷ 32
+        GC.@preserve p for i in 0:(nsub - 1)
+            AnviLLM.few_pre_sub!(p, xv, pair, i, nsub)
         end
         p
     end
     H = T <= 8 ? 8 : 16
+    loads = AnviLLM.few_loads(pair)
     GC.@preserve w xs xv y for g in 1:cld(M, 16)
         row0 = (g - 1) * 16
         accs = map(0:3) do wave
@@ -291,7 +289,7 @@ function few_emulate(variant::Val, w::Vector{UInt32}, x::Matrix{Float32}, M; pai
             tasks = map(0:31) do lane
                 @task begin
                     task_local_storage(:few_lane, lane)
-                    AnviLLM.few_lane(variant, fmt, w, xs, nothing, row0, wave, lane, T, Val(K), Val(M), Val(H), e)
+                    AnviLLM.few_lane(variant, fmt, w, xs, nothing, row0, wave, lane, T, Val(K), Val(M), Val(H), loads, e)
                 end
             end
             foreach(schedule, tasks)

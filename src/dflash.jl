@@ -336,7 +336,7 @@ function DFlashState(head::DFlashHead, target::Model; ctx::Integer, chunk::Integ
         scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk), (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...))
         DFlashState(
             caches, td(zeros(Float32, chunk * E)), td(zeros(Float32, chunk * nk)), td(zeros(Float32, chunk * nk)),
-            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head), [fill(-1, c.nslots) for c in caches], Ref(0), Ref(0), Int(ctx), Int(chunk), head.topk,
+            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head, chunk), [fill(-1, c.nslots) for c in caches], Ref(0), Ref(0), Int(ctx), Int(chunk), head.topk,
         )
     end
 end
@@ -380,7 +380,7 @@ function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVec{Float32}, po
     length(feats) == T * head.fc.K || throw(DimensionMismatch(lazy"feats has $(length(feats)) values, not $T columns of $(head.fc.K)"))
     E, nk, hd = head.nembd, head.nkv * head.headdim, head.headdim
     g = prefix(ds.g, E * T)
-    scratch = (; packed = ds.packed, act = nothing, few = nothing)
+    scratch = (; packed = ds.packed, act = nothing, few = ds.blk.few)
     dflash_product!(g, head.fc, feats, T, scratch; prefer)
     rmsnorm!(g, g, head.enc_norm, head.eps, E)
     positions = prefix(ds.pos, T)
@@ -511,8 +511,9 @@ end
 # top-k candidates `cand` with their logits `unary`, the selector's `sgate`, the predecessor ids `pids`
 # (the anchor, then the candidates of rows 1..n-1) with their table rows `prows`, the successors' `srows`,
 # and the lattice `lat` of `k + k^2` values per row; `probs`, the probabilities of a sampled draft's candidates;
-# `tids` and `tvals`, the best `k` of each span of the vocabulary that `topk_rows!` merges.
-function block_buffers(td, head::DFlashHead)
+# `tids` and `tvals`, the best `k` of each span of the vocabulary that `topk_rows!` merges; `few`, the scratch of
+# any `matmul_few!` of the block's `T` columns or of up to `chunk` injected ones.
+function block_buffers(td, head::DFlashHead, chunk::Integer)
     T, E, k, r = head.block_size, head.nembd, head.topk, head.rank
     n = T - 1
     nq, nk = head.nheads * head.headdim, head.nkv * head.headdim
@@ -522,7 +523,8 @@ function block_buffers(td, head::DFlashHead)
     weights = (head.output, head.selector.hidden, (w for L in head.layers for w in values(L.mats))...)
     scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, T), weights)
     ff_in = maximum(L -> L.mats.down.K, head.layers)
-    few = maximum(L -> few_scratch_length(L.mats.down, T, FEW_VARIANT), head.layers)
+    injected = (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...)
+    few = max(few_scratch(weights, T), few_scratch(injected, min(chunk, last(FEW_COLS))))
     nspan = cld(head.output.M, TOPK_SPAN)
     f32(len) = td(zeros(Float32, len))
     i32(len) = td(zeros(Int32, len))

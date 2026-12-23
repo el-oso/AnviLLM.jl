@@ -31,18 +31,22 @@ end
     using AnviLLM
     # `matmul_few!` against the Float64 product for every shape and column count: every output
     # within the variant's bound, the bound not vacuous (some output reaches 1% of it), and the
-    # values of `y` between the strided columns untouched. The last shape's activations include
-    # a block of about 5000 (`big`). Then a NaN activation makes its column, and only it, NaN.
+    # values of `y` between the strided columns untouched. The `big` shapes' activations include a block
+    # of about 5000. Then a NaN activation makes its column, and only it, NaN.
     function few_gpu_check(variant)
-        for (i, (K, M, big)) in enumerate(((6656, 4096, false), (4096, 6656, false), (33280, 512, false), (6656, 200, false), (6656, 200, true)))
+        shapes = (
+            (6656, 4096, false), (4096, 6656, false), (33280, 512, false), (6656, 200, false), (6656, 200, true),
+            (256, 16, false), (256, 16, true), (19968, 200, false), (19968, 200, true),
+        )
+        for (i, (K, M, big)) in enumerate(shapes)
             w, x, refs = few_case(i, K, M; big)
             y64, bound = refs[variant]
             wq = AnviLLM.QWeight(DevArray(w), AnviLLM.Q4KFormat(), K, M)
-            for T in (3, 4, 8, 9, 15, 16)
+            for T in AnviLLM.FEW_COLS
                 ldy, yoff = M + 5, 3
-                yd = DevArray(fill(NaN32, (T - 1) * ldy + yoff + M + 2))
+                yd = DevArray(fill(-7.0f0, (T - 1) * ldy + yoff + M + 2))
                 xd = DevArray(vec(x[:, 1:T]))
-                scratch = variant === Val(:int8) ? DevArray(zeros(Int8, AnviLLM.few_scratch_length(wq, T, variant))) : nothing
+                scratch = DevArray(zeros(Int8, AnviLLM.few_scratch_length(wq, T, variant)))
                 AnviLLM.matmul_few!(yd, wq, xd, T, variant; ldy, yoff, scratch)
                 yh = Array(yd)
                 y = reduce(hcat, (yh[(t * ldy + yoff + 1):(t * ldy + yoff + M)] for t in 0:(T - 1)))
@@ -55,7 +59,7 @@ end
                 for t in 0:(T - 1)
                     outside[(t * ldy + yoff + 1):(t * ldy + yoff + M)] .= false
                 end
-                @test all(isnan, yh[outside])
+                @test all(==(-7.0f0), yh[outside])
             end
         end
         # The gated product, `pair = (u, silu_glu)`, against activations from a device broadcast.
@@ -78,7 +82,7 @@ end
         x[100, 2] = NaN32
         wq = AnviLLM.QWeight(DevArray(w), AnviLLM.Q4KFormat(), K, M)
         yd = DevArray(zeros(Float32, M * T))
-        scratch = variant === Val(:int8) ? DevArray(zeros(Int8, AnviLLM.few_scratch_length(wq, T, variant))) : nothing
+        scratch = DevArray(zeros(Int8, AnviLLM.few_scratch_length(wq, T, variant)))
         y = reshape(Array(AnviLLM.matmul_few!(yd, wq, DevArray(vec(x[:, 1:T])), T, variant; scratch)), M, T)
         @test all(isnan, y[:, 2])
         @test all(isfinite, y[:, [1, 3, 4]])
@@ -109,21 +113,21 @@ end
     @test !AnviLLM.has_few(AnviLLM.KernelAbstractions.CPU(), AnviLLM.Q4KFormat())
     @test_throws "matmul_few! needs has_few, which $(nameof(typeof(AnviLLM.KernelAbstractions.CPU()))) does not provide for Q4KFormat" AnviLLM.matmul_few!(y, w, x, 4, Val(:int8); scratch = zeros(Int8, 2 * AnviLLM.FEW_UNIT_BYTES))
     @test AnviLLM.few_scratch_length(w, 4, Val(:int8)) == 2 * AnviLLM.FEW_UNIT_BYTES
-    @test AnviLLM.few_scratch_length(w, 4, Val(:f16x2)) == 4 * 4 * K
+    @test AnviLLM.few_scratch_length(w, 4, Val(:f16x2)) == 4 * 4 * K + 4 * 4 * (K ÷ 32)
     # FEW_VARIANT is a variant matmul_few! takes: on CPU it gets as far as the backend check.
     @test_throws "matmul_few! needs has_few" AnviLLM.matmul_few!(y, w, x, 4, AnviLLM.FEW_VARIANT; scratch = zeros(Int8, AnviLLM.few_scratch_length(w, 4, AnviLLM.FEW_VARIANT)))
     # The scratch check names what it got, `nothing` included.
-    @test_throws "Val(:f16x2) with a pair needs an Int8 scratch of at least 8192 values, got Nothing" AnviLLM.few_check_scratch(nothing, 8192, "Val(:f16x2) with a pair")
+    @test_throws "Val(:f16x2) needs an Int8 scratch of at least 8192 values, got Nothing" AnviLLM.few_check_scratch(nothing, 8192, "Val(:f16x2)")
     @test_throws "got 10-element Vector{Int8}" AnviLLM.few_check_scratch(zeros(Int8, 10), 8192, "Val(:int8)")
     @test_throws "got 8192-element Vector{Float32}" AnviLLM.few_check_scratch(zeros(Float32, 8192), 8192, "Val(:int8)")
 end
 
 @testitem "matmul_few!'s lanes, emulated on the host, are within each variant's bound" setup = [FewRef] begin
     # The kernel's per-lane functions with a host tile multiply: K = 1280 gives the wavefronts
-    # 2, 1, 1 and 1 units, M = 20 a partial second workgroup; the second case has a block of
-    # about 5000 per column. Then a NaN activation makes its column, and only it, NaN.
-    K, M = 1280, 20
-    for big in (false, true)
+    # 2, 1, 1 and 1 units and K = 256 leaves three of them none; M = 20 and M = 200 end in a partial
+    # workgroup; the second case of each shape has a block of about 5000 per column. Then a NaN
+    # activation makes its column, and only it, NaN.
+    for (K, M) in ((1280, 20), (256, 16), (6656, 200), (19968, 200)), big in (false, true)
         w, x, refs = few_case(7, K, M; big)
         for v in (Val(:int8), Val(:f16x2)), T in (3, 8, 9, 16)
             y = few_emulate(v, w, x[:, 1:T], M)
@@ -134,6 +138,7 @@ end
         end
     end
     # The gated product, `pair = (u, silu_glu)`.
+    K, M = 1280, 20
     w, x, u, refs = few_paired(13, K, M, (x, u) -> AnviLLM.silu_glu.(x, u))
     for v in (Val(:int8), Val(:f16x2)), T in (4, 16)
         y = few_emulate(v, w, x[:, 1:T], M; pair = (vec(u[:, 1:T]), AnviLLM.silu_glu))
@@ -149,6 +154,53 @@ end
         @test all(isnan, y[:, 2])
         @test all(isfinite, y[:, [1, 3, 4]])
     end
+end
+
+@testitem "matmul_few!'s pre-pass stores each activation's two Float16 parts and each sub-block's sum" setup = [Dev] begin
+    using AnviLLM, Random
+    # Bitwise against the host: the parts are `mma_parts` of each value (the split the tile products take), value `i`
+    # (0-based) at `Float16` positions `16 * (i ÷ 8) + i % 8` and 8 further; the sums are `few_sub_sum` of each 32
+    # values, after the parts. The values span denormals to the `Float16` limit. The pair's function is one product, which
+    # rounds the same on every device; its inputs leave out the zeros: a device may store a product of -0 as the parts
+    # (+0, -0) where the host gives (-0, +0).
+    K, T = 512, 5
+    rng = Xoshiro(3)
+    x = randn(rng, Float32, K * T)
+    x[1:8] = Float32[0, -0.0, 65503, -65503, 1.0f-40, 3.0f-5, 4097.25, floatmin(Float32)]
+    u = randn(rng, Float32, K * T)
+    n = AnviLLM.few_scratch_length(AnviLLM.QWeight(nothing, AnviLLM.Q4KFormat(), K, 16), T, Val(:f16x2))
+    @test n == 4 * T * K + 4 * T * (K ÷ 32)
+    xp = copy(x)
+    xp[1:8] = randn(rng, Float32, 8)
+    for (pair, xa, vals) in ((nothing, x, x), ((DevArray(u), *), xp, xp .* u))
+        scratch = DevArray(fill(Int8(-1), n + 32))
+        AnviLLM.few_pre!(scratch, DevArray(xa), pair, T, K)
+        bytes = Array(scratch)
+        @test all(==(Int8(-1)), bytes[(n + 1):end])
+        f16 = reinterpret(UInt16, bytes[1:(4 * K * T)])
+        parts = AnviLLM.mma_parts.(vals)
+        at(i, part) = f16[16 * (i ÷ 8) + 8 * (part - 1) + i % 8 + 1]
+        @test [at(i, 1) for i in 0:(K * T - 1)] == [reinterpret(UInt16, p[1]) for p in parts]
+        @test [at(i, 2) for i in 0:(K * T - 1)] == [reinterpret(UInt16, p[2]) for p in parts]
+        sums = [AnviLLM.few_sub_sum(ntuple(k -> vals[32s + k], Val(32))) for s in 0:(K * T ÷ 32 - 1)]
+        @test reinterpret(UInt32, bytes[(4 * K * T + 1):n]) == reinterpret(UInt32, sums)
+    end
+end
+
+@testitem "few_route_scratch is the longest scratch a measured few route needs" begin
+    using AnviLLM, KernelAbstractions
+    struct FewBackend <: KernelAbstractions.Backend end
+    AnviLLM.few_backend(::FewBackend) = true
+    few = [(K, T) for ((name, K, M, T), r) in AnviLLM.PRODUCT_ROUTES if r.route === :few]
+    @test !isempty(few)
+    for T in (2, 5, 8, 16)
+        want = maximum(((K, t),) -> t <= T ? 4 * t * K + 4 * t * (K ÷ 32) : 0, few)
+        @test AnviLLM.few_route_scratch(T, FewBackend()) == want
+    end
+    @test AnviLLM.few_route_scratch(16, FewBackend()) > 0
+    @test iszero(AnviLLM.few_route_scratch(16, CPU()))
+    ws = [(; fmt = AnviLLM.Q4KFormat(), K = 512), (; fmt = AnviLLM.BF16Format(), K = 4096)]
+    @test AnviLLM.few_scratch(ws, 5) == 4 * 5 * 512 + 4 * 5 * 16
 end
 
 @testitem "product_route takes the fastest measured path of a table entry, else cols then tile" begin
@@ -169,8 +221,8 @@ end
     @test length(AnviLLM.PRODUCT_ROUTES) == 16 * length(shapes)
     @test all(s -> all(T -> haskey(AnviLLM.PRODUCT_ROUTES, (s..., T)), 1:16), shapes)
     @test (:Q4KFormat, 6656, 202048) in shapes
-    # `cols_project!` at 9 to 16 columns (X5b) is faster than the tile product on the BF16 6656 × 256 weight.
-    @test all(T -> (r = AnviLLM.PRODUCT_ROUTES[(:BF16Format, 6656, 256, T)]; r.route === :cols && r.log === :X5b), 9:16)
+    # `cols_project!` at 9 to 16 columns is faster than the tile product on the BF16 6656 × 256 weight.
+    @test all(T -> (r = AnviLLM.PRODUCT_ROUTES[(:BF16Format, 6656, 256, T)]; r.route === :cols), 9:16)
     # Shapes and column counts with no entry: cols up to COLS_MAX, then the tile product.
     @test AnviLLM.product_route(q4k(256, 512), 8, FewBackend()) === :cols
     @test AnviLLM.product_route(q4k(256, 512), 9, FewBackend()) === :tile

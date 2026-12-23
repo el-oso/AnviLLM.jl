@@ -58,12 +58,8 @@ chunk_weights(a::Attention) = (a.proj..., a.wo)
 
 chunk_rows(g::GLU) = 2 * g.gate.M
 chunk_weights(g::GLU) = (g.gate, g.up, g.down)
-# The activations `act.(gate, up)` of up to `COLS_MAX` tokens, formed apart for `matvec_cols!`, and the
-# scratch `matmul_few!` forms them in for up to `SHORT_MAX` tokens (`chunk_few`, only on a backend that has it).
+# The activations `act.(gate, up)` of up to `COLS_MAX` tokens, formed apart for `matvec_cols!`.
 chunk_buffers(g::GLU, chunk) = (glu_act = g.down.K * min(chunk, COLS_MAX),)
-chunk_few(b, chunk, backend) = 0
-chunk_few(g::GLU, chunk, backend) = has_few(backend, g.down.fmt) ? few_scratch_length(g.down, min(chunk, SHORT_MAX), FEW_VARIANT) : 0
-chunk_few(p::Parallel, chunk, backend) = max(chunk_few(p.a, chunk, backend), chunk_few(p.b, chunk, backend))
 
 # The router's products take two parts whatever the state's `parts`: they choose the experts.
 chunk_rows(::MoE) = 0
@@ -131,8 +127,9 @@ function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = 
     spec(s) = s isa Integer ? (Float32, Int(s)) : (s[1], Int(s[2]))
     named = foldl(merge_buffers, (chunk_buffers(b, chunk, nctx) for b in blocks); init = (;))
     named = merge_buffers(named, chunk_staging(blocks, chunk, parts, cache_k, cache_v))
-    few = maximum(b -> chunk_few(b, chunk, get_backend(m.ids0)), blocks)
-    few > 0 && (named = merge(named, (glu_few = (Int8, few),)))
+    # Every product of up to `SHORT_MAX` positions that takes `matmul_few!` is a measured route.
+    few = few_route_scratch(min(chunk, SHORT_MAX), get_backend(m.ids0))
+    few > 0 && (named = merge(named, (few = (Int8, few),)))
     buf = map(s -> to_device(zeros(spec(s)...)), named)
     E, k = foldl((a, b) -> max.(a, b), (chunk_experts(b) for b in blocks); init = (0, 0))
     slots = iszero(E) ? nothing : ExpertSlots(to_device, E, k, chunk)
@@ -154,7 +151,7 @@ chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, x, T; ldy = w.M, yoff = 0) =
 if !has_chunk_matmul(get_backend(y))
     cols_project!(y, w, view(x, 1:(w.K * T)), T; ldy, yoff)
 elseif T <= SHORT_MAX
-    dflash_product!(y, w, view(x, 1:(w.K * T)), T, (; packed = pre.packed, act = nothing, few = nothing); ldy, yoff, parts = pre.parts)
+    dflash_product!(y, w, view(x, 1:(w.K * T)), T, (; packed = pre.packed, act = nothing, few = get(pre.buf, :few, nothing)); ldy, yoff, parts = pre.parts)
 else
     matmul!(y, w.data, view(x, 1:(w.K * T)), w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff)
 end
@@ -169,7 +166,7 @@ function chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, a::Gated, T; ldy = w.
     x = view(a.x, 1:(w.K * T))
     u = view(a.u, 1:(w.K * T))
     if has_chunk_matmul(get_backend(y)) && T <= SHORT_MAX
-        scratch = (; packed = pre.packed, act = pre.buf.glu_act, few = get(pre.buf, :glu_few, nothing))
+        scratch = (; packed = pre.packed, act = pre.buf.glu_act, few = get(pre.buf, :few, nothing))
         return dflash_product!(y, w, x, T, scratch; ldy, yoff, parts = pre.parts, pair = (u, a.act))
     end
     if T <= COLS_MAX || !has_chunk_matmul(get_backend(y))
@@ -558,7 +555,7 @@ function chunk_logits!(pre::PrefillBuffers, y, w::QWeight, x, T)
     backend = get_backend(y)
     route = has_chunk_matmul(backend) ? measured_route(w, T, backend) : nothing
     isnothing(route) && return cols_project!(y, w, x, T)
-    return dflash_product!(y, w, x, T, (; packed = pre.packed, act = nothing, few = nothing); parts = pre.parts, prefer = route)
+    return dflash_product!(y, w, x, T, (; packed = pre.packed, act = nothing, few = get(pre.buf, :few, nothing)); parts = pre.parts, prefer = route)
 end
 
 # Every one of the chunk's `T` positions' logits into `logits` (`vocabulary` values each,

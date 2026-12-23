@@ -50,6 +50,12 @@ const SHAPE_LABELS = get(ENV, "SHAPE_LABELS", "0") == "1"
 # Largest |activation| entering a `few_kernel!` launch, by (K, M, T) of the product.
 const RANGES = Dict{Tuple{Int, Int, Int}, Float64}()
 
+# The label of a launch: the kernel's, and for `few_pre_kernel!` its number of sub-blocks (the last `Int` argument), which
+# tells the products apart.
+function launch_label(ker, args)
+    l = kernel_label(ker)
+    return occursin("few_pre_kernel", l) ? string(l, " nsub=", last(filter(a -> a isa Int, args))) : l
+end
 kernel_label(ker) = get!(KERNEL_LABELS, typeof(ker)) do
     s = string(typeof(ker))
     mt = match(r"gpu_[A-Za-z0-9_!]+", s)
@@ -57,20 +63,21 @@ kernel_label(ker) = get!(KERNEL_LABELS, typeof(ker)) do
     string(isnothing(mt) ? first(s, 60) : mt.match, isnothing(fmt) ? "" : " " * fmt.captures[1], SHAPE_LABELS ? shape_suffix(s) : "")
 end
 
-# Records the largest |activation| of a `few_kernel!` launch from its arguments: the arrays y, w and the activations (`Float32`,
-# or the `Int8` scratch holding `Float32` values), the `Int`s T, ldy and yoff, and the integer `Val`s K, M and H (`Val(6656)` is
-# a `Val` whose parameter is an `Int` value, not a `Val{<:Integer}`). Synchronizes the device.
+# Records the largest |activation| of a `few_kernel!` launch from its arguments: the arrays y, w and the `Int8` scratch of
+# `Val(:f16x2)` (each 8 activations as their 8 first `Float16` parts, then their 8 second parts), the `Int`s T, ldy and yoff,
+# and the integer `Val`s K, M and H (`Val(6656)` is a `Val` whose parameter is an `Int` value, not a `Val{<:Integer}`).
+# Synchronizes the device.
 function note_range(args)
     arrays = filter(a -> a isa AbstractArray, args)
     ints = filter(a -> a isa Int, args)
     vals = map(a -> only(typeof(a).parameters), filter(a -> a isa Val && only(typeof(a).parameters) isa Integer, args))
     length(arrays) == 3 && length(ints) == 3 && length(vals) == 3 ||
-        error("note_range: a few_kernel! launch with arguments $(map(typeof, args)), not y, w, x, T, ldy, yoff, Val(K), Val(M), Val(H)")
+        error("note_range: a few_kernel! launch with arguments $(map(typeof, args)), not y, w, xs, T, ldy, yoff, Val(K), Val(M), Val(H)")
     K, M = vals[1], vals[2]
     T = ints[1]
     AMDGPU.synchronize()
-    xs = Array(arrays[3])
-    x = eltype(xs) === Int8 ? reinterpret(Float32, xs[1:(4K * T)]) : xs[1:(K * T)]
+    parts = reshape(Float32.(reinterpret(Float16, Array(arrays[3])[1:(4K * T)])), 8, 2, :)
+    x = sum(parts; dims = 2)
     key = (K, M, T)
     RANGES[key] = max(get(RANGES, key, 0.0), Float64(maximum(abs, x)))
     return nothing
@@ -94,7 +101,7 @@ end
     if prof
         e1 = HIP.HIPEvent(stream; do_record = false, timing = true)
         HIP.hipEventRecord(e1.handle, stream.stream)
-        push!($EVENTS, ($kernel_label(ker), e0, e1))
+        push!($EVENTS, ($launch_label(ker, args), e0, e1))
     end
     return nothing
 end

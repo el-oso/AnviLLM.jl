@@ -1666,6 +1666,52 @@ had 125 GiB of host RAM (51.89 GiB of experts in host memory, 76 to 84 percent o
 hit VRAM) and Q4_K_M weights; this run has a 20 GiB scope and IQ3_M weights, with part of the
 experts read from disk. It is not a like-for-like comparison.
 
+### 3.22 The few-column product's activations (2026-12-23)
+
+`matmul_few!` (`Val(:f16x2)`, `src/quant/few.jl`) multiplies a Q4_K weight by 3 to 16 columns with
+each activation as two `Float16` parts. A pass before the product (`few_pre_kernel!`, one thread
+per 32 values of a column) stores the parts and the `Float32` sum of each 32 values in an `Int8`
+scratch of `4 T K + 4 T (K ÷ 32)` bytes: each 8 activations as their 8 first parts and then their 8
+second parts, so a lane's 32-byte load is the two operands of its tile multiplies; then the sums,
+column after column. `few_kernel!` reads the parts, and takes the minimum term of a unit as the
+row's 8 sub-block minimums times the stored sums of each of the lane's 8 columns, in `Float32`.
+The sums are added in pairs: the error of a sum enters every output of its column. With a pair
+(the gated down product) a lane issues a unit's 16 loads of parts before its first tile multiply;
+without one, each sub-block's 2 before that sub-block's.
+
+Splitting the activations inside the product kernel instead costs registers and time: that kernel
+measures 222 vector registers (6 waves per SIMD) and 211.3 µs per launch on the 6656 × 19968
+weight in the model.
+
+**In the model** (Muse Glimmer 1.5 Q4_K with its drafter, `bench/dflash/verify_kernels.jl`,
+`SHAPE_LABELS=1 DEPTHS=1024 VERIFY_T=16`, state `capture`; device time per launch, mean over the
+launches of one verify pass):
+
+| product (K × M) | launches | `few_kernel!` µs | `few_pre_kernel!` µs | sum µs |
+|---|---|---|---|---|
+| gate, up (6656 × 19968) | 104 | 169.2 | 10.5 | 179.7 |
+| down (19968 × 6656), paired | 52 | 160.4 | 15.2 | 175.6 |
+| o (4096 × 6656) | 52 | 47.0 | 10.5 | 57.5 |
+| output (6656 × 202048) | 1 | 1458.1 | 10.5 | 1468.6 |
+
+The pass's launches of 3328 sub-blocks are the gate's, the up's and the output's together (105).
+`WALL 1024 16 capture` is 45.56 ms. A layer's gate and up products each run the pass on the same
+activations.
+
+**On synthetic weights** (`bench/dflash/few_ablate.jl`, 52 copies of each weight, µs per launch):
+
+| variant | 6656 × 19968 | 19968 × 6656, paired | 4096 × 6656 |
+|---|---|---|---|
+| `full` (pass and product) | 176.2 | 173.4 | 47.8 |
+| `pre` | 5.0 | 8.0 | 4.7 |
+| `step` | 172.6 | 180.5 | 42.9 |
+| `hoist` | 181.3 | 176.5 | 40.9 |
+| `stream` (weight loads only) | 133.0 | 126.6 | 31.6 |
+| `stream_x` (and the activation loads) | 177.8 | 179.9 | 48.3 |
+
+`stream_x` folds every loaded value with `xor`, so it is not a floor for the product: it costs as
+much as the product itself on the two large shapes.
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,

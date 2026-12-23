@@ -9,28 +9,22 @@
 #   ABLATE shape variant copies µs_per_launch floor_µs
 #
 # Variants:
-# - `full`: `matmul_few!(…, Val(:f16x2))`. For down it takes the pair `(up, silu_glu)`, so one launch is
-#   `few_pre_kernel!` and `few_kernel!`.
-# - `pre` (down): `few_pre_kernel!` alone.
-# - `few`: `few_kernel!` alone, launched as `matmul_few!` launches it (for down, on the scratch `few_pre_kernel!` wrote).
+# - `full`: `matmul_few!(…, Val(:f16x2))`, the pass that stores the activations (`few_pre!`) and `few_kernel!`. For
+#   down it takes the pair `(up, silu_glu)`.
+# - `pre`: `few_pre!` alone.
+# - `step`, `hoist`: `few_kernel!` alone on the scratch `few_pre!` wrote, with each order of the activation loads
+#   (`AnviLLM.few_loads`). `matmul_few!` takes `hoist` with a pair and `step` without.
 # - `stream`: each lane loads the words `few_head` and `few_qwords` load and folds them with `xor` into its first
 #   sum. No activations, no tile multiply.
-# - `stream_x`: `stream`, and the lane's activation loads (`few_x8`, the indices of `few_unit`) folded in too.
-# - `hoist`: `few` with the activation loads of all 8 sub-blocks of a unit issued before its first tile multiply.
-# - `nomin`: `few` without the minimum term (the lanes' sub-block sums, their two tile multiplies per unit).
-# - `p1`: `few` with one `Float16` part per activation instead of two: half the tile multiplies and no low part.
-# - `p1nomin`: `p1` without the minimum term.
-# - `planes`: `nomin` with each activation load taken as two stored planes of `Float16` parts: the tile multiplies of
-#   `nomin` without the split of the activations in the kernel.
-# - `planes_q`: `planes` with the quants entering the tile as raw bit patterns: without their conversion to `Float16`.
+# - `stream_x`: `stream`, and the lane's loads of activation parts and sub-block sums folded in too.
 #
-# The cut-down variants are methods of `AnviLLM.few_lane_unit`, so `few_kernel!` itself runs them. One sample is one
+# `stream` and `stream_x` are methods of `AnviLLM.few_lane_unit`, so `few_kernel!` itself runs them. One sample is one
 # launch on each of `COPIES` distinct copies of the weight, back to back under one device synchronization, divided by
 # `COPIES`: no launch finds its weights in the 64 MB last-level cache, as in the model. `µs_per_launch` is the median
 # of `SAMPLES` samples after `WARM`; `floor_µs` is the weight bytes at 640 GB/s. Shapes are K × M.
 using AnviLLM, Printf, Random, Statistics
 using AnviLLM: KernelAbstractions as KA
-using AnviLLM: few_head, few_qwords, few_x8, few_fold, few_f16, few_nibbles, mma_parts_sum, tile_parts, zero8
+using AnviLLM: few_qwords, few_fold, few_planes, few_sums8, few_zero_planes
 
 const T = 16
 const COPIES = 52
@@ -38,7 +32,7 @@ const WARM = 3
 const SAMPLES = 20
 const FLOOR_GBPS = 640.0
 const SHAPES = (("ffn-in", 6656, 19968, false), ("down", 19968, 6656, true), ("o", 4096, 6656, false))
-const CUTS = (:stream, :stream_x, :hoist, :nomin, :p1, :p1nomin, :planes, :planes_q)
+const CUTS = (:stream, :stream_x)
 
 # `M` rows of `K ÷ 256` random Q4_K blocks, as the kernels' `UInt32` words (as in test/few_ref.jl).
 function q4k_random(rng, M, K)
@@ -68,83 +62,6 @@ end
     end
 end
 
-# `k` and the activations `few_unit` loads for the unit whose first activation of the lane's column is at `xo`.
-@inline function stream_x_word(k, x, pair, xo, h, has)
-    return few_fold(k, Val(8)) do k, s
-        @inline
-        x0 = has ? few_x8(x, pair, xo + 32s + 8h) : zero8()
-        x1 = has ? few_x8(x, pair, xo + 32s + 16 + 8h) : zero8()
-        xor(k, map(bits, x0)..., map(bits, x1)...)
-    end
-end
-
-# Word `o + 1` and the next `n - 1` of `ws` as 8 `Float16` bit patterns (the `n` words repeated to fill 4): a tile
-# operand that costs no conversion. The values are not the product's; the kernel's time does not depend on them.
-@inline raw16(ws, o, n) = ntuple(k -> reinterpret(Float16, (ws[o + ((k - 1) ÷ 2) % n + 1] >> (16 * ((k - 1) % 2))) % UInt16), Val(8))
-# The tile parts of 8 activations: `Val(2)` and `Val(1)` as `tile_parts`; `Val(:planes)` takes the 8 loaded words as
-# two stored planes of 8 `Float16` values, as a pass before the kernel could leave them.
-@inline split(x, parts::Val) = tile_parts(x, parts)
-@inline split(x, ::Val{:planes}) = (raw16(map(bits, x), 0, 4), raw16(map(bits, x), 4, 4))
-# The quants of two words as the tile's second operand: converted as the kernel does, or as raw bit patterns.
-@inline quants(ws, ::Val{:f16}) = few_f16(ws)
-@inline quants(ws, ::Val{:raw}) = raw16(ws, 0, 2)
-
-# Sub-block `s`'s two activation loads of `few_unit`, as a function of `s`.
-@inline loader(x, pair, xo, h, has) =
-    s -> (has ? few_x8(x, pair, xo + 32s + 8h) : zero8(), has ? few_x8(x, pair, xo + 32s + 16 + 8h) : zero8())
-# `ld` with the loads of all 8 sub-blocks issued before the first is used.
-@inline function hoisted(ld)
-    xs = ntuple(s -> ld(s - 1), Val(8))
-    return s -> xs[s + 1]
-end
-
-# `few_unit(::Val{:f16x2}, …)` with the activations loaded by `ld(s)` and split by `split(x, parts)` (`Val(2)` is the
-# kernel's), the quants formed by `quants(ws, qv)` (`Val(:f16)` is the kernel's) and, with `minterm` `Val(false)`,
-# without the minimum term. `ablate` checks on the device that `loader`, `Val(2)`, `Val(:f16)` with the minimum term
-# gives `few_unit`'s output.
-@inline function cut_unit(ld, acc, fmt, w, base, h, backend, parts::Val, qv::Val, minterm::Val)
-    d, dmin, sm = few_head(fmt, w, base)
-    q = ntuple(j -> few_qwords(fmt, w, base, j - 1, h), Val(4))
-    acc, ps = few_fold((acc, zero8()), Val(8)) do (acc, ps), s
-        @inline
-        j, n = divrem(s, 2)
-        x0, x1 = ld(s)
-        c = mma_parts_sum(split(x0, parts), (quants(few_nibbles(q[j + 1][1], n), qv),), zero8(), backend)
-        c = mma_parts_sum(split(x1, parts), (quants(few_nibbles(q[j + 1][2], n), qv),), c, backend)
-        dsc = d * sm[s + 1][1]
-        (map((a, ci) -> muladd(dsc, ci, a), acc, c), Base.setindex(ps, (sum(x0) + sum(x1)) * 0.0625f0, s + 1))
-    end
-    minterm isa Val{true} || return acc
-    cm = mma_parts_sum(split(ps, parts), (map(t -> Float16(t[2]), sm),), zero8(), backend)
-    return map((a, ci) -> muladd(-16dmin, ci, a), acc, cm)
-end
-
-@inline xoffset(fmt, r, u, K) = r * K + u * AnviLLM.block_elems(fmt)
-@inline AnviLLM.few_lane_unit(::Val{:stream}, acc, fmt, w, x, pair, base, u, r, h, has, ::Val{K}, backend) where {K} =
-    put(acc, stream_word(fmt, w, base, h))
-@inline AnviLLM.few_lane_unit(::Val{:stream_x}, acc, fmt, w, x, pair, base, u, r, h, has, ::Val{K}, backend) where {K} =
-    put(acc, stream_x_word(stream_word(fmt, w, base, h), x, pair, xoffset(fmt, r, u, K), h, has))
-# (parts, quants, minimum term) of each `cut_unit` variant; `copy` is the kernel's.
-cut(::Val{:copy}) = (Val(2), Val(:f16), Val(true))
-cut(::Val{:nomin}) = (Val(2), Val(:f16), Val(false))
-cut(::Val{:p1}) = (Val(1), Val(:f16), Val(true))
-cut(::Val{:p1nomin}) = (Val(1), Val(:f16), Val(false))
-cut(::Val{:planes}) = (Val(:planes), Val(:f16), Val(false))
-cut(::Val{:planes_q}) = (Val(:planes), Val(:raw), Val(false))
-const Cut = Union{Val{:copy}, Val{:nomin}, Val{:p1}, Val{:p1nomin}, Val{:planes}, Val{:planes_q}}
-@inline AnviLLM.few_lane_unit(v::Cut, acc, fmt, w, x, pair, base, u, r, h, has, ::Val{K}, backend) where {K} =
-    cut_unit(loader(x, pair, xoffset(fmt, r, u, K), h, has), acc, fmt, w, base, h, backend, cut(v)...)
-@inline AnviLLM.few_lane_unit(::Val{:hoist}, acc, fmt, w, x, pair, base, u, r, h, has, ::Val{K}, backend) where {K} =
-    cut_unit(hoisted(loader(x, pair, xoffset(fmt, r, u, K), h, has)), acc, fmt, w, base, h, backend, cut(Val(:copy))...)
-
-# `few_kernel!` on `w` with `variant`, launched as `matmul_few!` launches it without a pair.
-function launch_few!(y, w, xs, variant::Val)
-    backend = KA.get_backend(y)
-    ndrange = cld(w.M, AnviLLM.FEW_ROWS) * AnviLLM.FEW_WG
-    AnviLLM.few_kernel!(backend, AnviLLM.FEW_WG)(y, w.data, xs, nothing, w.fmt, variant, T, w.M, 0, Val(w.K), Val(w.M), Val(16), backend; ndrange)
-    return y
-end
-
 # Median µs per element of `ws` of `launch(w)` over all of `ws` under one synchronization.
 function time_launches(launch, ws, backend)
     ts = map(1:(WARM + SAMPLES)) do _
@@ -155,6 +72,37 @@ function time_launches(launch, ws, backend)
         (time_ns() - t0) / 1.0e3 / length(ws)
     end
     return median(ts[(WARM + 1):end])
+end
+
+@inline bits(v::NTuple{8, Float16}) = xor(map(t -> UInt32(reinterpret(UInt16, t)), v)...)
+@inline bits(v::NTuple{8, Float32}) = xor(map(bits, v)...)
+
+# `k` and the loads of `few_unit` for unit `u` of a lane of column `r` and half `h`: the parts of its 16 values of
+# each sub-block when `has`, and the sums of its 8 columns.
+@inline function stream_x_word(k, fmt, xs, u, r, h, has, T, K)
+    xo = r * K + u * AnviLLM.block_elems(fmt)
+    k = few_fold(k, Val(8)) do k, s
+        @inline
+        a0 = has ? few_planes(xs, xo + 32s + 8h) : few_zero_planes()
+        a1 = has ? few_planes(xs, xo + 32s + 16 + 8h) : few_zero_planes()
+        xor(k, bits(a0[1]), bits(a0[2]), bits(a1[1]), bits(a1[2]))
+    end
+    return few_fold((k, v) -> xor(k, bits(few_sums8(xs, T, K, min(8h + v, T - 1), u))), k, Val(8))
+end
+
+@inline AnviLLM.few_lane_unit(::Val{:stream}, acc, fmt, w, xs, pair, base, u, r, h, has, T, k::Val, loads::Val, backend) =
+    put(acc, stream_word(fmt, w, base, h))
+@inline AnviLLM.few_lane_unit(::Val{:stream_x}, acc, fmt, w, xs, pair, base, u, r, h, has, T, ::Val{K}, loads::Val, backend) where {K} =
+    put(acc, stream_x_word(stream_word(fmt, w, base, h), fmt, xs, u, r, h, has, T, K))
+
+# `few_kernel!` on `w` and the scratch `xs` with `variant` and the load order `loads`, launched as `matmul_few!`
+# launches it.
+function launch_few!(y, w, xs, variant::Val, loads::Val)
+    backend = KA.get_backend(y)
+    ndrange = cld(w.M, AnviLLM.FEW_ROWS) * AnviLLM.FEW_WG
+    H = T <= 8 ? 8 : 16
+    AnviLLM.few_kernel!(backend, AnviLLM.FEW_WG)(y, w.data, xs, nothing, w.fmt, variant, T, w.M, 0, Val(w.K), Val(w.M), Val(H), loads, backend; ndrange)
+    return y
 end
 
 # The ABLATE lines of one shape. Returns the device arrays, which the caller keeps: freeing them before the next
@@ -168,22 +116,24 @@ function ablate(name, K, M, isdown, DevArray)
     x = DevArray(randn(rng, Float32, K * T))
     y = DevArray(zeros(Float32, M * T))
     up = isdown ? DevArray(randn(rng, Float32, K * T)) : nothing
-    scratch = isdown ? DevArray(zeros(Int8, AnviLLM.few_scratch_length(ws[1], T, Val(:f16x2)))) : nothing
+    scratch = DevArray(zeros(Int8, AnviLLM.few_scratch_length(ws[1], T, Val(:f16x2))))
     pair = isdown ? (up, AnviLLM.silu_glu) : nothing
     full(w) = AnviLLM.matmul_few!(y, w, x, T, Val(:f16x2); pair, scratch)
-    # The scratch holds `few_pre_kernel!`'s output after the first `full`.
+    # The scratch holds `few_pre!`'s output after the first `full`.
     y1 = Array(full(ws[1]))
-    xs = isdown ? scratch : x
     all(isfinite, y1) && any(!iszero, y1) || error("$name: the product is not finite and nonzero")
     Array(full(ws[end])) == y1 || error("$name: the last weight copy gives another product than the first")
-    Array(launch_few!(y, ws[1], xs, Val(:copy))) == y1 || error("$name: cut_unit with the kernel's parts, quants and minimum term differs from few_unit")
+    for loads in (Val(:step), Val(:hoist))
+        Array(launch_few!(y, ws[1], scratch, Val(:f16x2), loads)) == y1 || error("$name: $loads gives another product than matmul_few!")
+    end
     floor_us = sizeof(wh) / (FLOOR_GBPS * 1.0e3)
     line(variant, us) = (@printf("ABLATE %s %s %d %.1f %.1f\n", name, variant, COPIES, us, floor_us); flush(stdout))
     line("full", time_launches(full, ws, backend))
-    isdown && line("pre", time_launches(_ -> AnviLLM.few_pre_kernel!(backend, 256)(scratch, x, pair, T * K; ndrange = T * K), ws, backend))
-    line("few", time_launches(w -> launch_few!(y, w, xs, Val(:f16x2)), ws, backend))
+    line("pre", time_launches(_ -> AnviLLM.few_pre!(scratch, x, pair, T, K), ws, backend))
+    line("step", time_launches(w -> launch_few!(y, w, scratch, Val(:f16x2), Val(:step)), ws, backend))
+    line("hoist", time_launches(w -> launch_few!(y, w, scratch, Val(:f16x2), Val(:hoist)), ws, backend))
     for v in CUTS
-        line(v, time_launches(w -> launch_few!(y, w, xs, Val(v)), ws, backend))
+        line(v, time_launches(w -> launch_few!(y, w, scratch, Val(v), Val(:step)), ws, backend))
     end
     return ws, x, y, up, scratch
 end
@@ -225,10 +175,12 @@ function selfcheck()
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    if "--selfcheck" in ARGS
+    if ARGS == ["--selfcheck"]
         selfcheck()
-    else
+    elseif isempty(ARGS)
         @eval using AMDGPU
         @eval main(ROCArray)
+    else
+        error("unknown arguments $ARGS: use --selfcheck or none")
     end
 end

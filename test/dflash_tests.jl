@@ -978,7 +978,7 @@ end
                 act = gated ? (g -> g / (1 + exp(-g))).(Float64.(x)) .* Float64.(u) : Float64.(x)
                 scratch = (;
                     packed = DevArray(zeros(Float16, AnviLLM.matmul_scratch_length(qw.fmt, K, T))), act = DevArray(zeros(Float32, K * T)),
-                    few = DevArray(zeros(Int8, 4 * K * T)),
+                    few = DevArray(zeros(Int8, AnviLLM.few_scratch_length(qw, T, AnviLLM.FEW_VARIANT))),
                 )
                 for route in (:tile, :cols, :few)
                     AnviLLM.route_available(route, qw, T, backend) || continue

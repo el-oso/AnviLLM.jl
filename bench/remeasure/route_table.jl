@@ -7,18 +7,20 @@
 # its few-column rows from G3_few_pre.log only.
 #   X5_route_all_T.log: `ROUTE set name fmt K M T path µs bytes floor_µs ratio` (paths tile, cols, few; every T in 1:16,
 #   the down product with its pair), and X5b_cols_over8.log (the same lines for `cols_project!` at T in 9:16 on every shape).
-# When X5 exists the X5 files are the only source: the table is every shape and T, fastest path.
+#   T3r_route_all_T.log: the same `ROUTE` lines, every path at every T in 1:16 from one run.
+# When T3r exists it is the only source, else the X5 files when X5 exists: the table is every shape and T, fastest path.
 const DIR = joinpath(@__DIR__, "dflash7b")
 const PAIRED = (19968, 6656)
 best = Dict{Tuple{String, Int, Int, Int}, NamedTuple}()
-const X5 = filter(isfile, [joinpath(DIR, "X5_route_all_T.log"), joinpath(DIR, "X5b_cols_over8.log")])
+const T3R = joinpath(DIR, "T3r_route_all_T.log")
+const X5 = isfile(T3R) ? [(:T3r, T3R)] : filter(((_, file),) -> isfile(file), [(:X5, joinpath(DIR, "X5_route_all_T.log")), (:X5b, joinpath(DIR, "X5b_cols_over8.log"))])
 function offer!(key, route, us, log)
     cur = get(best, key, nothing)
     return (isnothing(cur) || us < cur.us) && (best[key] = (; route, us, log))
 end
-for (i, file) in enumerate(X5), l in eachline(file)
+for (tag, file) in X5, l in eachline(file)
     f = split(l)
-    f[1] == "ROUTE" && offer!((f[4], parse(Int, f[5]), parse(Int, f[6]), parse(Int, f[7])), Symbol(f[8]), parse(Float64, f[9]), i == 1 ? :X5 : :X5b)
+    f[1] == "ROUTE" && offer!((f[4], parse(Int, f[5]), parse(Int, f[6]), parse(Int, f[7])), Symbol(f[8]), parse(Float64, f[9]), tag)
 end
 for l in (isempty(X5) ? eachline(joinpath(DIR, "G0_products.log")) : String[])
     f = split(l)

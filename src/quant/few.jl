@@ -14,10 +14,12 @@
 # - `Val(:int8)`: a pass (`few_quant_kernel!`) rounds each 32 values of a column to `Int8` with
 #   one `Float32` scale and stores the scaled sum of the rounded values; the tile multiply is
 #   `mma_tile_i8`, exact in `Int32`, and the minimum term is `dmin * m` times the stored sum.
-# - `Val(:f16x2)`: the lanes read the `Float32` activations and split each into two `Float16`
-#   parts (`tile_parts`), two tile multiplies per 16-value step. The minimum term is one more
-#   pair of tile multiplies per unit: the lanes' sums of their 16 values of each sub-block times
-#   the row's 8 sub-block minimums `m`, then `dmin`.
+# - `Val(:f16x2)`: a pass (`few_pre_kernel!`) splits each activation into two `Float16` parts
+#   (`mma_parts`) and stores the `Float32` sum of each 32 values of a column; the lanes read
+#   the parts, two tile multiplies per 16-value step. The minimum term is `dmin` times the
+#   row's 8 sub-block minimums `m` times the stored sums, in `Float32`. With `Val(:hoist)` a
+#   lane issues a unit's 16 loads of parts before its first tile multiply, with `Val(:step)`
+#   each sub-block's 2 before that sub-block's (`few_loads`).
 # With at most 8 columns (`H = 8`), the lanes of columns 8 to 15 load no activations.
 
 const FEW_ROWS = 16
@@ -26,6 +28,8 @@ const FEW_COLS = 3:16
 # The few-column variant DFlash multiplies with.
 const FEW_VARIANT = Val(:f16x2)
 const FEW_WG = 32 * FEW_WAVES
+# Workgroup size of the activation passes (`few_quant_kernel!`, `few_pre_kernel!`).
+const FEW_PRE_WG = 256
 # Bytes of one unit of `Val(:int8)` activations: for each of the 8 sub-blocks, 16 columns of 32
 # quants, then the 8 × 16 scales and the 8 × 16 scaled sums (`Float32`).
 const FEW_UNIT_BYTES = 8 * 16 * 32 + 2 * 8 * 16 * 4
@@ -54,18 +58,24 @@ few_format(::Q4KFormat) = true
 Whether `matmul_few!` multiplies a `fmt` weight on `backend`: a format with a few-column
 kernel, on a backend with `mma_tile` and `mma_tile_i8` and 32-lane wavefronts.
 """
-has_few(backend, fmt) = few_format(fmt) && has_mma_tile(backend) && has_mma_tile_i8(backend) && default_reduction_width(backend) == 32
+has_few(backend, fmt) = few_format(fmt) && few_backend(backend)
+few_backend(backend) = has_mma_tile(backend) && has_mma_tile_i8(backend) && default_reduction_width(backend) == 32
 
 """
     few_scratch_length(w, T, variant) -> Int
 
 Length of the activation scratch `matmul_few!` needs: for `Val(:int8)`, `Int8` values holding
 the activations rounded per 32 values with their scales and sums; for `Val(:f16x2)`, `Int8`
-values holding the `T` columns of activations as `Float32`, which a call with a `pair` needs.
+values holding the `T` columns of activations as two `Float16` parts each (`4 * T * w.K`
+bytes), then the `Float32` sum of each 32 values of each column.
 """
 few_scratch_length(w, T::Integer, ::Val{:int8}) = w.K ÷ block_elems(w.fmt) * FEW_UNIT_BYTES
-few_scratch_length(w, T::Integer, ::Val{:f16x2}) = 4 * T * w.K
+few_scratch_length(w, T::Integer, ::Val{:f16x2}) = 4 * T * w.K + 4 * T * (w.K ÷ 32)
 few_scratch_length(w, T::Integer, v::Val) = throw(ArgumentError(lazy"unknown few-column variant $v: use Val(:int8) or Val(:f16x2)"))
+
+# The longest `FEW_VARIANT` scratch a `T`-column product of one of the weights `ws` needs; a weight
+# whose format has no few-column kernel needs none.
+few_scratch(ws, T::Integer) = maximum(w -> few_format(w.fmt) ? few_scratch_length(w, T, FEW_VARIANT) : 0, ws; init = 0)
 
 # --- Per-lane pieces, shared with the host emulation in the tests ------------------------
 
@@ -92,10 +102,34 @@ end
 # The 8 bytes of two words as `Float16` values.
 @inline few_f16(ws::NTuple{2, UInt32}) = ntuple(k -> Float16((ws[(k - 1) ÷ 4 + 1] >> (8 * ((k - 1) % 4))) & 0xff), Val(8))
 
-# 8 activations after `i0`, as a 16-byte-aligned vector load: from `x`, or from the `Float32`
-# activations `few_pre_kernel!` leaves in an `Int8` scratch.
-@inline few_x8(x, ::Nothing, i0) = vload8(x, i0)
-@inline few_x8(xs::AbstractVector{Int8}, ::Nothing, i0) = few_f32x8(xs, 4i0)
+# The two `Float16` parts of the 8 activations after `i0` (a multiple of 8) in a `Val(:f16x2)`
+# scratch: 32 bytes at byte `4i0`, the 8 first parts and then the 8 second parts.
+@inline function few_planes(xs, i0)
+    p = reinterpret(Core.LLVMPtr{NTuple{16, VecElement{Float16}}, 1}, pointer(xs))
+    v = unsafe_load(p, i0 ÷ 8 + 1, Val(16))
+    return (ntuple(k -> v[k].value, Val(8)), ntuple(k -> v[k + 8].value, Val(8)))
+end
+@inline few_zero_planes() = (ntuple(_ -> Float16(0), Val(8)), ntuple(_ -> Float16(0), Val(8)))
+
+# The `Float32` sum of a sub-block's 32 activations, added in pairs (5 roundings deep): its error enters the
+# minimum term of every output of the column.
+@inline few_sub_sum(v::NTuple{32, Float32}) = few_halve(few_halve(few_halve(few_halve(few_halve(v)))))[1]
+@inline few_halve(v::NTuple{N, Float32}) where {N} = ntuple(i -> v[2i - 1] + v[2i], Val(N ÷ 2))
+
+# The stored sums of the 8 sub-blocks of unit `u` of column `col`, in a `Val(:f16x2)` scratch
+# of `T` columns of `K` activations: after the parts, column after column.
+@inline few_sums8(xs, T, K, col, u) = few_f32x8(xs, 4 * T * K + 4 * (col * (K ÷ 32) + 8u))
+
+# When a `Val(:f16x2)` lane issues a unit's loads of activation parts: `Val(:hoist)`, all before
+# the unit's first tile multiply, for the gated product; `Val(:step)`, each sub-block's before
+# its own, otherwise.
+few_loads(::Nothing) = Val(:step)
+few_loads(pair) = Val(:hoist)
+@inline few_loader(load, ::Val{:step}) = load
+@inline function few_loader(load, ::Val{:hoist})
+    loaded = ntuple(s -> load(s - 1), Val(8))
+    return s -> loaded[s + 1]
+end
 
 # `f(…f(f(acc, 0), 1)…, N - 1)`, written out: a recursion over the steps would defeat inference.
 @generated function few_fold(f, acc, ::Val{N}) where {N}
@@ -106,28 +140,35 @@ end
     return Expr(:block, Expr(:meta, :inline), ex)
 end
 
-# One unit's products added to the lane's sums `acc`, `Val(:f16x2)`: `base` is the row's block,
-# `xo` the 0-based index of the unit's first activation of the lane's column, which it reads when
-# `has`. Per sub-block: four tile multiplies (two steps, two parts) into a fresh sum, scaled by
-# `d * sc` into `acc`; then the minimum term of the whole unit.
-@inline function few_unit(::Val{:f16x2}, acc, fmt, w, x, pair, base, xo, h, has, backend)
+# One unit's products added to the lane's sums `acc`, `Val(:f16x2)`: `base` is the row's block
+# of unit `u`, `xs` the scratch of `T` columns of `K` activations, of which the lane reads the
+# parts of column `r` when `has`. Per sub-block: four tile multiplies (two steps, two parts) into
+# a fresh sum, scaled by `d * sc` into `acc`; then the minimum term of the whole unit, for each
+# of the lane's 8 columns the row's `m` times that column's stored sums. A column past `T`
+# takes column `T - 1`'s sums: its result is not stored.
+@inline function few_unit(::Val{:f16x2}, acc, fmt, w, xs, base, u, r, h, has, T, ::Val{K}, loads::Val, backend) where {K}
     d, dmin, sm = few_head(fmt, w, base)
     q = ntuple(j -> few_qwords(fmt, w, base, j - 1, h), Val(4))
-    acc, ps = few_fold((acc, zero8()), Val(8)) do (acc, ps), s
+    xo = r * K + u * block_elems(fmt)
+    ld = few_loader(loads) do s
+        @inline
+        has ? (few_planes(xs, xo + 32s + 8h), few_planes(xs, xo + 32s + 16 + 8h)) : (few_zero_planes(), few_zero_planes())
+    end
+    acc = few_fold(acc, Val(8)) do acc, s
         @inline
         j, n = divrem(s, 2)
-        x0 = has ? few_x8(x, pair, xo + 32s + 8h) : zero8()
-        x1 = has ? few_x8(x, pair, xo + 32s + 16 + 8h) : zero8()
-        c = mma_parts_sum(tile_parts(x0), (few_f16(few_nibbles(q[j + 1][1], n)),), zero8(), backend)
-        c = mma_parts_sum(tile_parts(x1), (few_f16(few_nibbles(q[j + 1][2], n)),), c, backend)
+        a0, a1 = ld(s)
+        c = mma_parts_sum(a0, (few_f16(few_nibbles(q[j + 1][1], n)),), zero8(), backend)
+        c = mma_parts_sum(a1, (few_f16(few_nibbles(q[j + 1][2], n)),), c, backend)
         dsc = d * sm[s + 1][1]
-        (map((a, ci) -> muladd(dsc, ci, a), acc, c), Base.setindex(ps, (sum(x0) + sum(x1)) * 0.0625f0, s + 1))
+        map((a, ci) -> muladd(dsc, ci, a), acc, c)
     end
-    # A's column `8h + s` is this lane's sum of sub-block `s` divided by 16, B's row `8h + s` its
-    # row's `m`: the product sums both halves' sums of each sub-block times `m`. The division keeps a
-    # sum of 16 values below 65504 in `Float16` wherever the values are.
-    cm = mma_parts_sum(tile_parts(ps), (map(t -> Float16(t[2]), sm),), zero8(), backend)
-    return map((a, ci) -> muladd(-16dmin, ci, a), acc, cm)
+    cm = ntuple(Val(8)) do v
+        @inline
+        S = few_sums8(xs, T, K, min(8h + v - 1, T - 1), u)
+        few_fold((c, s) -> muladd(sm[s + 1][2], S[s + 1], c), 0.0f0, Val(8))
+    end
+    return map((a, ci) -> muladd(-dmin, ci, a), acc, cm)
 end
 
 # One unit, `Val(:int8)`: `xs` is the rounded activations, `ub` the unit's first byte there.
@@ -158,7 +199,7 @@ end
 # The sums of lane `lane` of wavefront `wave` of the workgroup whose first row is `row0`: its row
 # `row0 + lane % 16` (the last row for lanes past `M`) times the columns `8 * (lane ÷ 16) .+ (0:7)`,
 # over the wavefront's units.
-@inline function few_lane(variant::Val, fmt, w, xs, pair, row0, wave, lane, T, ::Val{K}, ::Val{M}, ::Val{H}, backend) where {K, M, H}
+@inline function few_lane(variant::Val, fmt, w, xs, pair, row0, wave, lane, T, ::Val{K}, ::Val{M}, ::Val{H}, loads::Val, backend) where {K, M, H}
     NU = K ÷ block_elems(fmt)
     r = lane % 16
     h = lane ÷ 16
@@ -168,14 +209,14 @@ end
     u = wave
     while u < NU
         base = (row * NU + u) * block_stride(fmt)
-        acc = few_lane_unit(variant, acc, fmt, w, xs, pair, base, u, r, h, has, Val(K), backend)
+        acc = few_lane_unit(variant, acc, fmt, w, xs, pair, base, u, r, h, has, T, Val(K), loads, backend)
         u += FEW_WAVES
     end
     return acc
 end
-@inline few_lane_unit(v::Val{:f16x2}, acc, fmt, w, x, pair, base, u, r, h, has, ::Val{K}, backend) where {K} =
-    few_unit(v, acc, fmt, w, x, pair, base, r * K + u * block_elems(fmt), h, has, backend)
-@inline few_lane_unit(v::Val{:int8}, acc, fmt, w, xs, pair, base, u, r, h, has, ::Val{K}, backend) where {K} =
+@inline few_lane_unit(v::Val{:f16x2}, acc, fmt, w, xs, pair, base, u, r, h, has, T, k::Val, loads::Val, backend) =
+    few_unit(v, acc, fmt, w, xs, base, u, r, h, has, T, k, loads, backend)
+@inline few_lane_unit(v::Val{:int8}, acc, fmt, w, xs, pair, base, u, r, h, has, T, k::Val, loads::Val, backend) =
     few_unit(v, acc, fmt, w, xs, pair, base, u * FEW_UNIT_BYTES, h, has, r, backend)
 
 # Wavefronts 1 to 3 leave their sums in `part`; wavefront 0 adds them to its own in wavefront order.
@@ -200,13 +241,13 @@ end
     return nothing
 end
 
-@kernel function few_kernel!(y, w, xs, pair, fmt, variant, T, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{H}, backend) where {K, M, H}
+@kernel function few_kernel!(y, w, xs, pair, fmt, variant, T, ldy, yoff, ::Val{K}, ::Val{M}, ::Val{H}, loads, backend) where {K, M, H}
     li = @index(Local, Linear)
     g = @index(Group, Linear)
     wave, lane = divrem(li - 1, 32)
     part = @localmem Float32 (3 * 8 * 32,)
     row0 = (g - 1) * FEW_ROWS
-    acc = few_lane(variant, fmt, w, xs, pair, row0, wave, lane, T, Val(K), Val(M), Val(H), backend)
+    acc = few_lane(variant, fmt, w, xs, pair, row0, wave, lane, T, Val(K), Val(M), Val(H), loads, backend)
     few_park!(part, acc, wave, lane)
     @synchronize
     if iszero(wave)
@@ -214,15 +255,36 @@ end
     end
 end
 
-# `f(x[i], u[i])` as `Float32` at byte `4(i - 1)` of `xs`, for `Val(:f16x2)` with a pair: the product
-# kernel reads only `Float32` activations.
-@kernel function few_pre_kernel!(xs, x, pair, n)
+# `Val(:f16x2)`'s activations: one thread per 32 values of a column (`nsub` of them, column after
+# column), see `few_pre_sub!`.
+@kernel function few_pre_kernel!(xs, x, pair, nsub)
     i = @index(Global, Linear)
-    i <= n && few_pre_store!(xs, x, pair, i)
+    i <= nsub && few_pre_sub!(xs, x, pair, i - 1, nsub)
 end
-@inline function few_pre_store!(xs, x, pair, i)
-    unsafe_store!(reinterpret(Core.LLVMPtr{Float32, 1}, pointer(xs)), mm_value(x, pair, i), i)
+
+# The activations `32i .+ (1:32)` (`f(x, u)` with a pair) into the scratch `xs` of `nsub`
+# sub-blocks: each 8 values as their 8 first `Float16` parts and then their 8 second parts
+# (`mma_parts`), value `j` (0-based) at `Float16` positions `16 * (j ÷ 8) + j % 8` and 8 further;
+# and their `Float32` sum at byte `128nsub + 4i`, after all the parts.
+@inline function few_pre_sub!(xs, x, pair, i, nsub)
+    v = ntuple(k -> mm_value(x, pair, 32i + k), Val(32))
+    p16 = reinterpret(Core.LLVMPtr{Float16, 1}, pointer(xs))
+    ntuple(Val(32)) do k
+        hi, lo = mma_parts(v[k])
+        o = 64i + 16 * ((k - 1) ÷ 8) + (k - 1) % 8
+        unsafe_store!(p16, hi, o + 1)
+        unsafe_store!(p16, lo, o + 9)
+        nothing
+    end
+    unsafe_store!(reinterpret(Core.LLVMPtr{Float32, 1}, pointer(xs)), few_sub_sum(v), 32nsub + i + 1)
     return nothing
+end
+
+# `Val(:f16x2)`'s scratch for `T` columns of `K` activations `x` (`f.(x, u)` with `pair = (u, f)`).
+function few_pre!(scratch, x, pair, T, K)
+    nsub = Int(T * K ÷ 32)
+    few_pre_kernel!(get_backend(scratch), FEW_PRE_WG)(scratch, x, pair, nsub; ndrange = nsub)
+    return scratch
 end
 
 # `Val(:int8)`'s activations: column `t`'s sub-block `s` of unit `u` (thread `(u * 8 + s) * T + t`)
@@ -283,12 +345,11 @@ end
 of `x`, with `3 <= T <= 16`, on a backend with [`has_few`](@ref) for `w.fmt`. With
 `pair = (u, f)` the activations are `f.(x, u)`.
 
-`variant` is `Val(:int8)`, which rounds each 32 activations to `Int8` with a `Float32` scale
-into `scratch` (an `Int8` vector of at least [`few_scratch_length`](@ref) values) before the
-products, or `Val(:f16x2)`, which multiplies the activations as two `Float16` parts each. With a
-`pair`, `Val(:f16x2)` first forms `f.(x, u)` in `scratch` (an `Int8` vector of at least
-`few_scratch_length` values); without one it does not use `scratch`, which may be `nothing`.
-`FEW_VARIANT` is the variant DFlash uses.
+`variant` is `Val(:int8)`, which rounds each 32 activations to `Int8` with a `Float32` scale,
+or `Val(:f16x2)`, which multiplies the activations as two `Float16` parts each. Either forms
+its activations in `scratch` (a 16-byte-aligned `Int8` vector of at least
+[`few_scratch_length`](@ref) values) before the products. `FEW_VARIANT` is the variant DFlash
+uses.
 
 For `Val(:f16x2)` the activations must lie below 65504 in magnitude: they enter the tile as
 `Float16` parts. `Val(:int8)` takes any finite activations; a 32-value block whose largest
@@ -318,18 +379,12 @@ function matmul_few!(
     ndrange = cld(M, FEW_ROWS) * FEW_WG
     if variant === Val(:int8)
         few_check_scratch(scratch, few_scratch_length(w, T, variant), "Val(:int8)")
-        few_quant_kernel!(backend, 256)(scratch, x, pair, Int(T), Val(Int(K)); ndrange = nu * 8 * T)
-        few_kernel!(backend, FEW_WG)(y, w.data, scratch, nothing, fmt, variant, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(H), backend; ndrange)
+        few_quant_kernel!(backend, FEW_PRE_WG)(scratch, x, pair, Int(T), Val(Int(K)); ndrange = nu * 8 * T)
     else
-        if isnothing(pair)
-            iszero(UInt(pointer(x)) % 16) || throw(ArgumentError("x must be 16-byte aligned"))
-            few_kernel!(backend, FEW_WG)(y, w.data, x, nothing, fmt, variant, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(H), backend; ndrange)
-        else
-            few_check_scratch(scratch, few_scratch_length(w, T, variant), "Val(:f16x2) with a pair")
-            few_pre_kernel!(backend, 256)(scratch, x, pair, Int(T * K); ndrange = T * K)
-            few_kernel!(backend, FEW_WG)(y, w.data, scratch, nothing, fmt, variant, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(H), backend; ndrange)
-        end
+        few_check_scratch(scratch, few_scratch_length(w, T, variant), "Val(:f16x2)")
+        few_pre!(scratch, x, pair, T, K)
     end
+    few_kernel!(backend, FEW_WG)(y, w.data, scratch, nothing, fmt, variant, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(H), few_loads(pair), backend; ndrange)
     return y
 end
 
@@ -345,168 +400,169 @@ const ROUTE_LOGS = (
     G3pre = "bench/remeasure/dflash7b/G3_few_pre.log",
     X5 = "bench/remeasure/dflash7b/X5_route_all_T.log",
     X5b = "bench/remeasure/dflash7b/X5b_cols_over8.log",
+    T3r = "bench/remeasure/dflash7b/T3r_route_all_T.log",
 )
 const PRODUCT_ROUTES = Dict{Tuple{Symbol, Int, Int, Int}, @NamedTuple{route::Symbol, us::Float64, log::Symbol}}(
-    (:BF16Format, 6656, 256, 1) => (route = :cols, us = 40.5, log = :X5),
-    (:BF16Format, 6656, 256, 2) => (route = :cols, us = 41.1, log = :X5),
-    (:BF16Format, 6656, 256, 3) => (route = :cols, us = 44.8, log = :X5),
-    (:BF16Format, 6656, 256, 4) => (route = :cols, us = 46.5, log = :X5),
-    (:BF16Format, 6656, 256, 5) => (route = :cols, us = 52.2, log = :X5),
-    (:BF16Format, 6656, 256, 6) => (route = :cols, us = 52.0, log = :X5),
-    (:BF16Format, 6656, 256, 7) => (route = :cols, us = 56.2, log = :X5),
-    (:BF16Format, 6656, 256, 8) => (route = :cols, us = 58.6, log = :X5),
-    (:BF16Format, 6656, 256, 9) => (route = :cols, us = 61.7, log = :X5b),
-    (:BF16Format, 6656, 256, 10) => (route = :cols, us = 61.7, log = :X5b),
-    (:BF16Format, 6656, 256, 11) => (route = :cols, us = 67.7, log = :X5b),
-    (:BF16Format, 6656, 256, 12) => (route = :cols, us = 69.1, log = :X5b),
-    (:BF16Format, 6656, 256, 13) => (route = :cols, us = 74.3, log = :X5b),
-    (:BF16Format, 6656, 256, 14) => (route = :cols, us = 74.8, log = :X5b),
-    (:BF16Format, 6656, 256, 15) => (route = :cols, us = 78.7, log = :X5b),
-    (:BF16Format, 6656, 256, 16) => (route = :cols, us = 79.9, log = :X5b),
-    (:BF16Format, 6656, 1664, 1) => (route = :cols, us = 52.9, log = :X5),
-    (:BF16Format, 6656, 1664, 2) => (route = :cols, us = 55.7, log = :X5),
-    (:BF16Format, 6656, 1664, 3) => (route = :cols, us = 67.6, log = :X5),
-    (:BF16Format, 6656, 1664, 4) => (route = :cols, us = 74.1, log = :X5),
-    (:BF16Format, 6656, 1664, 5) => (route = :cols, us = 102.8, log = :X5),
-    (:BF16Format, 6656, 1664, 6) => (route = :cols, us = 113.8, log = :X5),
-    (:BF16Format, 6656, 1664, 7) => (route = :tile, us = 139.9, log = :X5),
-    (:BF16Format, 6656, 1664, 8) => (route = :tile, us = 139.1, log = :X5),
-    (:BF16Format, 6656, 1664, 9) => (route = :tile, us = 139.2, log = :X5),
-    (:BF16Format, 6656, 1664, 10) => (route = :tile, us = 140.7, log = :X5),
-    (:BF16Format, 6656, 1664, 11) => (route = :tile, us = 139.9, log = :X5),
-    (:BF16Format, 6656, 1664, 12) => (route = :tile, us = 131.4, log = :X5),
-    (:BF16Format, 6656, 1664, 13) => (route = :tile, us = 131.4, log = :X5),
-    (:BF16Format, 6656, 1664, 14) => (route = :tile, us = 131.6, log = :X5),
-    (:BF16Format, 6656, 1664, 15) => (route = :tile, us = 131.1, log = :X5),
-    (:BF16Format, 6656, 1664, 16) => (route = :tile, us = 131.3, log = :X5),
-    (:Q4KFormat, 4096, 6656, 1) => (route = :cols, us = 50.3, log = :X5),
-    (:Q4KFormat, 4096, 6656, 2) => (route = :cols, us = 53.2, log = :X5),
-    (:Q4KFormat, 4096, 6656, 3) => (route = :cols, us = 58.1, log = :X5),
-    (:Q4KFormat, 4096, 6656, 4) => (route = :cols, us = 63.6, log = :X5),
-    (:Q4KFormat, 4096, 6656, 5) => (route = :cols, us = 66.3, log = :X5),
-    (:Q4KFormat, 4096, 6656, 6) => (route = :cols, us = 71.7, log = :X5),
-    (:Q4KFormat, 4096, 6656, 7) => (route = :few, us = 71.7, log = :X5),
-    (:Q4KFormat, 4096, 6656, 8) => (route = :few, us = 72.5, log = :X5),
-    (:Q4KFormat, 4096, 6656, 9) => (route = :few, us = 72.4, log = :X5),
-    (:Q4KFormat, 4096, 6656, 10) => (route = :few, us = 72.3, log = :X5),
-    (:Q4KFormat, 4096, 6656, 11) => (route = :few, us = 72.2, log = :X5),
-    (:Q4KFormat, 4096, 6656, 12) => (route = :few, us = 72.8, log = :X5),
-    (:Q4KFormat, 4096, 6656, 13) => (route = :few, us = 73.2, log = :X5),
-    (:Q4KFormat, 4096, 6656, 14) => (route = :few, us = 72.7, log = :X5),
-    (:Q4KFormat, 4096, 6656, 15) => (route = :few, us = 73.1, log = :X5),
-    (:Q4KFormat, 4096, 6656, 16) => (route = :few, us = 73.9, log = :X5),
-    (:Q4KFormat, 6656, 256, 1) => (route = :cols, us = 37.3, log = :X5),
-    (:Q4KFormat, 6656, 256, 2) => (route = :cols, us = 37.8, log = :X5),
-    (:Q4KFormat, 6656, 256, 3) => (route = :cols, us = 38.6, log = :X5),
-    (:Q4KFormat, 6656, 256, 4) => (route = :cols, us = 45.8, log = :X5),
-    (:Q4KFormat, 6656, 256, 5) => (route = :cols, us = 48.1, log = :X5),
-    (:Q4KFormat, 6656, 256, 6) => (route = :cols, us = 51.3, log = :X5),
-    (:Q4KFormat, 6656, 256, 7) => (route = :cols, us = 52.6, log = :X5),
-    (:Q4KFormat, 6656, 256, 8) => (route = :few, us = 53.8, log = :X5),
-    (:Q4KFormat, 6656, 256, 9) => (route = :few, us = 49.7, log = :X5),
-    (:Q4KFormat, 6656, 256, 10) => (route = :few, us = 49.3, log = :X5),
-    (:Q4KFormat, 6656, 256, 11) => (route = :few, us = 49.4, log = :X5),
-    (:Q4KFormat, 6656, 256, 12) => (route = :few, us = 48.8, log = :X5),
-    (:Q4KFormat, 6656, 256, 13) => (route = :few, us = 47.1, log = :X5),
-    (:Q4KFormat, 6656, 256, 14) => (route = :few, us = 47.4, log = :X5),
-    (:Q4KFormat, 6656, 256, 15) => (route = :few, us = 47.4, log = :X5),
-    (:Q4KFormat, 6656, 256, 16) => (route = :few, us = 47.4, log = :X5),
-    (:Q4KFormat, 6656, 1024, 1) => (route = :cols, us = 43.2, log = :X5),
-    (:Q4KFormat, 6656, 1024, 2) => (route = :cols, us = 46.2, log = :X5),
-    (:Q4KFormat, 6656, 1024, 3) => (route = :cols, us = 49.4, log = :X5),
-    (:Q4KFormat, 6656, 1024, 4) => (route = :cols, us = 49.0, log = :X5),
-    (:Q4KFormat, 6656, 1024, 5) => (route = :few, us = 54.5, log = :X5),
-    (:Q4KFormat, 6656, 1024, 6) => (route = :few, us = 55.0, log = :X5),
-    (:Q4KFormat, 6656, 1024, 7) => (route = :few, us = 55.1, log = :X5),
-    (:Q4KFormat, 6656, 1024, 8) => (route = :few, us = 55.0, log = :X5),
-    (:Q4KFormat, 6656, 1024, 9) => (route = :few, us = 57.4, log = :X5),
-    (:Q4KFormat, 6656, 1024, 10) => (route = :few, us = 55.3, log = :X5),
-    (:Q4KFormat, 6656, 1024, 11) => (route = :few, us = 55.6, log = :X5),
-    (:Q4KFormat, 6656, 1024, 12) => (route = :few, us = 53.6, log = :X5),
-    (:Q4KFormat, 6656, 1024, 13) => (route = :few, us = 53.4, log = :X5),
-    (:Q4KFormat, 6656, 1024, 14) => (route = :few, us = 53.5, log = :X5),
-    (:Q4KFormat, 6656, 1024, 15) => (route = :few, us = 53.5, log = :X5),
-    (:Q4KFormat, 6656, 1024, 16) => (route = :few, us = 53.6, log = :X5),
-    (:Q4KFormat, 6656, 4096, 1) => (route = :cols, us = 49.6, log = :X5),
-    (:Q4KFormat, 6656, 4096, 2) => (route = :cols, us = 52.9, log = :X5),
-    (:Q4KFormat, 6656, 4096, 3) => (route = :cols, us = 57.3, log = :X5),
-    (:Q4KFormat, 6656, 4096, 4) => (route = :cols, us = 61.3, log = :X5),
-    (:Q4KFormat, 6656, 4096, 5) => (route = :cols, us = 64.2, log = :X5),
-    (:Q4KFormat, 6656, 4096, 6) => (route = :cols, us = 68.5, log = :X5),
-    (:Q4KFormat, 6656, 4096, 7) => (route = :cols, us = 72.9, log = :X5),
-    (:Q4KFormat, 6656, 4096, 8) => (route = :few, us = 75.6, log = :X5),
-    (:Q4KFormat, 6656, 4096, 9) => (route = :few, us = 75.6, log = :X5),
-    (:Q4KFormat, 6656, 4096, 10) => (route = :few, us = 75.7, log = :X5),
-    (:Q4KFormat, 6656, 4096, 11) => (route = :few, us = 75.9, log = :X5),
-    (:Q4KFormat, 6656, 4096, 12) => (route = :few, us = 75.9, log = :X5),
-    (:Q4KFormat, 6656, 4096, 13) => (route = :few, us = 76.7, log = :X5),
-    (:Q4KFormat, 6656, 4096, 14) => (route = :few, us = 76.3, log = :X5),
-    (:Q4KFormat, 6656, 4096, 15) => (route = :few, us = 76.1, log = :X5),
-    (:Q4KFormat, 6656, 4096, 16) => (route = :few, us = 76.7, log = :X5),
-    (:Q4KFormat, 6656, 19968, 1) => (route = :cols, us = 109.1, log = :X5),
-    (:Q4KFormat, 6656, 19968, 2) => (route = :cols, us = 121.3, log = :X5),
-    (:Q4KFormat, 6656, 19968, 3) => (route = :cols, us = 135.6, log = :X5),
-    (:Q4KFormat, 6656, 19968, 4) => (route = :cols, us = 160.1, log = :X5),
-    (:Q4KFormat, 6656, 19968, 5) => (route = :cols, us = 183.5, log = :X5),
-    (:Q4KFormat, 6656, 19968, 6) => (route = :cols, us = 200.4, log = :X5),
-    (:Q4KFormat, 6656, 19968, 7) => (route = :cols, us = 217.6, log = :X5),
-    (:Q4KFormat, 6656, 19968, 8) => (route = :few, us = 234.9, log = :X5),
-    (:Q4KFormat, 6656, 19968, 9) => (route = :few, us = 230.5, log = :X5),
-    (:Q4KFormat, 6656, 19968, 10) => (route = :few, us = 229.2, log = :X5),
-    (:Q4KFormat, 6656, 19968, 11) => (route = :few, us = 231.6, log = :X5),
-    (:Q4KFormat, 6656, 19968, 12) => (route = :few, us = 232.1, log = :X5),
-    (:Q4KFormat, 6656, 19968, 13) => (route = :few, us = 230.9, log = :X5),
-    (:Q4KFormat, 6656, 19968, 14) => (route = :few, us = 231.7, log = :X5),
-    (:Q4KFormat, 6656, 19968, 15) => (route = :few, us = 235.3, log = :X5),
-    (:Q4KFormat, 6656, 19968, 16) => (route = :few, us = 235.4, log = :X5),
-    (:Q4KFormat, 6656, 202048, 1) => (route = :cols, us = 1320.9, log = :X5),
-    (:Q4KFormat, 6656, 202048, 2) => (route = :cols, us = 1327.9, log = :X5),
-    (:Q4KFormat, 6656, 202048, 3) => (route = :cols, us = 1339.0, log = :X5),
-    (:Q4KFormat, 6656, 202048, 4) => (route = :cols, us = 1376.6, log = :X5),
-    (:Q4KFormat, 6656, 202048, 5) => (route = :cols, us = 1552.2, log = :X5),
-    (:Q4KFormat, 6656, 202048, 6) => (route = :cols, us = 1644.1, log = :X5),
-    (:Q4KFormat, 6656, 202048, 7) => (route = :cols, us = 1816.2, log = :X5),
-    (:Q4KFormat, 6656, 202048, 8) => (route = :few, us = 1975.1, log = :X5),
-    (:Q4KFormat, 6656, 202048, 9) => (route = :few, us = 2053.0, log = :X5),
-    (:Q4KFormat, 6656, 202048, 10) => (route = :few, us = 2092.0, log = :X5),
-    (:Q4KFormat, 6656, 202048, 11) => (route = :few, us = 2107.4, log = :X5),
-    (:Q4KFormat, 6656, 202048, 12) => (route = :few, us = 2123.3, log = :X5),
-    (:Q4KFormat, 6656, 202048, 13) => (route = :few, us = 2153.1, log = :X5),
-    (:Q4KFormat, 6656, 202048, 14) => (route = :few, us = 2177.0, log = :X5),
-    (:Q4KFormat, 6656, 202048, 15) => (route = :few, us = 2184.6, log = :X5),
-    (:Q4KFormat, 6656, 202048, 16) => (route = :few, us = 2202.4, log = :X5),
-    (:Q4KFormat, 19968, 6656, 1) => (route = :cols, us = 127.7, log = :X5),
-    (:Q4KFormat, 19968, 6656, 2) => (route = :cols, us = 133.0, log = :X5),
-    (:Q4KFormat, 19968, 6656, 3) => (route = :cols, us = 158.1, log = :X5),
-    (:Q4KFormat, 19968, 6656, 4) => (route = :cols, us = 181.6, log = :X5),
-    (:Q4KFormat, 19968, 6656, 5) => (route = :cols, us = 213.8, log = :X5),
-    (:Q4KFormat, 19968, 6656, 6) => (route = :few, us = 218.7, log = :X5),
-    (:Q4KFormat, 19968, 6656, 7) => (route = :few, us = 233.6, log = :X5),
-    (:Q4KFormat, 19968, 6656, 8) => (route = :few, us = 238.9, log = :X5),
-    (:Q4KFormat, 19968, 6656, 9) => (route = :few, us = 219.5, log = :X5),
-    (:Q4KFormat, 19968, 6656, 10) => (route = :few, us = 224.0, log = :X5),
-    (:Q4KFormat, 19968, 6656, 11) => (route = :few, us = 233.5, log = :X5),
-    (:Q4KFormat, 19968, 6656, 12) => (route = :few, us = 233.1, log = :X5),
-    (:Q4KFormat, 19968, 6656, 13) => (route = :few, us = 231.5, log = :X5),
-    (:Q4KFormat, 19968, 6656, 14) => (route = :few, us = 233.7, log = :X5),
-    (:Q4KFormat, 19968, 6656, 15) => (route = :few, us = 236.1, log = :X5),
-    (:Q4KFormat, 19968, 6656, 16) => (route = :few, us = 236.8, log = :X5),
-    (:Q4KFormat, 33280, 6656, 1) => (route = :cols, us = 249.1, log = :X5),
-    (:Q4KFormat, 33280, 6656, 2) => (route = :cols, us = 260.6, log = :X5),
-    (:Q4KFormat, 33280, 6656, 3) => (route = :cols, us = 292.0, log = :X5),
-    (:Q4KFormat, 33280, 6656, 4) => (route = :cols, us = 322.4, log = :X5),
-    (:Q4KFormat, 33280, 6656, 5) => (route = :cols, us = 381.9, log = :X5),
-    (:Q4KFormat, 33280, 6656, 6) => (route = :few, us = 400.3, log = :X5),
-    (:Q4KFormat, 33280, 6656, 7) => (route = :few, us = 400.2, log = :X5),
-    (:Q4KFormat, 33280, 6656, 8) => (route = :few, us = 403.4, log = :X5),
-    (:Q4KFormat, 33280, 6656, 9) => (route = :few, us = 412.8, log = :X5),
-    (:Q4KFormat, 33280, 6656, 10) => (route = :few, us = 401.4, log = :X5),
-    (:Q4KFormat, 33280, 6656, 11) => (route = :few, us = 396.2, log = :X5),
-    (:Q4KFormat, 33280, 6656, 12) => (route = :few, us = 391.1, log = :X5),
-    (:Q4KFormat, 33280, 6656, 13) => (route = :few, us = 392.4, log = :X5),
-    (:Q4KFormat, 33280, 6656, 14) => (route = :few, us = 407.7, log = :X5),
-    (:Q4KFormat, 33280, 6656, 15) => (route = :few, us = 406.0, log = :X5),
-    (:Q4KFormat, 33280, 6656, 16) => (route = :few, us = 405.4, log = :X5),
+    (:BF16Format, 6656, 256, 1) => (route = :cols, us = 40.6, log = :T3r),
+    (:BF16Format, 6656, 256, 2) => (route = :cols, us = 39.2, log = :T3r),
+    (:BF16Format, 6656, 256, 3) => (route = :cols, us = 45.2, log = :T3r),
+    (:BF16Format, 6656, 256, 4) => (route = :cols, us = 46.1, log = :T3r),
+    (:BF16Format, 6656, 256, 5) => (route = :cols, us = 50.5, log = :T3r),
+    (:BF16Format, 6656, 256, 6) => (route = :cols, us = 51.8, log = :T3r),
+    (:BF16Format, 6656, 256, 7) => (route = :cols, us = 56.0, log = :T3r),
+    (:BF16Format, 6656, 256, 8) => (route = :cols, us = 58.5, log = :T3r),
+    (:BF16Format, 6656, 256, 9) => (route = :cols, us = 65.2, log = :T3r),
+    (:BF16Format, 6656, 256, 10) => (route = :cols, us = 66.2, log = :T3r),
+    (:BF16Format, 6656, 256, 11) => (route = :cols, us = 67.0, log = :T3r),
+    (:BF16Format, 6656, 256, 12) => (route = :cols, us = 65.4, log = :T3r),
+    (:BF16Format, 6656, 256, 13) => (route = :cols, us = 69.2, log = :T3r),
+    (:BF16Format, 6656, 256, 14) => (route = :cols, us = 69.7, log = :T3r),
+    (:BF16Format, 6656, 256, 15) => (route = :cols, us = 73.8, log = :T3r),
+    (:BF16Format, 6656, 256, 16) => (route = :cols, us = 75.4, log = :T3r),
+    (:BF16Format, 6656, 1664, 1) => (route = :cols, us = 52.9, log = :T3r),
+    (:BF16Format, 6656, 1664, 2) => (route = :cols, us = 55.7, log = :T3r),
+    (:BF16Format, 6656, 1664, 3) => (route = :cols, us = 65.7, log = :T3r),
+    (:BF16Format, 6656, 1664, 4) => (route = :cols, us = 75.4, log = :T3r),
+    (:BF16Format, 6656, 1664, 5) => (route = :cols, us = 103.2, log = :T3r),
+    (:BF16Format, 6656, 1664, 6) => (route = :cols, us = 113.8, log = :T3r),
+    (:BF16Format, 6656, 1664, 7) => (route = :tile, us = 139.0, log = :T3r),
+    (:BF16Format, 6656, 1664, 8) => (route = :tile, us = 138.1, log = :T3r),
+    (:BF16Format, 6656, 1664, 9) => (route = :tile, us = 138.2, log = :T3r),
+    (:BF16Format, 6656, 1664, 10) => (route = :tile, us = 138.1, log = :T3r),
+    (:BF16Format, 6656, 1664, 11) => (route = :tile, us = 128.7, log = :T3r),
+    (:BF16Format, 6656, 1664, 12) => (route = :tile, us = 129.1, log = :T3r),
+    (:BF16Format, 6656, 1664, 13) => (route = :tile, us = 129.1, log = :T3r),
+    (:BF16Format, 6656, 1664, 14) => (route = :tile, us = 128.8, log = :T3r),
+    (:BF16Format, 6656, 1664, 15) => (route = :tile, us = 129.3, log = :T3r),
+    (:BF16Format, 6656, 1664, 16) => (route = :tile, us = 130.3, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 1) => (route = :cols, us = 50.4, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 2) => (route = :cols, us = 53.0, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 3) => (route = :cols, us = 58.0, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 4) => (route = :cols, us = 63.1, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 5) => (route = :few, us = 65.5, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 6) => (route = :few, us = 66.3, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 7) => (route = :few, us = 66.1, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 8) => (route = :few, us = 66.1, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 9) => (route = :few, us = 66.7, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 10) => (route = :few, us = 66.3, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 11) => (route = :few, us = 66.4, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 12) => (route = :few, us = 67.1, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 13) => (route = :few, us = 67.2, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 14) => (route = :few, us = 67.3, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 15) => (route = :few, us = 67.6, log = :T3r),
+    (:Q4KFormat, 4096, 6656, 16) => (route = :few, us = 70.0, log = :T3r),
+    (:Q4KFormat, 6656, 256, 1) => (route = :cols, us = 37.8, log = :T3r),
+    (:Q4KFormat, 6656, 256, 2) => (route = :cols, us = 39.0, log = :T3r),
+    (:Q4KFormat, 6656, 256, 3) => (route = :cols, us = 44.2, log = :T3r),
+    (:Q4KFormat, 6656, 256, 4) => (route = :cols, us = 48.1, log = :T3r),
+    (:Q4KFormat, 6656, 256, 5) => (route = :cols, us = 48.6, log = :T3r),
+    (:Q4KFormat, 6656, 256, 6) => (route = :cols, us = 50.1, log = :T3r),
+    (:Q4KFormat, 6656, 256, 7) => (route = :cols, us = 53.0, log = :T3r),
+    (:Q4KFormat, 6656, 256, 8) => (route = :cols, us = 54.3, log = :T3r),
+    (:Q4KFormat, 6656, 256, 9) => (route = :few, us = 58.1, log = :T3r),
+    (:Q4KFormat, 6656, 256, 10) => (route = :few, us = 57.5, log = :T3r),
+    (:Q4KFormat, 6656, 256, 11) => (route = :few, us = 57.6, log = :T3r),
+    (:Q4KFormat, 6656, 256, 12) => (route = :few, us = 55.3, log = :T3r),
+    (:Q4KFormat, 6656, 256, 13) => (route = :few, us = 55.9, log = :T3r),
+    (:Q4KFormat, 6656, 256, 14) => (route = :few, us = 55.7, log = :T3r),
+    (:Q4KFormat, 6656, 256, 15) => (route = :few, us = 56.0, log = :T3r),
+    (:Q4KFormat, 6656, 256, 16) => (route = :few, us = 56.3, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 1) => (route = :cols, us = 41.4, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 2) => (route = :cols, us = 43.0, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 3) => (route = :cols, us = 50.9, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 4) => (route = :cols, us = 53.6, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 5) => (route = :cols, us = 59.0, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 6) => (route = :few, us = 59.6, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 7) => (route = :few, us = 59.7, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 8) => (route = :few, us = 59.6, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 9) => (route = :few, us = 60.4, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 10) => (route = :few, us = 59.7, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 11) => (route = :few, us = 58.8, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 12) => (route = :few, us = 57.8, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 13) => (route = :few, us = 57.6, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 14) => (route = :few, us = 58.0, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 15) => (route = :few, us = 58.0, log = :T3r),
+    (:Q4KFormat, 6656, 1024, 16) => (route = :few, us = 57.9, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 1) => (route = :cols, us = 49.5, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 2) => (route = :cols, us = 52.9, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 3) => (route = :cols, us = 57.5, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 4) => (route = :cols, us = 61.1, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 5) => (route = :cols, us = 63.9, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 6) => (route = :cols, us = 68.6, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 7) => (route = :few, us = 69.0, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 8) => (route = :few, us = 69.8, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 9) => (route = :few, us = 69.7, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 10) => (route = :few, us = 70.1, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 11) => (route = :few, us = 70.0, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 12) => (route = :few, us = 69.9, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 13) => (route = :few, us = 70.7, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 14) => (route = :few, us = 70.8, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 15) => (route = :few, us = 70.8, log = :T3r),
+    (:Q4KFormat, 6656, 4096, 16) => (route = :few, us = 71.0, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 1) => (route = :cols, us = 108.3, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 2) => (route = :cols, us = 120.4, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 3) => (route = :cols, us = 138.7, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 4) => (route = :cols, us = 159.1, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 5) => (route = :few, us = 184.0, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 6) => (route = :few, us = 183.5, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 7) => (route = :few, us = 184.8, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 8) => (route = :few, us = 186.9, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 9) => (route = :few, us = 189.3, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 10) => (route = :few, us = 194.5, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 11) => (route = :few, us = 190.2, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 12) => (route = :few, us = 188.2, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 13) => (route = :few, us = 192.5, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 14) => (route = :few, us = 195.3, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 15) => (route = :few, us = 195.6, log = :T3r),
+    (:Q4KFormat, 6656, 19968, 16) => (route = :few, us = 193.4, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 1) => (route = :cols, us = 1324.3, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 2) => (route = :cols, us = 1329.2, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 3) => (route = :cols, us = 1337.3, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 4) => (route = :cols, us = 1379.7, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 5) => (route = :few, us = 1478.0, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 6) => (route = :few, us = 1485.7, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 7) => (route = :few, us = 1490.5, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 8) => (route = :few, us = 1520.3, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 9) => (route = :few, us = 1561.2, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 10) => (route = :few, us = 1633.8, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 11) => (route = :few, us = 1657.4, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 12) => (route = :few, us = 1673.0, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 13) => (route = :few, us = 1686.6, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 14) => (route = :few, us = 1705.1, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 15) => (route = :few, us = 1724.9, log = :T3r),
+    (:Q4KFormat, 6656, 202048, 16) => (route = :few, us = 1726.6, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 1) => (route = :cols, us = 127.8, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 2) => (route = :cols, us = 133.7, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 3) => (route = :cols, us = 159.9, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 4) => (route = :few, us = 172.5, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 5) => (route = :few, us = 178.0, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 6) => (route = :few, us = 180.4, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 7) => (route = :few, us = 181.8, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 8) => (route = :few, us = 180.1, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 9) => (route = :few, us = 186.2, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 10) => (route = :few, us = 185.3, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 11) => (route = :few, us = 184.8, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 12) => (route = :few, us = 189.7, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 13) => (route = :few, us = 194.1, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 14) => (route = :few, us = 197.7, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 15) => (route = :few, us = 198.0, log = :T3r),
+    (:Q4KFormat, 19968, 6656, 16) => (route = :few, us = 198.9, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 1) => (route = :cols, us = 248.9, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 2) => (route = :cols, us = 263.2, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 3) => (route = :cols, us = 291.0, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 4) => (route = :cols, us = 315.9, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 5) => (route = :few, us = 335.8, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 6) => (route = :few, us = 349.7, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 7) => (route = :few, us = 358.1, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 8) => (route = :few, us = 357.6, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 9) => (route = :few, us = 362.2, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 10) => (route = :few, us = 357.6, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 11) => (route = :few, us = 359.7, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 12) => (route = :few, us = 361.0, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 13) => (route = :few, us = 362.3, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 14) => (route = :few, us = 366.8, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 15) => (route = :few, us = 364.3, log = :T3r),
+    (:Q4KFormat, 33280, 6656, 16) => (route = :few, us = 357.5, log = :T3r),
 )
 
 # Whether `route` can multiply `w` by `T` columns on `backend`.
@@ -535,6 +591,18 @@ function measured_route(w::QWeight, T::Integer, backend)
     return !isnothing(r) && route_available(r.route, w, T, backend) ? r.route : nothing
 end
 
+# The longest `FEW_VARIANT` scratch a measured `:few` product of up to `T` columns needs on `backend`
+# (`PRODUCT_ROUTES`): 0 without one.
+function few_route_scratch(T::Integer, backend)
+    few_backend(backend) || return 0
+    need = 0
+    for ((_, K, _, t), r) in PRODUCT_ROUTES
+        r.route === :few && t <= T || continue
+        need = max(need, few_scratch_length((; K), t, FEW_VARIANT))
+    end
+    return need
+end
+
 # The path `dflash_product!` takes: `prefer` where `w` and `T` allow it, else `product_route`.
 resolve_route(w::QWeight, T::Integer, backend, prefer) =
     !isnothing(prefer) && route_available(prefer, w, T, backend) ? prefer : product_route(w, T, backend)
@@ -557,17 +625,16 @@ end
 `y[t * ldy + yoff .+ (1:w.M)] = w * x[t * w.K .+ (1:w.K)]` for the `T` columns `t = 0:(T - 1)` of `x`
 (`T * w.K` values), by the path `product_route` gives; `prefer` names a path to take instead where
 `w` and `T` allow it. With `pair = (u, f)` the activations are `f.(x, u)`: formed by the
-product on `:few` (into `scratch.few`) and `:tile`, apart on `:cols` (into `scratch.act`, `COLS_MAX` columns at a time). `:cols` is `cols_project!`: launches of at most `COLS_MAX` columns.
+product on `:few` and `:tile`, apart on `:cols` (into `scratch.act`, `COLS_MAX` columns at a time). `:cols` is `cols_project!`: launches of at most `COLS_MAX` columns.
 
 `scratch` has the fields `packed` (the `Float16` vector `matmul!` takes), `act` (`Float32`, `min(T, COLS_MAX) * w.K`
-values, used by `:cols` with a `pair`) and `few` (`Int8`, [`few_scratch_length`](@ref) values, used
-by `:few` with a `pair`); a field the call does not use may be `nothing`.
+values, used by `:cols` with a `pair`) and `few` (`Int8`, [`few_scratch_length`](@ref) values, which `:few`
+forms its activations in); a field the call does not use may be `nothing`.
 """
 function dflash_product!(y, w::QWeight, x, T::Integer, scratch; pair = nothing, ldy::Integer = w.M, yoff::Integer = 0, parts::Integer = 2, prefer = nothing)
     route = resolve_route(w, T, get_backend(y), prefer)
     if route === :few
-        isnothing(pair) ? matmul_few!(y, w, x, T, FEW_VARIANT; ldy, yoff, scratch = nothing) :
-            matmul_few!(y, w, x, T, FEW_VARIANT; ldy, yoff, pair, scratch = scratch.few)
+        matmul_few!(y, w, x, T, FEW_VARIANT; ldy, yoff, pair, scratch = scratch.few)
     elseif route === :cols
         isnothing(pair) ? cols_project!(y, w, x, T; ldy, yoff) : cols_paired!(y, w, x, T, scratch.act, pair; ldy, yoff)
     else
