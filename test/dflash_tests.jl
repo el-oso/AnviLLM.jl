@@ -1333,9 +1333,9 @@ end
     end
     # The drafter's vocabulary spans many partitions. Each column has a pair of equal best values in two
     # partitions and 2k equal values just below them, scattered over the row, so the cut falls inside a tie.
-    # The synthetic drafter's head.topk as well as 8.
+    # The synthetic drafter's head.topk, 8, and 16 as in the released drafter.
     head_k = Int(AnviLLM.dflash_synthetic().metadata["dflash.selector_top_k"])
-    for V in (202048, 1000), n in (1, 3, 15), k in unique((8, head_k))
+    for V in (202048, 1000), n in (1, 3, 15), k in unique((8, 16, head_k))
         logits = randn(rng, Float32, V, n)
         for col in 1:n
             top = maximum(view(logits, :, col))

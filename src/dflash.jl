@@ -668,28 +668,34 @@ const TOPK_SPAN = 4096
 # and their values to `vals`, best first, the lower id first among equal values. The ids are `srcids`' entries
 # beside the values, or with `srcids === nothing` the 0-based positions in the column. A span of fewer than `k`
 # values fills the rest with `-Inf32` at id `typemax(Int32)`, which any value of the column beats. The workgroup
-# finds the best value after the previous one in that order, `k` times.
-@kernel function topk_rows_kernel!(ids, vals, src, srcids, L, S, P, k, ::Val{WG}) where {WG}
+# finds the best value after the previous one in that order, `k` times. Each work-item holds its `R` values of the
+# span (`S <= R * WG`) in registers across the passes; slots past the span hold NaN, which no comparison selects.
+@kernel function topk_rows_kernel!(ids, vals, src, srcids, L, S, P, k, ::Val{WG}, ::Val{R}) where {WG, R}
     li = @index(Local, Linear)
     g = @index(Group, Linear) - 1
     row, part = divrem(g, P)
     hi = min(L, (part + 1) * S)
     bv = @localmem Float32 (WG,)
     bi = @localmem Int32 (WG,)
+    xs = @private Float32 (R,)
+    js = @private Int32 (R,)
+    for q in 1:R
+        i = part * S + li + (q - 1) * WG
+        xs[q] = i <= hi ? src[row * L + i] : NaN32
+        js[q] = i > hi ? typemax(Int32) : isnothing(srcids) ? (i - 1) % Int32 : srcids[row * L + i]
+    end
     pv = Inf32
     pj = Int32(-1)
     for r in 0:(k - 1)
         v = -Inf32
         idx = Int32(typemax(Int32))
-        i = part * S + li
-        while i <= hi
-            a = src[row * L + i]
-            j = isnothing(srcids) ? (i - 1) % Int32 : srcids[row * L + i]
+        for q in 1:R
+            a = xs[q]
+            j = js[q]
             if (a < pv || (a == pv && j > pj)) && better(v, idx, a, j)
                 v = a
                 idx = j
             end
-            i += WG
         end
         bv[li] = v
         bi[li] = idx
@@ -734,7 +740,7 @@ function topk_rows!(
     backend, wg = get_backend(logits), 256
     P = cld(Int(V), TOPK_SPAN)
     if P == 1
-        topk_rows_kernel!(backend, wg)(ids, vals, logits, nothing, Int(V), Int(V), 1, Int(k), Val(wg); ndrange = wg * n)
+        topk_rows_kernel!(backend, wg)(ids, vals, logits, nothing, Int(V), Int(V), 1, Int(k), Val(wg), Val(TOPK_SPAN ÷ wg); ndrange = wg * n)
         return ids
     end
     L = P * Int(k)
@@ -742,8 +748,8 @@ function topk_rows!(
     tvals = isnothing(part_vals) ? similar(vals, L * n) : part_vals
     length(tids) >= L * n && length(tvals) >= L * n ||
         throw(DimensionMismatch(lazy"part_ids and part_vals need $L values for each of $n columns, got $(length(tids)) and $(length(tvals))"))
-    topk_rows_kernel!(backend, wg)(tids, tvals, logits, nothing, Int(V), TOPK_SPAN, P, Int(k), Val(wg); ndrange = wg * n * P)
-    topk_rows_kernel!(backend, wg)(ids, vals, tvals, tids, L, L, 1, Int(k), Val(wg); ndrange = wg * n)
+    topk_rows_kernel!(backend, wg)(tids, tvals, logits, nothing, Int(V), TOPK_SPAN, P, Int(k), Val(wg), Val(TOPK_SPAN ÷ wg); ndrange = wg * n * P)
+    topk_rows_kernel!(backend, wg)(ids, vals, tvals, tids, L, L, 1, Int(k), Val(wg), Val(cld(L, wg)); ndrange = wg * n)
     return ids
 end
 
