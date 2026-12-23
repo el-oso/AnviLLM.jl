@@ -4,7 +4,7 @@
 #                 (once; an xcjob job without the GPU lock).
 #   server-smoke  starts `anvillm serve` with ANVILLM_DEVICE=cuda on a free port with a
 #                 synthetic qwen35 model, sends one /v1/chat/completions request, requires a
-#                 200 with non-empty content, and stops the server by its PID. Meant to run
+#                 200 whose content is "defghijk", and stops the server by its PID. Meant to run
 #                 through gpu_job.sh.
 set -euo pipefail
 root="$HOME/Documents/claude"
@@ -53,7 +53,7 @@ case "$1" in
         cat "$dir/reply.json"
         echo
         [[ $code == 200 ]] || { echo "chat completion returned $code" >&2; cat "$dir/server.log" >&2; exit 1; }
-        grep -Eq '"content": ?"[^"]' "$dir/reply.json" || { echo "the reply has no content" >&2; exit 1; }
+        grep -Eq '"content": ?"defghijk"' "$dir/reply.json" || { echo "the reply is not \"defghijk\"" >&2; exit 1; }
         echo "server-smoke: ok"
         ;;
     *)

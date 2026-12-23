@@ -76,6 +76,10 @@ function load_device_package()
         err isa InterruptException && rethrow()
         throw(ArgumentError(lazy"ANVILLM_DEVICE is $(repr(name)) but its package $(pkg.name) cannot be loaded: $(sprint(showerror, err))"))
     end
+    # Base logs an extension that fails to load instead of throwing it.
+    isnothing(DEVICE[]) && throw(
+        ArgumentError(lazy"ANVILLM_DEVICE is $(repr(name)) and $(pkg.name) is loaded, but its extension AnviLLMServer$(pkg.name)Ext did not set the device (see the extension's load error above)"),
+    )
     return nothing
 end
 

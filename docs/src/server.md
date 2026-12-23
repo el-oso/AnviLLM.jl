@@ -14,9 +14,18 @@ pkg> app develop /path/to/AnviLLM.jl/AnviLLMServer
 anvillm serve model.gguf --port 8080 --ctx 32768
 ```
 
-The environment variable `ANVILLM_DEVICE` chooses the device: `amdgpu` (the default), `cuda` or `metal`. The server loads
-that package (AMDGPU.jl, CUDA.jl or Metal.jl) at startup, so it must be installed in the environment the app runs in; the
-server stops at startup, naming the variable and its value, when the value is none of the three or its package cannot be loaded.
+The environment variable `ANVILLM_DEVICE` chooses the device: `amdgpu` (the default), `cuda` or `metal`. The device
+package (AMDGPU.jl, CUDA.jl or Metal.jl) is a weak dependency of `AnviLLMServer`: the server loads it at startup, and
+it is loadable only in an environment where it is a real dependency. The `anvillm` app shim restricts the load path to
+the server's own project, where it is not, so a deployment runs the server from its own environment (one that
+`Pkg.develop`s `AnviLLMServer/` and adds the device package):
+
+```sh
+ANVILLM_DEVICE=cuda julia --project=/path/to/env -m AnviLLMServer serve model.gguf --port 8080
+```
+
+The server stops at startup, naming the variable and its value, when the value is none of the three, when its package
+cannot be loaded, or when the package's extension does not set the device.
 
 `anvillm --help` lists the options: `--host`, `--port`, `--ctx`, `--chunk`, `--draft`, `--draft-max` (see below), `--alias` (the
 model name in the API, by default the file name without `.gguf`), `--api-key` (then

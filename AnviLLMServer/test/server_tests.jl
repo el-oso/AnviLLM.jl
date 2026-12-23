@@ -557,6 +557,25 @@ end
     end
 end
 
+@testitem "a device package whose extension sets no device is reported" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+
+    saved = S.DEVICE[]
+    pkgs = copy(S.DEVICE_PACKAGES)
+    try
+        S.DEVICE[] = nothing
+        # Base64 loads, and no extension of it sets the device.
+        S.DEVICE_PACKAGES["amdgpu"] = Base.PkgId(Base.UUID("2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"), "Base64")
+        withenv("ANVILLM_DEVICE" => "amdgpu") do
+            @test_throws "ANVILLM_DEVICE is \"amdgpu\" and Base64 is loaded, but its extension AnviLLMServerBase64Ext did not set the device" S.load_device_package()
+        end
+    finally
+        merge!(empty!(S.DEVICE_PACKAGES), pkgs)
+        S.DEVICE[] = saved
+    end
+end
+
 @testitem "an engine without a loaded device package names ANVILLM_DEVICE" begin
     using AnviLLMServer
     const S = AnviLLMServer
