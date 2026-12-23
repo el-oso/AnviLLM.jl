@@ -10,7 +10,7 @@ Paths on wintermute mirror this machine's: `~/Documents/claude/AnviLLM.jl` and
 | `push.sh` | rsync this checkout and GGUFForge.jl to wintermute |
 | `wm_env.sh` | create the test environment (once; an xcjob job without the GPU lock) |
 | `wm_test.sh FILE_REGEX NAME_REGEX` | run the matching test items with `ANVILLM_TEST_BACKEND=cuda` |
-| `wm_bench.sh server-env|server-smoke` | create the server environment (once, without the GPU lock); serve a synthetic qwen35 model with `ANVILLM_DEVICE=cuda` and answer one chat completion with the exact letters the model's bigram gives (`server_smoke_model.jl` writes the model); measured 73 s and 100 s (before the exact check) |
+| `wm_bench.sh server-env|server-smoke` | create the server environment (once, without the GPU lock); serve a synthetic qwen35 model with `ANVILLM_DEVICE=cuda` and answer one chat completion with the exact letters the model's bigram gives (`server_smoke_model.jl` writes the model); measured 73 s and 100 s |
 | `gpu_job.sh TIMEOUT_S CMD...` | run CMD under `timeout` inside the GPU lock; refuses (5) when the card is in use, (3) while `GPU_STOP` exists |
 
 ```bash

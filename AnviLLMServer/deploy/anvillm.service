@@ -17,11 +17,19 @@ MemorySwapMax=0
 
 SupplementaryGroups=render video
 
-# The device package is a weak dependency of AnviLLMServer, so the server runs from an
-# environment where AMDGPU is a real dependency: ~/.julia/environments/anvillm-amdgpu, made
-# once with Pkg.develop of the AnviLLMServer directory and of AMDGPU.jl. (The Pkg app shim
-# ~/.julia/bin/anvillm pins JULIA_LOAD_PATH to AnviLLMServer alone, where AMDGPU is not
-# loadable.) ANVILLM_DEVICE defaults to amdgpu. Julia needs HOME for its scratch spaces.
+# The device package is a weak dependency of AnviLLMServer, loadable only in an environment
+# where it is a real dependency, so the server runs from ~/.julia/environments/anvillm-amdgpu
+# (the Pkg app shim restricts the load path to AnviLLMServer alone). `[sources]` entries of a
+# developed package do not apply, so that environment develops AnviLLMServer, AnviLLM and
+# GGUFForge from their checkouts and adds AMDGPU from the registry:
+#   using Pkg; Pkg.activate("/home/el_oso/.julia/environments/anvillm-amdgpu")
+#   Pkg.develop([PackageSpec(path = "/home/el_oso/Documents/claude/GGUFForge.jl"),
+#                PackageSpec(path = "/home/el_oso/Documents/claude/AnviLLM.jl"),
+#                PackageSpec(path = "/home/el_oso/Documents/claude/AnviLLM.jl/AnviLLMServer")])
+#   Pkg.add("AMDGPU")
+# ANVILLM_DEVICE defaults to amdgpu. Julia needs HOME for its scratch spaces; the depot is the
+# one the shim used, with the default system depots appended.
+Environment="JULIA_DEPOT_PATH=/home/el_oso/.julia:"
 Environment="HOME=/home/el_oso"
 
 # ROCm's virtual-memory heap for stream-ordered pools releases a handle it never created
@@ -41,7 +49,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 # next-token-prediction block or a matching mtp-*.gguf file when it has one. A
 # NAME.anvillm.toml file beside NAME.gguf can set its alias, context, draft file, proposals
 # and sampling defaults (docs/src/server.md, "Router mode").
-ExecStart=/home/el_oso/.julia/juliaup/julia-1.13.5+0.x64.linux.gnu/bin/julia --startup-file=no \
+ExecStart=/home/el_oso/.juliaup/bin/julia +1.13 --startup-file=no \
   --project=/home/el_oso/.julia/environments/anvillm-amdgpu -m AnviLLMServer serve \
   --models-dir /home/el_oso/Documents/claude/ornith15/models \
   --host 0.0.0.0 --port 443 \
