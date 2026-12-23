@@ -2,7 +2,8 @@
 #
 #   julia -t 4 --project=AnviLLMServer bench/dflash/cycle_breakdown.jl TARGET DRAFTER
 #
-# Settings come from the environment (common.jl): each DRAFT_MAX value (3, 7, 15), PROMPTS (the first two), NTOKENS (256).
+# Settings come from the environment (common.jl): each DRAFT_MAX value (3, 7, 15), PROMPTS (the first two), NTOKENS (256),
+# P_MIN (0, the speculators' `p_min`).
 # Per prompt, from the same `start!`:
 #
 #   pass 1  `cycle!` as the engine runs it, unsynchronized: ms per cycle, tokens per cycle, the first three cycles'
@@ -381,7 +382,7 @@ function main(target, drafter)
     names = haskey(ENV, "PROMPTS") ? PROMPTS : ALL_PROMPTS[1:2]
     for d in DRAFT_MAX
         println("DRAFT_MAX = $d")
-        sp = Speculator(m, head, st, ds; nmax = d)
+        sp = Speculator(m, head, st, ds; nmax = d, p_min = P_MIN)
         if NVERIFY > 0
             foreach(p -> verify_sweep(sp, p, ids[p], d, NVERIFY), names)
         else
