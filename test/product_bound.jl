@@ -81,7 +81,7 @@ function product_bound(route, tb, dec, backend, xv; parts = 2)
     (; fmt, K, M, Mw) = tb
     T = size(xv, 2)
     if route === :few
-        return last(few_bound(A.FEW_VARIANT, dec, Float32.(xv))) .+ U32 .* abs.(tb.W * xv)
+        return last(few_bound(Val(:f16x2), dec, Float32.(xv))) .+ U32 .* abs.(tb.W * xv)
     elseif route === :cols
         e = zeros(M, T)
         for t0 in 0:A.COLS_MAX:(T - 1)
