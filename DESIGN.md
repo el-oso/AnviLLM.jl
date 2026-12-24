@@ -1712,6 +1712,32 @@ for up, where `few_stored` holds): its launches of 3328 sub-blocks are the 52 la
 `stream_x` folds every loaded value with `xor`, so it is not a floor for the product: it costs as
 much as the product itself on the two large shapes.
 
+**`Val(:int8)`** (2026-12-24) rounds each 32 activations of a column to `Int8` with a `Float32`
+scale `dx` and stores `dx` times their sum (`few_quant_kernel!`), and follows llama.cpp's
+`mul_mat_q_few_wmma` for Q4_K: per sub-block two integer tile multiplies on the nibbles as loaded,
+`sd += dx * Float32(c * sc)` and `sm += m * sx`; per unit `acc - dmin * sm + d * sd`. A lane of a
+column past `T` loads no activations; it issues its 8 sub-blocks' loads of activations before the
+first tile multiply. With one branch on that per sub-block instead, between the tile multiplies,
+the kernel measured 236 vector registers (6 waves per SIMD) and 171.5 µs on the 6656 × 19968
+weight at T = 16.
+
+| T = 16, gfx1201 | `Val(:int8)` | `Val(:f16x2)` (`step`) | llama.cpp `mul_mat_q_few_wmma<Q4_K,false>` |
+|---|---|---|---|
+| vector registers | 138 | 150 | 106 |
+| waves per SIMD | 10 | 9 | 12 |
+| tile multiplies per unit | 16 `iu8` | 32 `f16` | 16 `iu8` |
+| `v_cvt_*` | 72 | 272 | 73 |
+| global loads | 41 b128 + 8 b64 | 49 b128 + 8 b64 | 25 b128 + 16 b64 |
+
+µs per launch (`bench/dflash/few_ablate.jl`, `TS=3,8,16`; `int8` is the product alone on the
+scratch the pass wrote, `int8_full` the pass and the product):
+
+| T | 6656 × 19968 `int8` / `int8_full` / f16x2 `full` | 19968 × 6656, paired | 4096 × 6656 |
+|---|---|---|---|
+| 3 | 132.8 / 137.2 / 160.4 | 133.7 / 142.9 / 153.2 | 34.9 / 41.2 / 44.4 |
+| 8 | 136.2 / 140.5 / 174.7 | 136.5 / 145.4 / 168.8 | 35.7 / 42.1 / 43.8 |
+| 16 | 138.6 / 143.2 / 176.4 | 138.3 / 149.2 / 174.1 | 36.2 / 42.5 / 47.8 |
+
 ### 3.23 DFlash verify and cycle against llama.cpp (2026-12-24)
 
 Muse Glimmer 1.5 30B Q4_K with its drafter, six prompts, `P_MIN=0.5`, `NTOKENS=1024`,

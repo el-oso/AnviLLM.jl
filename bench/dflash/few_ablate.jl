@@ -1,12 +1,12 @@
-# Where the time of `few_kernel!` (`Val(:f16x2)`) goes at T = 16, on synthetic Q4_K weights of Muse Glimmer 1.5's
-# feed-forward shapes: the kernel against cut-down kernels that keep its grid, workgroups and unit loop.
+# Where the time of `few_kernel!` goes, on synthetic Q4_K weights of Muse Glimmer 1.5's feed-forward shapes: the
+# kernel against cut-down kernels that keep its grid, workgroups and unit loop.
 #
-#   julia -t 4 --project=AnviLLMServer bench/dflash/few_ablate.jl
+#   TS=3,8,16 julia -t 4 --project=AnviLLMServer bench/dflash/few_ablate.jl
 #   julia --project=AnviLLMServer bench/dflash/few_ablate.jl --selfcheck     (host only)
 #
-# One line per (shape, variant):
+# `TS` (default `16`) lists the column counts. One line per (shape, column count, variant):
 #
-#   ABLATE shape variant copies µs_per_launch floor_µs
+#   ABLATE shape T variant copies µs_per_launch floor_µs
 #
 # Variants:
 # - `full`: `matmul_few!(…, Val(:f16x2))`, the pass that stores the activations (`few_pre!`) and `few_kernel!`. For
@@ -17,11 +17,9 @@
 # - `stream`: each lane loads the words `few_head` and `few_qwords` load and folds them with `xor` into its first
 #   sum. No activations, no tile multiply.
 # - `stream_x`: `stream`, and the lane's loads of activation parts and sub-block sums folded in too.
-# - `q8`: `few_kernel!` with 8-bit activations in the structure of llama.cpp's `mul_mat_q_few_wmma` (`q8_unit`), alone on
-#   the scratch `few_quant_kernel!` wrote; `q8_pre` is that pass alone and `q8_full` the pass and the kernel. Its
-#   product is checked against the Float64 product with `Val(:int8)`'s derived bound (test/few_ref.jl) and against
-#   `Val(:int8)`'s product of the same scratch (`q8_check`).
-# - `int8`: `few_kernel!` with `Val(:int8)` alone on the same scratch.
+# - `int8_full`: `matmul_few!(…, Val(:int8))`, the pass `few_quant_kernel!` and `few_kernel!`; `int8_pre` is that
+#   pass alone and `int8` the kernel alone on the scratch it wrote. Its product is checked against the Float64
+#   product with `Val(:int8)`'s derived bound (test/few_ref.jl, `q8_check`).
 #
 # `stream` and `stream_x` are methods of `AnviLLM.few_lane_unit`, so `few_kernel!` itself runs them. One sample is one
 # launch on each of `COPIES` distinct copies of the weight, back to back under one device synchronization, divided by
@@ -29,11 +27,11 @@
 # of `SAMPLES` samples after `WARM`; `floor_µs` is the weight bytes at 640 GB/s. Shapes are K × M.
 using AnviLLM, LinearAlgebra, Printf, Random, Statistics
 using AnviLLM: KernelAbstractions as KA
-using AnviLLM: few_qwords, few_fold, few_planes, few_sums8, few_zero_planes, few_nibbles, few_f32x8
+using AnviLLM: few_qwords, few_fold, few_planes, few_sums8, few_zero_planes
 # `q4k_random`, `q4k_decode` and `few_bound`.
 include(joinpath(pkgdir(AnviLLM), "test", "few_ref.jl"))
 
-const T = 16
+const TS = parse.(Int, split(get(ENV, "TS", "16"), ","))
 const COPIES = 52
 const WARM = 3
 const SAMPLES = 20
@@ -90,67 +88,21 @@ end
 @inline AnviLLM.few_lane_unit(::Val{:stream_x}, acc, fmt, w, xs, pair, base, u, r, h, has, T, ::Val{K}, loads::Val, backend) where {K} =
     put(acc, stream_x_word(stream_word(fmt, w, base, h), fmt, xs, u, r, h, has, T, K))
 
-# Q4_K's scales (`ksc` 0 and 1) or minimums (2 and 3) of 4 sub-blocks, one per byte, from the three words `s` of the
-# block's scales field (ggml's `unpack_scales_q45_K`).
-@inline q8_unpack(s::NTuple{3, UInt32}, ksc) =
-    ((s[ksc % 2 + (ksc != 0) + 1] >> (4 * (ksc & (ksc ÷ 2)))) & 0x0f0f0f0f) | ((s[ksc ÷ 2 + 1] >> (2 * (ksc % 2))) & 0x30303030)
-
-# One unit of a lane with the activations of a `Val(:int8)` scratch (`few_quant_kernel!`), in the order of operations
-# of llama.cpp's `mmq_few_wmma_vec_dot_q45_K`: per sub-block two integer tile multiplies on the nibbles as loaded,
-# the integer dot times the integer scale converted once and multiplied by the activations' scale into `sd`, the
-# minimum times the stored sum into `sm`; `d` and `dmin` once per unit. A chunk's quants and a sub-block's scale and
-# minimum are taken where they are used. The lane loads its column's quants whatever `T`: the scratch's columns
-# from `T` on must be zeros.
-@inline function q8_unit(acc, fmt, w, xs, base, ub, r, h, backend)
-    checkbounds(w, base + AnviLLM.block_stride(fmt))
-    hd = map(v -> v.value, AnviLLM.header_words(w, base))
-    d = Float32(reinterpret(Float16, hd[1] % UInt16))
-    dmin = Float32(reinterpret(Float16, (hd[1] >> 16) % UInt16))
-    sw = (hd[2], hd[3], hd[4])
-    p8 = reinterpret(Core.LLVMPtr{NTuple{4, VecElement{UInt32}}, 1}, pointer(xs))
-    sd, sm = few_fold((AnviLLM.zero8(), AnviLLM.zero8()), Val(8)) do (sd, sm), s
-        @inline
-        j, n = divrem(s, 2)
-        qa, qb = few_qwords(fmt, w, base, j, h)
-        ls = ((q8_unpack(sw, s ÷ 4) >> (8 * (s % 4))) & 0xff) % Int32
-        m = Float32((q8_unpack(sw, 2 + s ÷ 4) >> (8 * (s % 4))) & 0xff)
-        a = map(v -> v.value, unsafe_load(p8, (ub + (s * 16 + r) * 32 + 16h) ÷ 16 + 1, Val(16)))
-        c0 = AnviLLM.mma_tile_i8((a[1], a[2]), few_nibbles(qa, n), ntuple(_ -> Int32(0), Val(8)), backend)
-        c = AnviLLM.mma_tile_i8((a[3], a[4]), few_nibbles(qb, n), c0, backend)
-        dx = few_f32x8(xs, ub + AnviLLM.FEW_SCALES + (s * 16 + 8h) * 4)
-        sx = few_f32x8(xs, ub + AnviLLM.FEW_SUMS + (s * 16 + 8h) * 4)
-        (ntuple(v -> muladd(dx[v], Float32(c[v] * ls), sd[v]), Val(8)), ntuple(v -> muladd(m, sx[v], sm[v]), Val(8)))
-    end
-    return ntuple(v -> muladd(d, sd[v], muladd(-dmin, sm[v], acc[v])), Val(8))
-end
-@inline AnviLLM.few_lane_unit(::Val{:q8}, acc, fmt, w, xs, pair, base, u, r, h, has, T, k::Val, loads::Val, backend) =
-    q8_unit(acc, fmt, w, xs, base, u * AnviLLM.FEW_UNIT_BYTES, r, h, backend)
-
-# Throws unless the `:q8` product `y` (`M × T`) of the weight words `wh` with the activations `a` (`K × T`) passes two
-# checks on 512 rows (the first and last 16 and 480 drawn from `rng`); returns each check's largest ratio.
-# - It is within `Val(:int8)`'s derived bound of the Float64 product, with some output at 1% of its bound or more.
-# - It differs from `yi`, `Val(:int8)`'s product of the same scratch, by Float32 rounding alone. Both sum the same
-#   exact terms (per sub-block `d sc dx c` and `dmin m sx`) in their own order with at most `R = 40NU + 3` roundings
-#   per output, each of a partial sum no larger than `S`, the sum of the terms' magnitudes with every quant taken at
-#   127: each is within `R u S / (1 - R u)` of the exact sum.
-function q8_check(name, y, yi, wh, a, rng)
+# Throws unless the `Val(:int8)` product `y` (`M × T`) of the weight words `wh` with the activations `a` (`K × T`) is
+# within `Val(:int8)`'s derived bound of the Float64 product on 512 rows (the first and last 16 and 480 drawn from
+# `rng`), with some output at 1% of its bound or more; returns the largest ratio.
+function q8_check(name, y, wh, a, rng)
     K, M = size(a, 1), size(y, 1)
     rows = sort!(unique!(vcat(1:16, (M - 15):M, rand(rng, 1:M, 480))))
-    dec = q4k_decode(wh, rows, K)
-    y64, bound = few_bound(Val(:int8), dec, a)
+    y64, bound = few_bound(Val(:int8), q4k_decode(wh, rows, K), a)
     ratio = maximum(abs.(y[rows, :] .- y64) ./ bound)
-    0.01 <= ratio <= 1 || error("$name: q8 is at $ratio of the int8 bound of the Float64 product")
-    sub = few_terms(Val(:int8), dec, a, Float64.(a))
-    S = (dec.a .* few_subsums(dec.q, ones(K, 1))[:, :, 1]) * (127 .* sub.D) .+ dec.c * abs.(sub.SX)
-    Ru = (40 * (K ÷ 256) + 3) * FEW_U
-    same = maximum(abs.(y[rows, :] .- yi[rows, :]) ./ (2 * Ru / (1 - Ru) .* S))
-    same <= 1 || error("$name: q8 and int8 differ by $same of their rounding bound on the same scratch")
-    return ratio, same
+    0.01 <= ratio <= 1 || error("$name: int8 is at $ratio of its bound of the Float64 product")
+    return ratio
 end
 
-# `few_kernel!` on `w` and the scratch `xs` with `variant` and the load order `loads`, launched as `matmul_few!`
-# launches it.
-function launch_few!(y, w, xs, variant::Val, loads::Val)
+# `few_kernel!` on `w` and the scratch `xs` of `T` columns with `variant` and the load order `loads`, launched as
+# `matmul_few!` launches it.
+function launch_few!(y, w, xs, T, variant::Val, loads::Val)
     backend = KA.get_backend(y)
     ndrange = cld(w.M, AnviLLM.FEW_ROWS) * AnviLLM.FEW_WG
     H = T <= 8 ? 8 : 16
@@ -158,49 +110,51 @@ function launch_few!(y, w, xs, variant::Val, loads::Val)
     return y
 end
 
-# The ABLATE lines of one shape. Returns the device arrays, which the caller keeps: freeing them before the next
-# shape's uploads can zero those uploads (DESIGN.md, "Freed memory and zeroed uploads").
+# The ABLATE lines of one shape at each column count of `TS`. Returns the device arrays, which the caller keeps:
+# freeing them before the next shape's uploads can zero those uploads (DESIGN.md, "Freed memory and zeroed uploads").
 function ablate(name, K, M, isdown, DevArray)
     rng = Xoshiro(K + M)
     fmt = AnviLLM.Q4KFormat()
     wh = q4k_random(rng, M, K)
     ws = [AnviLLM.QWeight(DevArray(wh), fmt, K, M) for _ in 1:COPIES]
     backend = KA.get_backend(ws[1].data)
-    x = DevArray(randn(rng, Float32, K * T))
-    y = DevArray(zeros(Float32, M * T))
-    up = isdown ? DevArray(randn(rng, Float32, K * T)) : nothing
-    scratch = DevArray(zeros(Int8, AnviLLM.few_scratch_length(ws[1], T, Val(:f16x2))))
-    pair = isdown ? (up, AnviLLM.silu_glu) : nothing
-    full(w) = AnviLLM.matmul_few!(y, w, x, T, Val(:f16x2); pair, scratch)
-    # The scratch holds `few_pre!`'s output after the first `full`.
-    y1 = Array(full(ws[1]))
-    all(isfinite, y1) && any(!iszero, y1) || error("$name: the product is not finite and nonzero")
-    Array(full(ws[end])) == y1 || error("$name: the last weight copy gives another product than the first")
-    for loads in (Val(:step), Val(:hoist))
-        Array(launch_few!(y, ws[1], scratch, Val(:f16x2), loads)) == y1 || error("$name: $loads gives another product than matmul_few!")
-    end
+    keep = Any[ws]
     floor_us = sizeof(wh) / (FLOOR_GBPS * 1.0e3)
-    line(variant, us) = (@printf("ABLATE %s %s %d %.1f %.1f\n", name, variant, COPIES, us, floor_us); flush(stdout))
-    line("full", time_launches(full, ws, backend))
-    line("pre", time_launches(_ -> AnviLLM.few_pre!(scratch, x, pair, T, K), ws, backend))
-    line("step", time_launches(w -> launch_few!(y, w, scratch, Val(:f16x2), Val(:step)), ws, backend))
-    line("hoist", time_launches(w -> launch_few!(y, w, scratch, Val(:f16x2), Val(:hoist)), ws, backend))
-    for v in CUTS
-        line(v, time_launches(w -> launch_few!(y, w, scratch, Val(v), Val(:step)), ws, backend))
+    for T in TS
+        x = DevArray(randn(rng, Float32, K * T))
+        y = DevArray(zeros(Float32, M * T))
+        up = isdown ? DevArray(randn(rng, Float32, K * T)) : nothing
+        scratch = DevArray(zeros(Int8, AnviLLM.few_scratch_length(ws[1], T, Val(:f16x2))))
+        s8 = DevArray(zeros(Int8, AnviLLM.few_scratch_length(ws[1], T, Val(:int8))))
+        push!(keep, (x, y, up, scratch, s8))
+        pair = isdown ? (up, AnviLLM.silu_glu) : nothing
+        full(w) = AnviLLM.matmul_few!(y, w, x, T, Val(:f16x2); pair, scratch)
+        # The scratch holds `few_pre!`'s output after the first `full`.
+        y1 = Array(full(ws[1]))
+        all(isfinite, y1) && any(!iszero, y1) || error("$name T = $T: the product is not finite and nonzero")
+        Array(full(ws[end])) == y1 || error("$name T = $T: the last weight copy gives another product than the first")
+        for loads in (Val(:step), Val(:hoist))
+            Array(launch_few!(y, ws[1], scratch, T, Val(:f16x2), loads)) == y1 || error("$name T = $T: $loads gives another product than matmul_few!")
+        end
+        line(variant, us) = (@printf("ABLATE %s %d %s %d %.1f %.1f\n", name, T, variant, COPIES, us, floor_us); flush(stdout))
+        line("full", time_launches(full, ws, backend))
+        line("pre", time_launches(_ -> AnviLLM.few_pre!(scratch, x, pair, T, K), ws, backend))
+        line("step", time_launches(w -> launch_few!(y, w, scratch, T, Val(:f16x2), Val(:step)), ws, backend))
+        line("hoist", time_launches(w -> launch_few!(y, w, scratch, T, Val(:f16x2), Val(:hoist)), ws, backend))
+        for v in CUTS
+            line(v, time_launches(w -> launch_few!(y, w, scratch, T, Val(v), Val(:step)), ws, backend))
+        end
+        full8(w) = AnviLLM.matmul_few!(y, w, x, T, Val(:int8); pair, scratch = s8)
+        # The scratch holds `few_quant_kernel!`'s output after the first `full8`.
+        y8 = reshape(Array(full8(ws[1])), M, T)
+        a = reshape(isdown ? Array(AnviLLM.silu_glu.(x, up)) : Array(x), K, T)
+        @printf("Q8CHECK %s %d max err/bound %.3f\n", name, T, q8_check(name, y8, wh, a, rng))
+        Array(launch_few!(y, ws[end], s8, T, Val(:int8), Val(:step))) == vec(y8) || error("$name T = $T: int8 on the last weight copy gives another product than matmul_few! on the first")
+        line("int8_full", time_launches(full8, ws, backend))
+        line("int8_pre", time_launches(_ -> AnviLLM.few_quant_kernel!(backend, AnviLLM.FEW_PRE_WG)(s8, x, pair, T, Val(K); ndrange = K ÷ 256 * 8 * T), ws, backend))
+        line("int8", time_launches(w -> launch_few!(y, w, s8, T, Val(:int8), Val(:step)), ws, backend))
     end
-    s8 = DevArray(zeros(Int8, AnviLLM.few_scratch_length(ws[1], T, Val(:int8))))
-    quant!() = AnviLLM.few_quant_kernel!(backend, AnviLLM.FEW_PRE_WG)(s8, x, pair, T, Val(K); ndrange = K ÷ 256 * 8 * T)
-    quant!()
-    y8 = reshape(Array(launch_few!(y, ws[1], s8, Val(:q8), Val(:step))), M, T)
-    a = reshape(isdown ? Array(AnviLLM.silu_glu.(x, up)) : Array(x), K, T)
-    yi = reshape(Array(launch_few!(y, ws[1], s8, Val(:int8), Val(:step))), M, T)
-    @printf("Q8CHECK %s max err/bound %.3f, max |q8 - int8| over its rounding bound %.1e\n", name, q8_check(name, y8, yi, wh, a, rng)...)
-    Array(launch_few!(y, ws[end], s8, Val(:q8), Val(:step))) == vec(y8) || error("$name: q8 on the last weight copy gives another product than on the first")
-    line("q8_full", time_launches(w -> (quant!(); launch_few!(y, w, s8, Val(:q8), Val(:step))), ws, backend))
-    line("q8_pre", time_launches(_ -> quant!(), ws, backend))
-    line("q8", time_launches(w -> launch_few!(y, w, s8, Val(:q8), Val(:step)), ws, backend))
-    line("int8", time_launches(w -> launch_few!(y, w, s8, Val(:int8), Val(:step)), ws, backend))
-    return ws, x, y, up, scratch, s8
+    return keep
 end
 
 function main(DevArray)
@@ -211,6 +165,7 @@ function main(DevArray)
     end
     return nothing
 end
+
 
 # The 1-based indices of the words `stream_word` loads for the block at `base`, by the arithmetic of `header_words`
 # and `few_qwords`.

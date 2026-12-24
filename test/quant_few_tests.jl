@@ -95,6 +95,20 @@ end
     few_gpu_check(Val(:int8))
 end
 
+@testitem "matmul_few! (int8) ignores the scratch's columns past T" setup = [Dev, FewRef] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM
+    K, M = 6656, 200
+    w, x, _ = few_case(31, K, M)
+    wq = AnviLLM.QWeight(DevArray(w), AnviLLM.Q4KFormat(), K, M)
+    for T in (3, 8, 9, 15)
+        n = AnviLLM.few_scratch_length(wq, T, Val(:int8))
+        y0, y1 = DevArray(zeros(Float32, M * T)), DevArray(zeros(Float32, M * T))
+        AnviLLM.matmul_few!(y0, wq, DevArray(vec(x[:, 1:T])), T, Val(:int8); scratch = DevArray(zeros(Int8, n)))
+        AnviLLM.matmul_few!(y1, wq, DevArray(vec(x[:, 1:T])), T, Val(:int8); scratch = DevArray(fill(Int8(-1), n)))
+        @test reinterpret(UInt32, Array(y1)) == reinterpret(UInt32, Array(y0))
+    end
+end
+
 @testitem "matmul_few! (f16x2) is within its derived bound of the Float64 product, Q4_K" setup = [Dev, FewRef, FewGPU] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
     @test AnviLLM.has_few(DEV_BACKEND, AnviLLM.Q4KFormat())
     few_gpu_check(Val(:f16x2))

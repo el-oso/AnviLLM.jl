@@ -36,7 +36,7 @@ end
 
 # Q4_K rows `rows` (1-based) of `w`, decoded independently of the kernels' helpers (ggml's
 # `get_scale_min_k4` and `dequantize_row_q4_K`): the quants `q` (`length(rows) × K`), each
-# sub-block's `d * sc` (`a`) and `dmin * m` (`c`), each block's `dmin` and each sub-block's `m`.
+# sub-block's `d * sc` (`a`) and `dmin * m` (`c`), each block's `d` and `dmin` and each sub-block's `sc` and `m`.
 function q4k_decode(w::AbstractVector{UInt32}, rows, K)
     NU = K ÷ 256
     bytes = reinterpret(UInt8, w)
@@ -45,6 +45,8 @@ function q4k_decode(w::AbstractVector{UInt32}, rows, K)
     a = zeros(n, 8NU)
     c = zeros(n, 8NU)
     dmin = zeros(n, NU)
+    dd = zeros(n, NU)
+    sca = zeros(n, 8NU)
     m = zeros(n, 8NU)
     for (i, r) in enumerate(rows), u in 0:(NU - 1)
         o = 144 * ((r - 1) * NU + u)
@@ -54,6 +56,7 @@ function q4k_decode(w::AbstractVector{UInt32}, rows, K)
         sc8 = view(blk, 5:16)
         qs = view(blk, 17:144)
         dmin[i, u + 1] = dm
+        dd[i, u + 1] = d
         for s in 0:7
             if s < 4
                 sc, mn = sc8[s + 1] & 63, sc8[s + 5] & 63
@@ -64,13 +67,14 @@ function q4k_decode(w::AbstractVector{UInt32}, rows, K)
             a[i, 8u + s + 1] = d * sc
             c[i, 8u + s + 1] = dm * mn
             m[i, 8u + s + 1] = mn
+            sca[i, 8u + s + 1] = sc
         end
         for j in 0:3, l in 0:31
             q[i, 256u + 64j + l + 1] = qs[32j + l + 1] & 0x0f
             q[i, 256u + 64j + 32 + l + 1] = qs[32j + l + 1] >> 4
         end
     end
-    return (; q, a, c, dmin, m)
+    return (; q, a, c, d = dd, dmin, sc = sca, m)
 end
 
 # The dequantized weights (`length(rows) × K`).
@@ -107,8 +111,11 @@ error bound, Higham §3.3). Terms per variant:
   `8.01u Σ_s m_s |S_s|` of the computed `S_s`, fused or not).
 - `Val(:int8)`: rounding each 32 values to `Int8` with scale `s` loses at most
   `s (1/2 + 2^-12)` per value, times `Σ |w|`, and a block of scale 0 (below `floatmin`) all
-  of its values, `Σ |w| |x|`; the tile products are exact `Int32`; the scales
-  and sums are applied in `Float32`.
+  of its values, `Σ |w| |x|`; the tile products are exact `Int32`, and so is `c sc` in
+  `Float32`. Each unit's `sd = Σ_s dx_s (c_s sc_s)` and `sm = Σ_s m_s sx_s` carry their own
+  running bounds (a product and a sum rounding per sub-block, and the rounding of the stored
+  `sx`), which `acc - dmin sm` and then `+ d sd` scale by `dmin` and `d`, each with a product
+  and a sum rounding. Multiply-adds are counted unfused, which also bounds the fused ones.
 """
 function few_bound(variant::Val, dec, x::AbstractMatrix{Float32})
     K, T = size(x)
@@ -175,28 +182,46 @@ function few_terms(::Val{:int8}, dec, x, x64)
     K, T = size(x)
     NS = K ÷ 32
     xt = similar(x64)
+    xq = similar(x64)
     D = zeros(NS, T)
     for t in 1:T, s in 1:NS
         ks = (32s - 31):(32s)
         d, q = AnviLLM.few_round(ntuple(k -> x[ks[k], t], Val(32)))
         D[s, t] = d
+        xq[ks, t] .= q
         xt[ks, t] .= Float64(d) .* q
     end
     return (;
-        CT = few_subsums(dec.q, xt), D, SX = few_subsums(ones(1, K), xt)[1, :, :],
+        CQ = few_subsums(dec.q, xq), D, SX = few_subsums(ones(1, K), xt)[1, :, :],
         WA = few_subsums(abs.(q4k_weights(dec)), ones(K, 1))[:, :, 1], WX = few_subsums(abs.(q4k_weights(dec)), abs.(x64)),
     )
 end
 
+# The unit's exact counterpart is `d Σ_s sc_s Σ_k q_k x̃_k - dmin Σ_s m_s Σ_k x̃_k` (`x̃` the rounded
+# activations), formed as `sd = Σ_s dx_s (c_s sc_s)` and `sm = Σ_s m_s sx_s`, then `acc - dmin sm + d sd`.
+# Every multiply-add is counted unfused (a product and a sum rounding), which bounds the fused one too.
 function few_unit_bound(::Val{:int8}, sub, dec, i, t, u, acc, e)
+    sd = esd = sm = esm = 0.0
     for s in (8u + 1):(8u + 8)
         e += iszero(sub.D[s, t]) ? sub.WX[i, s, t] : sub.WA[i, s] * sub.D[s, t] * (0.5 + 2.0^-12)
-        z = dec.a[i, s] * sub.CT[i, s, t]
-        acc += z
-        e += FEW_U * (2abs(z) + abs(acc) + 3e)
-        z = dec.c[i, s] * sub.SX[s, t]
-        acc -= z
-        e += FEW_U * (2abs(z) + abs(acc) + 2e)
+        # `dx * Float32(c * sc)`: `c * sc` is exact in `Int32` and in `Float32` (|c sc| < 32 * 127 * 15 * 63 < 2^24).
+        z = sub.D[s, t] * dec.sc[i, s] * sub.CQ[i, s, t]
+        ep = FEW_U * abs(z)
+        sd += z
+        esd += ep + FEW_U * (abs(sd) + 2 * (esd + ep))
+        # `m * sx`, with `sx = dx * Float32(Σ q)` rounded once (`Σ q` is exact).
+        m = dec.m[i, s]
+        ex = FEW_U * abs(sub.SX[s, t])
+        z = m * sub.SX[s, t]
+        ep = m * ex + FEW_U * (abs(z) + 2m * ex)
+        sm += z
+        esm += ep + FEW_U * (abs(sm) + 2 * (esm + ep))
+    end
+    for (scale, v, ev, sign) in ((dec.dmin[i, u + 1], sm, esm, -1), (dec.d[i, u + 1], sd, esd, 1))
+        z = scale * v
+        ep = scale * ev + FEW_U * (abs(z) + 2scale * ev)
+        acc += sign * z
+        e += ep + FEW_U * (abs(acc) + 2 * (e + ep))
     end
     return acc, e
 end

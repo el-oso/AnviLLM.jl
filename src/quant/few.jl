@@ -7,13 +7,16 @@
 # values `8 * (l ÷ 16) .+ (0:7)` of each 16-value step) and supplies column `l % 16` of the
 # activations as the first operand (A), so the lane's sums are its own row's, for the columns
 # `8 * (l ÷ 16) .+ (0:7)`, and the scales of the row it decoded apply to them in the lane. The
-# 4-bit quants enter the tile as they are; each 32-value sub-block's scale `d * sc` and minimum
-# `dmin * m` are applied in `Float32`. The wavefronts' sums are added in local memory at the end.
+# 4-bit quants enter the tile as they are; each 32-value sub-block's scale and minimum are
+# applied in `Float32`. The wavefronts' sums are added in local memory at the end.
 #
 # Two variants differ in how the activations enter the tile:
 # - `Val(:int8)`: a pass (`few_quant_kernel!`) rounds each 32 values of a column to `Int8` with
-#   one `Float32` scale and stores the scaled sum of the rounded values; the tile multiply is
-#   `mma_tile_i8`, exact in `Int32`, and the minimum term is `dmin * m` times the stored sum.
+#   one `Float32` scale `dx` and stores `sx`, `dx` times the sum of the rounded values; the tile
+#   multiply is `mma_tile_i8`, exact in `Int32`. Per sub-block the integer dot `c` times the
+#   integer scale `sc` is converted to `Float32` once (exact: below 2^24) and added times `dx`
+#   into `sd`, and `m * sx` into `sm`; per unit the lane's sums take `- dmin * sm` and then
+#   `+ d * sd` (the order of llama.cpp's `mul_mat_q_few_wmma`).
 # - `Val(:f16x2)`: a pass (`few_pre_kernel!`) splits each activation into two `Float16` parts
 #   (`mma_parts`) and stores the `Float32` sum of each 32 values of a column; the lanes read
 #   the parts, two tile multiplies per 16-value step. The minimum term is `dmin` times the
@@ -170,23 +173,43 @@ end
     return map((a, ci) -> muladd(-dmin, ci, a), acc, cm)
 end
 
-# One unit, `Val(:int8)`: `xs` is the rounded activations, `ub` the unit's first byte there.
+# Q4_K's scales (`ksc` 0 and 1) or minimums (2 and 3) of 4 sub-blocks, one per byte, from the three words `s` of the
+# block's scales field (ggml's `unpack_scales_q45_K`).
+@inline few_unpack(s::NTuple{3, UInt32}, ksc) =
+    ((s[ksc % 2 + (ksc != 0) + 1] >> (4 * (ksc & (ksc ÷ 2)))) & 0x0f0f0f0f) | ((s[ksc ÷ 2 + 1] >> (2 * (ksc % 2))) & 0x30303030)
+
+# One unit, `Val(:int8)`: `xs` is the rounded activations, `ub` the unit's first byte there. Per sub-block: two
+# integer tile multiplies on the nibbles as loaded; the integer dot times the integer scale, converted once, times the
+# activations' scale into `sd`; the minimum times the stored sum into `sm`. Then `acc - dmin * sm + d * sd`. A chunk's
+# quants and a sub-block's scale and minimum are taken where they are used. A lane without `has` loads no
+# activations and multiplies zeros.
 @inline function few_unit(::Val{:int8}, acc, fmt, w, xs, pair, base, ub, h, has, r, backend)
-    d, dmin, sm = few_head(fmt, w, base)
-    q = ntuple(j -> few_qwords(fmt, w, base, j - 1, h), Val(4))
+    checkbounds(w, base + block_stride(fmt))
+    hd = map(v -> v.value, header_words(w, base))
+    d = Float32(reinterpret(Float16, hd[1] % UInt16))
+    dmin = Float32(reinterpret(Float16, (hd[1] >> 16) % UInt16))
+    sw = (hd[2], hd[3], hd[4])
     p8 = reinterpret(Core.LLVMPtr{NTuple{4, VecElement{UInt32}}, 1}, pointer(xs))
-    return few_fold(acc, Val(8)) do acc, s
+    # All 8 sub-blocks' activation quants before the first tile multiply: a branch on `has` between two sub-blocks'
+    # tile multiplies ends the region the scheduler interleaves loads in.
+    ld = few_loader(Val(:hoist)) do s
+        @inline
+        has ? map(v -> v.value, unsafe_load(p8, (ub + (s * 16 + r) * 32 + 16h) ÷ 16 + 1, Val(16))) : (0x00000000, 0x00000000, 0x00000000, 0x00000000)
+    end
+    sd, sm = few_fold((zero8(), zero8()), Val(8)) do (sd, sm), s
         @inline
         j, n = divrem(s, 2)
-        a = has ? map(v -> v.value, unsafe_load(p8, (ub + (s * 16 + r) * 32 + 16h) ÷ 16 + 1, Val(16))) : (0x00000000, 0x00000000, 0x00000000, 0x00000000)
-        c0 = mma_tile_i8((a[1], a[2]), few_nibbles(q[j + 1][1], n), ntuple(_ -> Int32(0), Val(8)), backend)
-        c = mma_tile_i8((a[3], a[4]), few_nibbles(q[j + 1][2], n), c0, backend)
+        qa, qb = few_qwords(fmt, w, base, j, h)
+        ls = ((few_unpack(sw, s ÷ 4) >> (8 * (s % 4))) & 0xff) % Int32
+        m = Float32((few_unpack(sw, 2 + s ÷ 4) >> (8 * (s % 4))) & 0xff)
+        a = ld(s)
+        c0 = mma_tile_i8((a[1], a[2]), few_nibbles(qa, n), ntuple(_ -> Int32(0), Val(8)), backend)
+        c = mma_tile_i8((a[3], a[4]), few_nibbles(qb, n), c0, backend)
         dx = few_f32x8(xs, ub + FEW_SCALES + (s * 16 + 8h) * 4)
         sx = few_f32x8(xs, ub + FEW_SUMS + (s * 16 + 8h) * 4)
-        dsc = d * sm[s + 1][1]
-        dm = dmin * sm[s + 1][2]
-        ntuple(v -> muladd(-dm, sx[v], muladd(dsc * dx[v], Float32(c[v]), acc[v])), Val(8))
+        (ntuple(v -> muladd(dx[v], Float32(c[v] * ls), sd[v]), Val(8)), ntuple(v -> muladd(m, sx[v], sm[v]), Val(8)))
     end
+    return ntuple(v -> muladd(d, sd[v], muladd(-dmin, sm[v], acc[v])), Val(8))
 end
 
 # The 8 `Float32` values at byte `b` (a multiple of 32) of `xs`.
@@ -345,7 +368,11 @@ of `x`, with `3 <= T <= 16`, on a backend with [`has_few`](@ref) for `w.fmt`. Wi
 `pair = (u, f)` the activations are `f.(x, u)`.
 
 `variant` is `Val(:int8)`, which rounds each 32 activations to `Int8` with a `Float32` scale,
-or `Val(:f16x2)`, which multiplies the activations as two `Float16` parts each. Either forms
+or `Val(:f16x2)`, which multiplies the activations as two `Float16` parts each. `Val(:int8)`
+multiplies the quants exactly in `Int32`. For each 256-value block of a row (scales `d` and
+`dmin`; per 32 values the weight's `sc` and `m`, the activations' scale `dx` and scaled sum `sx`)
+it sums `dx * (c * sc)`, with `c` the integer dot, into `sd` and `m * sx` into `sm` in `Float32`,
+then adds `-dmin * sm` and then `d * sd` to the output. Either forms
 its activations in `scratch` (a 16-byte-aligned `Int8` vector of at least
 [`few_scratch_length`](@ref) values) before the products. `FEW_VARIANT` is the variant DFlash
 uses. With `stored = true` the product reads the activations `scratch` holds and forms none: those of the
