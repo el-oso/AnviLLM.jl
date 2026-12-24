@@ -1668,7 +1668,7 @@ experts read from disk. It is not a like-for-like comparison.
 
 ### 3.22 The few-column product's activations (2026-12-23)
 
-`matmul_few!` (`Val(:f16x2)`, `src/quant/few.jl`) multiplies a Q4_K weight by 3 to 16 columns with
+`matmul_few!` (`Val(:f16x2)`; `Val(:int8)` below, `src/quant/few.jl`) multiplies a Q4_K weight by 3 to 16 columns with
 each activation as two `Float16` parts. A pass before the product (`few_pre_kernel!`, one thread
 per 32 values of a column) stores the parts and the `Float32` sum of each 32 values in an `Int8`
 scratch of `4 T K + 4 T (K ÷ 32)` bytes: each 8 activations as their 8 first parts and then their 8
@@ -1745,6 +1745,13 @@ scratch the pass wrote, `int8_full` the pass and the product):
 | 3 | 132.8 / 137.2 / 160.4 | 133.7 / 142.9 / 153.2 | 34.9 / 41.2 / 44.4 |
 | 8 | 136.2 / 140.5 / 174.7 | 136.5 / 145.4 / 168.8 | 35.7 / 42.1 / 43.8 |
 | 16 | 138.6 / 143.2 / 176.4 | 138.3 / 149.2 / 174.1 | 36.2 / 42.5 / 47.8 |
+
+`FEW_VARIANT`, the variant `dflash_product!` and the chunk scratch take, is `Val(:int8)`;
+`Val(:f16x2)` stays available to `matmul_few!` by argument. The route table is measured again
+with it (`bench/remeasure/dflash7b/I4r_route_all_T.log`, every shape and T in 1 to 16, 306 s): 14
+of its 176 entries change from `:cols` to `:few`, all at T = 3 to 6, and the other 162 keep
+their route. Of the 103 entries that are `:few` before and after, the median time ratio old to new
+is 1.22.
 
 ### 3.23 DFlash verify and cycle against llama.cpp (2026-12-24)
 
