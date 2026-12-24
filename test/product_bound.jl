@@ -104,6 +104,27 @@ function product_bound(route, tb, dec, backend, xv; parts = 2)
     return gather_bound(tb, A.mv_schedule(fmt, K, Mw, T, backend), xv)
 end
 
+"""
+    perturbed_bound(route, tb, backend, X, E; parts = 2) -> e
+
+A bound on the distance of the device's `Float32` product on `route` from the Float64 product `W * X` when the
+activations it multiplies are any within `E` of `X` (both `K × T`): the route's rounding bound for those activations
+plus `|W| E`. The tile multiplies take `E` into `tile_bound`. Every other route's bound grows with the magnitudes of
+its operands and partial sums, so the bound of all its terms taken positive (the weights' decoded parts at their
+magnitudes, the minimum's term added rather than subtracted) and the activations at `|X| + E` bounds that of any
+activations within `E` of `X`. `:few` has no such bound.
+"""
+function perturbed_bound(route, tb, backend, X, E; parts = 2)
+    route === :few && throw(ArgumentError("no bound for a :few product of activations known only within a bound"))
+    size(E) == size(X) || throw(DimensionMismatch("E is $(size(E)), X $(size(X))"))
+    spread = abs.(tb.W) * E
+    if route !== :cols && A.has_mma_tile(backend) && A.default_reduction_width(backend) == 32
+        return tile_bound(tb, X; parts, E) .+ spread
+    end
+    mags = merge(tb, (; W = abs.(tb.W), Q = abs.(tb.Q), SC = abs.(tb.SC), MN = abs.(tb.MN), D = abs.(tb.D), DM = .-abs.(tb.DM)))
+    return product_bound(route, mags, nothing, backend, abs.(X) .+ E; parts) .+ spread
+end
+
 # The sums of the lanes of one row segment after the kernel's reduction: `tree_reduce!`'s halving tree over the
 # `Lphys` lanes of each of `SK` segments, then `combine_segments!`'s left-to-right sum of the segments.
 function reduce_lanes(lanes, Lphys, SK)

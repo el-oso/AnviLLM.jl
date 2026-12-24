@@ -163,6 +163,126 @@ end
     include(joinpath(pkgdir(AnviLLM), "test", "product_bound.jl"))
 end
 
+# The drafter's injection and first block keys as the device computes them, operation by operation, in the running bounds
+# of test/path_bound.jl: each value a `V`, its Float64 counterpart and a bound on the device's distance from it. Each
+# product's bound is that of the route `dflash_product!` resolves for it (`perturbed_bound`); the head's weights are
+# read back from the device.
+@testmodule DFlashBound begin
+    export inject_v, context_v, first_keys_v, bound_ratio
+    using AnviLLM, LinearAlgebra, Random, Test
+    include(joinpath(pkgdir(AnviLLM), "test", "product_bound.jl"))
+    include(joinpath(pkgdir(AnviLLM), "test", "path_bound.jl"))
+
+    zs(x) = map(v -> v.z, x)
+    es(x) = map(v -> v.e, x)
+    const TABLES = IdDict{Any, Any}()
+    tables(w) = get!(() -> weight_tables(w), TABLES, w)
+    columns(f, x, args...) = reduce(hcat, f(c, args...) for c in eachcol(x))
+
+    # The largest `|got - z| / e` of the device's values `got` against their bounds `want`, after testing that `got` is
+    # not all zero, that every bound is positive and finite, and that the Float64 reference `ref` of `DFlashRef`, an
+    # independent transcription of the graph, is within `want` too.
+    function bound_ratio(got, want, ref)
+        @test any(!iszero, got)
+        @test all(w -> isfinite(w.e) && w.e > 0, want)
+        @test last(within(ref, want))
+        return first(within(got, want))
+    end
+
+    # `w` times the columns of `X` (`V`s) as `dflash_product!` multiplies them with `prefer` (parts 2 on the tile).
+    function product_v(w, X, prefer)
+        backend = A.get_backend(w.data)
+        route = A.resolve_route(w, size(X, 2), backend, prefer)
+        tb = tables(w)
+        return V.(tb.W * zs(X), perturbed_bound(route, tb, backend, zs(X), es(X)))
+    end
+
+    # `rmsnorm!` of one group, times `w` unless it is `nothing`.
+    function rms_v(x, w, eps)
+        s = val(1) / sqrt(dot_v(x, x) / val(length(x)) + val(eps))
+        return isnothing(w) ? [v * s for v in x] : [x[i] * s * val(w[i]) for i in eachindex(x, w)]
+    end
+
+    # `norm_rope_head!`'s rotation of one head at `pos`: the angle `pos * base^(-2i / hd)`, whose exponent is exact for
+    # `hd` a power of 2, through `pow` and one product; its sine and cosine (1-Lipschitz); the rotated pairs.
+    function rope_v(x, pos, base)
+        hd = length(x)
+        ispow2(hd) || error("the exponent -2i / $hd is not exact in Float32")
+        half = hd ÷ 2
+        y = copy(x)
+        for i in 0:(half - 1)
+            p = Float64(-2.0f0 * i / hd)
+            θ = val(pos) * fl(base^p, 0.0, 32)
+            s, c = map_lip(sin, θ, 1, 8), map_lip(cos, θ, 1, 8)
+            a, b = x[i + 1], x[i + half + 1]
+            y[i + 1] = a * c - b * s
+            y[i + half + 1] = a * s + b * c
+        end
+        return y
+    end
+
+    head_v(x, w, eps, pos, base) = rope_v(rms_v(x, w, eps), pos, base)
+
+    # `inject!` of the features `feats` (`fc.K × T`) at `pos0`: per layer the keys and values, `hd × nkv × T`.
+    function inject_v(head, feats, pos0; prefer = nothing)
+        T = size(feats, 2)
+        eps, base, hd, nkv = Float64(head.eps), Float64(head.rope_base), head.headdim, head.nkv
+        g = columns(rms_v, product_v(head.fc, val.(feats), prefer), Array(head.enc_norm), eps)
+        return map(head.layers) do L
+            kb, vb = product_v(L.mats.k, g, prefer), product_v(L.mats.v, g, prefer)
+            kn = Array(L.vecs.k_norm)
+            K = Array{V}(undef, hd, nkv, T)
+            for t in 1:T, j in 1:nkv
+                K[:, j, t] = head_v(kb[((j - 1) * hd + 1):(j * hd), t], kn, eps, pos0 + t - 1, base)
+            end
+            # The values go to the cache as the product left them.
+            (; K, V = reshape(vb, hd, nkv, T))
+        end
+    end
+
+    # The cells of each layer after the injections `calls` (`(feats, pos0)` in order, a later one replacing the cells of
+    # its positions): `cells[layer][p + 1] = (K, V)` of position `p`, `hd × nkv` each.
+    function context_v(head, calls; prefer = nothing)
+        cells = [Dict{Int, Any}() for _ in head.layers]
+        for (feats, pos0) in calls
+            for (il, kv) in enumerate(inject_v(head, feats, pos0; prefer)), t in axes(feats, 2)
+                cells[il][pos0 + t] = (kv.K[:, :, t], kv.V[:, :, t])
+            end
+        end
+        return cells
+    end
+
+    # `block_conv!`: output `t`'s channel `c` the dot product of the weights `dyn + base` of token `t` with the inputs of
+    # `t - tap` inside the block.
+    function conv_v(x, dyn, base, side, g)
+        E, T = size(x)
+        K = size(base, 2)
+        ng = E ÷ g
+        out = Matrix{V}(undef, E, T)
+        for t in 1:T, c in 1:E
+            taps = 0:(min(K, t) - 1)
+            gi = (c - 1) ÷ g
+            ws = [dyn[gi + ng * (tap + K * side) + 1, t] + val(base[c, tap + 1, side + 1]) for tap in taps]
+            out[c, t] = dot_v(ws, [x[c, t - tap] for tap in taps])
+        end
+        return out
+    end
+
+    # The keys `draft_block!` writes for the first layer (`hd × nkv × T`) from the embeddings `X` (exact, `E × T`) at
+    # `pos0`: the rows normed, convolved with the coefficients `attn_conv_proj` gives them, through `attn_k`, normed per
+    # head and rotated.
+    function first_keys_v(head, X, pos0; prefer = nothing)
+        E, T = size(X)
+        L = first(head.layers)
+        eps, base, hd, nkv = Float64(head.eps), Float64(head.rope_base), head.headdim, head.nkv
+        h = columns(rms_v, val.(X), Array(L.vecs.attn_norm), eps)
+        cb = reshape(Array(L.vecs.attn_conv_base), E, head.conv_kernel, 2)
+        kb = product_v(L.mats.k, conv_v(h, product_v(L.mats.attn_conv_proj, h, prefer), cb, 0, head.conv_group), prefer)
+        kn = Array(L.vecs.k_norm)
+        return [head_v(kb[((j - 1) * hd + 1):(j * hd), t], kn, eps, pos0 + t - 1, base)[d] for d in 1:hd, j in 1:nkv, t in 1:T]
+    end
+end
+
 @testitem "the Float64 conv reference reproduces hand-computed values" setup = [DFlashRef] begin
     # Two channels, three tokens, kernel 2. Weights are `dyn + base` of the output token; tap 0 reads the
     # current token, tap 1 the previous one inside the block (0 before the first).
@@ -343,7 +463,7 @@ end
     release!(target)
 end
 
-@testitem "BF16 rows and matvecs, bf16_rows! at any rank, and matmul! at the width of fc" setup = [Dev] begin
+@testitem "BF16 rows and matvecs, bf16_rows! at any rank, and matmul! at the width of fc" setup = [Dev, ProductBound] begin
     using AnviLLM, Random
     rng = Xoshiro(5)
     bf16(x) = UInt32(reinterpret(UInt32, x) >> 16)
@@ -361,7 +481,18 @@ end
     x = randn(rng, Float32, K)
     y = devzeros(Float32, M)
     AnviLLM.matvec_gather!(BF16Format(), y, w, DevArray(x), DevArray(Int32[0]), K, M, 0)
-    @test Array(y) ≈ reshape(ref, K, M)' * x rtol = 1.0e-4
+    # Within `mv_id!`'s bound (`gather_bound`) of the Float64 product of the BF16 values, which are exact in Float32.
+    PB = ProductBound
+    backend = AnviLLM.get_backend(w)
+    tb = PB.weight_tables(AnviLLM.QWeight(w, BF16Format(), K, M))
+    @test tb.W == Float64.(reshape(ref, K, M)')
+    x64 = reshape(Float64.(x), K, 1)
+    got = Float64.(Array(y))
+    bound = vec(PB.gather_bound(tb, AnviLLM.mv_schedule(BF16Format(), K, M, 1, backend), x64))
+    @test any(!iszero, got) && all(b -> isfinite(b) && b > 0, bound)
+    r = maximum(abs.(got .- vec(tb.W * x64)) ./ bound)
+    @info "largest error / bound: BF16 matvec_gather!" r
+    @test r <= 1
     # `bf16_rows!` for rows of 16 (the synthetic selector's rank) and of 7 (odd).
     for r in (16, 7, 256)
         V = 20
@@ -386,14 +517,30 @@ end
     xs = randn(rng, Float32, K * T)
     ym = devzeros(Float32, M * T)
     AnviLLM.matmul!(ym, wq, DevArray(xs), Q4KFormat(), K, M)
+    # `matmul!` within the bound of the route it takes (`product_bound` of `:tile`) and each column of `matvec_gather!`
+    # within `mv_id!`'s (`gather_bound`) of the Float64 product of the decoded weights.
+    tq = PB.weight_tables(AnviLLM.QWeight(wq, Q4KFormat(), K, M))
+    X = reshape(Float64.(xs), K, T)
+    want = tq.W * X
+    gm = reshape(Float64.(Array(ym)), M, T)
+    bm = PB.product_bound(:tile, tq, nothing, backend, X)
+    @test any(!iszero, gm) && all(b -> isfinite(b) && b > 0, bm)
+    rmat = maximum(abs.(gm .- want) ./ bm)
+    @test rmat <= 1
+    sched = AnviLLM.mv_schedule(Q4KFormat(), K, M, 1, backend)
     yv = devzeros(Float32, M)
-    for t in 1:T
+    rv = maximum(1:T) do t
         AnviLLM.matvec_gather!(Q4KFormat(), yv, wq, DevArray(xs[((t - 1) * K + 1):(t * K)]), DevArray(Int32[0]), K, M, 0)
-        @test Array(ym)[((t - 1) * M + 1):(t * M)] ≈ Array(yv) rtol = 2.0e-3 atol = 1.0e-3 * maximum(abs, Array(yv))
+        gv = Float64.(Array(yv))
+        bv = vec(PB.gather_bound(tq, sched, X[:, t:t]))
+        @test any(!iszero, gv) && all(b -> isfinite(b) && b > 0, bv)
+        maximum(abs.(gv .- want[:, t]) ./ bv)
     end
+    @info "largest error / bound: Q4_K matmul!, matvec_gather!" rmat rv
+    @test rv <= 1
 end
 
-@testitem "inject writes the reference K/V for 20 positions starting past the window" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture] begin
+@testitem "inject writes the reference K/V for 20 positions starting past the window" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture, DFlashBound] begin
     using AnviLLM, GGUFForge, Random
     rng = Xoshiro(11)
     target = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 32)
@@ -425,16 +572,22 @@ end
     @test [c.nslots for c in ds.caches] == [window + T - 1, window + T - 1]
     @test_throws "smaller than the drafter's block size" DFlashState(head, target; ctx = 64, chunk = 4)
     inject!(ds, head, DevArray(vec(feats)), p0, T)
+    want = inject_v(head, feats, p0)
+    worst = Ref(0.0)
     for (il, c) in enumerate(ds.caches)
         K = reshape(Array(c.k), hd, nkv, c.nslots)
         V = reshape(Array(c.v), hd, nkv, c.nslots)
         # The ring holds position `p` in slot `p % nslots`; positions 25..29 wrapped to slots 0..4.
         for p in p0:(p0 + T - 1)
-            slot = p % c.nslots + 1
-            @test K[:, :, slot] ≈ expected[il].K[:, :, p - p0 + 1] rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected[il].K)
-            @test V[:, :, slot] ≈ expected[il].V[:, :, p - p0 + 1] rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected[il].V)
+            slot, j = p % c.nslots + 1, p - p0 + 1
+            for (got, w, e) in ((K[:, :, slot], want[il].K[:, :, j], expected[il].K[:, :, j]), (V[:, :, slot], want[il].V[:, :, j], expected[il].V[:, :, j]))
+                r = bound_ratio(got, w, e)
+                worst[] = max(worst[], r)
+                @test r <= 1
+            end
         end
     end
+    @info "largest error / bound: injected keys and values" worst[]
     @test p0 > window && (p0 + T - 1) % ds.caches[1].nslots < p0
     # An out-of-range or mis-sized call fails before anything is written.
     @test_throws "are not within the state's 64 positions" inject!(ds, head, DevArray(vec(feats)), 50, T)
@@ -444,7 +597,7 @@ end
     release!(target)
 end
 
-@testitem "inject! continues across the ring wrap, leaves untouched slots zero and keeps a non-sliding layer whole" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture] begin
+@testitem "inject! continues across the ring wrap, leaves untouched slots zero and keeps a non-sliding layer whole" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture, DFlashBound] begin
     using AnviLLM, GGUFForge, Random
     rng = Xoshiro(12)
     target = load_model(first(AnviLLM.synthetic_ggufs(Val(Symbol("muse-glimmer")))), DevArray; warm = false, nctx = 32)
@@ -474,6 +627,19 @@ end
     feats = randn(rng, Float32, head.fc.K, 3chunk + npart)
     expected = inject_kv(Float64.(feats), p0:(p0 + 3chunk + npart - 1), ref, Float64(head.eps))
     cells(c, a) = reshape(Array(a), hd, nkv, c.nslots)
+    # The bounds of every injected position's cells, of the three chunks and the partial one below.
+    want = context_v(head, [[(feats[:, (ic * chunk + 1):((ic + 1) * chunk)], p0 + ic * chunk) for ic in 0:2]; [(feats[:, (3chunk + 1):(3chunk + npart)], p0 + 3chunk)]])
+    worst = Ref(0.0)
+    # Slot `slot` of layer `il`'s cache `c` holds the cells of feature column `j`.
+    function check(c, il, slot, j)
+        wk, wv = want[il][p0 + j]
+        for (got, w, e) in ((cells(c, c.k)[:, :, slot], wk, expected[il].K[:, :, j]), (cells(c, c.v)[:, :, slot], wv, expected[il].V[:, :, j]))
+            r = bound_ratio(got, w, e)
+            worst[] = max(worst[], r)
+            @test r <= 1
+        end
+        return nothing
+    end
     for ic in 0:2
         cols = (ic * chunk + 1):((ic + 1) * chunk)
         inject!(ds, head, DevArray(vec(feats[:, cols])), p0 + ic * chunk, chunk)
@@ -481,8 +647,7 @@ end
             p = p0 + j - 1
             # Only the last `nslots` positions written so far are in the ring; each holds its own K/V.
             p > p0 + (ic + 1) * chunk - 1 - c.nslots || continue
-            @test cells(c, c.k)[:, :, p % c.nslots + 1] ≈ expected[il].K[:, :, j] rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected[il].K)
-            @test cells(c, c.v)[:, :, p % c.nslots + 1] ≈ expected[il].V[:, :, j] rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected[il].V)
+            check(c, il, p % c.nslots + 1, j)
         end
     end
     # The non-sliding layer holds every position at its own slot; slots never written are zero.
@@ -501,10 +666,9 @@ end
     cols = (3chunk + 1):(3chunk + npart)
     inject!(ds, head, DevArray(vec(feats[:, cols])), p0 + 3chunk, npart)
     for (il, c) in enumerate(ds.caches), j in cols
-        slot = (p0 + j - 1) % c.nslots + 1
-        @test cells(c, c.k)[:, :, slot] ≈ expected[il].K[:, :, j] rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected[il].K)
-        @test cells(c, c.v)[:, :, slot] ≈ expected[il].V[:, :, j] rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected[il].V)
+        check(c, il, (p0 + j - 1) % c.nslots + 1, j)
     end
+    @info "largest error / bound: injected keys and values" worst[]
     # The non-sliding layer's slots past the injected positions are still zero.
     c = ds.caches[2]
     @test all(iszero, cells(c, c.k)[:, :, (last + npart + 2):end]) && all(iszero, cells(c, c.v)[:, :, (last + npart + 2):end])
@@ -791,7 +955,7 @@ end
     end
 end
 
-@testitem "draft_block! and inject! on every route equal the Float64 reference, T in 1, 4, 8, 9, 16" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture, ProductBound] begin
+@testitem "draft_block! and inject! on every route equal the Float64 reference, T in 1, 4, 8, 9, 16" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture, ProductBound, DFlashBound] begin
     using AnviLLM, KernelAbstractions, Random
     rng = Xoshiro(31)
     # While `recording` is set, every product of the calls is recorded as `dflash_product!` ran it, launch layout and
@@ -827,14 +991,16 @@ end
             (; attn = :Q8_0, ffn = :Q8_0, fc = :Q8_0, conv = bf16, hidden = bf16, tables = bf16),
             (; attn = bf16, ffn = bf16, fc = bf16, conv = bf16, hidden = bf16, tables = bf16),
         )
-        # End-to-end agreement of the block's rows and the injected cells with the reference, by route, within fixed relative
-        # limits (about 100 times the Float32 unit roundoff). They are a sanity check of the composition, not derived bounds:
+        # The injected cells on the tile and cols routes are within their derived bounds (`inject_v`). End-to-end agreement
+        # of the block's rows with the reference, by route, is within fixed relative limits (about 100 times the Float32 unit
+        # roundoff): a sanity check of the composition, not derived bounds. A derived bound of the rows through two layers
+        # of attention exceeds the values it bounds (the first layer's attention alone takes it to about a tenth of them);
         # the derived bounds are those of the products, in the item "dflash_product! on every route ...". The few route has
         # no fixed limit: each weight must take `matmul_few!`, every few product of the call, as the call wired it, must be
         # within its derived bound (`few_within_bound`), and two runs must agree bitwise.
         block_rtol = (; tile = 2.0e-5, cols = 1.0e-5)
-        inject_rtol = (; tile = 2.0e-5, cols = 1.0e-5)
         block_h(c, E, T) = copy(Array(c.ds.blk.h)[1:(E * T)])
+        worst = Dict{Symbol, Float64}()
         for types in typesets
             c = draft_case(DevArray; block = 16, chunk = 16, pos0 = 32, types, seed = 31)
             backend = get_backend(c.ds.g)
@@ -886,14 +1052,17 @@ end
                         @test all(((cache, (k, v)),) -> reinterpret(UInt32, vec(Array(cache.k))) == reinterpret(UInt32, vec(k)) && reinterpret(UInt32, vec(Array(cache.v))) == reinterpret(UInt32, vec(v)), zip(ds.caches, first_run))
                         continue
                     end
+                    want = inject_v(c.head, feats, p0; prefer = route)
                     for (il, cache) in enumerate(ds.caches)
                         K = reshape(Array(cache.k), hd, nkv, cache.nslots)
                         V = reshape(Array(cache.v), hd, nkv, cache.nslots)
                         for p in p0:(p0 + T - 1)
-                            slot = p % cache.nslots + 1
-                            r = inject_rtol[route]
-                            @test K[:, :, slot] ≈ expected[il].K[:, :, p - p0 + 1] rtol = r atol = r * maximum(abs, expected[il].K)
-                            @test V[:, :, slot] ≈ expected[il].V[:, :, p - p0 + 1] rtol = r atol = r * maximum(abs, expected[il].V)
+                            slot, j = p % cache.nslots + 1, p - p0 + 1
+                            for (got, w, e) in ((K[:, :, slot], want[il].K[:, :, j], expected[il].K[:, :, j]), (V[:, :, slot], want[il].V[:, :, j], expected[il].V[:, :, j]))
+                                r = bound_ratio(got, w, e)
+                                worst[route] = max(get(worst, route, 0.0), r)
+                                @test r <= 1
+                            end
                         end
                     end
                 end
@@ -903,6 +1072,7 @@ end
             release!(c.head)
             release!(c.target)
         end
+        @info "largest error / bound: injected cells by route" worst
     end
 end
 
@@ -1038,7 +1208,7 @@ end
     end
 end
 
-@testitem "draft_block! does not read cells above pos0 + n" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
+@testitem "draft_block! does not read cells above pos0 + n" setup = [Dev, DFlashRef, DFlashDraftFixture, DFlashBound] begin
     using AnviLLM
     anchor, n = 303, 7
     clean = draft_case(DevArray; sliding = (true, false), seed = 24)
@@ -1072,11 +1242,15 @@ end
     Kb = L.k * conv(nrm, L.attn_conv_proj * nrm, L.attn_conv_base, 0, ref.group)
     c1 = dirty.ds.caches[1]
     cells = reshape(Array(c1.k), ref.hd, ref.nkv, c1.nslots)
-    for t in 0:n
+    want = first_keys_v(dirty.head, X, pos0)
+    worst = maximum(0:n) do t
         heads = reshape(Kb[:, t + 1], ref.hd, ref.nkv)
         expected = reduce(hcat, rope_neox(rmsnorm(heads[:, j], L.k_norm, eps), pos0 + t, ref.rope_base) for j in 1:(ref.nkv))
-        @test cells[:, :, (pos0 + t) % c1.nslots + 1] ≈ expected rtol = 1.0e-5 atol = 1.0e-5 * maximum(abs, expected)
+        r = bound_ratio(cells[:, :, (pos0 + t) % c1.nslots + 1], want[:, :, t + 1], expected)
+        @test r <= 1
+        r
     end
+    @info "largest error / bound: the block's first-layer keys" worst
     for x in (clean, dirty)
         release!(x.ds)
         release!(x.head)
