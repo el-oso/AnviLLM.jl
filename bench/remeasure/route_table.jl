@@ -8,12 +8,14 @@
 #   X5_route_all_T.log: `ROUTE set name fmt K M T path µs bytes floor_µs ratio` (paths tile, cols, few; every T in 1:16,
 #   the down product with its pair), and X5b_cols_over8.log (the same lines for `cols_project!` at T in 9:16 on every shape).
 #   T3r_route_all_T.log: the same `ROUTE` lines, every path at every T in 1:16 from one run.
-# When T3r exists it is the only source, else the X5 files when X5 exists: the table is every shape and T, fastest path.
+#   T6r_route_glimmer_qkv.log: the same lines for Glimmer's fused qkv (set glimmer_qkv), which T3r does not hold.
+# When T3r exists it and T6r are the only sources, else the X5 files when X5 exists: the table is every shape and T, fastest path.
 const DIR = joinpath(@__DIR__, "dflash7b")
 const PAIRED = (19968, 6656)
 best = Dict{Tuple{String, Int, Int, Int}, NamedTuple}()
 const T3R = joinpath(DIR, "T3r_route_all_T.log")
-const X5 = isfile(T3R) ? [(:T3r, T3R)] : filter(((_, file),) -> isfile(file), [(:X5, joinpath(DIR, "X5_route_all_T.log")), (:X5b, joinpath(DIR, "X5b_cols_over8.log"))])
+const T6R = joinpath(DIR, "T6r_route_glimmer_qkv.log")
+const X5 = isfile(T3R) ? [(:T3r, T3R), (:T6r, T6R)] : filter(((_, file),) -> isfile(file), [(:X5, joinpath(DIR, "X5_route_all_T.log")), (:X5b, joinpath(DIR, "X5b_cols_over8.log"))])
 function offer!(key, route, us, log)
     cur = get(best, key, nothing)
     return (isnothing(cur) || us < cur.us) && (best[key] = (; route, us, log))
