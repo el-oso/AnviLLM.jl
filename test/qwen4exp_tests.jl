@@ -375,7 +375,7 @@ end
 @testitem "qwen4exp's draft head speculates to the tokens plain greedy decoding gives" setup = [Dev, Qwen4Random] begin
     using AnviLLM, GGUFForge, Random
 
-    f = randomize!(AnviLLM.qwen4exp_synthetic(16; mtp = true), Xoshiro(11))    # sparse attention past 19 positions
+    f = randomize!(AnviLLM.qwen4exp_synthetic(16; mtp = true), Xoshiro(13))    # sparse attention past 19 positions
     m = load_model(f, DevArray; warm = false, nctx = 256)
     head = load_draft_head(f, DevArray, m; shared = true)
     @test head.model.streams == 2 && length(head.hnorm) == 2 * m.nembd
