@@ -938,10 +938,10 @@ end
     @test all(isfinite, Array(prefill!(plain, m, toks)))
     release!(plain)
     Kmax = maximum(first, q4k)
-    need(T) = 4 * T * Kmax + 4 * T * (Kmax ÷ 32)
+    need(T) = AnviLLM.few_scratch_length((; fmt = AnviLLM.Q4KFormat(), K = Kmax), T, AnviLLM.FEW_VARIANT)
     try
         # Every Q4_K shape of the model is routed to few.
-        foreach(k -> routes[k] = (route = :few, us = 0.0, log = :T3r), keys)
+        foreach(k -> routes[k] = (route = :few, us = 0.0, log = :I4r), keys)
         few_routed(w) = any(T -> AnviLLM.measured_route(w, T, FewBackend()) === :few, AnviLLM.FEW_COLS)
         # The scratch is sized over `few_weights`: every weight a block holds whose route is few is among its block's,
         # the down weight of the GLU inside a `Parallel` included, and the same for the output head.

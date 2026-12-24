@@ -254,7 +254,7 @@ end
     struct FewBackend <: KernelAbstractions.Backend end
     AnviLLM.has_few(::FewBackend, fmt) = AnviLLM.few_format(fmt)
     q4k(K, M) = AnviLLM.QWeight(nothing, AnviLLM.Q4KFormat(), K, M)
-    need(K, T) = 4 * T * K + 4 * T * (K ÷ 32)
+    need(K, T) = AnviLLM.few_scratch_length((; fmt = AnviLLM.Q4KFormat(), K), T, AnviLLM.FEW_VARIANT)
     # The largest column count up to `T` at which the table routes the shape to few gives the length.
     for (K, M) in ((19968, 6656), (6656, 19968), (4096, 6656)), T in (2, 5, 12, 16)
         Tf = maximum(t -> AnviLLM.PRODUCT_ROUTES[(:Q4KFormat, K, M, t)].route === :few ? t : 0, 1:T)
@@ -267,7 +267,7 @@ end
     @test AnviLLM.few_route_scratch((q4k(33280, 512), q4k(4096, 6656), q4k(6656, 19968)), 16, FewBackend()) == need(6656, 16)
     @test iszero(AnviLLM.few_route_scratch((), 16, FewBackend()))
     ws = [(; fmt = AnviLLM.Q4KFormat(), K = 512), (; fmt = AnviLLM.BF16Format(), K = 4096)]
-    @test AnviLLM.few_scratch(ws, 5) == 4 * 5 * 512 + 4 * 5 * 16
+    @test AnviLLM.few_scratch(ws, 5) == need(512, 5)
 end
 
 @testitem "product_route takes the fastest measured path of a table entry, else cols then tile" begin
