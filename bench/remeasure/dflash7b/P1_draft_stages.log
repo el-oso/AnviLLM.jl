@@ -1,0 +1,133 @@
+5e134f8 Anchor DFlash bounds to independent decodes
+do 24 dec 2026 19:56:49 CET
+pathof(AnviLLM) = /home/el_oso/Documents/claude/AnviLLM-dfspeed/src/AnviLLM.jl
+IDS dispatch_types_03 273, performance_05 271, metaprogramming_02 216, strings_io_dates_04 269, lessons_07 237, linalg_sparse_02 336, prefill 7800 tokens; context 7864; written to /home/el_oso/Documents/claude/anvillm-scratch/dfprof/p1_out/Muse-Glimmer-1.5-30B-INT4-Q4_K/ids
+LOAD Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf: 46.0 s
+MEM after loading the target: host peak 1.64 GiB, anon 1.49 GiB, file 0.08 GiB; VRAM used 15964 MB (amd-smi)
+MEM after loading the target, the drafter and the states: host peak 1.83 GiB, anon 1.63 GiB, file 0.08 GiB; VRAM used 18329 MB (amd-smi)
+PROMPT dispatch_types_03 done: 289 pass-1 cycles so far
+PROMPT performance_05 done: 288 pass-1 cycles so far
+PROMPT metaprogramming_02 done: 638 pass-1 cycles so far
+CYCLE all T: cycle! unsynchronized median 42.67 ms mean 44.21 ms over 638 cycles; phased (:plain) sum median 44.36 ms mean 46.46 ms over 213 cycles
+CYCLE all T   draft    median   9.951 ms mean   9.915 ms, launches median 151.0
+CYCLE all T   select   median   0.067 ms mean   0.069 ms, launches median 0.0
+CYCLE all T   verify   median  33.530 ms mean  35.739 ms, launches median 4.0
+CYCLE all T   accept   median   0.154 ms mean   0.174 ms, launches median 6.0
+CYCLE all T   rollback median   0.001 ms mean   0.001 ms, launches median 0.0
+CYCLE all T   inject   median   0.503 ms mean   0.555 ms, launches median 17.0
+CYCLE all T   host     median   0.001 ms mean   0.002 ms, launches median 0.0
+CYCLE T=16: cycle! unsynchronized median 53.53 ms mean 54.01 ms over 38 cycles; phased (:plain) sum median 56.53 ms mean 65.71 ms over 14 cycles
+CYCLE T=16   draft    median   8.791 ms mean   9.439 ms, launches median 151.0
+CYCLE T=16   select   median   0.069 ms mean   0.072 ms, launches median 0.0
+CYCLE T=16   verify   median  45.393 ms mean  55.038 ms, launches median 897.0
+CYCLE T=16   accept   median   0.313 ms mean   0.371 ms, launches median 32.0
+CYCLE T=16   rollback median   0.001 ms mean   0.001 ms, launches median 0.0
+CYCLE T=16   inject   median   0.836 ms mean   0.775 ms, launches median 28.0
+CYCLE T=16   host     median   0.002 ms mean   0.013 ms, launches median 0.0
+DRAFT :plain draft_block!: host enqueue median 9.901 ms, device done median 9.949 ms over 213 cycles
+DRAFT sync: draft phase median 12.438 ms, sum of stage walls median 12.436 ms over 213 cycles
+DRAFT events: draft phase median 11.382 ms, sum of stage walls median 11.204 ms over 211 cycles
+DRAFT :events: device busy median 10.207 ms, first launch to last end median 11.142 ms, idle between launches median 0.922 ms, launches 151
+STAGE name | sync wall ms | device busy ms | idle before launches ms | events host ms | launches
+STAGE host checks                           0.009    0.000    0.000    0.008    0
+STAGE embed                                 0.109    0.014    0.000    0.079    1
+STAGE L1 attn norm+conv_proj+conv           0.190    0.163    0.020    0.036    4
+STAGE L1 q,k,v products                     0.141    0.136    0.030    0.040    6
+STAGE L1 q/k norm+rope, cache write         0.066    0.042    0.010    0.015    2
+STAGE L1 block attention                    0.636    0.582    0.005    0.009    1
+STAGE L1 o product+conv+add                 0.092    0.077    0.020    0.026    4
+STAGE L1 ffn norm+conv_proj+conv            0.179    0.161    0.020    0.029    4
+STAGE L1 gate,up products                   0.383    0.354    0.015    0.019    3
+STAGE L1 down product+conv+add              0.216    0.200    0.020    0.024    4
+STAGE L2 attn norm+conv_proj+conv           0.190    0.161    0.020    0.028    4
+STAGE L2 q,k,v products                     0.139    0.135    0.030    0.035    6
+STAGE L2 q/k norm+rope, cache write         0.064    0.042    0.010    0.013    2
+STAGE L2 block attention                    0.624    0.579    0.005    0.008    1
+STAGE L2 o product+conv+add                 0.091    0.076    0.020    0.023    4
+STAGE L2 ffn norm+conv_proj+conv            0.179    0.160    0.020    0.027    4
+STAGE L2 gate,up products                   0.380    0.351    0.015    0.019    3
+STAGE L2 down product+conv+add              0.214    0.198    0.020    0.023    4
+STAGE L3 attn norm+conv_proj+conv           0.186    0.160    0.020    0.028    4
+STAGE L3 q,k,v products                     0.137    0.133    0.030    0.035    6
+STAGE L3 q/k norm+rope, cache write         0.064    0.042    0.010    0.014    2
+STAGE L3 block attention                    0.620    0.580    0.005    0.008    1
+STAGE L3 o product+conv+add                 0.090    0.076    0.020    0.023    4
+STAGE L3 ffn norm+conv_proj+conv            0.177    0.158    0.020    0.028    4
+STAGE L3 gate,up products                   0.377    0.349    0.015    0.018    3
+STAGE L3 down product+conv+add              0.213    0.197    0.020    0.023    4
+STAGE L4 attn norm+conv_proj+conv           0.184    0.159    0.020    0.028    4
+STAGE L4 q,k,v products                     0.137    0.133    0.030    0.035    6
+STAGE L4 q/k norm+rope, cache write         0.064    0.042    0.010    0.014    2
+STAGE L4 block attention                    0.618    0.578    0.005    0.008    1
+STAGE L4 o product+conv+add                 0.090    0.076    0.020    0.023    4
+STAGE L4 ffn norm+conv_proj+conv            0.176    0.158    0.020    0.028    4
+STAGE L4 gate,up products                   0.375    0.346    0.015    0.018    3
+STAGE L4 down product+conv+add              0.212    0.196    0.020    0.023    4
+STAGE L5 attn norm+conv_proj+conv           0.183    0.158    0.020    0.027    4
+STAGE L5 q,k,v products                     0.139    0.132    0.030    0.037    6
+STAGE L5 q/k norm+rope, cache write         0.064    0.041    0.010    0.013    2
+STAGE L5 block attention                    0.616    0.574    0.005    0.008    1
+STAGE L5 o product+conv+add                 0.090    0.075    0.020    0.023    4
+STAGE L5 ffn norm+conv_proj+conv            0.177    0.158    0.020    0.028    4
+STAGE L5 gate,up products                   0.374    0.345    0.015    0.020    3
+STAGE L5 down product+conv+add              0.214    0.197    0.020    0.025    4
+STAGE out norm+logits product               1.519    1.459    0.019    0.028    3
+STAGE top-k                                 0.248    0.194    0.010    0.014    2
+STAGE selector+lattice                      0.264    0.096    0.195   10.132    5
+KIND name | sync wall ms | device busy ms | idle ms | launches | MB moved | GFLOP | floor ms | busy/floor | wall/floor
+KIND host checks                       0.009    0.000    0.000    0      0.00     0.00   0.0000     NaN     Inf
+KIND embed                             0.109    0.014    0.000    1    399.15     0.00   0.6237     0.0     0.2
+KIND attn norm+conv_proj+conv          0.937    0.802    0.100   20    123.00     1.77   0.1922     4.2     4.9
+KIND q,k,v products                    0.697    0.669    0.149   30    123.37     6.54   0.1928     3.5     3.6
+KIND q/k norm+rope, cache write        0.323    0.209    0.050   10      4.26     0.00   0.0067    31.4    48.5
+KIND block attention                   3.120    2.891    0.025    5      9.15     0.42   0.0143   202.1   218.1
+KIND o product+conv+add                0.459    0.380    0.099   20     90.77     4.36   0.1418     2.7     3.2
+KIND ffn norm+conv_proj+conv           0.889    0.795    0.099   20    123.00     1.77   0.1922     4.1     4.6
+KIND gate,up products                  1.893    1.747    0.074   15    764.64    42.53   1.1948     1.5     1.6
+KIND down product+conv+add             1.076    0.990    0.099   20    399.36    21.27   0.6240     1.6     1.7
+KIND out norm+logits product           1.519    1.459    0.019    3    769.84    40.34   1.2029     1.2     1.3
+KIND top-k                             0.248    0.194    0.010    2     12.12     0.00   0.0189    10.3    13.1
+KIND selector+lattice                  0.264    0.096    0.195    5      4.06     0.05   0.0063    15.1    41.6
+KERNEL label | device ms per cycle | launches per cycle
+KERNEL gpu_block_attention_kernel! V1=2559 V2=128 V3=32 V4=8           2.960    5.0
+KERNEL gpu_few_kernel! K=6656 M=19968 H=16                             1.700   10.0
+KERNEL gpu_few_kernel! K=6656 M=202048 H=16                            1.432    1.0
+KERNEL gpu_mm_kernel! V1=6656 V2=1664 V3=6656 V4=2 V5=64 V6=16 V7=1    1.177   10.0
+KERNEL gpu_few_kernel! K=19968 M=6656 H=16                             0.817    5.0
+KERNEL gpu_few_kernel! K=6656 M=1024 H=16                              0.274   10.0
+KERNEL gpu_few_kernel! K=6656 M=4096 H=16                              0.245    5.0
+KERNEL gpu_rmsnorm_kernel! V1=6656 V2=256 V3=32                        0.235   11.0
+KERNEL gpu_few_kernel! K=4096 M=6656 H=16                              0.233    5.0
+KERNEL gpu_block_conv_kernel! V1=16 V2=6656 V3=2                       0.208   20.0
+KERNEL gpu_few_pre_kernel! nsub=3328                                   0.197   20.0
+KERNEL gpu_topk_rows_kernel! V1=256 V2=16                              0.174    1.0
+KERNEL gpu_attn_heads_kernel! V1=128 V2=128 V3=0 V4=8 V5=2559 V6=256 V7=32    0.141    5.0
+KERNEL gpu_mm_pack_kernel! V1=6656 V2=6656 V3=2                        0.100   10.0
+KERNEL gpu_add_kernel!                                                 0.097   10.0
+KERNEL gpu_few_pre_kernel! nsub=9984                                   0.073    5.0
+KERNEL gpu_attn_heads_kernel! V1=128 V2=128 V3=32 V4=0 V5=1 V6=256 V7=32    0.069    5.0
+KERNEL gpu_few_pre_kernel! nsub=2048                                   0.047    5.0
+KERNEL gpu_mv_cols! V1=6656 V2=256 V3=8 V4=32 V5=2 V6=256 V7=2 V8=4    0.029    1.0
+KERNEL gpu_topk_rows_kernel! V1=256 V2=4                               0.026    1.0
+KERNEL gpu_mv_cols! V1=6656 V2=256 V3=7 V4=32 V5=2 V6=256 V7=2 V8=4    0.023    1.0
+KERNEL gpu_lattice_kernel! V1=16                                       0.023    1.0
+KERNEL gpu_bf16_rows_kernel!                                           0.020    2.0
+KERNEL gpu_dequant_rows_kernel! V1=6656                                0.014    1.0
+KERNEL gpu_few_pre_kernel! nsub=3120                                   0.010    1.0
+WEIGHT layer 1 q                Q4KFormat K=6656 M=4096 15.34 MB route(T=16)=few
+WEIGHT layer 1 k                Q4KFormat K=6656 M=1024 3.83 MB route(T=16)=few
+WEIGHT layer 1 v                Q4KFormat K=6656 M=1024 3.83 MB route(T=16)=few
+WEIGHT layer 1 o                Q4KFormat K=4096 M=6656 15.34 MB route(T=16)=few
+WEIGHT layer 1 gate             Q4KFormat K=6656 M=19968 74.76 MB route(T=16)=few
+WEIGHT layer 1 up               Q4KFormat K=6656 M=19968 74.76 MB route(T=16)=few
+WEIGHT layer 1 down             Q4KFormat K=19968 M=6656 74.76 MB route(T=16)=few
+WEIGHT layer 1 attn_conv_proj   BF16Format K=6656 M=1664 22.15 MB route(T=16)=tile
+WEIGHT layer 1 ffn_conv_proj    BF16Format K=6656 M=1664 22.15 MB route(T=16)=tile
+WEIGHT output                 Q4KFormat K=6656 M=202048 756.47 MB route(T=15)=few
+WEIGHT selector.hidden        BF16Format K=6656 M=256 3.41 MB route(T=15)=cols
+WEIGHT embed                  Q4KFormat K=6656 M=202048 756.47 MB route(T=15)=few
+WEIGHT fc                     Q4KFormat K=33280 M=6656 124.60 MB route(T=15)=few
+HEAD layers 5, E 6656, heads 32/8 x 128, windows 2048,2048,2048,2048,2048, cache eltype Float16, slots 2559,2559,2559,2559,2559, topk 16, rank 256, V 202048
+MEM at the end: host peak 1.83 GiB, anon 1.63 GiB, file 0.08 GiB; VRAM used 18379 MB (amd-smi)
+do 24 dec 2026 20:00:40 CET
+rc=0
