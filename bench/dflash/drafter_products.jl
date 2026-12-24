@@ -81,7 +81,9 @@ function product_list(f, m, head, to_device)
     ]
     shape(w) = (w.fmt, w.K, w.M)
     once(set, L) = [(set, n, w) for (i, (n, w)) in enumerate(L) if shape(w) ∉ shape.(last.(L[1:(i - 1)]))]
-    return vcat(once("drafter", drafter), once("inject", inject), once("glimmer", glimmer))
+    # Glimmer's attention input projection as the model stacks it: q, gate, k, v, 6656 → 8704.
+    qkv = [("qkv", only(AnviLLM.projections(f, ["blk.0.attn_q.weight", "blk.0.attn_gate.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight"], to_device)))]
+    return vcat(once("drafter", drafter), once("inject", inject), once("glimmer", glimmer), once("glimmer_qkv", qkv))
 end
 
 function time_product(set, name, w, DevArray)
