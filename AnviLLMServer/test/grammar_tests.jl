@@ -2,8 +2,7 @@
     using AnviLLMServer
     const S = AnviLLMServer
 
-    # A deterministic generator: `unit` is uniform in
-    # [0, 1) and `pick` takes an element of a collection.
+    # A deterministic generator: `unit` is uniform in [0, 1) and `pick` takes an element of a collection.
     mutable struct Lcg
         state::UInt64
     end

@@ -5,7 +5,7 @@
 # operation (so terms that cancel count by magnitude), and each loss on the inputs enters where the input does.
 # `few_ref.jl`'s `few_bound` is the bound of `:few`. The `:tile` bound of a backend with `mma_tile` follows `mm_kernel!`
 # and assumes of the tile multiply what `few_ref.jl` does: at most `4 u32 (|C| + Σ |a b|)` per multiply.
-# Needs `AnviLLM` and `LinearAlgebra` loaded by the includer.
+# Needs `AnviLLM`, `LinearAlgebra` and `Random` loaded by the includer.
 
 include(joinpath(@__DIR__, "few_ref.jl"))
 const A = AnviLLM
@@ -81,7 +81,7 @@ function product_bound(route, tb, dec, backend, xv; parts = 2)
     (; fmt, K, M, Mw) = tb
     T = size(xv, 2)
     if route === :few
-        return last(few_bound(Val(:f16x2), dec, Float32.(xv))) .+ U32 .* abs.(tb.W * xv)
+        return last(few_bound(A.FEW_VARIANT, dec, Float32.(xv))) .+ U32 .* abs.(tb.W * xv)
     elseif route === :cols
         e = zeros(M, T)
         for t0 in 0:A.COLS_MAX:(T - 1)
@@ -221,4 +221,90 @@ function tile_bound(tb, X; parts = 2)
         acc = addb(acc, (z, e))
     end
     return last(acc) .+ inputs
+end
+
+# Checks of products as `dflash_product!` runs them inside a caller, launch layout and activation pair included.
+
+silu64(g) = g / (1 + exp(-g))
+
+# Q4_K rows `rows` of `w` as `q4k_decode` gives them.
+function q4k_rows(w, rows)
+    n = (w.K ÷ 256) * 36
+    return q4k_decode(reduce(vcat, (Array(view(w.data, ((r - 1) * n + 1):(r * n))) for r in rows)), eachindex(rows), w.K)
+end
+
+# The bound of the route a product took, for the rows `rows` of `w` (`tb` their `weight_tables`) and the activations `X`
+# (`K × T`, Float64).
+function route_bound(route, tb, w, rows, X, parts)
+    if route === :few
+        w.fmt isa A.Q4KFormat || error("a $(nameof(typeof(w.fmt))) product on :few")
+        return product_bound(route, tb, q4k_rows(w, rows), A.get_backend(w.data), X)
+    elseif route === :cols || route === :tile
+        return product_bound(route, tb, nothing, A.get_backend(w.data), X; parts)
+    end
+    throw(ArgumentError("no bound for route :$route"))
+end
+
+"""
+    product_record(idx, y, w, x, T, route, pair, ldy, yoff, parts) -> NamedTuple
+
+Host copies of one `dflash_product!`'s output (every value up to its last column's last row), weight (left on the
+device), activations and launch layout, for `product_check`. `pair` must be `nothing` or have `silu_glu` as its function.
+"""
+function product_record(idx, y, w, x, T, route, pair, ldy, yoff, parts)
+    K, M = w.K, w.M
+    isnothing(pair) || pair[2] === A.silu_glu || error("no activation bound for the pair function $(pair[2])")
+    u = isnothing(pair) ? nothing : Array(view(pair[1], 1:(K * T)))
+    return (; idx, w, x = Array(view(x, 1:(K * T))), u, y = Array(view(y, 1:((T - 1) * ldy + yoff + M))), T, route, ldy, yoff, parts)
+end
+
+"""
+    product_check(rec; nrows = 16) -> ratio
+
+The largest `|y - y64| / bound` of a `product_record` over `nrows` rows drawn with seed `rec.idx` (all rows when fewer),
+with `y` read at the record's `ldy` and `yoff`, `y64` the Float64 product of the exactly dequantized rows and `bound`
+that of the route it took. The gated product's activations are the exact `silu_glu` of its `Float32` inputs, with the
+8 u32 per activation of forming it in `Float32` added to the bound.
+"""
+function product_check(rec; nrows = 16)
+    (; idx, w, T, route, ldy, yoff, parts) = rec
+    K, M = w.K, w.M
+    rows = M <= nrows ? collect(1:M) : sort(randperm(Xoshiro(idx), M)[1:nrows])
+    tb = weight_tables(w; rows)
+    x = reshape(Float64.(rec.x), K, T)
+    X = isnothing(rec.u) ? x : silu64.(x) .* reshape(Float64.(rec.u), K, T)
+    bound = route_bound(route, tb, w, rows, X, parts)
+    isnothing(rec.u) || (bound = bound .+ abs.(tb.W) * (8 * U32 .* abs.(X)))
+    yd = [Float64(rec.y[(t - 1) * ldy + yoff + r]) for r in rows, t in 1:T]
+    return maximum(abs.(yd .- tb.W * X) ./ bound)
+end
+
+# The text of `dflash_product!` in src/quant/few.jl, and the expression of that text with `hook(y, w, x, T, route, pair,
+# ldy, yoff, parts)` (the last four as `Int`) called before its final `return y`.
+function product_texts(hook)
+    path = joinpath(pkgdir(A), "src", "quant", "few.jl")
+    defs = collect(eachmatch(r"^function dflash_product!\(.*?^end$"ms, read(path, String)))
+    length(defs) == 1 || error("$path holds $(length(defs)) texts `function dflash_product!(` … `end`, not one")
+    def = defs[1].match
+    tail = "    return y\nend"
+    endswith(def, tail) && length(findall(tail, def)) == 1 || error("`dflash_product!` in $path does not end in one `return y`")
+    call = "    __product_hook__(y, w, x, Int(T), route, pair, Int(ldy), Int(yoff), Int(parts))\n"
+    splice(ex) = ex === :__product_hook__ ? hook : ex isa Expr ? Expr(ex.head, map(splice, ex.args)...) : ex
+    return def, splice(Meta.parse(chop(def; tail = length(tail)) * call * tail))
+end
+
+# Redefines `AnviLLM.dflash_product!` to call `hook` after each product (`product_texts`). Calls in a world from before
+# the redefinition do not see it.
+install_product_hook(hook) = (Core.eval(A, last(product_texts(hook))); nothing)
+
+# Runs `f()` with `hook` installed (`install_product_hook`), in the newest world, and redefines `dflash_product!` from
+# its source text again afterwards.
+function with_product_hook(f, hook)
+    def, hooked = product_texts(hook)
+    Core.eval(A, hooked)
+    try
+        return Base.invokelatest(f)
+    finally
+        Core.eval(A, Meta.parse(def))
+    end
 end

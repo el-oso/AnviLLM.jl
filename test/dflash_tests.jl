@@ -159,7 +159,7 @@ end
 # Running error bounds of one product on the paths `dflash_product!` takes (test/product_bound.jl).
 @testmodule ProductBound begin
     export product_bound, weight_tables, tile_bound
-    using AnviLLM, LinearAlgebra
+    using AnviLLM, LinearAlgebra, Random
     include(joinpath(pkgdir(AnviLLM), "test", "product_bound.jl"))
 end
 
@@ -793,88 +793,118 @@ end
     end
 end
 
-@testitem "draft_block! and inject! on every route equal the Float64 reference, T in 1, 4, 8, 9, 16" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture] begin
+@testitem "draft_block! and inject! on every route equal the Float64 reference, T in 1, 4, 8, 9, 16" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture, ProductBound] begin
     using AnviLLM, KernelAbstractions, Random
     rng = Xoshiro(31)
-    bf16 = Symbol("Core.BFloat16")
-    typesets = (
-        (; attn = :Q4_K, ffn = :Q4_K, fc = :Q4_K, conv = bf16, hidden = bf16, tables = bf16),
-        (; attn = :Q8_0, ffn = :Q8_0, fc = :Q8_0, conv = bf16, hidden = bf16, tables = bf16),
-        (; attn = bf16, ffn = bf16, fc = bf16, conv = bf16, hidden = bf16, tables = bf16),
-    )
-    # End-to-end agreement of the block's rows and the injected cells with the reference, by route, within fixed relative
-    # limits (about 100 times the Float32 unit roundoff). They are a sanity check of the composition, not derived bounds:
-    # the derived bounds are those of the products, in the item "dflash_product! on every route ...". The few route has
-    # no fixed limit: its products' numerics are those derived bounds, so here each weight must take `matmul_few!` and
-    # two runs must agree bitwise.
-    block_rtol = (; tile = 2.0e-5, cols = 1.0e-5)
-    inject_rtol = (; tile = 2.0e-5, cols = 1.0e-5)
-    block_h(c, E, T) = copy(Array(c.ds.blk.h)[1:(E * T)])
-    for types in typesets
-        c = draft_case(DevArray; block = 16, chunk = 16, pos0 = 32, types, seed = 31)
-        backend = get_backend(c.ds.g)
-        eps = Float64(c.head.eps)
-        E = c.head.nembd
-        routes = [:tile, :cols]
-        AnviLLM.has_few(backend, c.head.layers[1].mats.q.fmt) && push!(routes, :few)
-        ctx = inject_kv(Float64.(c.feats), 0:(c.pos0 - 1), c.ref, eps)
-        for T in (4, 8, 9, 16)
-            n = T - 1
-            X = embedding_rows(c.tf, "token_embd.weight", [301; fill(c.head.mask_token, n)])
-            expected = draft_block(X, c.pos0, ctx, c.ref, eps)
-            scale = maximum(abs, expected)
-            for route in routes
-                route === :few || AnviLLM.route_available(route, c.head.layers[1].mats.q, T, backend) || continue
-                draft_block!(c.ds, c.head, 301, c.pos0, n; prefer = route)
-                got = reshape(block_h(c, E, T), E, T)
-                if route === :few
-                    # `dflash_product!` falls back silently where the few route is unavailable: every Q4_K weight must resolve to it.
-                    for L in c.head.layers, w in values(L.mats)
-                        w.fmt isa AnviLLM.Q4KFormat && @test AnviLLM.resolve_route(w, T, backend, :few) === :few
-                    end
-                    draft_block!(c.ds, c.head, 301, c.pos0, n; prefer = route)
-                    @test reinterpret(UInt32, vec(got)) == reinterpret(UInt32, block_h(c, E, T))
-                else
-                    @test got ≈ expected rtol = block_rtol[route] atol = block_rtol[route] * scale
-                end
-            end
+    # While `recording` is set, every product of the calls is recorded as `dflash_product!` ran it, launch layout and
+    # activation pair included, for `product_check`.
+    records, recording = Any[], Ref(false)
+    hook(y, w, x, T, route, pair, ldy, yoff, parts) =
+        (recording[] && push!(records, ProductBound.product_record(length(records) + 1, y, w, x, T, route, pair, ldy, yoff, parts)); nothing)
+    function recorded(f)
+        empty!(records)
+        recording[] = true
+        try
+            f()
+        finally
+            recording[] = false
         end
-        # Injection writes `T` positions from 10, past the window of 6, into a state of its own.
-        ds = DFlashState(c.head, c.target; ctx = 64, chunk = 16, cache_k = F32Format(), cache_v = F32Format())
-        hd, nkv, p0 = c.head.headdim, c.head.nkv, 10
-        for T in (1, 4, 8, 9, 16)
-            feats = randn(rng, Float32, c.head.fc.K, T)
-            expected = inject_kv(Float64.(feats), p0:(p0 + T - 1), c.ref, eps)
-            for route in routes
-                # T = 1 and 2 are outside the few-column range.
-                route === :few && !(T in AnviLLM.FEW_COLS) && continue
-                route === :few || AnviLLM.route_available(route, c.head.fc, T, backend) || continue
-                inject!(ds, c.head, DevArray(vec(feats)), p0, T; prefer = route)
-                if route === :few
-                    for w in (c.head.fc, (L.mats.k for L in c.head.layers)..., (L.mats.v for L in c.head.layers)...)
-                        w.fmt isa AnviLLM.Q4KFormat && @test AnviLLM.resolve_route(w, T, backend, :few) === :few
-                    end
-                    first_run = [(copy(Array(cache.k)), copy(Array(cache.v))) for cache in ds.caches]
-                    inject!(ds, c.head, DevArray(vec(feats)), p0, T; prefer = route)
-                    @test all(((cache, (k, v)),) -> reinterpret(UInt32, vec(Array(cache.k))) == reinterpret(UInt32, vec(k)) && reinterpret(UInt32, vec(Array(cache.v))) == reinterpret(UInt32, vec(v)), zip(ds.caches, first_run))
-                    continue
-                end
-                for (il, cache) in enumerate(ds.caches)
-                    K = reshape(Array(cache.k), hd, nkv, cache.nslots)
-                    V = reshape(Array(cache.v), hd, nkv, cache.nslots)
-                    for p in p0:(p0 + T - 1)
-                        slot = p % cache.nslots + 1
-                        r = inject_rtol[route]
-                        @test K[:, :, slot] ≈ expected[il].K[:, :, p - p0 + 1] rtol = r atol = r * maximum(abs, expected[il].K)
-                        @test V[:, :, slot] ≈ expected[il].V[:, :, p - p0 + 1] rtol = r atol = r * maximum(abs, expected[il].V)
+        return copy(records)
+    end
+    # Every few product of a recorded call is within its derived bound of the Float64 product (test/product_bound.jl, as
+    # bench/dflash/stepcheck.jl checks them), and reaches a share of it above 0.
+    function few_within_bound(recs)
+        few = filter(r -> r.route === :few, recs)
+        @test !isempty(few)
+        for r in few
+            ratio = ProductBound.product_check(r)
+            @test 0 < ratio <= 1
+        end
+        return nothing
+    end
+    ProductBound.with_product_hook(hook) do
+        bf16 = Symbol("Core.BFloat16")
+        typesets = (
+            (; attn = :Q4_K, ffn = :Q4_K, fc = :Q4_K, conv = bf16, hidden = bf16, tables = bf16),
+            (; attn = :Q8_0, ffn = :Q8_0, fc = :Q8_0, conv = bf16, hidden = bf16, tables = bf16),
+            (; attn = bf16, ffn = bf16, fc = bf16, conv = bf16, hidden = bf16, tables = bf16),
+        )
+        # End-to-end agreement of the block's rows and the injected cells with the reference, by route, within fixed relative
+        # limits (about 100 times the Float32 unit roundoff). They are a sanity check of the composition, not derived bounds:
+        # the derived bounds are those of the products, in the item "dflash_product! on every route ...". The few route has
+        # no fixed limit: each weight must take `matmul_few!`, every few product of the call, as the call wired it, must be
+        # within its derived bound (`few_within_bound`), and two runs must agree bitwise.
+        block_rtol = (; tile = 2.0e-5, cols = 1.0e-5)
+        inject_rtol = (; tile = 2.0e-5, cols = 1.0e-5)
+        block_h(c, E, T) = copy(Array(c.ds.blk.h)[1:(E * T)])
+        for types in typesets
+            c = draft_case(DevArray; block = 16, chunk = 16, pos0 = 32, types, seed = 31)
+            backend = get_backend(c.ds.g)
+            eps = Float64(c.head.eps)
+            E = c.head.nembd
+            routes = [:tile, :cols]
+            AnviLLM.has_few(backend, c.head.layers[1].mats.q.fmt) && push!(routes, :few)
+            ctx = inject_kv(Float64.(c.feats), 0:(c.pos0 - 1), c.ref, eps)
+            for T in (4, 8, 9, 16)
+                n = T - 1
+                X = embedding_rows(c.tf, "token_embd.weight", [301; fill(c.head.mask_token, n)])
+                expected = draft_block(X, c.pos0, ctx, c.ref, eps)
+                scale = maximum(abs, expected)
+                for route in routes
+                    route === :few || AnviLLM.route_available(route, c.head.layers[1].mats.q, T, backend) || continue
+                    recs = recorded(() -> draft_block!(c.ds, c.head, 301, c.pos0, n; prefer = route))
+                    got = reshape(block_h(c, E, T), E, T)
+                    if route === :few
+                        few_within_bound(recs)
+                        # `dflash_product!` falls back silently where the few route is unavailable: every Q4_K weight must resolve to it.
+                        for L in c.head.layers, w in values(L.mats)
+                            w.fmt isa AnviLLM.Q4KFormat && @test AnviLLM.resolve_route(w, T, backend, :few) === :few
+                        end
+                        draft_block!(c.ds, c.head, 301, c.pos0, n; prefer = route)
+                        @test reinterpret(UInt32, vec(got)) == reinterpret(UInt32, block_h(c, E, T))
+                    else
+                        @test got ≈ expected rtol = block_rtol[route] atol = block_rtol[route] * scale
                     end
                 end
             end
+            # Injection writes `T` positions from 10, past the window of 6, into a state of its own.
+            ds = DFlashState(c.head, c.target; ctx = 64, chunk = 16, cache_k = F32Format(), cache_v = F32Format())
+            hd, nkv, p0 = c.head.headdim, c.head.nkv, 10
+            for T in (1, 4, 8, 9, 16)
+                feats = randn(rng, Float32, c.head.fc.K, T)
+                expected = inject_kv(Float64.(feats), p0:(p0 + T - 1), c.ref, eps)
+                for route in routes
+                    # T = 1 and 2 are outside the few-column range.
+                    route === :few && !(T in AnviLLM.FEW_COLS) && continue
+                    route === :few || AnviLLM.route_available(route, c.head.fc, T, backend) || continue
+                    recs = recorded(() -> inject!(ds, c.head, DevArray(vec(feats)), p0, T; prefer = route))
+                    if route === :few
+                        few_within_bound(recs)
+                        for w in (c.head.fc, (L.mats.k for L in c.head.layers)..., (L.mats.v for L in c.head.layers)...)
+                            w.fmt isa AnviLLM.Q4KFormat && @test AnviLLM.resolve_route(w, T, backend, :few) === :few
+                        end
+                        first_run = [(copy(Array(cache.k)), copy(Array(cache.v))) for cache in ds.caches]
+                        inject!(ds, c.head, DevArray(vec(feats)), p0, T; prefer = route)
+                        @test all(((cache, (k, v)),) -> reinterpret(UInt32, vec(Array(cache.k))) == reinterpret(UInt32, vec(k)) && reinterpret(UInt32, vec(Array(cache.v))) == reinterpret(UInt32, vec(v)), zip(ds.caches, first_run))
+                        continue
+                    end
+                    for (il, cache) in enumerate(ds.caches)
+                        K = reshape(Array(cache.k), hd, nkv, cache.nslots)
+                        V = reshape(Array(cache.v), hd, nkv, cache.nslots)
+                        for p in p0:(p0 + T - 1)
+                            slot = p % cache.nslots + 1
+                            r = inject_rtol[route]
+                            @test K[:, :, slot] ≈ expected[il].K[:, :, p - p0 + 1] rtol = r atol = r * maximum(abs, expected[il].K)
+                            @test V[:, :, slot] ≈ expected[il].V[:, :, p - p0 + 1] rtol = r atol = r * maximum(abs, expected[il].V)
+                        end
+                    end
+                end
+            end
+            release!(ds)
+            release!(c.ds)
+            release!(c.head)
+            release!(c.target)
         end
-        release!(ds)
-        release!(c.ds)
-        release!(c.head)
-        release!(c.target)
     end
 end
 

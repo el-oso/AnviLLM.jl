@@ -1721,6 +1721,11 @@ first tile multiply. With one branch on that per sub-block instead, between the 
 the kernel measured 236 vector registers (6 waves per SIMD) and 171.5 µs on the 6656 × 19968
 weight at T = 16.
 
+`Val(:int8)` is not the default: on Muse Glimmer 1.5 over six prompts (`bench/dflash/stepcheck.jl`,
+1024 tokens, `DRAFT_MAX` 3, 7 and 15), its routed chunks' p99 of the relative top-2 gap difference
+to plain decoding (`dgap_rel`) is 2.39e-2 against f16x2's 3.90e-4, with 49 argmax disagreements
+against 2, while every one of its products stays within its derived bound.
+
 Three rewrites of the unit that keep its products bitwise were measured against it, alternating
 in one process (6 rounds, median difference): loading each chunk's quant words once for both of
 its sub-blocks, and unpacking the 8 scales and minimums once per unit, compile to the same
@@ -1774,10 +1779,9 @@ Decode speed of `accept.jl dflash` (mean over the six prompts) against llama.cpp
 | 15 | 74.97 | 81.20 | 3.070, 3.193 |
 
 Acceptance is within 4 percent of llama.cpp's at every `DRAFT_MAX`, and the first draft equals
-llama.cpp's on all 18 prompt and `DRAFT_MAX` pairs. The verdicts these runs had against the target
-alone (equal, near-tie at a reference margin of at most 2e-3, or mismatch, as `lessons_07` at step
-988 with margin 3.9e-3) came from a gate that is no longer used: that limit is not a bound on how
-far two valid paths differ. The accuracy check is now `bench/dflash/stepcheck.jl`. It measures, at
+llama.cpp's on all 18 prompt and `DRAFT_MAX` pairs. A fixed reference-margin limit (such as 2e-3
+for a near-tie) does not decide accuracy: it is not a bound on how far two valid paths differ. The
+accuracy check is `bench/dflash/stepcheck.jl`. It measures, at
 every step of teacher-forced paths (chunks as routed, all-`:cols` chunks, DFlash cycles verifying
 against the reference tokens), the change of plain decoding's top-2 gap over its largest logit
 (`dgap_rel`) and whether the path's top token is plain's. It compares every matrix product of

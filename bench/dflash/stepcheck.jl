@@ -39,8 +39,11 @@
 #                                         (cycle: the DFlash drafting cycle, 0 for a cycle without drafts);
 #   stepcheck_<variant>_products.csv      prompt,T,step,idx,fmt,K,M,route,ratio;
 #   stepcheck_<variant>_summary.csv       section,name,stat,value.
-# `<variant>` is FEW_VARIANT's symbol. REF_CSV optionally names an earlier run's stepcheck_*.csv: its table16 path, after
-# a check that its reference tokens are this run's, joins the reference pairs of (b).
+# `<variant>` is FEW_VARIANT's symbol. Each of the first three files has a sidecar `<file>.meta`, one line with the run's
+# commit, NTOKENS, CHECK_T, FEW_VARIANT and DRAFT_MAX (`run_meta`); a run whose line differs from an existing file's
+# throws before it starts, so rows of different settings never merge. REF_CSV optionally names an earlier run's
+# stepcheck_*.csv, not this run's own: its table16 path, after a check that its reference tokens are this run's, joins
+# the reference pairs of (b).
 #
 # The gate (exit 1 when it fails):
 #   (a) every product ratio is finite, above 0 and at most 1;
@@ -58,10 +61,8 @@ SELFCHECK ? include(joinpath(@__DIR__, "common.jl")) : include(joinpath(@__DIR__
 
 const CHECK_T = parse.(Int, split(get(ENV, "CHECK_T", join(1:16, ',')), ','))
 all(in(1:16), CHECK_T) || throw(ArgumentError("CHECK_T = $CHECK_T has a T outside 1:16"))
-const NROWS = 16
 const CHUNK = 16
 variant_name() = typeof(AnviLLM.FEW_VARIANT).parameters[1]
-silu64(g) = g / (1 + exp(-g))
 
 # Product capture.
 
@@ -70,67 +71,14 @@ const RECORDS = Any[]
 # The route every product must take while it is set (a forced path); `nothing` otherwise.
 const FORCED = Ref{Union{Nothing, Symbol}}(nothing)
 
-# Redefines `AnviLLM.dflash_product!` from its text in src/quant/few.jl with `on_product!` before its final `return y`.
-function install_capture()
-    path = joinpath(pkgdir(AnviLLM), "src", "quant", "few.jl")
-    defs = collect(eachmatch(r"^function dflash_product!\(.*?^end$"ms, read(path, String)))
-    length(defs) == 1 || error("$path holds $(length(defs)) texts `function dflash_product!(` … `end`, not one")
-    def = defs[1].match
-    tail = "    return y\nend"
-    endswith(def, tail) && length(findall(tail, def)) == 1 || error("`dflash_product!` in $path does not end in one `return y`")
-    hook = "    Main.on_product!(y, w, x, Int(T), route, pair, Int(ldy), Int(yoff), Int(parts))\n"
-    Core.eval(AnviLLM, Meta.parse(chop(def; tail = length(tail)) * hook * tail))
-    return nothing
-end
-
-# Called by the redefined `dflash_product!` after each product: throws when a forced path's product took another
-# route, and records the product while CAPTURE is set.
+# Called by the redefined `dflash_product!` (`install_product_hook`, test/product_bound.jl) after each product: throws
+# when a forced path's product took another route, and records the product while CAPTURE is set.
 function on_product!(y, w, x, T, route, pair, ldy, yoff, parts)
     f = FORCED[]
     isnothing(f) || route === f ||
         error("a run forced to :$f multiplied $(nameof(typeof(w.fmt))) K=$(w.K) M=$(w.M) at T=$T on :$route")
-    CAPTURE[] && capture!(y, w, x, T, route, pair, ldy, yoff, parts)
+    CAPTURE[] && push!(RECORDS, product_record(length(RECORDS) + 1, y, w, x, T, route, pair, ldy, yoff, parts))
     return nothing
-end
-
-# Host copies of one product's output, weight (left on the device), activations and launch layout.
-function capture!(y, w, x, T, route, pair, ldy, yoff, parts)
-    K, M = w.K, w.M
-    isnothing(pair) || pair[2] === AnviLLM.silu_glu || error("no activation bound for the pair function $(pair[2])")
-    u = isnothing(pair) ? nothing : Array(view(pair[1], 1:(K * T)))
-    push!(RECORDS, (; idx = length(RECORDS) + 1, w, x = Array(view(x, 1:(K * T))), u, y = Array(view(y, 1:((T - 1) * ldy + yoff + M))), T, route, ldy, yoff, parts))
-    return nothing
-end
-
-# Q4_K rows `rows` of `w` as `q4k_decode` gives them.
-function q4k_rows(w, rows)
-    n = (w.K ÷ 256) * 36
-    return q4k_decode(reduce(vcat, (Array(view(w.data, ((r - 1) * n + 1):(r * n))) for r in rows)), eachindex(rows), w.K)
-end
-
-# The bound of the route a product took, for the rows of `tb` and the activations `X` (`K × T`, Float64).
-function route_bound(route, tb, w, rows, X, parts)
-    if route === :few
-        w.fmt isa AnviLLM.Q4KFormat || error("a $(nameof(typeof(w.fmt))) product on :few")
-        return last(few_bound(AnviLLM.FEW_VARIANT, q4k_rows(w, rows), Float32.(X))) .+ U32 .* abs.(tb.W * X)
-    elseif route === :cols || route === :tile
-        return product_bound(route, tb, nothing, AnviLLM.get_backend(w.data), X; parts)
-    end
-    throw(ArgumentError("no bound for route :$route"))
-end
-
-# The largest |y - y64| / bound of a recorded product over 16 rows drawn with seed `rec.idx` (all rows when fewer).
-function product_check(rec)
-    (; idx, w, T, route, ldy, yoff, parts) = rec
-    K, M = w.K, w.M
-    rows = M <= NROWS ? collect(1:M) : sort(randperm(Xoshiro(idx), M)[1:NROWS])
-    tb = weight_tables(w; rows)
-    x = reshape(Float64.(rec.x), K, T)
-    X = isnothing(rec.u) ? x : silu64.(x) .* reshape(Float64.(rec.u), K, T)
-    bound = route_bound(route, tb, w, rows, X, parts)
-    isnothing(rec.u) || (bound = bound .+ abs.(tb.W) * (8 * U32 .* abs.(X)))
-    yd = [Float64(rec.y[(t - 1) * ldy + yoff + r]) for r in rows, t in 1:T]
-    return maximum(abs.(yd .- tb.W * X) ./ bound)
 end
 
 # `product_check` of `y` (`M × T`) as the product of the host weight `w` and `x` on `route`.
@@ -353,8 +301,29 @@ function path_rows(p, name, plain, steps; other = nothing)
     end
 end
 
-# Writes `rows` (first column the prompt) to `path` after the file's rows of other prompts.
-function replace_prompts(path, header, rows)
+# The settings a file's rows depend on, one line: the commit (with `-dirty` for uncommitted changes to tracked files),
+# NTOKENS, CHECK_T, FEW_VARIANT and DRAFT_MAX.
+function run_meta()
+    commit = readchomp(`git -C $(@__DIR__) describe --always --dirty --abbrev=40`)
+    return "commit=$commit;NTOKENS=$NTOKENS;CHECK_T=$(join(CHECK_T, ' '));FEW_VARIANT=$(variant_name());DRAFT_MAX=$(join(DRAFT_MAX, ' '))"
+end
+
+meta_path(path) = path * ".meta"
+
+# Throws unless `path` is absent or its sidecar `meta_path(path)` holds `meta`: rows of runs with other settings never mix.
+function check_meta(path, meta)
+    isfile(path) || return nothing
+    mp = meta_path(path)
+    isfile(mp) || throw(ArgumentError("$path has no metadata file $mp, so its rows cannot be merged with this run's; move it away"))
+    old = readchomp(mp)
+    old == meta || throw(ArgumentError("$path holds rows of a run with other settings: $old, this run's $meta"))
+    return nothing
+end
+
+# Writes `rows` (first column the prompt) to `path` after the file's rows of other prompts, and `meta` to the sidecar
+# `meta_path(path)`, after `check_meta`.
+function replace_prompts(path, header, rows, meta)
+    check_meta(path, meta)
     mine = Set(string(r[1]) for r in rows)
     kept = String[]
     if isfile(path)
@@ -362,7 +331,15 @@ function replace_prompts(path, header, rows)
         first(lines) == header || throw(ArgumentError("$path has the header $(first(lines)), not $header"))
         kept = [l for l in lines[2:end] if !isempty(l) && !(first(split(l, ',')) in mine)]
     end
+    write(meta_path(path), meta, '\n')
     return write(path, join([header; kept; [join(r, ',') for r in rows]], '\n'), '\n')
+end
+
+# Throws when REF_CSV `ref` is the run's own step file `own`: the gate would compare table16 with itself.
+function check_ref_csv(ref, own)
+    same = isfile(ref) && isfile(own) ? realpath(ref) == realpath(own) : normpath(abspath(ref)) == normpath(abspath(own))
+    same && throw(ArgumentError("REF_CSV $ref is this run's own $own"))
+    return nothing
 end
 
 const STEP_HEADER = "prompt,path,step,ref_token,plain_margin,dgap_rel,argmax_agree,cycle,accepted,own"
@@ -395,6 +372,7 @@ function summarize(dir, drafter)
     stat!(section, name, stat, value) = (push!(out, (section, name, stat, value)); println("SUMMARY $section $name $stat $value"))
     prompts = sort(unique(r["prompt"] for r in rows))
     stat!("run", "prompts", "list", join(prompts, ' '))
+    stat!("run", "meta", "line", readchomp(meta_path(joinpath(dir, "stepcheck_$v.csv"))))
     paths = unique(r["path"] for r in rows)
     stats = Dict(p => path_stats(filter(r -> r["path"] == p, rows)) for p in paths)
     if haskey(ENV, "REF_CSV")
@@ -462,6 +440,11 @@ function main(target, drafter)
     println("pathof(AnviLLM) = ", pathof(AnviLLM), "; FEW_VARIANT ", variant_name(), "; CHECK_T ", CHECK_T)
     dir = target_dir(target)
     v = variant_name()
+    meta = run_meta()
+    println("META ", meta)
+    # Before the runs, so that a file of other settings stops the run before its hours of work, not after.
+    foreach(f -> check_meta(joinpath(dir, f), meta), ("plain.csv", "stepcheck_$v.csv", "stepcheck_$(v)_products.csv"))
+    haskey(ENV, "REF_CSV") && check_ref_csv(ENV["REF_CSV"], joinpath(dir, "stepcheck_$v.csv"))
     f0 = read_gguf(target)
     tok = GGUFTokenizer(f0)
     ids = prompt_ids(f0, tok, dir)
@@ -579,9 +562,9 @@ function main(target, drafter)
     end
     @printf("COPY of kept logits: %d rows in %.2f s (%.2f s per 1000 rows)\n", COPY.rows[], COPY.s[], 1000 * COPY.s[] / max(COPY.rows[], 1))
     report("after the runs")
-    replace_prompts(joinpath(dir, "plain.csv"), "prompt,step,token,gap,margin", plains)
-    replace_prompts(joinpath(dir, "stepcheck_$v.csv"), STEP_HEADER, rows)
-    replace_prompts(joinpath(dir, "stepcheck_$(v)_products.csv"), PRODUCT_HEADER, prows)
+    replace_prompts(joinpath(dir, "plain.csv"), "prompt,step,token,gap,margin", plains, meta)
+    replace_prompts(joinpath(dir, "stepcheck_$v.csv"), STEP_HEADER, rows, meta)
+    replace_prompts(joinpath(dir, "stepcheck_$(v)_products.csv"), PRODUCT_HEADER, prows, meta)
     release!(snap)
     foreach(release!, (ds, st, head, m))
     pass = summarize(dir, drafter)
@@ -651,16 +634,32 @@ function host_selfcheck()
         @test top_two([9.0, 1.0]) == (1, 2)
         mktempdir() do dir
             path = joinpath(dir, "x.csv")
-            replace_prompts(path, "prompt,v", [("a", 1), ("b", 2)])
-            replace_prompts(path, "prompt,v", [("b", 3), ("c", 4)])
+            meta = run_meta()
+            @test startswith(meta, "commit=") && occursin(";NTOKENS=$NTOKENS;", meta) && occursin(";FEW_VARIANT=$(variant_name());", meta)
+            replace_prompts(path, "prompt,v", [("a", 1), ("b", 2)], meta)
+            replace_prompts(path, "prompt,v", [("b", 3), ("c", 4)], meta)
             @test [(r["prompt"], r["v"]) for r in read_csv(path)] == [("a", "1"), ("b", "3"), ("c", "4")]
+            @test readchomp(meta_path(path)) == meta
+            # Rows of other settings, or of a file without metadata, are refused and leave the file as it was.
+            other = replace(meta, "NTOKENS=$NTOKENS" => "NTOKENS=$(NTOKENS + 1)")
+            @test_throws "holds rows of a run with other settings" replace_prompts(path, "prompt,v", [("d", 5)], other)
+            @test [r["prompt"] for r in read_csv(path)] == ["a", "b", "c"] && readchomp(meta_path(path)) == meta
+            rm(meta_path(path))
+            @test_throws "has no metadata file" replace_prompts(path, "prompt,v", [("d", 5)], meta)
+            # REF_CSV naming the run's own step file is refused, whether or not that file exists yet.
+            own = joinpath(dir, "stepcheck_f16x2.csv")
+            @test_throws "is this run's own" check_ref_csv(joinpath(dir, ".", "stepcheck_f16x2.csv"), own)
+            write(own, "x\n")
+            symlink(own, joinpath(dir, "ref.csv"))
+            @test_throws "is this run's own" check_ref_csv(joinpath(dir, "ref.csv"), own)
+            @test isnothing(check_ref_csv(path, own))
         end
     end
     return nothing
 end
 
 # A top-level statement of its own, so that the run's calls see the redefinition.
-abspath(PROGRAM_FILE) == (@__FILE__) && install_capture()
+abspath(PROGRAM_FILE) == (@__FILE__) && install_product_hook(on_product!)
 
 if abspath(PROGRAM_FILE) == @__FILE__
     if SELFCHECK
