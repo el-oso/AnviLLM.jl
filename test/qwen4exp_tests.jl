@@ -631,7 +631,8 @@ end
     foreach(release!, (sp, st, ds, head, m))
 end
 
-@testitem "fused hyper-connection decode launches equal the unfused ones: streams, logits and greedy tokens" setup = [Dev] begin
+@testmodule Qwen4Random begin
+    export randomize!
     using AnviLLM, GGUFForge, Random
 
     # The synthetic file's quantized tensors are zeros. Random blocks make a model whose streams and logits are not zero: a
@@ -684,6 +685,10 @@ end
         end
         return f
     end
+end
+
+@testitem "fused hyper-connection decode launches equal the unfused ones: streams, logits and greedy tokens" setup = [Dev, Qwen4Random] begin
+    using AnviLLM, GGUFForge, Random
 
     f = randomize!(first(AnviLLM.synthetic_ggufs(Val(:qwen4exp))), Xoshiro(11))
     m = load_model(f, DevArray; warm = false, nctx = 128)
@@ -903,11 +908,12 @@ end
     @test !AnviLLM.host_decodable(AnviLLM.Q4_0Format())
 end
 
-@testitem "a chunk's few scratch holds its weights' measured few routes, through a hyper-connected block" setup = [Dev, FewRef] begin
+@testitem "a chunk's few scratch holds its weights' measured few routes, through a hyper-connected block" setup = [Dev, FewRef, Qwen4Random] begin
     using AnviLLM, KernelAbstractions, Random
     struct FewBackend <: KernelAbstractions.Backend end
     AnviLLM.has_few(::FewBackend, fmt) = AnviLLM.few_format(fmt)
-    f = AnviLLM.qwen4exp_synthetic(16)
+    # Random weights: the synthetic file's quantized tensors are zeros, which every product maps to zeros.
+    f = randomize!(AnviLLM.qwen4exp_synthetic(16), Xoshiro(17))
     m = load_model(f, DevArray; warm = false, nctx = 64)
     backend = get_backend(m.ids0)
     blocks = [s.block for kind in m.kinds for layer in kind for s in layer]
