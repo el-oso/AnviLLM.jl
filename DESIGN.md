@@ -1712,6 +1712,38 @@ for up, where `few_stored` holds): its launches of 3328 sub-blocks are the 52 la
 `stream_x` folds every loaded value with `xor`, so it is not a floor for the product: it costs as
 much as the product itself on the two large shapes.
 
+### 3.23 DFlash verify and cycle against llama.cpp (2026-12-24)
+
+Muse Glimmer 1.5 30B Q4_K with its drafter, six prompts, `P_MIN=0.5`, `NTOKENS=1024`,
+`bench/dflash/cycle_breakdown.jl` and `accept.jl`. The verify chunk at T = 16 (the last token and
+15 drafts), mean of the six prompts' medians, `cycle_breakdown.jl` at `DRAFT_MAX=15`: 45.7 ms replayed
+and 47.3 ms recorded; the sweep below measures 53.1 and 54.0 ms with the earlier few-column product. With
+the drafter and the other phases (11.9 ms), the T = 16 cycle is 57.7 ms replayed and 58.8 ms
+recorded, against 66.9 and 67.2 ms.
+
+Verify time at every T (two prompts, 30 rounds, mean of the prompts' medians, replayed path):
+
+| T | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|---|---|---|
+| ms before | 29.65 | 30.33 | 32.08 | 36.07 | 40.72 | 43.28 | 48.20 | 50.31 | 53.06 |
+| ms now | 29.57 | 30.23 | 32.06 | 35.52 | 37.45 | 38.24 | 41.88 | 43.41 | 45.78 |
+
+T = 1 to 3 do not use `few_kernel!` and are unchanged to 0.3 percent; T = 5 to 16 are 8 to 15
+percent faster.
+
+Decode speed of `accept.jl dflash` (mean over the six prompts) against llama.cpp's means:
+
+| `DRAFT_MAX` | tok/s | llama.cpp tok/s | accepted drafts per cycle (AnviLLM, llama.cpp) |
+|---|---|---|---|
+| 3 | 62.35 | 63.69 | 1.866, 1.939 |
+| 7 | 70.60 | 77.33 | 2.628, 2.723 |
+| 15 | 74.97 | 81.20 | 3.070, 3.193 |
+
+Acceptance is within 4 percent of llama.cpp's at every `DRAFT_MAX`, and the first draft equals
+llama.cpp's on all 18 prompt and `DRAFT_MAX` pairs. At `DRAFT_MAX=15`, `lessons_07` diverges from
+the target alone at step 988, where the reference's margin to its runner-up is 3.9e-3, above the
+near-tie limit of 2e-3; every other run is equal to the reference or a near-tie.
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,
