@@ -1740,9 +1740,15 @@ Decode speed of `accept.jl dflash` (mean over the six prompts) against llama.cpp
 | 15 | 74.97 | 81.20 | 3.070, 3.193 |
 
 Acceptance is within 4 percent of llama.cpp's at every `DRAFT_MAX`, and the first draft equals
-llama.cpp's on all 18 prompt and `DRAFT_MAX` pairs. At `DRAFT_MAX=15`, `lessons_07` diverges from
-the target alone at step 988, where the reference's margin to its runner-up is 3.9e-3, above the
-near-tie limit of 2e-3; every other run is equal to the reference or a near-tie.
+llama.cpp's on all 18 prompt and `DRAFT_MAX` pairs. The verdicts these runs had against the target
+alone (equal, near-tie at a reference margin of at most 2e-3, or mismatch, as `lessons_07` at step
+988 with margin 3.9e-3) came from a gate that is no longer used: that limit is not a bound on how
+far two valid paths differ. The accuracy check is now `bench/dflash/stepcheck.jl`. It measures, at
+every step of teacher-forced paths (chunks as routed, all-`:cols` chunks, DFlash cycles verifying
+against the reference tokens), the change of plain decoding's top-2 gap over its largest logit
+(`dgap_rel`) and whether the path's top token is plain's. It compares every matrix product of
+sampled chunks with its derived bound. The products gate on their bounds; the routed chunks gate
+on the spread of the all-`:cols` pairs, a statistical comparison, not a derived bound.
 
 ## 4. Two wavefront facts that are both true
 

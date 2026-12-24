@@ -8,14 +8,6 @@ using Test
     @test top2([1.0, 3.0, 2.5]) == (0.5, 0.5 / 3)
     @test top2(Float32[-4, -1, -2])[1] == 1
 
-    margins = [0.5, 0.5, 1.0e-3, 0.5]
-    @test agreement([1, 2, 3, 4], [1, 2, 3, 4], margins, 1.0e-3) == (:equal, 0)
-    @test agreement([1, 2, 9, 7, 7], [1, 2, 3, 4], margins, 1.0e-3) == (:near_tie, 3)   # lengths differ past it
-    @test agreement([1, 2, 9, 4], [1, 2, 3, 4], margins, 1.0e-4) == (:mismatch, 3)
-    @test agreement([5, 2, 3, 4], [1, 2, 3, 4], [1.0e-6, 0.5, 0.5, 0.5], 1.0e-3) == (:mismatch, 1)   # the first token must agree
-    @test agreement([1, 2, 3, 9], [1, 2, 3, 4], margins, 1.0e-3) == (:mismatch, 4)
-    @test_throws "equal tokens but lengths 3 and 4" agreement([1, 2, 3], [1, 2, 3, 4], margins, 1.0e-3)
-
     @test isnothing(first_difference([1, 2], [1, 2]))
     @test first_difference([1, 2], [1, 3]) == 2
     @test first_difference([1, 2], [1, 2, 3]) == 3

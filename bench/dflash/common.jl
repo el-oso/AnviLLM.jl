@@ -13,8 +13,6 @@ const NTOKENS = parse(Int, get(ENV, "NTOKENS", "1024"))
 const START = parse(Int, get(ENV, "START", "0"))
 const PREFILL_TOKENS = parse(Int, get(ENV, "PREFILL_TOKENS", "7800"))
 const DRAFT_MAX = parse.(Int, split(get(ENV, "DRAFT_MAX", "3,7,15"), ','))
-const TOL = parse(Float64, get(ENV, "TOL", "1e-3"))
-const ACC_TOL = 0.05   # the accepted drafts per cycle of the two engines agree within this fraction
 
 name_of(path) = first(splitext(basename(path)))
 target_dir(target) = mkpath(joinpath(OUT, name_of(target)))
@@ -28,19 +26,6 @@ end
 
 # The first index where two id lists differ, counting a missing entry as a difference; `nothing` when equal.
 first_difference(a, b) = findfirst(k -> k > length(a) || k > length(b) || a[k] != b[k], 1:max(length(a), length(b)))
-
-# `(verdict, i)` for greedy tokens `got` against the reference `want` whose top-2 gaps over their largest logit are
-# `margins`: `:equal` (i = 0), `:near_tie` (first difference i at a reference margin of at most 2tol), or `:mismatch`
-# (the first token differs, or the first difference is not a near-tie). Tokens after the first difference are not compared.
-function agreement(got, want, margins, tol)
-    Base.require_one_based_indexing(got, want, margins)
-    length(margins) == length(want) || throw(DimensionMismatch("$(length(want)) reference tokens, $(length(margins)) margins"))
-    i = first_difference(got, want)
-    isnothing(i) && return :equal, 0
-    # Equal tokens up to the shorter sequence end both on the same token: a length difference alone is a bug.
-    i > min(length(got), length(want)) && throw(ArgumentError("equal tokens but lengths $(length(got)) and $(length(want))"))
-    return (i > 1 && margins[i] <= 2tol ? :near_tie : :mismatch), i
-end
 
 # The greedy walk of a DFlash selector lattice of rows of `k + k^2` values (`select_drafts!`'s layout), for its
 # first `count` rows: the tokens and, per row, the gap between the best and second-best successor score in the row
