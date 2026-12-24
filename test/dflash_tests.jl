@@ -774,10 +774,8 @@ end
                     pair = gated ? (DevArray(vec(u)), AnviLLM.silu_glu) : nothing
                     AnviLLM.dflash_product!(y, qw, DevArray(vec(x)), T, scratch; pair, prefer = route)
                     ref = tb.W * act
-                    # `act` is the exact `silu_glu` of the `Float32` inputs. The device forms `x * (1 / (1 + exp(-x))) * u` in `Float32`:
-                    # with `exp` within 2 ulp (4 u32 relative), the sum 1 + exp adds u32 to the denominator, the reciprocal, the two
-                    # products and their roundings one each: at most (4 + 1 + 1 + 1 + 1) u32 = 8 u32 of `act` per activation.
-                    e = ProductBound.product_bound(route, tb, dec, backend, act) .+ abs.(W) * ((gated ? 8 * ProductBound.U32 : 0.0) .* abs.(act))
+                    # `act` is the exact `silu_glu` of the `Float32` inputs, which the device forms within `GLU_LOSS` of each.
+                    e = ProductBound.product_bound(route, tb, dec, backend, act) .+ abs.(W) * ((gated ? ProductBound.GLU_LOSS : 0.0) .* abs.(act))
                     err = abs.(reshape(Array(y), M, T) .- ref)
                     @test all(err .<= e)
                     @test maximum(err ./ e) >= 0.01

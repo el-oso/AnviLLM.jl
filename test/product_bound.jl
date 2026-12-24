@@ -14,6 +14,11 @@ const U32 = FEW_U
 const U16SQ = FEW_U16SQ
 const U16 = 2.0^-11
 const SUBNORMAL = 2.0^-25
+# The relative loss of `silu_glu(x, u) = x * (1 / (1 + exp(-x))) * u` formed in `Float32`, from the OpenCL full-profile
+# single-precision limits (1 ulp at most `2 u32` of the result): `exp` 3 ulp (6 u32; the sum `1 + exp` passes it on
+# relative to itself), the sum u32, the division 2.5 ulp (5 u32), the two products u32 each; 14 roundings of u32 at
+# most, `γ(14)`.
+const GLU_LOSS = 14 * U32 / (1 - 14 * U32)
 
 # A computed value's exact counterpart and a bound on their distance: arrays of the output's shape.
 rnd(operands, e) = e .+ U32 .* (operands .+ 2 .* e)
@@ -182,26 +187,29 @@ end
 # most `u16²` and `2^-25` each, with the product of the `lo` parts left out). The values of a pass (`mm_kp(parts)`
 # positions in `mm_kpos`'s order) are multiplied 16 at a time by `mma_parts_sum`'s tile multiplies (1 with one part, 3
 # with two), each adding at most `4 u32 (|C| + Σ |a b|)`; the pass's sum starts from zero, and the passes are added in
-# order in `Float32`.
-function tile_bound(tb, X; parts = 2)
+# order in `Float32`. With `E` (`K × T`), the bound of a product of activations within `E` of `X` (each partial sum
+# then within `|W| E` of its value for `X`); with `E` zero, of the activations `X` themselves.
+function tile_bound(tb, X; parts = 2, E = zero(X))
     (; fmt, K, M) = tb
     T = size(X, 2)
     P = parts
     P in (1, 2) || throw(ArgumentError("parts must be 1 or 2, got $P"))
+    size(E) == size(X) || throw(DimensionMismatch("E is $(size(E)), X $(size(X))"))
     KP = A.mm_kp(P)
     nch = A.mm_chunks(fmt, K)
     KT = A.mm_packed_length(fmt, K, P)
     NP = KT ÷ KP
     tail = cld(nch * A.mm_chunk_values(fmt) % KP, 16)
     nmul = count(((i, j),) -> i + j <= P + 1, Iterators.product(1:P, 1:P))
-    absW, absX = abs.(tb.W), abs.(X)
+    absW, absX = abs.(tb.W), abs.(X) .+ E
     rep = P == 1 ? U16 : U16SQ
     δW = tb.Wd .+ rep .* absW .+ SUBNORMAL
     δX = rep .* absX .+ SUBNORMAL
     inputs = δW * absX .+ absW * δX .+ δW * δX .+ (P == 2 ? U16SQ .* (absW * absX) : 0.0)
     acc = (zeros(M, T), zeros(M, T))
+    eacc = zeros(M, T)
     for p in 0:(NP - 1)
-        z, e = zeros(M, T), zeros(M, T)
+        z, e, ez = zeros(M, T), zeros(M, T), zeros(M, T)
         nslices = p == NP - 1 && !iszero(tail) ? tail : KP ÷ 16
         for s in 0:(nslices - 1)
             ks = Int[]
@@ -214,11 +222,14 @@ function tile_bound(tb, X; parts = 2)
             S = (absW[:, ks] .+ δW[:, ks]) * (absX[ks, :] .+ δX[ks, :])
             # Each multiply takes the sum before the slice, which cancellation can leave as large as `|z| + S`.
             for _ in 1:nmul
-                e = e .+ 4 .* U32 .* (abs.(z) .+ e .+ S)
+                e = e .+ 4 .* U32 .* (abs.(z) .+ ez .+ e .+ S)
             end
             z = z .+ zs
+            ez = ez .+ absW[:, ks] * E[ks, :]
         end
-        acc = addb(acc, (z, e))
+        # The sum of the passes rounds operands up to `|W| E` larger than those of `X`.
+        acc = addb(acc, (z, e .+ U32 .* (eacc .+ ez)))
+        eacc = eacc .+ ez
     end
     return last(acc) .+ inputs
 end
@@ -263,7 +274,7 @@ end
 
 The largest `|y - y64| / bound` of a `product_record` over `nrows` rows drawn with seed `rec.idx` (all rows when fewer),
 with `y` read at the record's `ldy` and `yoff`, `y64` the Float64 product of the exactly dequantized rows and `bound`
-that of the route it took. The gated product's activations are the exact `silu_glu` of its `Float32` inputs, with the
+`GLU_LOSS` per activation of forming it in `Float32` added to the bound.
 8 u32 per activation of forming it in `Float32` added to the bound.
 """
 function product_check(rec; nrows = 16)
@@ -274,7 +285,7 @@ function product_check(rec; nrows = 16)
     x = reshape(Float64.(rec.x), K, T)
     X = isnothing(rec.u) ? x : silu64.(x) .* reshape(Float64.(rec.u), K, T)
     bound = route_bound(route, tb, w, rows, X, parts)
-    isnothing(rec.u) || (bound = bound .+ abs.(tb.W) * (8 * U32 .* abs.(X)))
+    isnothing(rec.u) || (bound = bound .+ abs.(tb.W) * (GLU_LOSS .* abs.(X)))
     yd = [Float64(rec.y[(t - 1) * ldy + yoff + r]) for r in rows, t in 1:T]
     return maximum(abs.(yd .- tb.W * X) ./ bound)
 end

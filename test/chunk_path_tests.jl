@@ -108,6 +108,7 @@ end
     # exact (as a product of exact zeros is) and must equal its counterpart.
     ratio(g, w::V) = iszero(w.e) ? (Float64(g) == w.z ? 0.0 : Inf) : abs(Float64(g) - w.z) / w.e
     function within(got, want::AbstractArray{V})
+        length(got) == length(want) || throw(DimensionMismatch("$(length(got)) values against $(length(want)) bounds"))
         r = maximum(((g, w),) -> ratio(g, w), zip(got, want))
         return r, r <= 1
     end
@@ -142,7 +143,7 @@ end
             worst[:chunk] = max(worst[:chunk], r)
             @test r <= 1
             # One position at a time: `matvec!` of the activations formed in Float32, within `mv_id!`'s bound
-            # (`gather_bound`) and the 8 u32 per activation of forming them that `product_check` allows.
+            # (`gather_bound`) and the `GLU_LOSS` per activation of forming them that `product_check` allows.
             sched = A.mv_schedule(fmt, K, M, 1, A.get_backend(w.data))
             for t in 1:T
                 cols = ((t - 1) * K + 1):(t * K)
@@ -150,7 +151,7 @@ end
                 A.matvec!(yt, w, DevArray(A.silu_glu.(x[cols], u[cols])), m.ids0)
                 got = Float64.(Array(yt))
                 @test any(!iszero, got)
-                bound = PB.gather_bound(tb, sched, X[:, t:t]) .+ abs.(tb.W) * (8 * PB.U32 .* abs.(X[:, t:t]))
+                bound = PB.gather_bound(tb, sched, X[:, t:t]) .+ abs.(tb.W) * (PB.GLU_LOSS .* abs.(X[:, t:t]))
                 r1 = maximum(abs.(got .- want[:, t]) ./ vec(bound))
                 worst[:single] = max(worst[:single], r1)
                 @test r1 <= 1
@@ -217,12 +218,18 @@ end
     ns = st.nctx
     nq = hd * nh
     R = nq + 8
-    # The cache as stored and the values the kernels read from it.
+    # The cache as stored and the values the kernels read from it: Float16; or ggml's blocks of 32 values, a Float16
+    # scale `d` and the codes, `d q` for Q8_0's signed bytes and `d (q - 8)` for Q4_0's nibbles (the 16 low nibbles,
+    # then the 16 high), each exact in Float32.
+    f16(b, o) = Float64(reinterpret(Float16, UInt16(b[o + 1]) | UInt16(b[o + 2]) << 8))
+    block(::Q8_0Format, b, o) = [f16(b, o) * reinterpret(Int8, b[o + 3 + j]) for j in 0:31]
+    block(::Q4_0Format, b, o) = [f16(b, o) * (Int(j < 16 ? b[o + 3 + j] & 0x0f : b[o + 3 + j - 16] >> 4) - 8) for j in 0:31]
     function store(fmt, x)
         fmt isa F16Format && return DevArray(Float16.(vec(x))), Float64.(Float16.(x))
         bytes = reduce(vcat, [A.quantize_kv_row!(zeros(UInt8, A.kv_row_bytes(fmt, hd)), fmt, r) for r in eachcol(x)])
-        held = reduce(hcat, [A.dequantize_kv_row!(zeros(Float32, hd), fmt, r) for r in eachcol(reshape(bytes, :, nkv * ns))])
-        return A.BlockRows(fmt, DevArray(bytes)), Float64.(held)
+        bb = A.kv_row_bytes(fmt, hd) ÷ (hd ÷ 32)
+        held = reshape(reduce(vcat, [block(fmt, bytes, o) for o in 0:bb:(length(bytes) - 1)]), hd, :)
+        return A.BlockRows(fmt, DevArray(bytes)), held
     end
     # Head `h`'s output at the last position `P` (`softmax(K'q) V` over positions 0:P): the score of each position a dot
     # product of `hd` terms, the scores less their largest (whose computed value is within the largest score bound of
@@ -277,9 +284,10 @@ end
     release!(m)
 end
 
-@testitem "a chunk kernel and its single-position twin: the chunked delta net and the per-position one are within their derived bounds of the Float64 recurrence" setup = [Dev, Qwen4Random, ChunkPaths, PathBound] begin
+@testitem "a chunk kernel and its single-position twin: the chunked delta net and the per-position one are within their derived bounds of the Float64 recurrence" setup = [Dev, Qwen4Random, ProductBound, ChunkPaths, PathBound] begin
     using AnviLLM, Random
     A = AnviLLM
+    PB = ProductBound
     rng = Xoshiro(53)
     m, st = chunk_model(randomize!, DevArray)
     d, r = first((s.block.inner, rs) for (kind, sts) in zip(m.kinds, st.states) for (subs, ss) in zip(kind, sts) for (s, rs) in zip(subs, ss) if s.block.inner isa A.GatedDeltaNet)
@@ -290,25 +298,25 @@ end
     head_rows = first(d.proj).M
     convw, dtb, decay_a, normw = Array(d.conv), Array(d.dt_bias), Array(d.a), Array(d.norm)
     eps = Float64(m.eps)
-    # The delta net over the positions of `y` (`R × T`, the projections the kernels read) from the states `s0` and
+    # The delta net over the positions of `y` (`R × T` `V`s, the projections) from the states `s0` and
     # `conv0`, operation by operation: the convolution (a dot product of `kw` terms) and SiLU, each query and key head's
     # L2 norm, the gates, the delta rule (each state value decayed, a column's dot product with the key, the correction,
     # each value updated, the dot product with the query over `sqrt(dk)`), and each head's RMS norm times its weight and
     # the sigmoid of its gate.
-    function reference(y, s0, conv0)
+    function reference(y::Matrix{V}, s0, conv0)
         T = size(y, 2)
-        hist = vcat(reshape(Float64.(conv0), C, kw - 1)', Float64.(y[1:C, :])')    # (kw - 1 + T) × C
+        hist = vcat(permutedims(val.(reshape(Float64.(conv0), C, kw - 1))), permutedims(y[1:C, :]))    # (kw - 1 + T) × C
         state = [[val(s0[h * dk * dv + (i - 1) * dv + j]) for i in 1:dk, j in 1:dv] for h in 0:(nv - 1)]
         out = Matrix{V}(undef, nvd, T)
         l2(x) = (s = val(1) / max_eps(sqrt(dot_v(x, x)), eps); [xi * s for xi in x])
         for t in 1:T
-            mix = [silu_v(dot_v(val.(hist[t:(t + kw - 1), c]), val.(convw[((c - 1) * kw + 1):(c * kw)]))) for c in 1:C]
+            mix = [silu_v(dot_v(hist[t:(t + kw - 1), c], val.(convw[((c - 1) * kw + 1):(c * kw)]))) for c in 1:C]
             q = [l2(mix[(h * dk + 1):((h + 1) * dk)]) for h in 0:(nk - 1)]
             k = [l2(mix[(nq + h * dk + 1):(nq + (h + 1) * dk)]) for h in 0:(nk - 1)]
             v = mix[(2nq + 1):C]
             for h in 0:(nv - 1)
-                decay = exp(softplus_v(val(y[C + nvd + nv + h + 1, t]) + val(dtb[h + 1])) * val(decay_a[h + 1]))
-                b = sigmoid_v(val(y[C + nvd + h + 1, t]))
+                decay = exp(softplus_v(y[C + nvd + nv + h + 1, t] + val(dtb[h + 1])) * val(decay_a[h + 1]))
+                b = sigmoid_v(y[C + nvd + h + 1, t])
                 kh, qh, Sh = k[h % nk + 1], q[h % nk + 1], state[h + 1]
                 Sh .= Sh .* Ref(decay)
                 o = Vector{V}(undef, dv)
@@ -319,11 +327,28 @@ end
                 end
                 scale = val(1) / sqrt(dot_v(o, o) / val(dv) + val(eps))
                 for i in 1:dv
-                    out[h * dv + i, t] = o[i] * scale * val(normw[i]) * sigmoid_v(val(y[C + h * dv + i, t]))
+                    out[h * dv + i, t] = o[i] * scale * val(normw[i]) * sigmoid_v(y[C + h * dv + i, t])
                 end
             end
         end
         return out
+    end
+    @test length(d.proj) == 2 && head_rows + d.proj[2].M == R
+    ba = PB.weight_tables(d.proj[2])
+    # The projections of the `T` positions (`R × T` `V`s): the first projection's rows as given (`heads`), the second's
+    # the product with `h`, in `Float32` dot products (`:cols`, and `matvec!`) or on the tile multiplies of `P` parts
+    # within `tile_bound`.
+    function projections(heads, h, (route, P))
+        route === :tile || route === :cols || error("no bound for a $(nameof(typeof(ba.fmt))) product on :$route")
+        T = size(heads, 2)
+        y = Matrix{V}(undef, R, T)
+        y[1:head_rows, :] .= val.(heads)
+        for t in 1:T
+            x = Float64.(h[((t - 1) * m.nembd + 1):(t * m.nembd)])
+            y[(head_rows + 1):R, t] = route === :tile ? V.(ba.W * x, vec(PB.tile_bound(ba, reshape(x, :, 1); parts = P))) :
+                [dot_v(val.(ba.W[i, :]), val.(x)) for i in axes(ba.W, 1)]
+        end
+        return y
     end
     worst = Dict{Symbol, Float64}(:chunk => 0.0, :single => 0.0)
     for (p, T) in ((0, 1), (5, 7), (20, 16))
@@ -331,16 +356,20 @@ end
         conv0 = randn(rng, Float32, length(r.conv))
         h = randn(rng, Float32, m.nembd * T)
         heads = randn(rng, Float32, head_rows, T)
-        # The chunk: its first projection's rows as given, the rest from `h`.
+        # The chunk: its first projection's rows as given, the rest from `h`, the route as `dflash_product!` records it
+        # (`matvec_cols!`, `:cols`, where it runs none).
         copyto!(r.s, DevArray(s0))
         copyto!(r.conv, DevArray(conv0))
         copyto!(st.pre.h, 1, DevArray(h), 1, m.nembd * T)
         yc = zeros(Float32, R, T)
         yc[1:head_rows, :] .= heads
         copyto!(st.pre.y, 1, DevArray(vec(yc)), 1, R * T)
-        att = A.chunk_middle!(d, r, st, m, p, T)
+        route = Ref((:cols, 2))
+        att = PB.with_product_hook((y, w, x, T, rt, pair, ldy, yoff, parts) -> (w.M == d.proj[2].M && (route[] = (rt, parts)); nothing)) do
+            A.chunk_middle!(d, r, st, m, p, T)
+        end
         got = reshape(Array(att), nvd, T)
-        want = reference(reshape(Array(view(st.pre.y, 1:(R * T))), R, T), s0, conv0)
+        want = reference(projections(heads, h, route[]), s0, conv0)
         @test any(!iszero, got)
         rc, ok = within(got, want)
         worst[:chunk] = max(worst[:chunk], rc)
@@ -348,17 +377,14 @@ end
         # One position at a time, from the same states.
         copyto!(r.s, DevArray(s0))
         copyto!(r.conv, DevArray(conv0))
-        ys = zeros(Float32, R, T)
         one = zeros(Float32, nvd, T)
         for t in 1:T
             copyto!(st.h, 1, DevArray(h[((t - 1) * m.nembd + 1):(t * m.nembd)]), 1, m.nembd)
             copyto!(st.buf.y, 1, DevArray(heads[:, t]), 1, head_rows)
-            a1 = A.middle!(d, r, st, m, p + t - 1)
-            one[:, t] = Array(a1)
-            ys[:, t] = Array(view(st.buf.y, 1:R))
+            one[:, t] = Array(A.middle!(d, r, st, m, p + t - 1))
         end
         @test any(!iszero, one)
-        r1, ok1 = within(one, reference(ys, s0, conv0))
+        r1, ok1 = within(one, reference(projections(heads, h, (:cols, 2)), s0, conv0))
         worst[:single] = max(worst[:single], r1)
         @test ok1
     end
@@ -456,79 +482,85 @@ end
     PB = ProductBound
     rng = Xoshiro(61)
     m, st = chunk_model(randomize!, DevArray)
-    moe0 = first(s.block.inner.b for layer in m.kinds for sub in layer for s in sub if s.block.inner isa A.Parallel && s.block.inner.b isa A.MoE)
-    E, n, F, k = moe0.router.M, moe0.router.K, moe0.down.K, moe0.k
-    @test moe0.r_copy == moe0.x_copy == 1 && isnothing(moe0.escale) && isnothing(moe0.offload)
-    # The file's router is ones, which ties every expert: a random one.
-    R32 = 0.3f0 .* randn(rng, Float32, n * E)
-    moe = A.MoE(A.QWeight(DevArray(R32), F32Format(), n, E), moe0.gate_up, moe0.down, moe0.escale, moe0.act, k, moe0.x_copy, moe0.r_copy)
-    Rw = reshape(Float64.(R32), n, E)
+    moe = first(s.block.inner.b for layer in m.kinds for sub in layer for s in sub if s.block.inner isa A.Parallel && s.block.inner.b isa A.MoE)
+    E, n, F, k = moe.router.M, moe.router.K, moe.down.K, moe.k
+    @test moe.r_copy == moe.x_copy == 1 && isnothing(moe.escale) && isnothing(moe.offload)
     # Expert `e`'s rows of a weight that holds every expert's `w.M` rows one after another, and their exact values.
     function expert(w, e)
         rs = (w.K ÷ A.block_elems(w.fmt)) * A.block_stride(w.fmt)
         return PB.weight_tables(A.QWeight(view(w.data, (e * w.M * rs + 1):((e + 1) * w.M * rs)), w.fmt, w.K, w.M))
     end
+    router = PB.weight_tables(moe.router)
     tables = [(expert(moe.gate_up, e), expert(moe.down, e)) for e in 0:(E - 1)]
-    # A row's product with `x` as `mv_id!` forms it: each term `(α q + β) x` passes through at most `K + 5` roundings
-    # (`K - 1` additions, the product, the scales' three multiplications, the affine combination) relative to
-    # `(|α q| + |β|) |x|`, plus the reference's own rounding of `α` (`Wd`).
-    function row_v(tb, r, x)
-        W, Wd = tb.W[r, :], tb.Wd[r, :]
-        mag = Wd ./ PB.U32
+    # Every row's product with `x` (`V`s). On the tile multiplies of `P` `Float16` parts, within `tile_bound` of the
+    # product of the computed activations and `|W| e` more. Otherwise as `mv_id!` forms it: each term `(α q + β) x`
+    # passes through at most `K + 5` roundings (`K - 1` additions, the product, the scales' three multiplications, the
+    # affine combination) relative to `(|α q| + |β|) |x|`, plus the reference's own rounding of `α` (`Wd`).
+    function rows_v(tb, x, tile, P)
         xz, xe = [v.z for v in x], [v.e for v in x]
-        p = sum(Wd .* abs.(xz) .+ abs.(W) .* xe .+ Wd .* xe)
-        return V(sum(W .* xz), p + γ(tb.K + 5) * sum(mag .* (abs.(xz) .+ xe)))
+        tile && return V.(tb.W * xz, vec(PB.tile_bound(tb, reshape(xz, :, 1); parts = P, E = reshape(xe, :, 1))) .+ abs.(tb.W) * xe)
+        mag = tb.Wd ./ PB.U32
+        return V.(tb.W * xz, tb.Wd * abs.(xz) .+ abs.(tb.W) * xe .+ tb.Wd * xe .+ γ(tb.K + 5) .* (mag * (abs.(xz) .+ xe)))
     end
-    # A position's router logits (dot products of `n` terms), its `k` best experts by the exact logits, their weights
-    # (`exp` of each logit less the best, over their sum), and the sum of the experts' down products of
-    # `silu(gate x) (up x)` times their weights. `nothing` for the choice when the logits leave it to the bound.
-    function reference(x)
+    # A position's router logits, its `k` best experts by the exact logits, their weights (`exp` of each logit less the
+    # best, over their sum), and the sum of the experts' down products of `silu(gate x) (up x)` times their weights; on
+    # the tile multiplies when `tile` (the router's of 2 parts, the experts' of `st.pre.parts`). `nothing` when the
+    # logits leave the choice to the bound: the `k`-th and next exact logits less than twice the largest bound apart.
+    function reference(x, tile)
         xv = val.(x)
-        logits = [dot_v(val.(Rw[:, e]), xv) for e in 1:E]
+        logits = rows_v(router, xv, tile, 2)
         order = sortperm([l.z for l in logits]; rev = true)
-        B = 2 * maximum(l -> l.e, logits)
-        logits[order[k]].z - logits[order[k + 1]].z > B || return nothing, logits
+        logits[order[k]].z - logits[order[k + 1]].z > 2 * maximum(l -> l.e, logits) || return nothing
         sel = logits[order[1:k]]
         c, Emax = sel[1].z, maximum(l -> l.e, sel)
         ex = [exp(V(l.z - c, l.e + Emax) - val(0)) for l in sel]
         total = sum_v(ex)
-        out = [V(0.0, 0.0) for _ in 1:n]
         terms = [Vector{V}(undef, k) for _ in 1:n]
         for (j, e) in enumerate(order[1:k])
             gu, down = tables[e]
-            a = [silu_v(row_v(gu, i, xv)) * row_v(gu, F + i, xv) for i in 1:F]
+            g = rows_v(gu, xv, tile, st.pre.parts)
+            y = rows_v(down, [silu_v(g[i]) * g[F + i] for i in 1:F], tile, st.pre.parts)
             w = ex[j] / total
             for r in 1:n
-                terms[r][j] = w * row_v(down, r, a)
+                terms[r][j] = w * y[r]
             end
         end
-        return (order[1:k] .- 1, [sum_v(t) for t in terms]), logits
+        return order[1:k] .- 1, [sum_v(t) for t in terms]
     end
     worst = Dict{Symbol, Float64}(:chunk => 0.0, :single => 0.0)
     checked = Ref(0)
-    # Above `COLS_MAX` positions a backend with tile multiplies takes the routed tile products; otherwise each position
-    # runs `moe_column!`.
+    # Above `COLS_MAX` positions a backend with tile multiplies takes the routed tile products, and `pre.buf.ids` holds
+    # every position's experts; otherwise each position runs `moe_column!` (the single-position kernel itself, so both
+    # columns check the same kernels) and `pre.buf.ids` holds the last position's.
     for T in (1, 5, 8, 12, 16)
+        tile = A.mma_products(DEV_BACKEND) && T > A.COLS_MAX
         h = randn(rng, Float32, n * T)
         copyto!(st.pre.h, 1, DevArray(h), 1, n * T)
         out = DevArray(fill(NaN32, n * T))
         A.chunk_moe!(out, moe, st, m, T)
         got = reshape(Array(out), n, T)
+        chunk_ids = reshape(Array(view(st.pre.buf.ids, 1:(k * (tile ? T : 1)))), k, :)
         for t in 1:T
             x = h[((t - 1) * n + 1):(t * n)]
-            want, _ = reference(x)
+            want = reference(x, tile)
+            if !isnothing(want)
+                ids, wv = want
+                checked[] += 1
+                (tile || t == T) && @test sort(Int.(chunk_ids[:, tile ? t : 1])) == sort(ids)
+                @test any(!iszero, got[:, t])
+                rc, ok = within(got[:, t], wv)
+                worst[:chunk] = max(worst[:chunk], rc)
+                @test ok
+            end
             copyto!(st.h, 1, DevArray(x), 1, n)
             o1 = DevArray(fill(NaN32, n))
             A.moe_column!(o1, moe, j -> view(st.h, ((j - 1) * n + 1):(j * n)), st.buf, m.ids0)
-            isnothing(want) && continue
-            ids, wv = want
-            checked[] += 1
-            @test sort(Int.(Array(view(st.buf.ids, 1:k)))) == sort(ids)
-            @test any(!iszero, got[:, t]) && any(!iszero, Array(o1))
-            rc, ok = within(got[:, t], wv)
-            worst[:chunk] = max(worst[:chunk], rc)
-            @test ok
-            r1, ok1 = within(Array(o1), wv)
+            want1 = tile ? reference(x, false) : want
+            isnothing(want1) && continue
+            ids1, wv1 = want1
+            @test sort(Int.(Array(view(st.buf.ids, 1:k)))) == sort(ids1)
+            @test any(!iszero, Array(o1))
+            r1, ok1 = within(Array(o1), wv1)
             worst[:single] = max(worst[:single], r1)
             @test ok1
         end
@@ -550,14 +582,23 @@ end
     S, n, ninject, rank = mix.streams, mix.n, mix.ninject, A.hc_rank(mix)
     C = S * n
     @test prev.ninject == S && A.hc_fusable(mix)
-    Wd, Wu = PB.weight_tables(mix.down).W, PB.weight_tables(mix.up).W
+    tbd, tbu = PB.weight_tables(mix.down), PB.weight_tables(mix.up)
     gamma = Array(mix.norm)
     eps = Float64(m.eps)
+    # Each row's product with `x` (`V`s) on `route`: dot products of `K` terms in `Float32` (`:cols`, and the decode
+    # launches), or the tile multiplies of `P` `Float16` parts, within `tile_bound` of the product of the computed
+    # activations and `|W| e` more.
+    function rows_v(tb, x, route, P)
+        route === :tile || route === :cols || error("no bound for a $(nameof(typeof(tb.fmt))) product on :$route")
+        route === :cols && return [dot_v(val.(tb.W[r, :]), x) for r in axes(tb.W, 1)]
+        xz, xe = [v.z for v in x], [v.e for v in x]
+        return V.(tb.W * xz, vec(PB.tile_bound(tb, reshape(xz, :, 1); parts = P, E = reshape(xe, :, 1))) .+ abs.(tb.W) * xe)
+    end
     # One token's steps: the previous sublayer's output `o` joins each stream `s` times `2 sigmoid(injp[s])`; each
-    # stream's RMS norm times its weight (`xn`); `down xn` (dot products of `C` terms) over `S`, whose first `rank` values
-    # pass through SiLU (`act`) and whose rest are the injection logits; `up act`; and the block input, the mean over
-    # the streams of `xn` times the sigmoid of its gate.
-    function reference(x, o, injp)
+    # stream's RMS norm times its weight (`xn`); `down xn` over `S`, whose first `rank` values pass through SiLU (`act`)
+    # and whose rest are the injection logits; `up act`; and the block input, the mean over the streams of `xn` times the
+    # sigmoid of its gate. `routes` gives the route and parts of the two products.
+    function reference(x, o, injp, routes)
         xs = [val(x[s * n + i]) + val(o[i]) * (val(2) * sigmoid_v(val(injp[s + 1]))) for s in 0:(S - 1) for i in 1:n]
         xn = similar(xs)
         for s in 0:(S - 1)
@@ -565,9 +606,9 @@ end
             scale = val(1) / sqrt(dot_v(seg, seg) / val(n) + val(eps))
             xn[(s * n + 1):((s + 1) * n)] = [seg[i] * scale * val(gamma[s * n + i]) for i in 1:n]
         end
-        lo = [dot_v(val.(Wd[r, :]), xn) * val(1 / S) for r in axes(Wd, 1)]
+        lo = rows_v(tbd, xn, routes.down...) .* Ref(val(1 / S))
         act = silu_v.(lo[1:rank])
-        gate = [dot_v(val.(Wu[r, :]), act) for r in axes(Wu, 1)]
+        gate = rows_v(tbu, act, routes.up...)
         h = [sum_v([xn[s * n + i] * sigmoid_v(gate[s * n + i]) for s in 0:(S - 1)]) / val(S) for i in 1:n]
         return xs, h, lo[(rank + 1):end]
     end
@@ -581,22 +622,29 @@ end
         end
         return nothing
     end
+    decode = (down = (:cols, 2), up = (:cols, 2))
     for T in (1, 5, 16)
         x = randn(rng, Float32, C, T)
         o = randn(rng, Float32, n, T)
         injp = randn(rng, Float32, S, T)
-        want = [reference(x[:, t], o[:, t], injp[:, t]) for t in 1:T]
         pre = st.pre
         copyto!(pre.x, 1, DevArray(vec(x)), 1, C * T)
         copyto!(pre.o, 1, DevArray(vec(o)), 1, n * T)
         copyto!(pre.buf.hc_inj, 1, DevArray(vec(injp)), 1, S * T)
-        A.hc_combine_core!(pre.x, pre.o, pre.buf, prev, T)
-        A.hc_pre_core!(pre.x, pre.h, pre.buf, m.eps, mix, T, A.chunk_products(pre, T))
+        # The route of each product as `dflash_product!` records it; `matvec_cols!` (`:cols`) where it runs none.
+        recs = Dict{Int, Tuple{Symbol, Int}}()
+        PB.with_product_hook((y, w, x, T, route, pair, ldy, yoff, parts) -> (recs[w.M] = (route, parts))) do
+            A.hc_combine_core!(pre.x, pre.o, pre.buf, prev, T)
+            A.hc_pre_core!(pre.x, pre.h, pre.buf, m.eps, mix, T, A.chunk_products(pre, T))
+        end
+        routes = (down = get(recs, mix.down.M, (:cols, 2)), up = get(recs, mix.up.M, (:cols, 2)))
+        T == 16 && @info "routes of the junction's products at T = 16" routes
         xs, h = reshape(Array(view(pre.x, 1:(C * T))), C, T), reshape(Array(view(pre.h, 1:(n * T))), n, T)
         inj = reshape(Array(view(pre.buf.hc_inj, 1:(ninject * T))), ninject, T)
         for t in 1:T
-            check!(:chunk, xs[:, t], h[:, t], inj[:, t], want[t])
+            check!(:chunk, xs[:, t], h[:, t], inj[:, t], reference(x[:, t], o[:, t], injp[:, t], routes))
         end
+        want = [reference(x[:, t], o[:, t], injp[:, t], decode) for t in 1:T]
         for t in 1:T, fused in (false, true)
             copyto!(st.x, 1, DevArray(x[:, t]), 1, C)
             copyto!(st.o, 1, DevArray(o[:, t]), 1, n)
