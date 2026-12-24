@@ -182,7 +182,7 @@ end
 # integer tile multiplies on the nibbles as loaded; the integer dot times the integer scale, converted once, times the
 # activations' scale into `sd`; the minimum times the stored sum into `sm`. Then `acc - dmin * sm + d * sd`. A chunk's
 # quants and a sub-block's scale and minimum are taken where they are used. A lane without `has` loads no
-# activations and multiplies zeros.
+# activation quants and multiplies zeros.
 @inline function few_unit(::Val{:int8}, acc, fmt, w, xs, pair, base, ub, h, has, r, backend)
     checkbounds(w, base + block_stride(fmt))
     hd = map(v -> v.value, header_words(w, base))
@@ -190,8 +190,8 @@ end
     dmin = Float32(reinterpret(Float16, (hd[1] >> 16) % UInt16))
     sw = (hd[2], hd[3], hd[4])
     p8 = reinterpret(Core.LLVMPtr{NTuple{4, VecElement{UInt32}}, 1}, pointer(xs))
-    # All 8 sub-blocks' activation quants before the first tile multiply: a branch on `has` between two sub-blocks'
-    # tile multiplies ends the region the scheduler interleaves loads in.
+    # All 8 sub-blocks' activation quants before the first tile multiply: with the branch on `has` in each
+    # sub-block instead, the kernel measured 236 vector registers (6 waves per SIMD) on gfx1201, against 138 (10).
     ld = few_loader(Val(:hoist)) do s
         @inline
         has ? map(v -> v.value, unsafe_load(p8, (ub + (s * 16 + r) * 32 + 16h) ÷ 16 + 1, Val(16))) : (0x00000000, 0x00000000, 0x00000000, 0x00000000)

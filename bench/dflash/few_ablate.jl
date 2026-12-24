@@ -166,7 +166,6 @@ function main(DevArray)
     return nothing
 end
 
-
 # The 1-based indices of the words `stream_word` loads for the block at `base`, by the arithmetic of `header_words`
 # and `few_qwords`.
 stream_indices(base, h) = vcat(base .+ (1:4), (base + 4 + 8j + 2h + o for j in 0:3 for o in (1, 2, 5, 6))...)
