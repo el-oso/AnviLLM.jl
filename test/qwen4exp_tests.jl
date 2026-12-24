@@ -545,7 +545,7 @@ end
 @testitem "qwen4exp expert offload: chunks, decode steps and speculation equal the all-on-device model's bit for bit" setup = [Dev, Qwen4Random] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
     using AnviLLM, GGUFForge, Random
 
-    f = randomize!(AnviLLM.qwen4exp_synthetic(16; mtp = true), Xoshiro(11))    # QSA past 19 positions
+    f = randomize!(AnviLLM.qwen4exp_synthetic(16; mtp = true), Xoshiro(13))    # QSA past 19 positions
     toks = Int32.(mod.(7 .* (1:70) .+ 3, 500))
     function run(m)
         st = ModelState(m, DevArray; nctx = 256, chunk = 16)
