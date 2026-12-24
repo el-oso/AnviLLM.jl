@@ -824,11 +824,14 @@ end
             expected = draft_block(X, c.pos0, ctx, c.ref, eps)
             scale = maximum(abs, expected)
             for route in routes
-                AnviLLM.route_available(route, c.head.layers[1].mats.q, T, backend) || continue
+                route === :few || AnviLLM.route_available(route, c.head.layers[1].mats.q, T, backend) || continue
                 draft_block!(c.ds, c.head, 301, c.pos0, n; prefer = route)
                 got = reshape(block_h(c, E, T), E, T)
                 if route === :few
-                    @test all(w -> !(w.fmt isa AnviLLM.Q4KFormat) || AnviLLM.route_available(:few, w, T, backend), (c.head.layers[1].mats.q, c.head.layers[1].mats.down))
+                    # `dflash_product!` falls back silently where the few route is unavailable: every Q4_K weight must resolve to it.
+                    for L in c.head.layers, w in values(L.mats)
+                        w.fmt isa AnviLLM.Q4KFormat && @test AnviLLM.resolve_route(w, T, backend, :few) === :few
+                    end
                     draft_block!(c.ds, c.head, 301, c.pos0, n; prefer = route)
                     @test reinterpret(UInt32, vec(got)) == reinterpret(UInt32, block_h(c, E, T))
                 else
@@ -843,10 +846,14 @@ end
             feats = randn(rng, Float32, c.head.fc.K, T)
             expected = inject_kv(Float64.(feats), p0:(p0 + T - 1), c.ref, eps)
             for route in routes
-                AnviLLM.route_available(route, c.head.fc, T, backend) || continue
+                # T = 1 and 2 are outside the few-column range.
+                route === :few && !(T in AnviLLM.FEW_COLS) && continue
+                route === :few || AnviLLM.route_available(route, c.head.fc, T, backend) || continue
                 inject!(ds, c.head, DevArray(vec(feats)), p0, T; prefer = route)
                 if route === :few
-                    @test AnviLLM.route_available(:few, c.head.fc, T, backend)
+                    for w in (c.head.fc, (L.mats.k for L in c.head.layers)..., (L.mats.v for L in c.head.layers)...)
+                        w.fmt isa AnviLLM.Q4KFormat && @test AnviLLM.resolve_route(w, T, backend, :few) === :few
+                    end
                     first_run = [(copy(Array(cache.k)), copy(Array(cache.v))) for cache in ds.caches]
                     inject!(ds, c.head, DevArray(vec(feats)), p0, T; prefer = route)
                     @test all(((cache, (k, v)),) -> reinterpret(UInt32, vec(Array(cache.k))) == reinterpret(UInt32, vec(k)) && reinterpret(UInt32, vec(Array(cache.v))) == reinterpret(UInt32, vec(v)), zip(ds.caches, first_run))

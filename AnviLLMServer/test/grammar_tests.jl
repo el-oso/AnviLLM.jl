@@ -2,7 +2,7 @@
     using AnviLLMServer
     const S = AnviLLMServer
 
-    # A deterministic generator (the test environment has no `Random`): `unit` is uniform in
+    # A deterministic generator: `unit` is uniform in
     # [0, 1) and `pick` takes an element of a collection.
     mutable struct Lcg
         state::UInt64

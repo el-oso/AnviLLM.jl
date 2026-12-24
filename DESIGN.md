@@ -1668,7 +1668,7 @@ experts read from disk. It is not a like-for-like comparison.
 
 ### 3.22 The few-column product's activations (2026-12-23)
 
-`matmul_few!` (`Val(:f16x2)`; `Val(:int8)` below, `src/quant/few.jl`) multiplies a Q4_K weight by 3 to 16 columns with
+With `Val(:f16x2)` (`src/quant/few.jl`; the default `Val(:int8)` is described below), `matmul_few!` multiplies a Q4_K weight by 3 to 16 columns with
 each activation as two `Float16` parts. A pass before the product (`few_pre_kernel!`, one thread
 per 32 values of a column) stores the parts and the `Float32` sum of each 32 values in an `Int8`
 scratch of `4 T K + 4 T (K ÷ 32)` bytes: each 8 activations as their 8 first parts and then their 8
