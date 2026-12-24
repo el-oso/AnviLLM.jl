@@ -168,15 +168,17 @@ end
 # product's bound is that of the route `dflash_product!` resolves for it (`perturbed_bound`); the head's weights are
 # read back from the device.
 @testmodule DFlashBound begin
-    export inject_v, context_v, first_keys_v, bound_ratio
+    export inject_v, context_v, first_keys_v, bound_ratio, clear_tables!
     using AnviLLM, LinearAlgebra, Random, Test
     include(joinpath(pkgdir(AnviLLM), "test", "product_bound.jl"))
     include(joinpath(pkgdir(AnviLLM), "test", "path_bound.jl"))
 
     zs(x) = map(v -> v.z, x)
     es(x) = map(v -> v.e, x)
+    # `weight_tables` of the weights an item has bounded; `clear_tables!` at the item's end lets released weights go.
     const TABLES = IdDict{Any, Any}()
     tables(w) = get!(() -> weight_tables(w), TABLES, w)
+    clear_tables!() = (empty!(TABLES); nothing)
     columns(f, x, args...) = reduce(hcat, f(c, args...) for c in eachcol(x))
 
     # The largest `|got - z| / e` of the device's values `got` against their bounds `want`, after testing that `got` is
@@ -520,6 +522,9 @@ end
     # `matmul!` within the bound of the route it takes (`product_bound` of `:tile`) and each column of `matvec_gather!`
     # within `mv_id!`'s (`gather_bound`) of the Float64 product of the decoded weights.
     tq = PB.weight_tables(AnviLLM.QWeight(wq, Q4KFormat(), K, M))
+    # The kernels' decode equals the independent one (`q4k_decode`, ggml's): each weight `d sc q - dmin m`, exact in
+    # Float64, and `d sc`, `dmin m` exact in Float32 too.
+    @test tq.W == PB.q4k_weights(PB.q4k_decode(collect(reinterpret(UInt32, bytes)), 1:M, K))
     X = reshape(Float64.(xs), K, T)
     want = tq.W * X
     gm = reshape(Float64.(Array(ym)), M, T)
@@ -592,6 +597,7 @@ end
     # An out-of-range or mis-sized call fails before anything is written.
     @test_throws "are not within the state's 64 positions" inject!(ds, head, DevArray(vec(feats)), 50, T)
     @test_throws "not 20 columns of" inject!(ds, head, DevArray(vec(feats)[1:(end - 1)]), p0, T)
+    clear_tables!()
     release!(ds)
     release!(head)
     release!(target)
@@ -672,6 +678,7 @@ end
     # The non-sliding layer's slots past the injected positions are still zero.
     c = ds.caches[2]
     @test all(iszero, cells(c, c.k)[:, :, (last + npart + 2):end]) && all(iszero, cells(c, c.v)[:, :, (last + npart + 2):end])
+    clear_tables!()
     release!(ds)
     release!(ds2)
     release!(head)
@@ -877,9 +884,11 @@ end
         draft_block!(c.ds, c.head, anchor, pos0, n)
         got = reshape(Array(c.ds.blk.h)[1:(E * (n + 1))], E, n + 1)
         scale = maximum(abs, expected)
+        # A fixed limit, not a derived bound: a bound carried through the drafter's two layers of attention exceeds the
+        # values it bounds, since each score's bound enters its weight through `exp`.
         @test got ≈ expected rtol = 5.0e-6 atol = 1.0e-6 * scale
-        # A window one position wider or narrower moves the rows of the full block by far more than the tolerance
-        # (observed 1.4e-4 and 1.7e-4 of the largest value, against a tolerance of 5e-6).
+        # A window one position wider or narrower moves the rows of the full block by more than ten times that limit, so
+        # the comparison tells a wrong window apart.
         for dw in (-1, 1)
             n == 7 || continue
             shifted = merge(c.ref, (; layers = [merge(L, (; window = L.window + dw)) for L in c.ref.layers]))
@@ -992,10 +1001,10 @@ end
             (; attn = bf16, ffn = bf16, fc = bf16, conv = bf16, hidden = bf16, tables = bf16),
         )
         # The injected cells on the tile and cols routes are within their derived bounds (`inject_v`). End-to-end agreement
-        # of the block's rows with the reference, by route, is within fixed relative limits (about 100 times the Float32 unit
-        # roundoff): a sanity check of the composition, not derived bounds. A derived bound of the rows through two layers
-        # of attention exceeds the values it bounds (the first layer's attention alone takes it to about a tenth of them);
-        # the derived bounds are those of the products, in the item "dflash_product! on every route ...". The few route has
+        # of the block's rows with the reference, by route, is within fixed relative limits (about 170 and 335 times the
+        # Float32 unit roundoff 2^-24): a sanity check of the composition, not derived bounds. A derived bound of the rows
+        # through two layers of attention exceeds the values it bounds, since each score's bound enters its weight through
+        # `exp`; the derived bounds are those of the products, in the item "dflash_product! on every route ...". The few route has
         # no fixed limit: each weight must take `matmul_few!`, every few product of the call, as the call wired it, must be
         # within its derived bound (`few_within_bound`), and two runs must agree bitwise.
         block_rtol = (; tile = 2.0e-5, cols = 1.0e-5)
@@ -1027,6 +1036,7 @@ end
                         draft_block!(c.ds, c.head, 301, c.pos0, n; prefer = route)
                         @test reinterpret(UInt32, vec(got)) == reinterpret(UInt32, block_h(c, E, T))
                     else
+                        # A fixed limit (`block_rtol`): no derived bound of the rows stays below them.
                         @test got ≈ expected rtol = block_rtol[route] atol = block_rtol[route] * scale
                     end
                 end
@@ -1067,6 +1077,7 @@ end
                     end
                 end
             end
+            clear_tables!()
             release!(ds)
             release!(c.ds)
             release!(c.head)
@@ -1097,6 +1108,8 @@ end
         lat = reshape(Array(c.ds.blk.lat)[1:((k + k^2) * n)], k + k^2, n)
         mine = [Int.(lat[1:k, i]) for i in 1:n]
         @test Int.(Array(c.ds.blk.cand))[1:(k * n)] == reduce(vcat, mine)
+        # Fixed limits, not derived bounds: the scores are products of the block's rows, whose derived bound through two
+        # layers of attention exceeds the rows themselves.
         scale = maximum(maximum(abs, s) for s in score)
         for i in 1:n
             @test Set(mine[i]) == Set(cand[i])
@@ -1130,7 +1143,8 @@ end
         draft_block!(c.ds, c.head, anchor, pos0, n)
         E = c.head.nembd
         got = reshape(Array(c.ds.blk.h)[1:(E * (n + 1))], E, n + 1)
-        # The tolerances of the BF16 and K-quant drafter's items above.
+        # The fixed limits of the BF16 and K-quant drafter's items above: a derived bound of the rows through two layers of
+        # attention exceeds the rows themselves.
         @test got ≈ hid rtol = 5.0e-6 atol = 1.0e-6 * maximum(abs, hid)
         V = c.target.output.w.M
         logits = embedding_rows(c.tf, "output.weight", 0:(V - 1))' * hid
@@ -1140,6 +1154,7 @@ end
         cand, score = selector_lattice(logits, hid, anchor, Wh, pred, succ, k)
         lat = reshape(Array(c.ds.blk.lat)[1:((k + k^2) * n)], k + k^2, n)
         mine = [Int.(lat[1:k, i]) for i in 1:n]
+        # Fixed limits, as for the lattice of the item above: the scores are products of rows that have no useful derived bound.
         scale = maximum(maximum(abs, s) for s in score)
         for i in 1:n
             @test Set(mine[i]) == Set(cand[i])
@@ -1238,6 +1253,11 @@ end
     L, ref = dirty.ref.layers[1], dirty.ref
     eps = Float64(dirty.head.eps)
     X = embedding_rows(dirty.tf, "token_embd.weight", [anchor; fill(dirty.head.mask_token, n)])
+    # `first_keys_v` takes the block's embedding rows as exact: the device's are `X`, bit for bit.
+    emb = dirty.head.embed
+    rows = devzeros(Float32, length(X))
+    AnviLLM.dequant_rows!(emb.fmt, rows, emb.data, DevArray(Int32[anchor; fill(dirty.head.mask_token, n)]), emb.K)
+    @test Float64.(Float32.(X)) == X && reinterpret(UInt32, Array(rows)) == reinterpret(UInt32, vec(Float32.(X)))
     nrm = reduce(hcat, rmsnorm(col, L.attn_norm, eps) for col in eachcol(X))
     Kb = L.k * conv(nrm, L.attn_conv_proj * nrm, L.attn_conv_base, 0, ref.group)
     c1 = dirty.ds.caches[1]
@@ -1251,6 +1271,7 @@ end
         r
     end
     @info "largest error / bound: the block's first-layer keys" worst
+    clear_tables!()
     for x in (clean, dirty)
         release!(x.ds)
         release!(x.head)
@@ -1303,6 +1324,8 @@ end
     expected = draft_block(X, pos0, ctx, c.ref, eps)
     draft_block!(c.ds, c.head, anchor, pos0, n)
     got = reshape(Array(c.ds.blk.h), c.head.nembd, n + 1)
+    # A fixed limit, not a derived bound: a bound carried through the drafter's two layers of attention exceeds the
+    # values it bounds.
     @test got ≈ expected rtol = 5.0e-6 atol = 1.0e-6 * maximum(abs, expected)
     release!(c.ds)
     release!(c.head)
