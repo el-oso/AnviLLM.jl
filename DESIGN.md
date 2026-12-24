@@ -1721,6 +1721,14 @@ first tile multiply. With one branch on that per sub-block instead, between the 
 the kernel measured 236 vector registers (6 waves per SIMD) and 171.5 µs on the 6656 × 19968
 weight at T = 16.
 
+Three rewrites of the unit that keep its products bitwise were measured against it, alternating
+in one process (6 rounds, median difference): loading each chunk's quant words once for both of
+its sub-blocks, and unpacking the 8 scales and minimums once per unit, compile to the same
+instructions (138 registers, 10 waves), because the compiler already shares those loads and
+unpackings. The `has` branch as a select on loads every lane issues takes 145 registers (9 waves)
+and moves the time by shape: −0.4 µs on 6656 × 19968 and −1.7 µs on 4096 × 6656, but +1.6 µs on
+19968 × 6656 at T = 16, and +2.8 to +2.9 µs there at T = 3 and 8. The run-to-run spread is 0.3 µs.
+
 | T = 16, gfx1201 | `Val(:int8)` | `Val(:f16x2)` (`step`) | llama.cpp `mul_mat_q_few_wmma<Q4_K,false>` |
 |---|---|---|---|
 | vector registers | 138 | 150 | 106 |
