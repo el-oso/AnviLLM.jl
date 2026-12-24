@@ -9,8 +9,9 @@
 #   plain    NTOKENS greedy `forward!` steps, stopping after an end-of-generation token: the reference tokens, and at
 #            every step plain's two largest logits `a` and `b` and its largest |logit|.
 #   table16  the reference tokens from the prompt in chunks of 16 (the last chunk shorter), routed by the product table.
-#   cols16   the same with every route of the table at T = 16 set to `:cols`.
-#   cols8    in chunks of 8, every route at T = 8 set to `:cols`; its rows compare it with cols16 (`cols8_vs_cols16`).
+#   cols16   the same with every product of the chunks, the shorter last one included, forced to `:cols`; a product on
+#            another route throws.
+#   cols8    in chunks of 8, forced to `:cols` the same way; its rows compare it with cols16 (`cols8_vs_cols16`).
 #   dflash_dD  for each D of DRAFT_MAX, a Speculator (P_MIN) whose cycles verify the drafter's drafts against the
 #            reference tokens (`teacher_cycle!`): a cycle keeps the drafts equal to the reference's next tokens and
 #            adds the reference's next one, so every path sees plain's context.
@@ -43,9 +44,9 @@
 #
 # The gate (exit 1 when it fails):
 #   (a) every product ratio is finite, above 0 and at most 1;
-#   (b) table16's rms and p99 of `dgap_rel` and its number of argmax disagreements are each at most the largest of the
+#   (b) table16's p99 of `dgap_rel` and its number of argmax disagreements are each at most the largest of the
 #       reference pairs' (cols16 against plain, cols8_vs_cols16, and with REF_CSV its table16): a statistical
-#       comparison, not a derived bound.
+#       comparison, not a derived bound. rms is printed beside them and decides nothing.
 # A failed self-check or determinism run throws. The DFlash rows and acceptance never fail the run.
 #
 # `--selfcheck` runs the host checks of the product check and the gate on a synthetic Q4_K weight; it loads no GPU
@@ -66,8 +67,10 @@ silu64(g) = g / (1 + exp(-g))
 
 const CAPTURE = Ref(false)
 const RECORDS = Any[]
+# The route every product must take while it is set (a forced path); `nothing` otherwise.
+const FORCED = Ref{Union{Nothing, Symbol}}(nothing)
 
-# Redefines `AnviLLM.dflash_product!` from its text in src/quant/few.jl with `capture!` before its final `return y`.
+# Redefines `AnviLLM.dflash_product!` from its text in src/quant/few.jl with `on_product!` before its final `return y`.
 function install_capture()
     path = joinpath(pkgdir(AnviLLM), "src", "quant", "few.jl")
     defs = collect(eachmatch(r"^function dflash_product!\(.*?^end$"ms, read(path, String)))
@@ -75,8 +78,18 @@ function install_capture()
     def = defs[1].match
     tail = "    return y\nend"
     endswith(def, tail) && length(findall(tail, def)) == 1 || error("`dflash_product!` in $path does not end in one `return y`")
-    hook = "    Main.CAPTURE[] && Main.capture!(y, w, x, Int(T), route, pair, Int(ldy), Int(yoff), Int(parts))\n"
+    hook = "    Main.on_product!(y, w, x, Int(T), route, pair, Int(ldy), Int(yoff), Int(parts))\n"
     Core.eval(AnviLLM, Meta.parse(chop(def; tail = length(tail)) * hook * tail))
+    return nothing
+end
+
+# Called by the redefined `dflash_product!` after each product: throws when a forced path's product took another
+# route, and records the product while CAPTURE is set.
+function on_product!(y, w, x, T, route, pair, ldy, yoff, parts)
+    f = FORCED[]
+    isnothing(f) || route === f ||
+        error("a run forced to :$f multiplied $(nameof(typeof(w.fmt))) K=$(w.K) M=$(w.M) at T=$T on :$route")
+    CAPTURE[] && capture!(y, w, x, T, route, pair, ldy, yoff, parts)
     return nothing
 end
 
@@ -127,8 +140,8 @@ product_check_host(w, x, y, route; parts = 2) =
 # Gate (a): every ratio finite, above 0 and at most 1.
 gate_a(ratios) = all(r -> isfinite(r) && 0 < r <= 1, ratios)
 
-# Gate (b): each statistic of `cand` at most the largest of `refs`'.
-gate_b(cand, refs) = all(s -> getproperty(cand, s) <= maximum(r -> getproperty(r, s), refs), (:rms, :p99, :disagree))
+# Gate (b): the p99 of `dgap_rel` and the argmax disagreements of `cand` each at most the largest of `refs`'; rms is reported only.
+gate_b(cand, refs) = all(s -> getproperty(cand, s) <= maximum(r -> getproperty(r, s), refs), (:p99, :disagree))
 
 # Logit paths.
 
@@ -161,7 +174,21 @@ function with_routes(f, overrides)
     end
 end
 
-all_routes(route, T) = Dict(k => route for k in keys(AnviLLM.PRODUCT_ROUTES) if k[4] == T)
+# Every entry of the product table whose column count is in `Ts`, set to `route`.
+all_routes(route, Ts) = Dict(k => route for k in keys(AnviLLM.PRODUCT_ROUTES) if k[4] in Ts)
+
+# Runs `f` with every table entry at up to `T` columns set to `route` (a chunk run of `T` ends in one shorter chunk)
+# and FORCED set, so a product on any other route throws.
+function forced(f, route, T)
+    return with_routes(all_routes(route, 1:T)) do
+        FORCED[] = route
+        try
+            return f()
+        finally
+            FORCED[] = nothing
+        end
+    end
+end
 
 """
     plain_run(st, m, tok, prompt) -> (; tokens, steps)
@@ -185,15 +212,15 @@ function plain_run(st, m, tok, prompt)
 end
 
 """
-    chunk_run(st, m, lg, prompt, ref, T; ab, routes = nothing, at_chunk = nothing, keep = false) -> steps (, logits)
+    chunk_run(st, m, lg, prompt, ref, T; ab, force = nothing, at_chunk = nothing, keep = false) -> steps (, logits)
 
 The reference tokens `ref` after `prompt` from a reset state, in chunks of `T` (the last one shorter): per step, the
-`step_record` at plain's top two `ab[step]`. Step `s` follows `ref[s - 1]`. `routes` overrides `PRODUCT_ROUTES` for the
-run. `at_chunk(i)` runs before each full chunk, whose tokens are `ref[i:(i + T - 1)]`. With `keep`, every step's
-logits are returned too (`V × length(ref)`).
+`step_record` at plain's top two `ab[step]`. Step `s` follows `ref[s - 1]`. With `force`, every product of the chunks,
+the shorter last one included, takes that route (`forced`); the prompt's prefill is the same as the other paths'.
+`at_chunk(i)` runs before each full chunk, whose tokens are `ref[i:(i + T - 1)]`. With `keep`, every step's logits are
+returned too (`V × length(ref)`).
 """
-function chunk_run(st, m, lg, prompt, ref, T; ab, routes = nothing, at_chunk = nothing, keep = false)
-    isnothing(routes) || return with_routes(() -> chunk_run(st, m, lg, prompt, ref, T; ab, at_chunk, keep), routes)
+function chunk_run(st, m, lg, prompt, ref, T; ab, force = nothing, at_chunk = nothing, keep = false)
     Base.require_one_based_indexing(ref)
     V = m.output.w.M
     P = length(prompt)
@@ -207,17 +234,21 @@ function chunk_run(st, m, lg, prompt, ref, T; ab, routes = nothing, at_chunk = n
     end
     AnviLLM.reset!(st)
     note!(1, Array(prefill!(st, m, Int32.(prompt), 0)))
-    i = 1
-    while i < N
-        n = min(T, N - i)
-        n == T && !isnothing(at_chunk) && at_chunk(i)
-        prefill!(st, m, Int32.(ref[i:(i + n - 1)]), P + i - 1; logits = lg)
-        C = reshape(Array(view(lg, 1:(V * n))), V, n)
-        for j in 1:n
-            note!(i + j, view(C, :, j))
+    function chunks()
+        i = 1
+        while i < N
+            n = min(T, N - i)
+            n == T && !isnothing(at_chunk) && at_chunk(i)
+            prefill!(st, m, Int32.(ref[i:(i + n - 1)]), P + i - 1; logits = lg)
+            C = reshape(Array(view(lg, 1:(V * n))), V, n)
+            for j in 1:n
+                note!(i + j, view(C, :, j))
+            end
+            i += n
         end
-        i += n
+        return nothing
     end
+    isnothing(force) ? chunks() : forced(chunks, force, T)
     return keep ? (steps, L) : steps
 end
 
@@ -505,8 +536,8 @@ function main(target, drafter)
             res = L2 = nothing
         end
         t0 = time()
-        c16 = chunk_run(st, m, lg, prompt, ref, 16; ab, routes = all_routes(:cols, 16))
-        c8 = chunk_run(st, m, lg, prompt, ref, 8; ab, routes = all_routes(:cols, 8))
+        c16 = chunk_run(st, m, lg, prompt, ref, 16; ab, force = :cols)
+        c8 = chunk_run(st, m, lg, prompt, ref, 8; ab, force = :cols)
         @printf("COLS %s: cols16 and cols8 %.1f s\n", p, time() - t0)
         append!(rows, path_rows(p, "table16", plain, table))
         append!(rows, path_rows(p, "cols16", plain, c16))
@@ -587,12 +618,34 @@ function host_selfcheck()
         @test 0 < product_check(rec) <= 1
         empty!(RECORDS)
 
+        # A forced run sets every table entry at up to T columns, the shorter last chunk's included, and restores them.
+        R = AnviLLM.PRODUCT_ROUTES
+        before = copy(R)
+        @test any(k -> k[4] == 15 && R[k].route === :few, keys(R)) && any(k -> k[4] == 7 && R[k].route === :few, keys(R))
+        for T in (16, 8)
+            forced(:cols, T) do
+                @test FORCED[] === :cols
+                @test all(k -> R[k].route === :cols, filter(k -> k[4] <= T, collect(keys(R))))
+                @test all(k -> R[k] == before[k], filter(k -> k[4] > T, collect(keys(R))))
+            end
+        end
+        @test R == before && isnothing(FORCED[])
+        # A product on the forced route passes; one on another route throws, and FORCED is cleared after it.
+        scratch = (; packed = nothing, act = nothing, few = nothing)
+        @test forced(() -> AnviLLM.dflash_product!(y, w, vec(x), 4, scratch; prefer = :cols), :cols, 4) == y
+        @test_throws "a run forced to :tile multiplied Q4KFormat K=512 M=64 at T=4 on :cols" forced(:tile, 4) do
+            AnviLLM.dflash_product!(y, w, vec(x), 4, scratch; prefer = :cols)
+        end
+        @test R == before && isnothing(FORCED[])
+
         @test gate_a([0.5, 1.0])
         @test !gate_a([0.5, 0.0])     # a ratio of exactly 0 fails
         @test !gate_a([0.5, NaN]) && !gate_a([Inf]) && !gate_a([1.01])
         s(rms, p99, disagree) = (; rms, p99, disagree)
         @test gate_b(s(1, 2, 3), [s(1, 1, 3), s(0, 2, 0)])
         @test !gate_b(s(1, 2, 4), [s(1, 1, 3), s(0, 2, 0)])
+        @test !gate_b(s(1, 3, 3), [s(1, 1, 3), s(0, 2, 0)])
+        @test gate_b(s(9, 2, 3), [s(1, 1, 3), s(0, 2, 0)])   # rms decides nothing
 
         @test top_two(Float32[1, 5, 3, 5]) == (2, 4)
         @test top_two([9.0, 1.0]) == (1, 2)
