@@ -804,9 +804,12 @@ end
     )
     # End-to-end agreement of the block's rows and the injected cells with the reference, by route, within fixed relative
     # limits (about 100 times the Float32 unit roundoff). They are a sanity check of the composition, not derived bounds:
-    # the derived bounds are those of the products, in the item "dflash_product! on every route ...".
-    block_rtol = (; tile = 2.0e-5, cols = 1.0e-5, few = 2.0e-5)
-    inject_rtol = (; tile = 2.0e-5, cols = 1.0e-5, few = 2.0e-5)
+    # the derived bounds are those of the products, in the item "dflash_product! on every route ...". The few route has
+    # no fixed limit: its products' numerics are those derived bounds, so here each weight must take `matmul_few!` and
+    # two runs must agree bitwise.
+    block_rtol = (; tile = 2.0e-5, cols = 1.0e-5)
+    inject_rtol = (; tile = 2.0e-5, cols = 1.0e-5)
+    block_h(c, E, T) = copy(Array(c.ds.blk.h)[1:(E * T)])
     for types in typesets
         c = draft_case(DevArray; block = 16, chunk = 16, pos0 = 32, types, seed = 31)
         backend = get_backend(c.ds.g)
@@ -823,8 +826,14 @@ end
             for route in routes
                 AnviLLM.route_available(route, c.head.layers[1].mats.q, T, backend) || continue
                 draft_block!(c.ds, c.head, 301, c.pos0, n; prefer = route)
-                got = reshape(Array(c.ds.blk.h)[1:(E * T)], E, T)
-                @test got ≈ expected rtol = block_rtol[route] atol = block_rtol[route] * scale
+                got = reshape(block_h(c, E, T), E, T)
+                if route === :few
+                    @test all(w -> !(w.fmt isa AnviLLM.Q4KFormat) || AnviLLM.route_available(:few, w, T, backend), (c.head.layers[1].mats.q, c.head.layers[1].mats.down))
+                    draft_block!(c.ds, c.head, 301, c.pos0, n; prefer = route)
+                    @test reinterpret(UInt32, vec(got)) == reinterpret(UInt32, block_h(c, E, T))
+                else
+                    @test got ≈ expected rtol = block_rtol[route] atol = block_rtol[route] * scale
+                end
             end
         end
         # Injection writes `T` positions from 10, past the window of 6, into a state of its own.
@@ -836,6 +845,13 @@ end
             for route in routes
                 AnviLLM.route_available(route, c.head.fc, T, backend) || continue
                 inject!(ds, c.head, DevArray(vec(feats)), p0, T; prefer = route)
+                if route === :few
+                    @test AnviLLM.route_available(:few, c.head.fc, T, backend)
+                    first_run = [(copy(Array(cache.k)), copy(Array(cache.v))) for cache in ds.caches]
+                    inject!(ds, c.head, DevArray(vec(feats)), p0, T; prefer = route)
+                    @test all(((cache, (k, v)),) -> reinterpret(UInt32, vec(Array(cache.k))) == reinterpret(UInt32, vec(k)) && reinterpret(UInt32, vec(Array(cache.v))) == reinterpret(UInt32, vec(v)), zip(ds.caches, first_run))
+                    continue
+                end
                 for (il, cache) in enumerate(ds.caches)
                     K = reshape(Array(cache.k), hd, nkv, cache.nslots)
                     V = reshape(Array(cache.v), hd, nkv, cache.nslots)

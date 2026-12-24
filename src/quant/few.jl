@@ -29,7 +29,7 @@ const FEW_ROWS = 16
 const FEW_WAVES = 4
 const FEW_COLS = 3:16
 # The few-column variant DFlash multiplies with.
-const FEW_VARIANT = Val(:f16x2)
+const FEW_VARIANT = Val(:int8)
 const FEW_WG = 32 * FEW_WAVES
 # Workgroup size of the activation passes (`few_quant_kernel!`, `few_pre_kernel!`).
 const FEW_PRE_WG = 256

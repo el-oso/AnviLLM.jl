@@ -978,7 +978,7 @@ end
             pre, rng, decoded, ratios = st.pre, Xoshiro(41), IdDict(), Float64[]
             function check(w, a, y)
                 dec = get!(() -> q4k_decode(Array(w.data), 1:w.M, w.K), decoded, w)
-                y64, bound = few_bound(Val(:f16x2), dec, a)
+                y64, bound = few_bound(AnviLLM.FEW_VARIANT, dec, a)
                 err = abs.(reshape(Array(y), w.M, :) .- y64)
                 push!(ratios, all(err .<= bound) ? maximum(err ./ max.(bound, floatmin())) : Inf)
                 @test any(!iszero, Array(pre.buf.few))
