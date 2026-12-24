@@ -314,8 +314,9 @@ end
 end
 
 # Rewrites the block's scale (and minimum) as NaN unless `finite`, as a select rather than a
-# branch: with a branch on `finite` here, the PoCL (CPU) build of `attn_heads_kernel!` runs
-# its threads past the row's blocks and writes outside the cache.
+# branch. With a branch on `finite` here, PoCL 7.2 (the CPU backend) builds `attn_heads_kernel!`
+# with a work-item loop that has no exit, and the kernel writes far outside the cache; with
+# the select it does not. On an AMD R9700 the select is no slower than the branch.
 @inline nan_scale(y, o, finite) = put_bytes!(y, o, ifelse(finite, get_bytes(Float16, y, o), NaN16))
 @inline nan_block!(y, yo, ::Union{Q8_0Format, Q4_0Format, Q5_0Format, IQ4_NLFormat}, finite) = nan_scale(y, yo, finite)
 @inline nan_block!(y, yo, ::Union{Q4_1Format, Q5_1Format}, finite) = (nan_scale(y, yo, finite); nan_scale(y, yo + 2, finite))
