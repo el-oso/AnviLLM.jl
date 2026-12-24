@@ -528,12 +528,13 @@ end
         return order[1:k] .- 1, [sum_v(t) for t in terms]
     end
     worst = Dict{Symbol, Float64}(:chunk => 0.0, :single => 0.0)
-    checked = Ref(0)
+    checked = Dict{Int, Vector{Int}}()    # T => positions checked on the chunk path, on the single-position path
     # Above `COLS_MAX` positions a backend with tile multiplies takes the routed tile products, and `pre.buf.ids` holds
     # every position's experts; otherwise each position runs `moe_column!` (the single-position kernel itself, so both
     # columns check the same kernels) and `pre.buf.ids` holds the last position's.
     for T in (1, 5, 8, 12, 16)
         tile = A.mma_products(DEV_BACKEND) && T > A.COLS_MAX
+        checked[T] = [0, 0]
         h = randn(rng, Float32, n * T)
         copyto!(st.pre.h, 1, DevArray(h), 1, n * T)
         out = DevArray(fill(NaN32, n * T))
@@ -545,7 +546,7 @@ end
             want = reference(x, tile)
             if !isnothing(want)
                 ids, wv = want
-                checked[] += 1
+                checked[T][1] += 1
                 (tile || t == T) && @test sort(Int.(chunk_ids[:, tile ? t : 1])) == sort(ids)
                 @test any(!iszero, got[:, t])
                 rc, ok = within(got[:, t], wv)
@@ -558,6 +559,7 @@ end
             want1 = tile ? reference(x, false) : want
             isnothing(want1) && continue
             ids1, wv1 = want1
+            checked[T][2] += 1
             @test sort(Int.(Array(view(st.buf.ids, 1:k)))) == sort(ids1)
             @test any(!iszero, Array(o1))
             r1, ok1 = within(Array(o1), wv1)
@@ -565,8 +567,8 @@ end
             @test ok1
         end
     end
-    @test checked[] > 0
-    @info "largest error / bound: chunk_moe!, moe_column!; positions whose experts the bound decides" worst[:chunk] worst[:single] checked[]
+    @test all(c -> all(>(0), c), values(checked))
+    @info "largest error / bound: chunk_moe!, moe_column!; positions whose experts the bound decides" worst[:chunk] worst[:single] checked
     release!(st)
     release!(m)
 end

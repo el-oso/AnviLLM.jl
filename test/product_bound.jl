@@ -274,8 +274,8 @@ end
 
 The largest `|y - y64| / bound` of a `product_record` over `nrows` rows drawn with seed `rec.idx` (all rows when fewer),
 with `y` read at the record's `ldy` and `yoff`, `y64` the Float64 product of the exactly dequantized rows and `bound`
-`GLU_LOSS` per activation of forming it in `Float32` added to the bound.
-8 u32 per activation of forming it in `Float32` added to the bound.
+that of the route the product took. The gated product's activations are the exact `silu_glu` of its `Float32` inputs,
+with `GLU_LOSS` per activation of forming it in `Float32` added to the bound.
 """
 function product_check(rec; nrows = 16)
     (; idx, w, T, route, ldy, yoff, parts) = rec
