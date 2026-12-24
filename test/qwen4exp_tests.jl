@@ -903,51 +903,116 @@ end
     @test !AnviLLM.host_decodable(AnviLLM.Q4_0Format())
 end
 
-@testitem "a chunk's few scratch holds its weights' measured few routes, through a hyper-connected block" setup = [Dev] begin
-    using AnviLLM, KernelAbstractions
+@testitem "a chunk's few scratch holds its weights' measured few routes, through a hyper-connected block" setup = [Dev, FewRef] begin
+    using AnviLLM, KernelAbstractions, Random
     struct FewBackend <: KernelAbstractions.Backend end
     AnviLLM.has_few(::FewBackend, fmt) = AnviLLM.few_format(fmt)
     f = AnviLLM.qwen4exp_synthetic(16)
     m = load_model(f, DevArray; warm = false, nctx = 64)
     backend = get_backend(m.ids0)
     blocks = [s.block for kind in m.kinds for layer in kind for s in layer]
-    q4k = unique((w.K, w.M) for b in blocks for w in AnviLLM.few_weights(b) if w.fmt isa AnviLLM.Q4KFormat)
-    # The down weight of the GLU inside a block's `Parallel` is among its block's.
-    wrapped = filter(b -> b isa AnviLLM.HCBlock && b.inner isa AnviLLM.Parallel, blocks)
-    @test !isempty(wrapped) && !isempty(q4k)
-    for h in wrapped
-        g = only(x for x in (h.inner.a, h.inner.b) if x isa AnviLLM.GLU)
-        @test any(w -> w === g.down, AnviLLM.few_weights(h))
-    end
+    # Every weight held anywhere in `x`, found through its fields. A `MoE`'s are left out: its products are
+    # `matmul!`'s and `matmul_experts!`'s, which take no few route.
+    held(w::AnviLLM.QWeight) = Any[w]
+    held(::Union{AnviLLM.MoE, Number, AbstractArray, AbstractString, Symbol, Function, Type, Nothing}) = Any[]
+    held(x) = reduce(vcat, (held(getfield(x, i)) for i in 1:nfields(x)); init = Any[])
+    glus(g::AnviLLM.GLU) = Any[g]
+    glus(::Union{AnviLLM.QWeight, AnviLLM.MoE, Number, AbstractArray, AbstractString, Symbol, Function, Type, Nothing}) = Any[]
+    glus(x) = reduce(vcat, (glus(getfield(x, i)) for i in 1:nfields(x)); init = Any[])
+    found = unique(objectid, reduce(vcat, map(held, blocks)))
+    q4k = unique((w.K, w.M) for w in found if w.fmt isa AnviLLM.Q4KFormat && iszero(w.K % 256))
+    @test !isempty(q4k)
     toks = Int32.(mod.(7 .* (1:16) .+ 3, 500))
-    # None of the model's shapes is measured: no scratch, and no product takes `matmul_few!`.
+    # None of the model's shapes is measured: no scratch.
     routes = AnviLLM.PRODUCT_ROUTES
     keys = [(:Q4KFormat, K, M, T) for (K, M) in q4k for T in AnviLLM.FEW_COLS]
     @test !any(k -> haskey(routes, k), keys)
     plain = ModelState(m, DevArray; nctx = 64, chunk = 16)
     @test !haskey(plain.pre.buf, :few)
-    want = Array(prefill!(plain, m, toks))
+    @test all(isfinite, Array(prefill!(plain, m, toks)))
     release!(plain)
     Kmax = maximum(first, q4k)
     need(T) = 4 * T * Kmax + 4 * T * (Kmax ÷ 32)
     try
-        # With every Q4_K shape of the model routed to few, a chunk's scratch is that of the largest `K` at its column
-        # count, and the chunk's products, taken by `matmul_few!` where the backend has it, give the same logits.
+        # Every Q4_K shape of the model is routed to few.
         foreach(k -> routes[k] = (route = :few, us = 0.0, log = :T3r), keys)
+        few_routed(w) = any(T -> AnviLLM.measured_route(w, T, FewBackend()) === :few, AnviLLM.FEW_COLS)
+        # The scratch is sized over `few_weights`: every weight a block holds whose route is few is among its block's,
+        # the down weight of the GLU inside a `Parallel` included, and the same for the output head.
+        @test any(b -> b isa AnviLLM.HCBlock && b.inner isa AnviLLM.Parallel && any(few_routed, held(b)), blocks)
+        for b in blocks, w in filter(few_routed, held(b))
+            @test any(s -> s === w, AnviLLM.few_weights(b))
+        end
+        for w in filter(few_routed, held(m.output))
+            @test any(s -> s === w, (m.output.w, AnviLLM.head_few_weights(m.output.pre)...))
+        end
         ws = [w for b in blocks for w in AnviLLM.few_weights(b)]
         @test AnviLLM.few_route_scratch(ws, 16, FewBackend()) == need(16)
         @test AnviLLM.few_route_scratch(ws, 5, FewBackend()) == need(5)
+        has = AnviLLM.has_few(backend, AnviLLM.Q4KFormat())
         for chunk in (5, 16)
-            st = ModelState(m, DevArray; nctx = 64, chunk)
-            if AnviLLM.has_few(backend, AnviLLM.Q4KFormat())
-                @test length(st.pre.buf.few) == need(chunk)
-            else
-                @test !haskey(st.pre.buf, :few)
+            # A chunk's scratch is that of the largest `K` at its column count. Two runs give the same bits, and so does
+            # one whose launches run as they are issued, which leaves the stored activations in the scratch.
+            runs = map((nothing, nothing, false)) do graphs
+                st = isnothing(graphs) ? ModelState(m, DevArray; nctx = 64, chunk) : ModelState(m, DevArray; nctx = 64, chunk, graphs)
+                @test haskey(st.pre.buf, :few) == has
+                has && @test length(st.pre.buf.few) == need(chunk)
+                got = Array(prefill!(st, m, toks))
+                has && graphs === false && @test any(!iszero, Array(st.pre.buf.few))
+                release!(st)
+                got
             end
-            got = Array(prefill!(st, m, toks))
-            @test all(isfinite, got)
-            @test maximum(abs.(got .- want)) <= 1.0e-4 * maximum(abs, want)
+            @test all(isfinite, runs[1])
+            @test reinterpret(UInt32, runs[1]) == reinterpret(UInt32, runs[2]) == reinterpret(UInt32, runs[3])
+        end
+        if has
+            # The products prefill makes of each few-routed weight, through its own entry points and scratch: each
+            # within `few_bound` of the Float64 product, and each through `matmul_few!`, which fills the zeroed scratch.
+            st = ModelState(m, DevArray; nctx = 64, chunk = 16, graphs = false)
+            pre, rng, decoded, ratios = st.pre, Xoshiro(41), IdDict(), Float64[]
+            function check(w, a, y)
+                dec = get!(() -> q4k_decode(Array(w.data), 1:w.M, w.K), decoded, w)
+                y64, bound = few_bound(Val(:f16x2), dec, a)
+                err = abs.(reshape(Array(y), w.M, :) .- y64)
+                push!(ratios, all(err .<= bound) ? maximum(err ./ max.(bound, floatmin())) : Inf)
+                @test any(!iszero, Array(pre.buf.few))
+                return fill!(pre.buf.few, 0)
+            end
+            fill!(pre.buf.few, 0)
+            for T in (5, 16)
+                for w in filter(w -> AnviLLM.measured_route(w, T, backend) === :few, found)
+                    x = few_activations(rng, w.K, T)
+                    y = DevArray(fill(NaN32, w.M * T))
+                    AnviLLM.chunk_matmul!(pre, y, w, DevArray(vec(x)), T)
+                    check(w, x, y)
+                end
+                # A GLU: gate, then up on the activations gate's product stored, then down on the pair.
+                gated = filter(g -> AnviLLM.measured_route(g.gate, T, backend) === :few, unique(objectid, reduce(vcat, map(glus, blocks))))
+                @test !isempty(gated)
+                for g in gated
+                    M = g.gate.M
+                    @test AnviLLM.few_stored(g.gate, g.up, T, backend, nothing)
+                    x = few_activations(rng, g.gate.K, T)
+                    copyto!(pre.h, DevArray(vec(x)))
+                    AnviLLM.chunk_head!(pre, g, T)
+                    out = Array(pre.y)
+                    check(g.gate, x, out[1:(M * T)])
+                    # Up's product writes no activations: the scratch stays as `check` left it.
+                    AnviLLM.chunk_matmul!(pre, view(pre.y, (M * T + 1):(2M * T)), g.up, pre.h, T; stored = true)
+                    @test all(iszero, Array(pre.buf.few))
+                    AnviLLM.chunk_head!(pre, g, T)
+                    check(g.up, x, out[(M * T + 1):(2M * T)])
+                    xg, ug = DevArray(randn(rng, Float32, M * T)), DevArray(randn(rng, Float32, M * T))
+                    @test AnviLLM.measured_route(g.down, T, backend) === :few
+                    y = DevArray(fill(NaN32, g.down.M * T))
+                    AnviLLM.chunk_matmul!(pre, y, g.down, AnviLLM.Gated(xg, ug, g.act), T)
+                    check(g.down, reshape(Array(g.act.(xg, ug)), M, T), y)
+                end
+            end
             release!(st)
+            println("prefill's few products: $(length(ratios)), max err/bound $(round(maximum(ratios); sigdigits = 3))")
+            @test all(<=(1), ratios)
+            @test maximum(ratios) >= 0.01
         end
     finally
         foreach(k -> delete!(routes, k), keys)
