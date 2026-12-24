@@ -309,14 +309,18 @@ end
     for j in 1:32
         finite &= isfinite(x[xo + j])
     end
-    finite || nan_block!(y, yo, fmt)
+    nan_block!(y, yo, fmt, finite)
     return y
 end
 
-nan_block!(y, yo, ::Union{Q8_0Format, Q4_0Format, Q5_0Format, IQ4_NLFormat}) = put_bytes!(y, yo, NaN16)
-nan_block!(y, yo, ::Union{Q4_1Format, Q5_1Format}) = (put_bytes!(y, yo, NaN16); put_bytes!(y, yo + 2, NaN16))
+# Rewrites the block's scale (and minimum) as NaN unless `finite`, as a select rather than a
+# branch: with a branch on `finite` here, the PoCL (CPU) build of `attn_heads_kernel!` runs
+# its threads past the row's blocks and writes outside the cache.
+@inline nan_scale(y, o, finite) = put_bytes!(y, o, ifelse(finite, get_bytes(Float16, y, o), NaN16))
+@inline nan_block!(y, yo, ::Union{Q8_0Format, Q4_0Format, Q5_0Format, IQ4_NLFormat}, finite) = nan_scale(y, yo, finite)
+@inline nan_block!(y, yo, ::Union{Q4_1Format, Q5_1Format}, finite) = (nan_scale(y, yo, finite); nan_scale(y, yo + 2, finite))
 # FP8 has no scale: `f8_e4m3_encode` already stores a NaN as a NaN and saturates infinities.
-nan_block!(y, yo, ::F8E4M3Format) = y
+@inline nan_block!(y, yo, ::F8E4M3Format, finite) = y
 
 """
     dequantize_kv_row!(x, fmt, src) -> x
