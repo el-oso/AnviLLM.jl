@@ -182,7 +182,7 @@ end
     release!(m)
 end
 
-@testitem "QSA's block keys, selection and attention equal a Float64 transcription of llama.cpp's graph" setup = [Dev] begin
+@testitem "QSA's block keys, selection and attention equal a Float64 transcription of llama.cpp's graph" setup = [Dev, PathBound] begin
     using AnviLLM, GGUFForge, Random
 
     rng = Xoshiro(11)
@@ -263,7 +263,7 @@ end
 
     # Attention over the chosen cells and the incomplete block's, over caches of each format: the reference
     # reads the values the cache holds.
-    q = randn(rng, Float32, AH * HD, T) ./ 4    # scores of spread 4: the softmax is not so sharp that rounding order matters
+    q = randn(rng, Float32, AH * HD, T) ./ 4
     for fmt in (F16Format(), Q8_0Format(), Q4_0Format())
         rows(x) = eachcol(reshape(x, HD, :))
         function store(x)
@@ -286,12 +286,10 @@ end
             for h in 1:AH
                 kvh = (h - 1) ÷ (AH ÷ NKV)
                 K = kc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1]
-                V = vc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1]
-                sc = K' * Float64.(q[((h - 1) * HD + 1):(h * HD), t])
-                pr = exp.(sc .- maximum(sc))
-                pr ./= sum(pr)
-                want = V * pr
-                @test maximum(abs.(got[((h - 1) * HD + 1):(h * HD), t] .- want)) < 2.0e-5 * maximum(abs, want) + 1.0e-6
+                Vh = vc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1]
+                want = attend_v(K, Vh, q[((h - 1) * HD + 1):(h * HD), t], AnviLLM.qsa_split(T))
+                @test any(!iszero, got[((h - 1) * HD + 1):(h * HD), t])
+                @test last(within(got[((h - 1) * HD + 1):(h * HD), t], want))
             end
         end
     end
@@ -324,29 +322,21 @@ end
     end
 end
 
-@testitem "qwen4exp prompt chunks run every block kind and leave the state forward! would" setup = [Dev, Qwen4Random] begin
+@testitem "qwen4exp prompt chunks run every block kind and a decode step continues them" setup = [Dev, Qwen4Random] begin
     using AnviLLM, GGUFForge, Random
 
+    # Chunks and single positions run different kernels; "a chunk kernel and its single-position twin" items
+    # (chunk_path_tests.jl) check each pair against a Float64 reference.
     f = randomize!(AnviLLM.qwen4exp_synthetic(16), Xoshiro(11))    # QSA past 19 positions
     m = load_model(f, DevArray; warm = false, nctx = 256)
     toks = Int32.(mod.(7 .* (1:70) .+ 3, 500))
     st = ModelState(m, DevArray; nctx = 256, chunk = 16)
-    ref = ModelState(m, DevArray; nctx = 256)
-    for (p, t) in enumerate(toks)
-        forward!(ref, m, t, p - 1)
-    end
     logits = Array(prefill!(st, m, toks))
     @test all(isfinite, logits) && any(!iszero, logits)
-    # Chunks and single positions run different kernels, which round differently (the logits differ by about 4e-6 of
-    # their largest); equality needs a bound derived from a Float64 reference of the model, which these tests lack.
-    @test_broken logits == Array(ref.logits)
     forward!(st, m, Int32(5), length(toks))
-    forward!(ref, m, Int32(5), length(toks))
-    @test any(!iszero, Array(ref.logits))
-    @test_broken Array(st.logits) == Array(ref.logits)
+    @test all(isfinite, Array(st.logits)) && any(!iszero, Array(st.logits))
     @test st.aux.tokens[1:length(toks)] == toks    # noidiom
     release!(st)
-    release!(ref)
     release!(m)
 end
 
@@ -515,25 +505,17 @@ end
     end
 end
 
-@testitem "qwen4exp prompts of repeated tokens run in chunks shorter than 16 and match forward!" setup = [Dev, Qwen4Random] begin
+@testitem "qwen4exp prompts of repeated tokens run in chunks shorter than 16" setup = [Dev, Qwen4Random] begin
     using AnviLLM, GGUFForge, Random
 
     f = randomize!(AnviLLM.qwen4exp_synthetic(16), Xoshiro(11))    # sparse attention past 19 positions
     m = load_model(f, DevArray; warm = false, nctx = 256)
-    ref = ModelState(m, DevArray; nctx = 256)
     for toks in (zeros(Int32, 91), repeat(Int32[5, 17, 3, 9], 23))    # the last chunk of 8 has 3 positions
         st = ModelState(m, DevArray; nctx = 256, chunk = 8)
         logits = Array(prefill!(st, m, toks))
-        reset!(ref)
-        for (p, t) in enumerate(toks)
-            forward!(ref, m, t, p - 1)
-        end
         @test all(isfinite, logits) && any(!iszero, logits)
-        # Chunk and single-position kernels round differently: see "qwen4exp prompt chunks run every block kind".
-        @test_broken logits == Array(ref.logits)
         release!(st)
     end
-    release!(ref)
     release!(m)
 end
 
@@ -625,9 +607,10 @@ end
 
     # The synthetic file's quantized tensors are zeros. Random blocks make a model whose streams and logits are not zero: a
     # block's scales are set so that its values are centered (unsigned levels offset by their minimum) and a product of a
-    # row with a unit vector is near one, and each BF16 weight is a random Float32. Float32 tensors stay ones, except each
-    # `ssm_a`, which is random and negative as in a real file: its decay `exp(softplus(·) * a)` then stays below one,
-    # where ones make the recurrent state grow until it overflows (near position 50).
+    # row with a unit vector is near one, and each BF16 weight is a random Float32. Of the Float32 tensors, norm weights
+    # are near one (`1 + 0.3 randn`), biases near zero (`0.3 randn`), and each `ssm_a` is random and negative as in a
+    # real file: its decay `exp(softplus(·) * a)` then stays below one, where ones make the recurrent state grow until it
+    # overflows (near position 50). The others stay ones.
     put16!(bytes, o, v) = (bits = reinterpret(UInt16, Float16(v)); bytes[o + 1] = bits % UInt8; bytes[o + 2] = (bits >> 8) % UInt8)
     function fill_block!(::AnviLLM.Q4_0Format, bytes, o, rng)
         rand!(rng, view(bytes, (o + 1):(o + 18)))
@@ -662,7 +645,14 @@ end
             fmt = AnviLLM.quant_format(GGUFForge.tensor_meta(f, info.name).dtype)
             bytes = GGUFForge.raw_tensor_bytes(f, info.name)
             if fmt isa AnviLLM.F32Format
-                endswith(info.name, "ssm_a") && copyto!(bytes, reinterpret(UInt8, -0.1f0 .- abs.(randn(rng, Float32, length(bytes) ÷ 4))))
+                n = length(bytes) ÷ 4
+                if endswith(info.name, "ssm_a")
+                    copyto!(bytes, reinterpret(UInt8, -0.1f0 .- abs.(randn(rng, Float32, n))))
+                elseif occursin("norm", info.name)
+                    copyto!(bytes, reinterpret(UInt8, 1 .+ 0.3f0 .* randn(rng, Float32, n)))
+                elseif endswith(info.name, "bias")
+                    copyto!(bytes, reinterpret(UInt8, 0.3f0 .* randn(rng, Float32, n)))
+                end
                 continue
             end
             if fmt isa AnviLLM.BF16Format
@@ -757,7 +747,7 @@ end
     @info "largest score difference between the tiled and per-token kernels" worst[]
 end
 
-@testitem "QSA attention over every key and value cache format equals a Float64 reference for every token count and cell count" setup = [Dev] begin
+@testitem "QSA attention over every key and value cache format equals a Float64 reference for every token count and cell count" setup = [Dev, PathBound] begin
     using AnviLLM, GGUFForge, Random
 
     rng = Xoshiro(23)
@@ -773,7 +763,7 @@ end
     end
     formats = (F16Format(), Q8_0Format(), Q4_0Format())
     held = Dict(f => [store(f, randn(rng, Float32, NKV * HD, NS)) for _ in 1:2] for f in formats)
-    worst = Ref((0.0, 0.0))
+    worst = Ref(0.0)
     # (tokens, first position, blocks chosen): below, across and above the positions attended densely
     # (`KP * (TOP + 1) - 1`), and with fewer cells than a lane group takes (`TOP = 6`) or many more.
     for (T, p0, TOP) in ((1, 30, 6), (3, 24, 6), (16, 5, 6), (512, 150, 6), (3, 400, 130), (16, 300, 130), (512, 100, 130)), (fk, fv) in ((F16Format(), F16Format()), (Q8_0Format(), Q4_0Format()), (Q4_0Format(), Q8_0Format()), (Q8_0Format(), F16Format()), (F16Format(), Q4_0Format()), (Q8_0Format(), Q8_0Format()), (Q4_0Format(), Q4_0Format()))
@@ -802,18 +792,17 @@ end
             for h in 1:AH
                 kvh = (h - 1) ÷ (AH ÷ NKV)
                 K = kc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1]
-                V = vc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1]
-                sc = K' * Float64.(q[((h - 1) * HD + 1):(h * HD), t])
-                pr = exp.(sc .- maximum(sc))
-                pr ./= sum(pr)
-                want = V * pr
-                err = maximum(abs.(got[((h - 1) * HD + 1):(h * HD), t] .- want))
-                worst[] = max.(worst[], (err, err / maximum(abs, want)))
-                @test err < 2.0e-5 * maximum(abs, want) + 1.0e-6
+                Vh = vc[(kvh * HD + 1):((kvh + 1) * HD), cells .+ 1]
+                want = attend_v(K, Vh, q[((h - 1) * HD + 1):(h * HD), t], AnviLLM.qsa_split(T))
+                gh = got[((h - 1) * HD + 1):(h * HD), t]
+                @test any(!iszero, gh)
+                r, ok = within(gh, want)
+                worst[] = max(worst[], r)
+                @test ok
             end
         end
     end
-    @info "largest difference from the Float64 reference (absolute, relative to the row's largest value)" worst[]
+    @info "largest error / bound against the Float64 reference" worst[]
 
 end
 @testitem "qwen4exp's token embedding table stays on the host and gives the logits, chunks and speculation of the device table" setup = [Dev, Qwen4Random] begin
@@ -864,21 +853,57 @@ end
     @test reach == 4 * (4 + 1) - 1
     full = AnviLLM.attention_scratch_length(4096, AnviLLM.spec(q).nh, AnviLLM.spec(q).hd; tokens = AnviLLM.COLS_MAX)
     @test length(st.buf.scores) == AnviLLM.attention_scratch_length(reach, AnviLLM.spec(q).nh, AnviLLM.spec(q).hd; tokens = AnviLLM.COLS_MAX) < full
-    # Positions past the dense span run the sparse path, and a prompt across it matches forward!.
+    # Positions past the dense span run the sparse path, which needs no more scratch: a prompt across it, then a decode step.
     toks = Int32.(mod.(7 .* (1:70) .+ 3, 500))
-    ref = ModelState(m, DevArray; nctx = 4096)
-    for (p, t) in enumerate(toks)
-        forward!(ref, m, t, p - 1)
-    end
-    @test any(!iszero, Array(ref.logits))
-    # Chunk and single-position kernels round differently: see "qwen4exp prompt chunks run every block kind".
-    @test_broken Array(prefill!(st, m, toks)) == Array(ref.logits)
+    logits = Array(prefill!(st, m, toks))
+    @test all(isfinite, logits) && any(!iszero, logits)
+    forward!(st, m, Int32(5), length(toks))
+    @test all(isfinite, Array(st.logits)) && any(!iszero, Array(st.logits))
     @test_throws "scratch needs" AnviLLM.attention!(
         DevArray(zeros(Float32, 128)), DevArray(zeros(Float32, 128)), DevArray(zeros(Float32, 128 * 1024)), DevArray(zeros(Float32, 128 * 1024)),
         DevArray(zeros(Float32, 8)), 0, 700, 128, 1, 1, 1024,
     )
     release!(st)
-    release!(ref)
+    release!(m)
+end
+
+@testitem "qwen4exp's sparse attention over Q8_0 and Q4_0 caches gives finite logits, repeated and restored bit for bit" setup = [Dev, Qwen4Random] begin
+    using AnviLLM, GGUFForge, Random
+
+    f = randomize!(AnviLLM.qwen4exp_synthetic(16), Xoshiro(11))
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    q = first(filter(!isnothing, [AnviLLM.qsa_of(s) for layers in m.kinds for layer in layers for s in layer]))
+    toks = Int32.(mod.(7 .* (1:40) .+ 3, 500))
+    steps = Int32[5, 17, 3, 9]
+    @test length(toks) > AnviLLM.dense_until(q.idx) + 1    # the prompt and every step reach past the dense span
+    # The prompt in chunks, a snapshot, then decode steps: the chunk's logits and each step's.
+    function decode!(st)
+        out = [Array(st.logits)]
+        for (i, t) in enumerate(steps)
+            forward!(st, m, t, length(toks) + i - 1)
+            push!(out, Array(st.logits))
+        end
+        return out
+    end
+    for fmt in (Q8_0Format(), Q4_0Format())
+        runs = map(1:2) do _
+            st = ModelState(m, DevArray; nctx = 256, chunk = 16, cache_k = fmt, cache_v = fmt)
+            prefill!(st, m, toks)
+            snap = snapshot(st)
+            logits = decode!(st)
+            restore!(st, snap)
+            st.logits .= 0
+            again = decode!(st)[2:end]
+            release!(snap)
+            release!(st)
+            (logits, again)
+        end
+        (logits, again), (logits2, _) = runs
+        bits(ls) = [reinterpret(UInt32, l) for l in ls]
+        @test all(l -> all(isfinite, l) && any(!iszero, l), logits)
+        @test bits(logits2) == bits(logits)
+        @test bits(again) == bits(logits[2:end])
+    end
     release!(m)
 end
 
