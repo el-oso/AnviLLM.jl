@@ -161,8 +161,8 @@ end
     # Bitwise against the host: the parts are `mma_parts` of each value (the split the tile products take), value `i`
     # (0-based) at `Float16` positions `16 * (i ÷ 8) + i % 8` and 8 further; the sums are `few_sub_sum` of each 32
     # values, after the parts. The values span denormals to the `Float16` limit. The pair's function is one product, which
-    # rounds the same on every device; its inputs leave out the zeros: a device may store a product of -0 as the parts
-    # (+0, -0) where the host gives (-0, +0).
+    # rounds the same on every device. Its inputs leave out the zeros: for a product of -0 the R9700 was observed to
+    # store the parts (+0, -0), where the host's `mma_parts` gives (-0, +0).
     K, T = 512, 5
     rng = Xoshiro(3)
     x = randn(rng, Float32, K * T)
@@ -187,18 +187,71 @@ end
     end
 end
 
-@testitem "few_route_scratch is the longest scratch a measured few route needs" begin
+@testitem "a few product with stored = true reads the activations the product before stored" setup = [Dev, FewRef] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM
+    # Gate and up of a GLU: two weights on the same activations. The second product, with `stored = true`, is bitwise
+    # the one that forms its own activations, and leaves the scratch as the first wrote it. It reads the scratch and
+    # not `x`: given other values for `x` it gives the same product.
+    K, M = 6656, 200
+    wa, x, _ = few_case(21, K, M)
+    wb, other, _ = few_case(22, K, M)
+    qa, qb = (AnviLLM.QWeight(DevArray(w), AnviLLM.Q4KFormat(), K, M) for w in (wa, wb))
+    for variant in (Val(:f16x2), Val(:int8)), T in (4, 8, 16)
+        xd, od = DevArray(vec(x[:, 1:T])), DevArray(vec(other[:, 1:T]))
+        fresh() = DevArray(zeros(Int8, AnviLLM.few_scratch_length(qa, T, variant)))
+        ya, yb, want = (DevArray(fill(NaN32, M * T)) for _ in 1:3)
+        AnviLLM.matmul_few!(want, qb, xd, T, variant; scratch = fresh())
+        scratch = fresh()
+        AnviLLM.matmul_few!(ya, qa, xd, T, variant; scratch)
+        stored = Array(scratch)
+        AnviLLM.matmul_few!(yb, qb, od, T, variant; scratch, stored = true)
+        @test reinterpret(UInt32, Array(yb)) == reinterpret(UInt32, Array(want))
+        @test Array(scratch) == stored
+        @test Array(yb) != Array(ya)
+        # `dflash_product!` passes it on its few route.
+        variant === AnviLLM.FEW_VARIANT || continue
+        yd = DevArray(fill(NaN32, M * T))
+        AnviLLM.dflash_product!(yd, qb, od, T, (; packed = nothing, act = nothing, few = scratch); prefer = :few, stored = true)
+        @test reinterpret(UInt32, Array(yd)) == reinterpret(UInt32, Array(want))
+    end
+end
+
+@testitem "few_stored holds for two few products of the same K" begin
     using AnviLLM, KernelAbstractions
     struct FewBackend <: KernelAbstractions.Backend end
-    AnviLLM.few_backend(::FewBackend) = true
-    few = [(K, T) for ((name, K, M, T), r) in AnviLLM.PRODUCT_ROUTES if r.route === :few]
-    @test !isempty(few)
-    for T in (2, 5, 8, 16)
-        want = maximum(((K, t),) -> t <= T ? 4 * t * K + 4 * t * (K ÷ 32) : 0, few)
-        @test AnviLLM.few_route_scratch(T, FewBackend()) == want
+    AnviLLM.has_few(::FewBackend, fmt) = AnviLLM.few_format(fmt)
+    q(fmt, K, M) = AnviLLM.QWeight(nothing, fmt, K, M)
+    gate, up = q(AnviLLM.Q4KFormat(), 6656, 19968), q(AnviLLM.Q4KFormat(), 6656, 19968)
+    routes(T) = AnviLLM.product_route(gate, T, FewBackend())
+    @test routes(16) === :few
+    @test AnviLLM.few_stored(gate, up, 16, FewBackend(), nothing)
+    @test AnviLLM.few_stored(gate, up, 3, FewBackend(), nothing) == (routes(3) === :few)
+    @test AnviLLM.few_stored(gate, up, 3, FewBackend(), :few)
+    # Not when either product takes another path, or reads another number of activations.
+    @test !AnviLLM.few_stored(gate, up, 16, FewBackend(), :cols)
+    @test !AnviLLM.few_stored(gate, up, 2, FewBackend(), :few)
+    @test !AnviLLM.few_stored(gate, up, 16, CPU(), nothing)
+    @test !AnviLLM.few_stored(gate, q(AnviLLM.BF16Format(), 6656, 19968), 16, FewBackend(), :few)
+    @test !AnviLLM.few_stored(gate, q(AnviLLM.Q4KFormat(), 4096, 19968), 16, FewBackend(), :few)
+end
+
+@testitem "few_route_scratch is the scratch of the weights whose measured route is few" begin
+    using AnviLLM, KernelAbstractions
+    struct FewBackend <: KernelAbstractions.Backend end
+    AnviLLM.has_few(::FewBackend, fmt) = AnviLLM.few_format(fmt)
+    q4k(K, M) = AnviLLM.QWeight(nothing, AnviLLM.Q4KFormat(), K, M)
+    need(K, T) = 4 * T * K + 4 * T * (K ÷ 32)
+    # The largest column count up to `T` at which the table routes the shape to few gives the length.
+    for (K, M) in ((19968, 6656), (6656, 19968), (4096, 6656)), T in (2, 5, 12, 16)
+        Tf = maximum(t -> AnviLLM.PRODUCT_ROUTES[(:Q4KFormat, K, M, t)].route === :few ? t : 0, 1:T)
+        @test AnviLLM.few_route_scratch(q4k(K, M), T, FewBackend()) == (iszero(Tf) ? 0 : need(K, Tf))
     end
-    @test AnviLLM.few_route_scratch(16, FewBackend()) > 0
-    @test iszero(AnviLLM.few_route_scratch(16, CPU()))
+    @test AnviLLM.few_route_scratch(q4k(19968, 6656), 16, FewBackend()) == need(19968, 16)
+    # A weight without a measured shape needs none, nor does any weight on a backend without the kernel.
+    @test iszero(AnviLLM.few_route_scratch(q4k(33280, 512), 16, FewBackend()))
+    @test iszero(AnviLLM.few_route_scratch(q4k(19968, 6656), 16, CPU()))
+    @test AnviLLM.few_route_scratch((q4k(33280, 512), q4k(4096, 6656), q4k(6656, 19968)), 16, FewBackend()) == need(6656, 16)
+    @test iszero(AnviLLM.few_route_scratch((), 16, FewBackend()))
     ws = [(; fmt = AnviLLM.Q4KFormat(), K = 512), (; fmt = AnviLLM.BF16Format(), K = 4096)]
     @test AnviLLM.few_scratch(ws, 5) == 4 * 5 * 512 + 4 * 5 * 16
 end

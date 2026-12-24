@@ -902,3 +902,55 @@ end
     end
     @test !AnviLLM.host_decodable(AnviLLM.Q4_0Format())
 end
+
+@testitem "a chunk's few scratch holds its weights' measured few routes, through a hyper-connected block" setup = [Dev] begin
+    using AnviLLM, KernelAbstractions
+    struct FewBackend <: KernelAbstractions.Backend end
+    AnviLLM.has_few(::FewBackend, fmt) = AnviLLM.few_format(fmt)
+    f = AnviLLM.qwen4exp_synthetic(16)
+    m = load_model(f, DevArray; warm = false, nctx = 64)
+    backend = get_backend(m.ids0)
+    blocks = [s.block for kind in m.kinds for layer in kind for s in layer]
+    q4k = unique((w.K, w.M) for b in blocks for w in AnviLLM.few_weights(b) if w.fmt isa AnviLLM.Q4KFormat)
+    # The down weight of the GLU inside a block's `Parallel` is among its block's.
+    wrapped = filter(b -> b isa AnviLLM.HCBlock && b.inner isa AnviLLM.Parallel, blocks)
+    @test !isempty(wrapped) && !isempty(q4k)
+    for h in wrapped
+        g = only(x for x in (h.inner.a, h.inner.b) if x isa AnviLLM.GLU)
+        @test any(w -> w === g.down, AnviLLM.few_weights(h))
+    end
+    toks = Int32.(mod.(7 .* (1:16) .+ 3, 500))
+    # None of the model's shapes is measured: no scratch, and no product takes `matmul_few!`.
+    routes = AnviLLM.PRODUCT_ROUTES
+    keys = [(:Q4KFormat, K, M, T) for (K, M) in q4k for T in AnviLLM.FEW_COLS]
+    @test !any(k -> haskey(routes, k), keys)
+    plain = ModelState(m, DevArray; nctx = 64, chunk = 16)
+    @test !haskey(plain.pre.buf, :few)
+    want = Array(prefill!(plain, m, toks))
+    release!(plain)
+    Kmax = maximum(first, q4k)
+    need(T) = 4 * T * Kmax + 4 * T * (Kmax ÷ 32)
+    try
+        # With every Q4_K shape of the model routed to few, a chunk's scratch is that of the largest `K` at its column
+        # count, and the chunk's products, taken by `matmul_few!` where the backend has it, give the same logits.
+        foreach(k -> routes[k] = (route = :few, us = 0.0, log = :T3r), keys)
+        ws = [w for b in blocks for w in AnviLLM.few_weights(b)]
+        @test AnviLLM.few_route_scratch(ws, 16, FewBackend()) == need(16)
+        @test AnviLLM.few_route_scratch(ws, 5, FewBackend()) == need(5)
+        for chunk in (5, 16)
+            st = ModelState(m, DevArray; nctx = 64, chunk)
+            if AnviLLM.has_few(backend, AnviLLM.Q4KFormat())
+                @test length(st.pre.buf.few) == need(chunk)
+            else
+                @test !haskey(st.pre.buf, :few)
+            end
+            got = Array(prefill!(st, m, toks))
+            @test all(isfinite, got)
+            @test maximum(abs.(got .- want)) <= 1.0e-4 * maximum(abs, want)
+            release!(st)
+        end
+    finally
+        foreach(k -> delete!(routes, k), keys)
+    end
+    release!(m)
+end

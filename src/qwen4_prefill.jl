@@ -20,6 +20,8 @@ function chunk_packed(h::HCBlock, chunk, parts)
     return max(chunk_packed(h.inner, chunk, parts), maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk; parts), own))
 end
 head_packed(mix::HCMix, chunk, parts) = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk; parts), mix_weights(mix))
+few_weights(h::HCBlock) = (few_weights(h.inner)..., mix_weights(h.mix)..., mix_weights(h.ple)...)
+head_few_weights(mix::HCMix) = mix_weights(mix)
 
 ple_chunk_buffers(::Nothing, chunk) = (;)
 ple_chunk_buffers(p::PLEBlock, chunk) = map(n -> n * chunk, ple_buffers(p))

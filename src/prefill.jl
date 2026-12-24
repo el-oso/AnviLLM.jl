@@ -61,6 +61,13 @@ chunk_weights(g::GLU) = (g.gate, g.up, g.down)
 # The activations `act.(gate, up)` of up to `COLS_MAX` tokens, formed apart for `matvec_cols!`.
 chunk_buffers(g::GLU, chunk) = (glu_act = g.down.K * min(chunk, COLS_MAX),)
 
+# The weights of a block that `chunk_matmul!` multiplies, and those of the output head's own products: the ones
+# whose measured route can be `matmul_few!`, which needs the chunk's `few` scratch.
+few_weights(b) = chunk_weights(b)
+few_weights(::MoE) = ()
+few_weights(p::Parallel) = (few_weights(p.a)..., few_weights(p.b)..., (isnothing(p.gate) ? () : (p.gate,))...)
+head_few_weights(pre) = ()
+
 # The router's products take two parts whatever the state's `parts`: they choose the experts.
 chunk_rows(::MoE) = 0
 chunk_experts(moe::MoE) = (moe.router.M, moe.k)
@@ -127,8 +134,12 @@ function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = 
     spec(s) = s isa Integer ? (Float32, Int(s)) : (s[1], Int(s[2]))
     named = foldl(merge_buffers, (chunk_buffers(b, chunk, nctx) for b in blocks); init = (;))
     named = merge_buffers(named, chunk_staging(blocks, chunk, parts, cache_k, cache_v))
-    # Every product of up to `SHORT_MAX` positions that takes `matmul_few!` is a measured route.
-    few = few_route_scratch(min(chunk, SHORT_MAX), get_backend(m.ids0))
+    # A product of up to `SHORT_MAX` positions takes `matmul_few!` only as its measured route.
+    backend, Tf = get_backend(m.ids0), min(chunk, SHORT_MAX)
+    few = max(
+        maximum(b -> few_route_scratch(few_weights(b), Tf, backend), blocks),
+        few_route_scratch((m.output.w, head_few_weights(m.output.pre)...), Tf, backend),
+    )
     few > 0 && (named = merge(named, (few = (Int8, few),)))
     buf = map(s -> to_device(zeros(spec(s)...)), named)
     E, k = foldl((a, b) -> max.(a, b), (chunk_experts(b) for b in blocks); init = (0, 0))
@@ -146,12 +157,12 @@ end
 head_packed(pre, chunk, parts) = 0
 
 # `y[t * ldy + yoff .+ (1:w.M)] = w * x[t * w.K .+ (1:w.K)]` for the chunk's `T` tokens.
-# Up to `SHORT_MAX` tokens take the path `product_route` gives (`dflash_product!`).
-chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, x, T; ldy = w.M, yoff = 0) =
+# Up to `SHORT_MAX` tokens take the path `product_route` gives (`dflash_product!`, which `stored` goes to).
+chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, x, T; ldy = w.M, yoff = 0, stored = false) =
 if !has_chunk_matmul(get_backend(y))
     cols_project!(y, w, view(x, 1:(w.K * T)), T; ldy, yoff)
 elseif T <= SHORT_MAX
-    dflash_product!(y, w, view(x, 1:(w.K * T)), T, (; packed = pre.packed, act = nothing, few = get(pre.buf, :few, nothing)); ldy, yoff, parts = pre.parts)
+    dflash_product!(y, w, view(x, 1:(w.K * T)), T, (; packed = pre.packed, act = nothing, few = get(pre.buf, :few, nothing)); ldy, yoff, parts = pre.parts, stored)
 else
     matmul!(y, w.data, view(x, 1:(w.K * T)), w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff)
 end
@@ -198,11 +209,11 @@ end
 
 chunk_head!(pre::PrefillBuffers, p::Parallel, T) = chunk_head!(pre, p.a, T)
 
-# `gate h` and `up h` into the first `2 gate.M * T` values of `y`.
+# `gate h` and `up h` into the first `2 gate.M * T` values of `y`. Up reads the activations gate's product stored.
 function chunk_head!(pre::PrefillBuffers, g::GLU, T)
     M = g.gate.M
     chunk_matmul!(pre, view(pre.y, 1:(M * T)), g.gate, pre.h, T)
-    chunk_matmul!(pre, view(pre.y, (M * T + 1):(2M * T)), g.up, pre.h, T)
+    chunk_matmul!(pre, view(pre.y, (M * T + 1):(2M * T)), g.up, pre.h, T; stored = few_stored(g.gate, g.up, T, get_backend(pre.y), nothing))
     return nothing
 end
 

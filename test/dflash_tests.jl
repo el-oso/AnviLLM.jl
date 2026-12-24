@@ -1009,7 +1009,8 @@ end
 end
 
 @testitem "draft_block! and inject! on every route equal the Float64 reference, T in 1, 4, 8, 9, 16" setup = [Dev, DFlashRef, GGMLRef, DFlashDraftFixture] begin
-    using AnviLLM, KernelAbstractions
+    using AnviLLM, KernelAbstractions, Random
+    rng = Xoshiro(31)
     bf16 = Symbol("Core.BFloat16")
     typesets = (
         (; attn = :Q4_K, ffn = :Q4_K, fc = :Q4_K, conv = bf16, hidden = bf16, tables = bf16),
@@ -1045,7 +1046,7 @@ end
         ds = DFlashState(c.head, c.target; ctx = 64, chunk = 16, cache_k = F32Format(), cache_v = F32Format())
         hd, nkv, p0 = c.head.headdim, c.head.nkv, 10
         for T in (1, 4, 8, 9, 16)
-            feats = randn(Float32, c.head.fc.K, T)
+            feats = randn(rng, Float32, c.head.fc.K, T)
             expected = inject_kv(Float64.(feats), p0:(p0 + T - 1), c.ref, eps)
             for route in routes
                 AnviLLM.route_available(route, c.head.fc, T, backend) || continue

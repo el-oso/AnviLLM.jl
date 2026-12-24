@@ -58,8 +58,7 @@ few_format(::Q4KFormat) = true
 Whether `matmul_few!` multiplies a `fmt` weight on `backend`: a format with a few-column
 kernel, on a backend with `mma_tile` and `mma_tile_i8` and 32-lane wavefronts.
 """
-has_few(backend, fmt) = few_format(fmt) && few_backend(backend)
-few_backend(backend) = has_mma_tile(backend) && has_mma_tile_i8(backend) && default_reduction_width(backend) == 32
+has_few(backend, fmt) = few_format(fmt) && has_mma_tile(backend) && has_mma_tile_i8(backend) && default_reduction_width(backend) == 32
 
 """
     few_scratch_length(w, T, variant) -> Int
@@ -339,7 +338,7 @@ function few_check_scratch(scratch, need, what)
 end
 
 """
-    matmul_few!(y, w::QWeight, x, T, variant; ldy = w.M, yoff = 0, pair = nothing, scratch) -> y
+    matmul_few!(y, w::QWeight, x, T, variant; ldy = w.M, yoff = 0, pair = nothing, scratch, stored = false) -> y
 
 `y[t * ldy + yoff .+ (1:w.M)] = W * x[t * w.K .+ (1:w.K)]` for the `T` columns `t = 0:(T - 1)`
 of `x`, with `3 <= T <= 16`, on a backend with [`has_few`](@ref) for `w.fmt`. With
@@ -349,7 +348,8 @@ of `x`, with `3 <= T <= 16`, on a backend with [`has_few`](@ref) for `w.fmt`. Wi
 or `Val(:f16x2)`, which multiplies the activations as two `Float16` parts each. Either forms
 its activations in `scratch` (a 16-byte-aligned `Int8` vector of at least
 [`few_scratch_length`](@ref) values) before the products. `FEW_VARIANT` is the variant DFlash
-uses.
+uses. With `stored = true` the product reads the activations `scratch` holds and forms none: those of the
+last call with the same `variant`, activations, `T` and `w.K`, which nothing has written over since.
 
 For `Val(:f16x2)` the activations must lie below 65504 in magnitude: they enter the tile as
 `Float16` parts. `Val(:int8)` takes any finite activations; a 32-value block whose largest
@@ -359,7 +359,7 @@ few-column kernel and for mismatched sizes.
 """
 function matmul_few!(
         y::DenseVec{Float32}, w::QWeight, x::DenseVec{Float32}, T::Integer, variant::Val;
-        ldy::Integer = w.M, yoff::Integer = 0, pair::Union{Nothing, Tuple{DenseVec{Float32}, Any}} = nothing, scratch,
+        ldy::Integer = w.M, yoff::Integer = 0, pair::Union{Nothing, Tuple{DenseVec{Float32}, Any}} = nothing, scratch, stored::Bool = false,
     )
     (; fmt, K, M) = w
     variant in (Val(:int8), Val(:f16x2)) || throw(ArgumentError(lazy"unknown few-column variant $variant: use Val(:int8) or Val(:f16x2)"))
@@ -379,10 +379,10 @@ function matmul_few!(
     ndrange = cld(M, FEW_ROWS) * FEW_WG
     if variant === Val(:int8)
         few_check_scratch(scratch, few_scratch_length(w, T, variant), "Val(:int8)")
-        few_quant_kernel!(backend, FEW_PRE_WG)(scratch, x, pair, Int(T), Val(Int(K)); ndrange = nu * 8 * T)
+        stored || few_quant_kernel!(backend, FEW_PRE_WG)(scratch, x, pair, Int(T), Val(Int(K)); ndrange = nu * 8 * T)
     else
         few_check_scratch(scratch, few_scratch_length(w, T, variant), "Val(:f16x2)")
-        few_pre!(scratch, x, pair, T, K)
+        stored || few_pre!(scratch, x, pair, T, K)
     end
     few_kernel!(backend, FEW_WG)(y, w.data, scratch, nothing, fmt, variant, Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(H), few_loads(pair), backend; ndrange)
     return y
@@ -591,17 +591,11 @@ function measured_route(w::QWeight, T::Integer, backend)
     return !isnothing(r) && route_available(r.route, w, T, backend) ? r.route : nothing
 end
 
-# The longest `FEW_VARIANT` scratch a measured `:few` product of up to `T` columns needs on `backend`
-# (`PRODUCT_ROUTES`): 0 without one.
-function few_route_scratch(T::Integer, backend)
-    few_backend(backend) || return 0
-    need = 0
-    for ((_, K, _, t), r) in PRODUCT_ROUTES
-        r.route === :few && t <= T || continue
-        need = max(need, few_scratch_length((; K), t, FEW_VARIANT))
-    end
-    return need
-end
+# The longest `FEW_VARIANT` scratch the products of the weights `ws` need at up to `T` columns on `backend`: that of
+# the largest column count at which a weight's measured route is `:few` (`PRODUCT_ROUTES`), 0 without one.
+few_route_scratch(ws, T::Integer, backend) = maximum(w -> few_route_scratch(w, T, backend), ws; init = 0)
+few_route_scratch(w::QWeight, T::Integer, backend) =
+    maximum(t -> measured_route(w, t, backend) === :few ? few_scratch_length(w, t, FEW_VARIANT) : 0, first(FEW_COLS):min(T, last(FEW_COLS)); init = 0)
 
 # The path `dflash_product!` takes: `prefer` where `w` and `T` allow it, else `product_route`.
 resolve_route(w::QWeight, T::Integer, backend, prefer) =
@@ -619,8 +613,13 @@ function cols_paired!(y, w::QWeight, x, T, act, (u, f); ldy, yoff)
     return y
 end
 
+# Whether `dflash_product!` of `w` leaves in `scratch.few` the activations its product of `next` takes, for the
+# same activations and `T`: both take `:few`, with the same `K`.
+few_stored(w::QWeight, next::QWeight, T::Integer, backend, prefer) =
+    w.K == next.K && resolve_route(w, T, backend, prefer) === :few && resolve_route(next, T, backend, prefer) === :few
+
 """
-    dflash_product!(y, w::QWeight, x, T, scratch; pair = nothing, ldy = w.M, yoff = 0, parts = 2, prefer = nothing) -> y
+    dflash_product!(y, w::QWeight, x, T, scratch; pair = nothing, ldy = w.M, yoff = 0, parts = 2, prefer = nothing, stored = false) -> y
 
 `y[t * ldy + yoff .+ (1:w.M)] = w * x[t * w.K .+ (1:w.K)]` for the `T` columns `t = 0:(T - 1)` of `x`
 (`T * w.K` values), by the path `product_route` gives; `prefer` names a path to take instead where
@@ -629,12 +628,14 @@ product on `:few` and `:tile`, apart on `:cols` (into `scratch.act`, `COLS_MAX` 
 
 `scratch` has the fields `packed` (the `Float16` vector `matmul!` takes), `act` (`Float32`, `min(T, COLS_MAX) * w.K`
 values, used by `:cols` with a `pair`) and `few` (`Int8`, [`few_scratch_length`](@ref) values, which `:few`
-forms its activations in); a field the call does not use may be `nothing`.
+forms its activations in); a field the call does not use may be `nothing`. `stored = true` is for a product that
+follows one of the same activations, `T` and `w.K`: on `:few` it reads the activations `scratch.few` holds, as
+`matmul_few!` does, where `few_stored` says the product before left them.
 """
-function dflash_product!(y, w::QWeight, x, T::Integer, scratch; pair = nothing, ldy::Integer = w.M, yoff::Integer = 0, parts::Integer = 2, prefer = nothing)
+function dflash_product!(y, w::QWeight, x, T::Integer, scratch; pair = nothing, ldy::Integer = w.M, yoff::Integer = 0, parts::Integer = 2, prefer = nothing, stored::Bool = false)
     route = resolve_route(w, T, get_backend(y), prefer)
     if route === :few
-        matmul_few!(y, w, x, T, FEW_VARIANT; ldy, yoff, pair, scratch = scratch.few)
+        matmul_few!(y, w, x, T, FEW_VARIANT; ldy, yoff, pair, scratch = scratch.few, stored)
     elseif route === :cols
         isnothing(pair) ? cols_project!(y, w, x, T; ldy, yoff) : cols_paired!(y, w, x, T, scratch.act, pair; ldy, yoff)
     else

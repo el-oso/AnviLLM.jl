@@ -855,7 +855,8 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
         mm!(dyn, L.mats.ffn_conv_proj, h)
         block_conv!(o, h, dyn, L.vecs.ffn_conv_base, 0, head)
         mm!(gate, L.mats.gate, o)
-        mm!(up, L.mats.up, o)
+        # Gate and up multiply the same activations: up reads those gate's product stored.
+        mm!(up, L.mats.up, o; stored = few_stored(L.mats.gate, L.mats.up, T, get_backend(o), prefer))
         mm!(h, L.mats.down, gate; pair = (up, silu_glu))
         block_conv!(o, h, dyn, L.vecs.ffn_conv_base, 1, head)
         add_kernel!(get_backend(x), 256)(x, o; ndrange = length(x))

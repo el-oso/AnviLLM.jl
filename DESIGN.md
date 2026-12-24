@@ -1689,25 +1689,25 @@ launches of one verify pass):
 
 | product (K × M) | launches | `few_kernel!` µs | `few_pre_kernel!` µs | sum µs |
 |---|---|---|---|---|
-| gate, up (6656 × 19968) | 104 | 169.2 | 10.5 | 179.7 |
-| down (19968 × 6656), paired | 52 | 160.4 | 15.2 | 175.6 |
-| o (4096 × 6656) | 52 | 47.0 | 10.5 | 57.5 |
-| output (6656 × 202048) | 1 | 1458.1 | 10.5 | 1468.6 |
+| gate, up (6656 × 19968) | 104 | 170.3 | 10.5 (one per layer) | 351.1 per layer |
+| down (19968 × 6656), paired | 52 | 160.5 | 15.2 | 175.7 |
+| o (4096 × 6656) | 52 | 47.1 | 10.6 | 57.7 |
+| output (6656 × 202048) | 1 | 1466.2 | 10.5 | 1476.7 |
 
-The pass's launches of 3328 sub-blocks are the gate's, the up's and the output's together (105).
-`WALL 1024 16 capture` is 45.56 ms. A layer's gate and up products each run the pass on the same
-activations.
+A layer's gate and up products multiply the same activations, so the pass runs once for the two (`stored = true`
+for up, where `few_stored` holds): its launches of 3328 sub-blocks are the 52 layers' and the output's (53).
+`WALL 1024 16 capture` is 45.44 ms.
 
 **On synthetic weights** (`bench/dflash/few_ablate.jl`, 52 copies of each weight, µs per launch):
 
 | variant | 6656 × 19968 | 19968 × 6656, paired | 4096 × 6656 |
 |---|---|---|---|
-| `full` (pass and product) | 176.2 | 173.4 | 47.8 |
-| `pre` | 5.0 | 8.0 | 4.7 |
-| `step` | 172.6 | 180.5 | 42.9 |
-| `hoist` | 181.3 | 176.5 | 40.9 |
-| `stream` (weight loads only) | 133.0 | 126.6 | 31.6 |
-| `stream_x` (and the activation loads) | 177.8 | 179.9 | 48.3 |
+| `full` (pass and product) | 175.6 | 174.6 | 47.9 |
+| `pre` | 5.1 | 8.0 | 4.8 |
+| `step` | 172.3 | 179.9 | 42.6 |
+| `hoist` | 181.3 | 176.4 | 40.9 |
+| `stream` (weight loads only) | 132.9 | 126.4 | 31.6 |
+| `stream_x` (and the activation loads) | 178.1 | 179.8 | 47.8 |
 
 `stream_x` folds every loaded value with `xor`, so it is not a floor for the product: it costs as
 much as the product itself on the two large shapes.
