@@ -1704,9 +1704,9 @@ end
 # whose bytes `check_expert_bf16` checks when they are read: the BF16 ones where the tile products split weights into
 # `Float16` parts (`has_mma_tile(backend)`); `nothing` for the others.
 function expert_checks(f::GGUFForge.GGUFFile, blocks, layers, backend)
-    split = has_mma_tile(backend)
+    tiles = has_mma_tile(backend)
     return [
-        ntuple(i -> split && l[i][3] isa BF16Format && !isempty(l[i][1]) ? expert_tensor_name(f, L, i) : nothing, 3)
+        ntuple(i -> tiles && l[i][3] isa BF16Format && !isempty(l[i][1]) ? expert_tensor_name(f, L, i) : nothing, 3)
             for (L, l) in zip(blocks, layers)
     ]
 end

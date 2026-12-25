@@ -2531,12 +2531,16 @@ end
         # The host tier, as `fill_tiers!` reads it.
         store = AnviLLM.ExpertStore(f, counts; backend, vram_static_bytes = 0, host_bytes = 1 << 20)
         @test_throws "blk.0.ffn_down_exps.weight, expert 2, holds the BF16 value 65536.0 at value 2 (0-based)" AnviLLM.ExpertOffload(f, DevArray, 1 << 20; store)
-        # The disk tier, as a miss reads it.
+        # The disk tier, as the read task reads a miss: its error reaches the caller waiting for the upload.
         store = AnviLLM.ExpertStore(f, counts; backend, vram_static_bytes = 0, host_bytes = 0)
+        off, plan = AnviLLM.ExpertOffload(f, DevArray, 1 << 20; store)
         try
-            @test_throws "blk.0.ffn_down_exps.weight, expert 2, holds the BF16 value 65536.0 at value 2 (0-based)" AnviLLM.check_read_bf16(store, request, read2(store))
+            pool = plan.layers[1][4]
+            r = AnviLLM.ReadRequest(pool, 1, 2, AnviLLM.source(store, 1, 2), len, len, len, true, Int(time_ns()))
+            AnviLLM.submit_read!(off.uploader, r, true)
+            @test_throws "blk.0.ffn_down_exps.weight, expert 2, holds the BF16 value 65536.0 at value 2 (0-based)" AnviLLM.wait_idle!(off.uploader)
         finally
-            AnviLLM.close_store!(store)
+            AnviLLM.release_offload!(off)
         end
     else
         store = AnviLLM.ExpertStore(f, counts; backend = HostOnly(), vram_static_bytes = 0, host_bytes = 0)

@@ -448,11 +448,11 @@ end
     # Other backends load all of them.
     f = syn()
     conv = reinterpret(UInt16, GGUFForge.raw_tensor_bytes(f, "blk.0.attn_conv_proj.weight"))
-    split = AnviLLM.has_mma_tile(AnviLLM.weight_backend(DevArray))
+    tiles = AnviLLM.has_mma_tile(AnviLLM.weight_backend(DevArray))
     pair = ["blk.1.attn_conv_proj.weight", "blk.0.attn_conv_proj.weight"]
     msg = "blk.0.attn_conv_proj.weight holds the BF16 value 65536.0 at value 2 (0-based); weights the tile products take must lie below 65504 in magnitude"
     conv[3] = 0x4780
-    if split
+    if tiles
         @test_throws msg load_dflash(f, DevArray, target)
         @test_throws msg AnviLLM.QWeight(f, pair, DevArray)
         @test_throws msg AnviLLM.projections(f, pair, DevArray)
