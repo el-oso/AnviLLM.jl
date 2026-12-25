@@ -201,7 +201,7 @@ few_bf16_parts(backend) = Val(1)
         ws = map(v -> v.value, unsafe_load(p, (base + 8s + 4h) ÷ 4 + 1, Val(16)))
         wf = ntuple(k -> reinterpret(Float32, gather_byte(fmt, ws[(k - 1) ÷ 2 + 1], 0, (k - 1) % 2)), Val(8))
         a = has ? few_planes(xs, xo + 16s + 8h) : few_zero_planes()
-        mma_parts_sum((a[1],), tile_parts(wf, few_bf16_parts(backend)), acc, backend)
+        mma_parts_sum(a, tile_parts(wf, few_bf16_parts(backend)), acc, backend)
     end
 end
 
