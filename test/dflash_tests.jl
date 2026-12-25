@@ -1761,19 +1761,16 @@ end
     nctx, chunk, n = 512, 16, 15
     attention_inputs!(t) = randomize!(t, Xoshiro(3), [i.name for i in t.tensor_infos if occursin(r"\.attn_(norm|k|v|k_norm)\.weight$", i.name)])
     caches(s) = [c for kind in s.states for layer in kind for c in layer if c isa AnviLLM.KVCache]
-    # Both states store Float16 keys and values computed in Float32 by paths that agree to a few Float32 roundings of
-    # the position's largest value, which may move a stored value by one Float16 spacing at that largest value.
-    near(x, y) = maximum(abs.(Float32.(x) .- Float32.(y))) <= eps(maximum(abs, y))
-    # Positions before `sp.n` whose cells differ between the states, of those that no chunk of up to `chunk` positions
-    # from `sp.n - 1` on has overwritten in a ring.
-    function differing(sp, plain)
+    # Positions before `sp.n` whose cells are not bitwise equal between the states, of those that no chunk of up to
+    # `chunk` positions from `sp.n - 1` on has overwritten in a ring.
+    function differing(sp, ref)
         bad = Tuple{Int, Int}[]
-        for (l, (a, b)) in enumerate(zip(caches(sp.st), caches(plain)))
+        for (l, (a, b)) in enumerate(zip(caches(sp.st), caches(ref)))
             E = length(a.k) ÷ a.nslots
             Ka, Va, Kb, Vb = Array(a.k), Array(a.v), Array(b.k), Array(b.v)
             for p in max(0, sp.n + chunk - 1 - a.nslots):(sp.n - 1)
                 cells = ((p % a.nslots) * E + 1):((p % a.nslots + 1) * E)
-                near(view(Ka, cells), view(Kb, cells)) && near(view(Va, cells), view(Vb, cells)) || push!(bad, (l, p))
+                view(Ka, cells) == view(Kb, cells) && view(Va, cells) == view(Vb, cells) || push!(bad, (l, p))
             end
         end
         return bad
@@ -1786,10 +1783,10 @@ end
         st = ModelState(r.m, DevArray; nctx, chunk, capture = r.head.target_layers)
         ds = DFlashState(r.head, r.m; ctx = nctx, chunk)
         sp = Speculator(r.m, r.head, st, ds; nmax = n)
-        plain = ModelState(r.m, DevArray; nctx, chunk)
+        ref = ModelState(r.m, DevArray; nctx, chunk)
         prompt = [r.cyc[3], r.cyc[15]]
         AnviLLM.start!(sp, prompt)
-        prefill!(plain, r.m, prompt)
+        prefill!(ref, r.m, prompt)
         # Each length in turn: a cycle whose walk can be cut there is cut there by `p_min`, set from the walk's
         # probabilities read beforehand (the cycle drafts the same block again); any other cycle is cut to no draft.
         todo = collect(lengths)
@@ -1808,10 +1805,12 @@ end
             @test k == j
             @test sp.n == pos0 + a + 1
             @test ds.valid[] == sp.n
-            for (i, t) in pairs(sp.history[(pos0 + 1):(pos0 + a + 1)])
-                forward!(plain, r.m, Int32(t), pos0 + i - 1)
-            end
-            @test isempty(differing(sp, plain))
+            # A block of the verification's `k + 1` positions holding the kept tokens, then token 511 (in no draft) at
+            # the rolled-back positions, which the next block writes again. A chunk's length picks its products' route
+            # (on a GPU, the tile multiplies of `Float16` parts above `COLS_MAX` positions), so only a block of the
+            # same length stores the same bits.
+            prefill!(ref, r.m, [sp.history[(pos0 + 1):(pos0 + a + 1)]; fill(511, k - a)], pos0)
+            @test isempty(differing(sp, ref))
             0 < k && a < k && (rolled[] += 1)
         end
         @test isempty(todo)
@@ -1819,7 +1818,7 @@ end
         @test all(c -> maximum(abs, Array(c.k)) > 0 && maximum(abs, Array(c.v)) > 0, caches(st))
         # The drafter's sliding ring wrapped.
         @test sp.n > 2 * ds.caches[1].nslots
-        foreach(release!, (sp, st, ds, plain))
+        foreach(release!, (sp, st, ds, ref))
         release!(r.head)
         release!(r.m)
     end
