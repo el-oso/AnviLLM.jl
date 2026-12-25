@@ -43,7 +43,11 @@ function weight_rows(f, name, rows)
 end
 nrows(f, name) = GGUFForge.tensor_meta(f, name).dims[end - 1]
 weight(f, name) = weight_rows(f, name, 0:(nrows(f, name) - 1))
-vec64(f, name) = Float64.(vec(collect(GGUFForge.tensor_data(f, name))))
+# `tensor_data` is shaped with the dimensions reversed (its first is ggml's last): permuting back gives the file's
+# element order, the one llama.cpp indexes. With CONV_BASE_ORDER=tensor_data the conv bases take the order of
+# `vec(collect(tensor_data))` instead.
+vec64(f, name) = (a = GGUFForge.tensor_data(f, name); Float64.(vec(permutedims(a, ndims(a):-1:1))))
+base64(f, name) = get(ENV, "CONV_BASE_ORDER", "file") == "tensor_data" ? Float64.(vec(collect(GGUFForge.tensor_data(f, name)))) : vec64(f, name)
 
 function save(name, A)
     d = Int32[size(A)...; ones(Int32, 4 - ndims(A))]
@@ -94,7 +98,7 @@ function main(target, drafter)
             save("ctx_K-0", Kc)
             save("ctx_V-0", Vc)
         end
-        cbase = reshape(vec64(df, p * "attn_conv_base"), E, kernel, 2)
+        cbase = reshape(base64(df, p * "attn_conv_base"), E, kernel, 2)
         h = save("noise_norm-$il", reduce(hcat, R.rmsnorm(c, vec64(df, p * "attn_norm.weight"), eps) for c in eachcol(x)))
         dyn = W("attn_conv_proj") * h
         h = save("attn_conv_in-$il", R.conv(h, dyn, cbase, 0, group))
@@ -125,7 +129,7 @@ function main(target, drafter)
         save("kqv_out-$il", att)
         a = save("attn_conv_out-$il", R.conv(W("attn_output") * att, dyn, cbase, 1, group))
         hres = save("ffn_inp-$il", a + x)
-        fbase = reshape(vec64(df, p * "ffn_conv_base"), E, kernel, 2)
+        fbase = reshape(base64(df, p * "ffn_conv_base"), E, kernel, 2)
         m = save("ffn_norm-$il", reduce(hcat, R.rmsnorm(c, vec64(df, p * "ffn_norm.weight"), eps) for c in eachcol(hres)))
         dynf = W("ffn_conv_proj") * m
         m = save("ffn_conv_in-$il", R.conv(m, dynf, fbase, 0, group))
