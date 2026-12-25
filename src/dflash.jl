@@ -30,7 +30,9 @@ const DFLASH_UNSUPPORTED_KEYS = (
 One drafter layer. `mats` holds its weights (`q`, `k`, `v`, `o`, `gate`, `up`, `down`,
 `attn_conv_proj`, `ffn_conv_proj`) as [`QWeight`](@ref)s and `vecs` its vectors (`attn_norm`,
 `q_norm`, `k_norm`, `ffn_norm`, `attn_conv_base`, `ffn_conv_base`) on the device. `window` is
-the sliding window, 0 for a layer that attends to every cached position.
+the sliding window, 0 for a layer that attends to every cached position. When `q`, `k` and `v`
+share a format and width, `mats.qkv` holds the three stacked in one buffer and `mats.kv` the key
+and value rows of it, and `q`, `k`, `v` are views of it; otherwise `qkv` and `kv` are `nothing`.
 """
 struct DFlashLayer{M <: NamedTuple, V <: NamedTuple}
     mats::M
@@ -207,7 +209,7 @@ function load_dflash(f::GGUFForge.GGUFFile, to_device, target::Model)
         layers = ntuple(nl) do i
             p = "blk.$(i - 1)."
             mats = (;
-                q = q(p * "attn_q.weight"), k = q(p * "attn_k.weight"), v = q(p * "attn_v.weight"), o = q(p * "attn_output.weight"),
+                dflash_attention(f, p, loader)..., o = q(p * "attn_output.weight"),
                 gate = q(p * "ffn_gate.weight"), up = q(p * "ffn_up.weight"), down = q(p * "ffn_down.weight"),
                 attn_conv_proj = q(p * "attn_conv_proj.weight"), ffn_conv_proj = q(p * "ffn_conv_proj.weight"),
             )
@@ -229,6 +231,34 @@ function load_dflash(f::GGUFForge.GGUFFile, to_device, target::Model)
         foreach(free_arrays!, loader.allocated)
         rethrow()
     end
+end
+
+# Layer `p`'s query, key and value weights. When the three share a format and width they are one buffer `qkv` (the
+# query rows, then the key rows, then the value rows): `q`, `k` and `v` are views of it, and `kv` the key and value rows
+# together. Otherwise they are loaded apart, and `qkv` and `kv` are `nothing`.
+function dflash_attention(f::GGUFForge.GGUFFile, p::AbstractString, loader)
+    names = [p * "attn_q.weight", p * "attn_k.weight", p * "attn_v.weight"]
+    layouts = map(n -> tensor_layout(f, n), names)
+    _, _, fmt, K, _ = first(layouts)
+    if !all(l -> l[3] === fmt && l[4] == K, layouts)
+        q, k, v = map(n -> QWeight(f, n, loader), names)
+        return (; q, k, v, qkv = nothing, kv = nothing)
+    end
+    qkv = only(projections(f, names, loader))
+    nq, nk, nv = map(l -> l[5], layouts)
+    return (; q = weight_rows(qkv, 0, nq), k = weight_rows(qkv, nq, nk), v = weight_rows(qkv, nq + nk, nv), qkv, kv = weight_rows(qkv, nq, nk + nv))
+end
+
+# Rows `r0:(r0 + m - 1)` (0-based) of `w`, as a weight over a view of its data. Throws unless they start at a multiple of 16
+# bytes: the products read weights in 16-byte vector loads.
+function weight_rows(w::QWeight, r0::Integer, m::Integer)
+    0 <= r0 && 0 < m && r0 + m <= w.M || throw(ArgumentError(lazy"rows $r0:$(r0 + m - 1) are not within the weight's $(w.M) rows"))
+    rowbytes = w.K ÷ block_elems(w.fmt) * block_bytes(w.fmt)
+    off, s = r0 * rowbytes, sizeof(eltype(w.data))
+    iszero(off % 16) ||
+        throw(ArgumentError(lazy"row $r0 of a $(nameof(typeof(w.fmt))) weight of $(w.K) columns starts at byte $off, not a multiple of 16"))
+    lo = firstindex(w.data) + off ÷ s
+    return QWeight(view(w.data, lo:(lo + m * rowbytes ÷ s - 1)), w.fmt, w.K, m)
 end
 
 dflash_causal(x::Bool) = x
@@ -528,7 +558,7 @@ function block_buffers(td, head::DFlashHead, chunk::Integer)
     ff = maximum(L -> L.mats.gate.M, head.layers)
     cd = maximum(L -> max(L.mats.attn_conv_proj.M, L.mats.ffn_conv_proj.M), head.layers)
     npred = 1 + (n - 1) * k
-    weights = (head.output, head.selector.hidden, (w for L in head.layers for w in values(L.mats))...)
+    weights = (head.output, head.selector.hidden, (w for L in head.layers for w in values(L.mats) if !isnothing(w))...)
     scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, T), weights)
     ff_in = maximum(L -> L.mats.down.K, head.layers)
     injected = (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...)
@@ -558,6 +588,10 @@ function check_block_dims(head::DFlashHead)
         for (name, (K, M)) in pairs(want)
             w = L.mats[name]
             (w.K, w.M) == (K, M) || throw(DimensionMismatch(lazy"layer $i's $name is $(w.K) by $(w.M), not $K by $M"))
+        end
+        for (name, M) in ((:qkv, nq + 2nk), (:kv, 2nk))
+            w = L.mats[name]
+            isnothing(w) || (w.K, w.M) == (E, M) || throw(DimensionMismatch(lazy"layer $i's $name is $(w.K) by $(w.M), not $E by $M"))
         end
         check_head_norms(L.vecs.q_norm, L.vecs.k_norm, hd)
         (length(L.vecs.attn_norm), length(L.vecs.ffn_norm), length(L.vecs.attn_conv_base), length(L.vecs.ffn_conv_base)) == (E, E, E * head.conv_kernel * 2, E * head.conv_kernel * 2) ||

@@ -329,7 +329,7 @@ function report_stages(head, ds, pass1, pass2)
     end
     # Weight shapes and bytes, for the floors.
     for (i, L) in enumerate(head.layers), (nm, w) in pairs(L.mats)
-        i == 1 && @printf("WEIGHT layer %s %-16s %s K=%d M=%d %.2f MB route(T=%d)=%s\n", "1", nm, nameof(typeof(w.fmt)), w.K, w.M, wbytes(w) / 1.0e6, head.block_size, AnviLLM.product_route(w, head.block_size, KA.get_backend(w.data)))
+        i == 1 && !isnothing(w) && @printf("WEIGHT layer %s %-16s %s K=%d M=%d %.2f MB route(T=%d)=%s\n", "1", nm, nameof(typeof(w.fmt)), w.K, w.M, wbytes(w) / 1.0e6, head.block_size, AnviLLM.product_route(w, head.block_size, KA.get_backend(w.data)))
     end
     for (nm, w) in (("output", head.output), ("selector.hidden", head.selector.hidden), ("embed", head.embed), ("fc", head.fc))
         @printf("WEIGHT %-22s %s K=%d M=%d %.2f MB route(T=%d)=%s\n", nm, nameof(typeof(w.fmt)), w.K, w.M, wbytes(w) / 1.0e6, head.block_size - 1, AnviLLM.product_route(w, head.block_size - 1, KA.get_backend(w.data)))

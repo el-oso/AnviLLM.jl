@@ -504,6 +504,48 @@ end
     release!(target)
 end
 
+@testitem "a drafter loaded into one qkv buffer gives bitwise the products of separately loaded weights" setup = [Dev, DFlashDraftFixture] begin
+    using AnviLLM, KernelAbstractions, Random
+    rng = Xoshiro(41)
+    bf16 = Symbol("Core.BFloat16")
+    for attn in (:Q4_K, :Q8_0, bf16)
+        types = (; attn, ffn = attn, fc = attn, conv = bf16, hidden = bf16, tables = bf16)
+        c = draft_case(DevArray; block = 16, chunk = 16, pos0 = 32, types, seed = 31)
+        backend = get_backend(c.ds.g)
+        for (i, L) in enumerate(c.head.layers)
+            m = L.mats
+            @test !isnothing(m.qkv) && !isnothing(m.kv)
+            # The products read the weights in 16-byte vector loads.
+            @test all(w -> iszero(UInt(pointer(w.data)) % 16), (m.q, m.k, m.v, m.kv))
+            sep = map(s -> AnviLLM.QWeight(c.f, "blk.$(i - 1).attn_$s.weight", DevArray), (; q = "q", k = "k", v = "v"))
+            for T in (1, 4, 16), route in (:tile, :cols, :few)
+                AnviLLM.route_available(route, m.q, T, backend) || continue
+                x = DevArray(randn(rng, Float32, m.q.K * T))
+                function product(w)
+                    scratch = (;
+                        packed = DevArray(zeros(Float16, AnviLLM.matmul_scratch_length(w.fmt, w.K, T))), act = nothing,
+                        few = DevArray(zeros(Int8, AnviLLM.few_scratch_length(w, T, AnviLLM.FEW_VARIANT))),
+                    )
+                    return reinterpret(UInt32, Array(AnviLLM.dflash_product!(DevArray(zeros(Float32, w.M * T)), w, x, T, scratch; prefer = route)))
+                end
+                for s in (:q, :k, :v)
+                    @test product(m[s]) == product(sep[s])
+                end
+                # `kv` is the key rows, then the value rows: each column the key column, then the value column.
+                @test product(m.kv) == vec(vcat(reshape(product(sep.k), :, T), reshape(product(sep.v), :, T)))
+            end
+            foreach(w -> AnviLLM.free_arrays!(w.data), sep)
+        end
+        release!(c.ds)
+        release!(c.head)
+        release!(c.target)
+    end
+    # A Q8_0 row of 32 values is 34 bytes: the second row starts off the 16-byte grid.
+    w = AnviLLM.QWeight(DevArray(zeros(UInt8, 68)), Q8_0Format(), 32, 2)
+    @test_throws "row 1 of a Q8_0Format weight of 32 columns starts at byte 34, not a multiple of 16" AnviLLM.weight_rows(w, 1, 1)
+    @test AnviLLM.weight_rows(w, 0, 2).M == 2
+end
+
 @testitem "BF16 rows and matvecs, bf16_rows! at any rank, and matmul! at the width of fc" setup = [Dev, ProductBound] begin
     using AnviLLM, Random
     rng = Xoshiro(5)

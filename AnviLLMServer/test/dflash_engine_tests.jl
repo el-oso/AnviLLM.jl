@@ -361,6 +361,8 @@ end
     nbytes(x::Union{Tuple, NamedTuple}) = sum(nbytes, x; init = 0)
     nbytes(x::Union{Number, Symbol, Nothing}) = 0
     nbytes(x) = sum(f -> nbytes(getfield(x, f)), fieldnames(typeof(x)); init = 0)
+    # A layer's `q`, `k`, `v` and `kv` are views of its `qkv` where that is present.
+    nbytes(L::AnviLLM.DFlashLayer) = nbytes(L.vecs) + nbytes(isnothing(L.mats.qkv) ? L.mats : Base.structdiff(L.mats, NamedTuple{(:q, :k, :v, :kv)}))
     for fs in (D.files(mktempdir()), D.files(mktempdir(); rank = 32, types = mixed))
         tf, df = AnviLLM.read_split_gguf(fs.target), AnviLLM.read_split_gguf(fs.drafter)
         layout(; kw...) = S.memory_layout(tf; chunk, snapshots, draft_max = 3, kw...)
