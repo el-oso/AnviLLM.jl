@@ -1797,11 +1797,16 @@ with `block_attention_kernel!` (by kernel: `attention_mma_kernel!` 0.171 ms, the
 The draft phase falls from 9.89 to 7.47 ms (median), and the mean unsynchronized `cycle!` from
 44.29 to 41.82 ms. `accept.jl dflash` (six prompts) gives 65.27 / 74.35 / 78.55 tok/s at `DRAFT_MAX`
 3 / 7 / 15 (from 62.99 / 71.78 / 74.35), with the same accepted drafts per cycle (1.886 / 2.587 /
-2.935) and llama.cpp at 63.69 / 77.33 / 81.20. Verify's attention computes the same values in
-block mode's off setting (stepcheck's table16 rows are identical), but its time is not unchanged:
-back to back on 2026-12-25, the verify sweep (`cycle_breakdown.jl`, two prompts) measured 0.1 to
-0.9 ms more per T from T = 2 to 16 than at the commit before (44.89 against 43.98 ms replayed at
-T = 16); T = 1, which does not use the kernel, is unchanged.
+2.935) and llama.cpp at 63.69 / 77.33 / 81.20.
+
+Verify's `attention_mma_kernel!` runs with block mode off and takes no block-end argument. At
+verify's T = 16 shapes it compiles to the same machine code as without block mode (gfx1201: 101
+VGPRs, 58 SGPRs, 25472 bytes of LDS, no scratch, 5 workgroups per multiprocessor), and stepcheck's
+table16 rows are identical. Verify's time still depends on the drafter that runs just before it in
+the cycle: with the mma-path drafter, the verify sweep (`cycle_breakdown.jl`, two prompts) measures
+0.18 ms more on average over T = 2 to 16 than with `block_attention_kernel!` in the drafter (44.44
+against 44.00 ms replayed at T = 16); T = 1 is unchanged. The cause (cache contents or clock state)
+is not measured. The cycle figures above include it: the mean `cycle!` is 2.47 ms shorter.
 
 ## 4. Two wavefront facts that are both true
 
