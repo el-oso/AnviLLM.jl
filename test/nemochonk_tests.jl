@@ -1531,7 +1531,7 @@ end
 
     m = load_model(read_gguf(AnviLLM.nemochonk_synthetic(; seed = 7)), DevArray; warm = false, nctx = 256)
     prompt = Int32.(mod.(11 .* (1:70) .+ 5, 500))
-    # 20 greedy steps after the prompt run in chunks of `chunk`, on a fresh state.
+    # The prompt prefills in chunks of `chunk` on a fresh state; 20 greedy single-token steps follow.
     function generate(chunk)
         st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = 2)
         prefill!(st, m, prompt)
