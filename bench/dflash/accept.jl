@@ -30,16 +30,26 @@
 using AnviLLM, AnviLLMServer, GGUFForge, AMDGPU, Printf
 include(joinpath(@__DIR__, "common.jl"))
 
-# The rendered prompt without the template's leading BOS text.
+# The date the chat template writes into every prompt. Muse Glimmer's template otherwise inserts the day the run
+# happens, and a different day changes the prompt's tokens and so every generated token after it.
+const PROMPT_DATE = "2026-12-24"
+
+# The rendered prompt without the template's leading BOS text, dated PROMPT_DATE.
 function rendered_prompt(f, text)
     md = f.metadata
     tokens = md["tokenizer.ggml.tokens"]
     bos = String(tokens[Int(md["tokenizer.ggml.bos_token_id"]) + 1])
     eos = String(tokens[Int(md["tokenizer.ggml.eos_token_id"]) + 1])
     template = AnviLLMServer.ChatTemplate(String(md["tokenizer.chat_template"]))
-    request = Dict{String, Any}("messages" => Any[Dict{String, Any}("role" => "user", "content" => text)])
+    request = Dict{String, Any}(
+        "messages" => Any[Dict{String, Any}("role" => "user", "content" => text)],
+        "chat_template_kwargs" => Dict{String, Any}("current_date" => PROMPT_DATE),
+    )
     ctx = AnviLLMServer.template_context(request; bos_token = bos, eos_token = eos, content_format = AnviLLMServer.content_format(template))
     r = AnviLLMServer.render(template, ctx)
+    occursin(PROMPT_DATE, r) || error("the rendered prompt does not contain the date $PROMPT_DATE")
+    today = Libc.strftime("%Y-%m-%d", time())
+    today == PROMPT_DATE || !occursin(today, r) || error("the rendered prompt contains today's date $today")
     return startswith(r, bos) ? chop(r; head = ncodeunits(bos), tail = 0) : r
 end
 
