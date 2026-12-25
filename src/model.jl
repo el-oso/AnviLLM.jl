@@ -6,9 +6,11 @@
 """
     QWeight(data, fmt, K, M)
 
-A weight matrix on the device: `M` rows of `K` values in quantization format `fmt`. Loading one
-from a GGUF file refuses a BF16 weight for the products of magnitude 65504 or more, or NaN, which the tile products
-cannot take; this constructor, from data already on the device, does not check.
+A weight matrix on the device: `M` rows of `K` values in quantization format `fmt`. On a backend whose tile products
+split each weight into `Float16` parts (`has_mma_tile`), loading a BF16 weight the products take from a GGUF file
+(`QWeight(f, name, to_device)`, the fused `QWeight(f, names, to_device)`, `projections`, `output_rows`) refuses a
+magnitude of 65504 or more, or NaN; tables read by rows only pass `products = false`. On other backends, and in this
+constructor, from data already on the device, nothing is checked.
 """
 struct QWeight{W, F <: AbstractQuantFormat}
     data::W
@@ -18,18 +20,30 @@ struct QWeight{W, F <: AbstractQuantFormat}
 end
 
 # Loads tensor `name` of `f` onto the device with `to_device` (see `upload`). A BF16 weight that the
-# products may take (`products`) is checked by `check_bf16_range`.
+# products may take (`products`) is checked by `check_bf16_product`.
 function QWeight(f::GGUFForge.GGUFFile, name::AbstractString, to_device; products::Bool = true)
     raw, _, fmt, K, M = tensor_layout(f, name)
-    products && fmt isa BF16Format && check_bf16_range(raw, name)
+    products && check_bf16_product(raw, fmt, name, to_device)
     return QWeight(upload(to_device, weight_eltype(fmt), (raw,)), fmt, K, M)
 end
 
+# The backend `to_device` places arrays on.
+weight_backend(l::WeightLoader) = weight_backend(l.to_device)
+weight_backend(to_device) = get_backend(to_device(UInt8[]))
+
+# Checks a BF16 product weight with `check_bf16_range` where the tile products split weights into `Float16` parts
+# (`has_mma_tile`); other formats and backends pass.
+function check_bf16_product(raw, fmt, name, to_device)
+    fmt isa BF16Format && has_mma_tile(weight_backend(to_device)) && check_bf16_range(raw, name)
+    return nothing
+end
+
 # Throws `ArgumentError`, naming the value and its place, for a BF16 weight of magnitude 65504 or more, or NaN:
-# the tile products (`matmul_few!`, `matmul!`) split each weight into `Float16` parts, which overflow there.
+# the `Float16` parts of the tile products overflow there. 0x4780 is 65536, the first BF16 magnitude above 65280;
+# Inf and NaN lie above it.
 function check_bf16_range(raw, name)
     v = reinterpret(UInt16, raw)
-    i = findfirst(b -> !(abs(reinterpret(Float32, UInt32(b) << 16)) < 65504), v)
+    i = findfirst(b -> b & 0x7fff >= 0x4780, v)
     isnothing(i) ||
         throw(ArgumentError(lazy"$name holds the BF16 value $(reinterpret(Float32, UInt32(v[i]) << 16)) at value $(i - firstindex(v)) (0-based); weights the tile products take must lie below 65504 in magnitude"))
     return nothing
@@ -104,6 +118,7 @@ end
 # outputs one after another.
 function QWeight(f::GGUFForge.GGUFFile, names::AbstractVector{<:AbstractString}, to_device)
     pieces, _, fmt, K, Ms = fused_pieces(f, names)
+    fmt isa BF16Format && foreach(n -> check_bf16_product(first(tensor_layout(f, n)), fmt, n, to_device), names)
     return QWeight(upload(to_device, weight_eltype(fmt), pieces), fmt, K, sum(Ms))
 end
 
@@ -119,6 +134,7 @@ function projections(f::GGUFForge.GGUFFile, specs, to_device)
     parts = map(specs) do s
         name, rows = s isa Pair ? (s.first, s.second) : (s, nothing)
         raw, dt, fmt, K, M = tensor_layout(f, name)
+        check_bf16_product(raw, fmt, name, to_device)
         isnothing(rows) && return (fmt, K, M, [raw])
         sort(rows) == 0:(M - 1) || throw(ArgumentError(lazy"rows for $name must reorder 0:$(M - 1)"))  # noidiom
         return (fmt, K, M, row_pieces(raw, M, rows))
@@ -410,6 +426,7 @@ function (t::Tracked)(x)
     return note!(t, t.to_device(x))
 end
 untracked(t::Tracked) = t.to_device
+weight_backend(t::Tracked) = weight_backend(t.to_device)
 untracked(to_device) = to_device
 note!(t::Tracked, a) = (push!(t.held, a); a)
 note!(_, a) = a

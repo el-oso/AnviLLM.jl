@@ -1757,8 +1757,11 @@ to `Float32` and rounds each to one `Float16`. A BF16 value's 8 significant bits
 11 from 2^-17 to 65280, and below 2^-17 the remainder, at most 2^-25, rounds to 0, so the second
 part of the split is always 0. The one-part product is bitwise equal to the two-part one on the host
 emulation and on the R9700. Two tile multiplies per step, by the activations' two parts, add
-straight into the lane's sums. Loading a BF16 weight that the products take refuses a magnitude of
-65504 or more, or a NaN.
+straight into the lane's sums. On a backend whose tile products split weights into `Float16` parts
+(`has_mma_tile`, gfx12), loading a BF16 weight the products take (`QWeight(f, name, to_device)`, the fused
+`QWeight(f, names, to_device)`, `projections`, `output_rows`) refuses a magnitude of
+65504 or more, or a NaN; tables read by rows only (an untied `token_embd`, the drafter's selector tables)
+are not checked, and other backends check nothing.
 
 The drafter's BF16 products (`bench/dflash/route_products.jl`, `NAMES=conv_proj,selector`,
 `bench/remeasure/dflash7b/D2r_route_bf16.log`, µs per call, the pass included on `few`):

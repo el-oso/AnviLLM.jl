@@ -114,7 +114,7 @@ function recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device)
     layers = map(layer, 0:(nlayers - 1))
     offload = offload_of(to_device)
     isnothing(offload) || link_layers!(first(offload))
-    embd = q("token_embd.weight")
+    embd = QWeight(f, "token_embd.weight", to_device; products = !haskey(f.index, "output.weight"))
     out = haskey(f.index, "output.weight") ? q("output.weight") : embd
     return Model(
         layers; embed = embd, embed_scale = 1, output = OutputHead(out, v32("output_norm.weight"), 0.0f0), eps, ids0 = to_device(Int32[0]),
@@ -140,7 +140,7 @@ function draft_recipe(::Val{:qwen35}, f::GGUFForge.GGUFFile, to_device, target, 
         w = from_target(target, :output).w
         isnothing(vocab) ? w : output_rows(w, vocab, to_device)
     end
-    embd = !shared && haskey(f.index, "token_embd.weight") ? q("token_embd.weight") : from_target(target, :embed)
+    embd = !shared && haskey(f.index, "token_embd.weight") ? QWeight(f, "token_embd.weight", to_device; products = false) : from_target(target, :embed)
     norm = haskey(f.index, p * "shared_head_norm.weight") ? v32(p * "shared_head_norm.weight") : from_target(target, :output).pre
     head = Model([layer(L)]; embed = embd, embed_scale = 1, output = OutputHead(out, norm, 0.0f0), eps, ids0 = to_device(Int32[0]))
     ids = isnothing(vocab) ? nothing : to_device(vocab)

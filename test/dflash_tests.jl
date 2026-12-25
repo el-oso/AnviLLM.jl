@@ -430,15 +430,39 @@ end
     host = AnviLLM.QWeight(AnviLLM.HostRows(UInt8[]), Q8_0Format(), target.embed.K, target.embed.M)
     ht = AnviLLM.Model(target.kinds, target.order, host, target.embed_scale, target.embed_norm, target.output, target.nembd, target.eps, target.ids0, target.offload, target.streams, target.host)
     @test_throws "the target's embedding table (512 rows of 256) is kept on the host" load_dflash(syn(), DevArray, ht)
-    # A BF16 weight the products take must lie below 65504 in magnitude (the tile splits it into `Float16`): 65536, the
-    # next BF16 value above 65280, and NaN are refused at load; 65280 loads, and so does 65536 in a selector table, which
-    # is read by rows only.
+    # `check_bf16_range` refuses exactly the BF16 values whose magnitude is not below 65504, of either sign.
+    below(b) = abs(reinterpret(Float32, UInt32(b) << 16)) < 65504
+    bits = collect(0x0000:0xffff)
+    @test isnothing(AnviLLM.check_bf16_range(filter(below, bits), "w"))
+    @test all(filter(!below, bits)) do b
+        try
+            AnviLLM.check_bf16_range([b], "w")
+            false
+        catch e
+            e isa ArgumentError
+        end
+    end
+    # Where the tile products split each weight into `Float16` parts (`has_mma_tile`), a BF16 weight they take must
+    # lie below 65504 in magnitude: 65536, the next BF16 value above 65280, and NaN are refused at load, through the
+    # single, fused and stacked loaders; 65280 loads, and so does 65536 in a selector table, which is read by rows only.
+    # Other backends load all of them.
     f = syn()
     conv = reinterpret(UInt16, GGUFForge.raw_tensor_bytes(f, "blk.0.attn_conv_proj.weight"))
+    split = AnviLLM.has_mma_tile(AnviLLM.weight_backend(DevArray))
+    pair = ["blk.1.attn_conv_proj.weight", "blk.0.attn_conv_proj.weight"]
+    msg = "blk.0.attn_conv_proj.weight holds the BF16 value 65536.0 at value 2 (0-based); weights the tile products take must lie below 65504 in magnitude"
     conv[3] = 0x4780
-    @test_throws "blk.0.attn_conv_proj.weight holds the BF16 value 65536.0 at value 2 (0-based); weights the tile products take must lie below 65504 in magnitude" load_dflash(f, DevArray, target)
-    conv[3] = 0x7fc0
-    @test_throws "blk.0.attn_conv_proj.weight holds the BF16 value NaN at value 2" load_dflash(f, DevArray, target)
+    if split
+        @test_throws msg load_dflash(f, DevArray, target)
+        @test_throws msg AnviLLM.QWeight(f, pair, DevArray)
+        @test_throws msg AnviLLM.projections(f, pair, DevArray)
+        conv[3] = 0x7fc0
+        @test_throws "blk.0.attn_conv_proj.weight holds the BF16 value NaN at value 2" load_dflash(f, DevArray, target)
+    else
+        release!(load_dflash(f, DevArray, target))
+        @test AnviLLM.QWeight(f, pair, DevArray).M == 2 * AnviLLM.QWeight(f, pair[2], DevArray).M
+        @test length(AnviLLM.projections(f, pair, DevArray)) == 1
+    end
     conv[3] = 0x477f
     reinterpret(UInt16, GGUFForge.raw_tensor_bytes(f, "selector_predecessor.weight"))[1] = 0x4780
     release!(load_dflash(f, DevArray, target))
