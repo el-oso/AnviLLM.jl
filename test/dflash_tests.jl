@@ -1695,12 +1695,10 @@ end
             push!(blocks, ds.last_n[])
         end
         resize!(got, 200)
-        # Each logit is one product of exact weights and a normalized one-hot row (a few Float32 roundings in the
-        # norm, the scale and the soft cap), so both paths are within 1e-5 of the exact logits; every reference
-        # gap is the whole largest logit, so no difference is a near-tie.
-        tol = 1.0e-5
-        @test minimum(margins) > 2tol
-        @test tokens_agree(got, want, margins, tol; min_agree = 1)
+        # Each logit is one product of exact weights and a normalized one-hot row, and every reference gap is
+        # the whole largest logit: no gap is a near tie, so the tokens are plain decoding's.
+        @test minimum(margins) > 0
+        @test got == want
         # The block is a full one (7 masks) in every cycle away from the context's end.
         @test all(==(7), blocks)
         if !wrong
@@ -1904,9 +1902,8 @@ end
     # Full-attention drafter layers: the drafter's cache does not wrap.
     r = rigged_pair(DevArray; nctx = 256, lifts = range(7, 0.1; length = 15), block_size = 16, sliding = (false, false))
     got, want, margins, sp = stop_rule_decode(DevArray, r, [r.cyc[3], r.cyc[9]], 200, 0.5; nctx = 256)
-    tol = 1.0e-5
-    @test minimum(margins) > 2tol
-    @test tokens_agree(got, want, margins, tol; min_agree = 1)
+    @test minimum(margins) > 0
+    @test got == want
     # The rule cut walks: the mean verify length is below the full block's 16.
     @test 0 < sp.accepted && 1 + sp.drafted / sp.cycles < 16
     @test all(c -> c.nslots == 256, sp.ds.caches)
@@ -1919,9 +1916,8 @@ end
     using AnviLLM
     r = rigged_pair(DevArray; nctx = 256, lifts = range(7, 0.1; length = 15), block_size = 16)
     got, want, margins, sp = stop_rule_decode(DevArray, r, [r.cyc[3], r.cyc[9]], 200, 0.5; nctx = 256)
-    tol = 1.0e-5
-    @test minimum(margins) > 2tol
-    @test tokens_agree(got, want, margins, tol; min_agree = 1)
+    @test minimum(margins) > 0
+    @test got == want
     @test 0 < sp.accepted && 1 + sp.drafted / sp.cycles < 16
     # The drafter's sliding rings wrapped several times.
     @test all(c -> sp.n > 4 * c.nslots, sp.ds.caches)
@@ -2182,8 +2178,9 @@ end
     while length(out) < length(prompt) + 40
         append!(out, AnviLLM.cycle!(sp))
     end
-    # As in the 200-token item, no reference gap is a near-tie for these exact logits.
-    @test tokens_agree(out[(length(prompt) + 1):(length(prompt) + 40)], want[1:40], margins[1:40], 1.0e-5; min_agree = 1)
+    # As in the 200-token item, no reference gap is a near tie: the tokens are plain decoding's.
+    @test minimum(margins[1:40]) > 0
+    @test out[(length(prompt) + 1):(length(prompt) + 40)] == want[1:40]
     # Plain steps after settle! capture nothing: a cycle after the next prompt chunk refuses.
     AnviLLM.settle!(sp, sp.n)
     tokens = sp.history[1:(sp.n + 1)]
