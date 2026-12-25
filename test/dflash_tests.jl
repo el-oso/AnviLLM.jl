@@ -1754,13 +1754,40 @@ end
     release!(r.m)
 end
 
-@testitem "a cut draft verifies and rolls back like a short block" setup = [Dev, DFlashDraftFixture, DFlashSpecFixture] begin
+@testitem "a cut draft verifies and rolls back like a short block" setup = [Dev, DFlashDraftFixture, DFlashSpecFixture, DFlashBound] begin
     using AnviLLM, Random
+    A, B = AnviLLM, DFlashBound
     # The target's attention inputs are random and its attention output zero: its tokens stay the bigram's, and each
     # position's keys and values depend on its token and position.
     nctx, chunk, n = 512, 16, 15
     attention_inputs!(t) = randomize!(t, Xoshiro(3), [i.name for i in t.tensor_infos if occursin(r"\.attn_(norm|k|v|k_norm)\.weight$", i.name)])
     caches(s) = [c for kind in s.states for layer in kind for c in layer if c isa AnviLLM.KVCache]
+    # The cells of token `tok` at `pos`, column `t` of a verification block of `T` positions, in the running bounds of
+    # test/path_bound.jl (`B.V`s, `hd × nkv` keys then values): every sublayer output is exactly zero, so each layer's
+    # input is the token's embedding row RMS-normalized; its RMS norm times the attention norm; the key and value rows
+    # of the projection on the route `dflash_product!` resolves for `T` columns (`cols_project!` without chunk
+    # products), with the state's `parts` on the tile; each key head's RMS norm times its weight, rotated in a
+    # sliding layer; the `Float16` rounding of the cache (`u16` of the value, `2^-25` below the normal range).
+    function cell_v(m, sub, tok, pos, T, t, parts, tabs)
+        a = sub.block
+        S = A.spec(a)
+        hd, nkv, nh = S.hd, S.nkv, S.nh
+        S.rot in (0, hd) && S.rope_mscale == 1 && !S.vnorm || error("no cell bound for $S")
+        eps = Float64(m.eps)
+        e = B.weight_tables(m.embed; rows = [tok + 1]).W[1, :]
+        xn = B.rms_v(B.rms_v(B.val.(e), nothing, eps), Array(only(sub.pre)), eps)
+        w = only(a.proj)
+        backend = A.get_backend(w.data)
+        route = A.has_chunk_matmul(backend) ? A.resolve_route(w, T, backend, nothing) : :cols
+        tb = get!(() -> B.weight_tables(w; rows = (2nh * hd + 1):w.M), tabs, w)
+        X, E = repeat(B.zs(xn), 1, T), repeat(B.es(xn), 1, T)
+        y = B.V.(tb.W * X[:, t], B.perturbed_bound(route, tb, backend, X, E; parts)[:, t])
+        kw = Array(a.k_norm)
+        K = reduce(vcat, map(j -> B.rms_v(y[(j * hd + 1):((j + 1) * hd)], kw, eps), 0:(nkv - 1)))
+        S.rot > 0 && (K = reduce(vcat, map(j -> B.rope_v(K[(j * hd + 1):((j + 1) * hd)], pos, Float64(S.rope_base)), 0:(nkv - 1))))
+        f16(v) = B.V(v.z, v.e + 2.0^-11 * (abs(v.z) + v.e) + 2.0^-25)
+        return f16.([K; y[(nkv * hd + 1):(2nkv * hd)]])
+    end
     # Positions before `sp.n` whose cells are not bitwise equal between the states, of those that no chunk of up to
     # `chunk` positions from `sp.n - 1` on has overwritten in a ring.
     function differing(sp, ref)
@@ -1775,6 +1802,35 @@ end
         end
         return bad
     end
+    # Position `p`'s keys then values in the host copies `Kc`, `Vc` of cache `c`.
+    function cell_values(Kc, Vc, c, p)
+        E = length(c.k) ÷ c.nslots
+        cells = ((p % c.nslots) * E + 1):((p % c.nslots + 1) * E)
+        return Float64.([view(Kc, cells); view(Vc, cells)])
+    end
+    # The largest `|cell - z| / e` of the cells `differing` compares, against `cell_v` of the block that wrote each
+    # position (`blocks[p] = (T, t)`); `memo` keeps the bounds already formed.
+    function cell_ratio(sp, m, blocks, memo, tabs)
+        top = 0.0
+        subs = [first(layer) for kind in m.kinds for layer in kind]
+        for (l, (c, sub)) in enumerate(zip(caches(sp.st), subs))
+            Kc, Vc = Array(c.k), Array(c.v)
+            for p in max(0, sp.n + chunk - 1 - c.nslots):(sp.n - 1)
+                T, t = blocks[p]
+                tok = sp.history[p + 1]
+                want = get!(memo, (l, tok, p, T, t)) do
+                    v = cell_v(m, sub, tok, p, T, t, sp.st.pre.parts, tabs)
+                    @test all(w -> isfinite(w.e) && w.e > 0, v)
+                    v
+                end
+                got = cell_values(Kc, Vc, c, p)
+                @test any(!iszero, got)
+                top = max(top, first(B.within(got, want)))
+            end
+        end
+        return top
+    end
+    worst = Ref(0.0)
     # With `wrong`, the drafter proposes a wrong token after `cyc[4]`, so a cycle whose walk passes it keeps part of its
     # draft and rolls the rest back. Its walk then skips `cyc[5]`, so its rows fall for at most 14 rows: no threshold
     # cuts it at 14.
@@ -1791,6 +1847,8 @@ end
         # probabilities read beforehand (the cycle drafts the same block again); any other cycle is cut to no draft.
         todo = collect(lengths)
         rolled = Ref(0)
+        blocks = Dict(p => (length(prompt), p + 1) for p in 0:(length(prompt) - 1))
+        memo, tabs = Dict{Any, Any}(), IdDict{Any, Any}()
         for _ in 1:300
             isempty(todo) && break
             sp.p_min = 0
@@ -1811,8 +1869,21 @@ end
             # same length stores the same bits.
             prefill!(ref, r.m, [sp.history[(pos0 + 1):(pos0 + a + 1)]; fill(511, k - a)], pos0)
             @test isempty(differing(sp, ref))
+            # Independently of `ref`, each cell lies within the bound of the route its own block took.
+            for i in 0:a
+                blocks[pos0 + i] = (k + 1, i + 1)
+            end
+            worst[] = max(worst[], cell_ratio(sp, r.m, blocks, memo, tabs))
             0 < k && a < k && (rolled[] += 1)
         end
+        # A key moved by twice its bound fails the check.
+        p = sp.n - 1
+        c = first(caches(st))
+        want = memo[(1, sp.history[p + 1], p, blocks[p]...)]
+        got = cell_values(Array(c.k), Array(c.v), c, p)
+        @test last(B.within(got, want))
+        got[1] += 2 * want[1].e
+        @test !last(B.within(got, want))
         @test isempty(todo)
         @test wrong == (rolled[] > 0)
         @test all(c -> maximum(abs, Array(c.k)) > 0 && maximum(abs, Array(c.v)) > 0, caches(st))
@@ -1822,6 +1893,8 @@ end
         release!(r.head)
         release!(r.m)
     end
+    @info "largest cell error / bound" worst[]
+    @test 0 < worst[] <= 1
 end
 
 # 0.5 is the `p_min` that bench/dflash/stop_rule.jl chose on Muse Glimmer 1.5's recorded cycles, on a plateau where
