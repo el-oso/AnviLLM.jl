@@ -1,4 +1,4 @@
-# Host references for `matmul_few!`: random Q4_K weights and wide-range activations, the
+# Host references for `matmul_few!`: random Q4_K and BF16 weights and wide-range activations, the
 # Float64 product of the exactly dequantized weights, each variant's error bound, and an
 # emulation of the kernel's lanes on the host (`few_emulate`). Needs `AnviLLM` and
 # `LinearAlgebra` loaded by the includer.
@@ -80,13 +80,13 @@ end
 # The dequantized weights (`length(rows) × K`).
 q4k_weights(dec) = dec.q .* repeat(dec.a, inner = (1, 32)) .- repeat(dec.c, inner = (1, 32))
 
-# Per sub-block `s` (column `s` of the result's second axis): `Σ_k f(q_k) * g(x_k)` over its 32 values.
-function few_subsums(qf, xg)
+# Per group `s` of `width` values (column `s` of the result's second axis): `Σ_k f(q_k) * g(x_k)` over them.
+function few_subsums(qf, xg, width = 32)
     n, K = size(qf)
     T = size(xg, 2)
-    out = zeros(n, K ÷ 32, T)
-    for s in 1:(K ÷ 32)
-        ks = (32s - 31):(32s)
+    out = zeros(n, K ÷ width, T)
+    for s in 1:(K ÷ width)
+        ks = (width * s - width + 1):(width * s)
         out[:, s, :] = view(qf, :, ks) * view(xg, ks, :)
     end
     return out
@@ -109,6 +109,10 @@ error bound, Higham §3.3). Terms per variant:
   with `S_s` the `Float32` sum of the sub-block's 32 activations added in pairs (5 roundings
   deep: at most `5.01u Σ |x|`) and the sum over `s` 8 chained multiply-adds (at most
   `8.01u Σ_s m_s |S_s|` of the computed `S_s`, fused or not).
+- `Val(:f16x2)` with BF16 rows (`BF16Rows`): each weight is rounded to one `Float16`, losing at
+  most `2^-25`, and each activation split into two `Float16` parts, losing `u16² |x| + 2^-25`;
+  these losses are added once. Per 16-value step, two tile multiplies
+  add straight into the lane's running sum, each erring by `4u (|C| + Σ |a b|)`.
 - `Val(:int8)`: rounding each 32 values to `Int8` with scale `s` loses at most
   `s (1/2 + 2^-12)` per value, times `Σ |w|`, and a block of scale 0 (below `floatmin`) all
   of its values, `Σ |w| |x|`; the tile products are exact `Int32`, and so is `c sc` in
@@ -120,9 +124,10 @@ error bound, Higham §3.3). Terms per variant:
 function few_bound(variant::Val, dec, x::AbstractMatrix{Float32})
     K, T = size(x)
     NU = K ÷ 256
-    n = size(dec.q, 1)
+    W = few_weights(dec)
+    n = size(W, 1)
     x64 = Float64.(x)
-    y64 = q4k_weights(dec) * x64
+    y64 = W * x64
     E = zeros(n, T)
     sub = few_terms(variant, dec, x, x64)
     for i in 1:n, t in 1:T
@@ -140,7 +145,7 @@ function few_bound(variant::Val, dec, x::AbstractMatrix{Float32})
                 e += FEW_U * (abs(tot) + 2e)
             end
         end
-        E[i, t] = e
+        E[i, t] = e + few_input(sub, i, t)
     end
     return y64, E
 end
@@ -226,6 +231,95 @@ function few_unit_bound(::Val{:int8}, sub, dec, i, t, u, acc, e)
     return acc, e
 end
 
+# --- BF16 weights ---------------------------------------------------------------------------
+
+"""
+    BF16Rows(W)
+
+BF16 weight rows for `few_bound`: `W` (`n × K`) holds the exact values.
+"""
+struct BF16Rows
+    W::Matrix{Float64}
+end
+
+few_weights(dec) = q4k_weights(dec)
+few_weights(dec::BF16Rows) = dec.W
+# The loss on the inputs a variant's terms add once, outside the running sums.
+few_input(sub, i, t) = haskey(sub, :inputs) ? sub.inputs[i, t] : 0.0
+
+# `Float32` values rounded to BF16 (to nearest, ties to even), as bits.
+bf16_bits(x::Float32) = (b = reinterpret(UInt32, x); UInt16((b + 0x00007fff + ((b >> 16) & 0x01)) >> 16))
+bf16_value(b::UInt16) = reinterpret(Float32, UInt32(b) << 16)
+
+"""
+    bf16_random(rng, M, K) -> (words, W)
+
+`M` rows of `K` BF16 weights, as the kernels' `UInt32` words (two values per word, the first in
+the low half) and as their exact values `W` (`M × K`). The weights are normal with deviation 0.05,
+except that each row holds 4 values in `[2^-24, 2^-17)` and 4 below `2^-25`, which one `Float16`
+holds only to within `2^-25`, and every other row one of ±65280, the largest BF16 magnitude below
+65504.
+"""
+function bf16_random(rng, M, K)
+    w = 0.05f0 .* randn(rng, Float32, K, M)
+    for r in 1:M
+        ks = randperm(rng, K)[1:8]
+        for (j, k) in enumerate(ks)
+            lg = j <= 4 ? -24 + 7 * rand(rng) : -32 + 7 * rand(rng)
+            w[k, r] = Float32(exp2(lg)) * rand(rng, (-1, 1))
+        end
+        isodd(r) && (w[rand(rng, setdiff(1:K, ks)), r] = 65280.0f0 * rand(rng, (-1, 1)))
+    end
+    bits = bf16_bits.(w)
+    W = permutedims(Float64.(bf16_value.(bits)))
+    v = vec(bits)
+    words = [UInt32(v[2i - 1]) | UInt32(v[2i]) << 16 for i in 1:(length(v) ÷ 2)]
+    return words, W
+end
+
+# Per 16-value step: `Z`, the exact sum of the products, and `S`, the sum of the magnitudes of
+# the parts' products (each value at most its magnitude plus its loss); `inputs`, the losses over
+# the whole row: the weight rounded to one `Float16` (`2^-25`, below `2^-17` only) and the
+# activation split into two (`u16² |x| + 2^-25`).
+function few_terms(::Val{:f16x2}, dec::BF16Rows, x, x64)
+    absW, absX = abs.(dec.W), abs.(x64)
+    dW = fill(2.0^-25, size(absW))
+    dX = FEW_U16SQ .* absX .+ 2.0^-25
+    return (;
+        Z = few_subsums(dec.W, x64, 16), S = few_subsums(absW .+ dW, absX .+ dX, 16),
+        inputs = dW * absX .+ absW * dX .+ dW * dX,
+    )
+end
+
+# The unit's 16 steps, each two tile multiplies into the running sum: each multiply takes a sum
+# that cancellation can leave as large as the exact one's magnitude, its bound and the step's `S`.
+function few_unit_bound(::Val{:f16x2}, sub, dec::BF16Rows, i, t, u, acc, e)
+    for s in (16u + 1):(16u + 16)
+        S = sub.S[i, s, t]
+        for _ in 1:2
+            e += 4 * FEW_U * (abs(acc) + e + S)
+        end
+        acc += sub.Z[i, s, t]
+    end
+    return acc, e
+end
+
+"""
+    with_bf16_parts(f, P)
+
+`f()` with `AnviLLM.few_bf16_parts` returning `Val(P)`, in the newest world; the definition it
+had is restored afterwards.
+"""
+function with_bf16_parts(f, P)
+    old = AnviLLM.few_bf16_parts(nothing)
+    Core.eval(AnviLLM, :(few_bf16_parts(backend) = Val($P)))
+    try
+        return Base.invokelatest(f)
+    finally
+        Core.eval(AnviLLM, :(few_bf16_parts(backend) = $old))
+    end
+end
+
 # --- The kernel's lanes on the host ---------------------------------------------------------
 
 # One wavefront of 32 tasks: each lane's `mma_tile` and `mma_tile_i8` wait until all 32 lanes
@@ -278,17 +372,16 @@ AnviLLM.mma_tile(a::NTuple{8, Float16}, b::NTuple{8, Float16}, c::NTuple{8, Floa
 AnviLLM.mma_tile_i8(a::NTuple{2, UInt32}, b::NTuple{2, UInt32}, c::NTuple{8, Int32}, e::FewWave) = few_wave_mma(e, a, b, c, few_i8val)::NTuple{8, Int32}
 
 """
-    few_emulate(variant, w, x::Matrix{Float32}, M; pair = nothing) -> y::Matrix{Float32}
+    few_emulate(variant, w, x::Matrix{Float32}, M; pair = nothing, fmt = Q4KFormat()) -> y::Matrix{Float32}
 
 `matmul_few!`'s result computed on the host by the kernel's own per-lane functions
 (`few_lane`, `few_park!`, `few_total`, `few_store!`, for `Val(:int8)` `few_quant_sub!`, and for
 `Val(:f16x2)` `few_pre_sub!`), with every wavefront's 32 lanes run as
-tasks around a host tile multiply.
+tasks around a host tile multiply. `w` holds weights of format `fmt`.
 """
-function few_emulate(variant::Val, w::Vector{UInt32}, x::Matrix{Float32}, M; pair = nothing)
+function few_emulate(variant::Val, w::Vector{UInt32}, x::Matrix{Float32}, M; pair = nothing, fmt = AnviLLM.Q4KFormat())
     K, T = size(x)
     NU = K ÷ 256
-    fmt = AnviLLM.Q4KFormat()
     xv = vec(copy(x))
     y = zeros(Float32, M * T)
     xs = if variant === Val(:int8)

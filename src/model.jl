@@ -6,7 +6,9 @@
 """
     QWeight(data, fmt, K, M)
 
-A weight matrix on the device: `M` rows of `K` values in quantization format `fmt`.
+A weight matrix on the device: `M` rows of `K` values in quantization format `fmt`. Loading one
+from a GGUF file refuses a BF16 weight for the products of magnitude 65504 or more, or NaN, which the tile products
+cannot take; this constructor, from data already on the device, does not check.
 """
 struct QWeight{W, F <: AbstractQuantFormat}
     data::W
@@ -15,10 +17,22 @@ struct QWeight{W, F <: AbstractQuantFormat}
     M::Int
 end
 
-# Loads tensor `name` of `f` onto the device with `to_device` (see `upload`).
-function QWeight(f::GGUFForge.GGUFFile, name::AbstractString, to_device)
+# Loads tensor `name` of `f` onto the device with `to_device` (see `upload`). A BF16 weight that the
+# products may take (`products`) is checked by `check_bf16_range`.
+function QWeight(f::GGUFForge.GGUFFile, name::AbstractString, to_device; products::Bool = true)
     raw, _, fmt, K, M = tensor_layout(f, name)
+    products && fmt isa BF16Format && check_bf16_range(raw, name)
     return QWeight(upload(to_device, weight_eltype(fmt), (raw,)), fmt, K, M)
+end
+
+# Throws `ArgumentError`, naming the value and its place, for a BF16 weight of magnitude 65504 or more, or NaN:
+# the tile products (`matmul_few!`, `matmul!`) split each weight into `Float16` parts, which overflow there.
+function check_bf16_range(raw, name)
+    v = reinterpret(UInt16, raw)
+    i = findfirst(b -> !(abs(reinterpret(Float32, UInt32(b) << 16)) < 65504), v)
+    isnothing(i) ||
+        throw(ArgumentError(lazy"$name holds the BF16 value $(reinterpret(Float32, UInt32(v[i]) << 16)) at value $(i - firstindex(v)) (0-based); weights the tile products take must lie below 65504 in magnitude"))
+    return nothing
 end
 
 """
