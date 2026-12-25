@@ -57,7 +57,7 @@ function recipe(::Val{Symbol("muse-glimmer")}, f::GGUFForge.GGUFFile, to_device)
             Sublayer(ffn, v32(p * "ffn_norm.weight"), v32(p * "post_ffw_norm.weight"), 1.0f0; post_eps = MUSE_GLIMMER_POST_EPS),
         )
     end
-    embd = q("token_embd.weight")
+    embd = QWeight(f, "token_embd.weight", to_device; products = false)
     # The logit scale is folded into the output norm's weight: the product is linear in it.
     out_norm = to_device(host32("output_norm.weight") .* Float32(key("logit_scale")))
     output = OutputHead(q("output.weight"), out_norm, Float32(get(md, "muse-glimmer.final_logit_softcapping", 0.0f0)))

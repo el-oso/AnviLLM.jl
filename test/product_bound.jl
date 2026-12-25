@@ -79,7 +79,7 @@ end
     product_bound(route, tb, dec, backend, xv; parts = 2) -> e
 
 A bound on the distance of the device's `Float32` product `W * xv` on `route` from the Float64 product, with exactly `xv`
-(`K × T`) as the activations. `tb` is `weight_tables` of the weight; `dec` its `q4k_decode` for `:few`; `parts` the
+(`K × T`) as the activations. `tb` is `weight_tables` of the weight; `dec` its `q4k_decode` (Q4_K) or `BF16Rows` (BF16) for `:few`; `parts` the
 `Float16` parts the tile product (`matmul!`) takes.
 """
 function product_bound(route, tb, dec, backend, xv; parts = 2)
@@ -269,8 +269,8 @@ end
 # (`K × T`, Float64).
 function route_bound(route, tb, w, rows, X, parts)
     if route === :few
-        w.fmt isa A.Q4KFormat || error("a $(nameof(typeof(w.fmt))) product on :few")
-        return product_bound(route, tb, q4k_rows(w, rows), A.get_backend(w.data), X)
+        dec = w.fmt isa A.Q4KFormat ? q4k_rows(w, rows) : w.fmt isa A.BF16Format ? BF16Rows(tb.W) : error("a $(nameof(typeof(w.fmt))) product on :few")
+        return product_bound(route, tb, dec, A.get_backend(w.data), X)
     elseif route === :cols || route === :tile
         return product_bound(route, tb, nothing, A.get_backend(w.data), X; parts)
     end

@@ -132,6 +132,7 @@ read_draft_vocab(path::AbstractString) = Int32[parse(Int32, l) for l in eachline
 function output_rows(f::GGUFForge.GGUFFile, name::AbstractString, ids, to_device)
     raw, _, fmt, K, M = tensor_layout(f, name)
     check_vocab(ids, M)
+    check_bf16_product(raw, fmt, name, to_device)
     return QWeight(upload(to_device, weight_eltype(fmt), row_pieces(raw, M, ids)), fmt, K, length(ids))
 end
 function output_rows(w::QWeight, ids, to_device)

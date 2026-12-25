@@ -2498,3 +2498,57 @@ end
     end
     @test reinterpret(UInt8, AnviLLM.upload(l, UInt32, pieces)) == bytes
 end
+
+@testitem "a BF16 expert of 65536 is refused when read from the file where the tile products split weights; elsewhere it loads" setup = [Dev] begin
+    using AnviLLM, GGUFForge, KernelAbstractions
+
+    # A backend whose pinned host memory is plain host memory, for the store off a splitting device.
+    struct HostOnly <: KernelAbstractions.Backend end
+    AnviLLM.host_alloc(::HostOnly, ::Type{T}, n, coherent::Bool = false) where {T} = Vector{T}(undef, n)
+    AnviLLM.host_free(::HostOnly, ::Vector) = nothing
+
+    # One routed layer of 4 BF16 experts; value 2 of expert 2's down matrix (value 4098 of the tensor) is 65536.
+    K, M, E = 64, 32, 4
+    md = Dict{String, Any}("general.architecture" => "qwen35moe", "qwen35moe.block_count" => UInt32(1))
+    bf16 = AnviLLM.BF16_DTYPE
+    f0 = AnviLLM.synthetic_gguf(
+        md, [
+            ("blk.0.ffn_gate_exps.weight", bf16, [K, M, E]), ("blk.0.ffn_up_exps.weight", bf16, [K, M, E]),
+            ("blk.0.ffn_down_exps.weight", bf16, [M, K, E]),
+        ]
+    )
+    reinterpret(UInt16, GGUFForge.raw_tensor_bytes(f0, "blk.0.ffn_down_exps.weight"))[4099] = 0x4780
+    f = read_gguf(AnviLLM.write_synthetic_gguf(joinpath(mktempdir(), "bf16-experts.gguf"), f0))
+    len = K * M * 2
+    counts = ones(Int, 1, E)
+    read2(store) = (AnviLLM.read_expert!(store, AnviLLM.source(store, 1, 2), len, len, len, store.staging[1]); store.staging[1])
+    request = (; key = 2, gate_len = len, up_len = len, down_len = len)
+    backend = AnviLLM.weight_backend(DevArray)
+    if AnviLLM.has_mma_tile(backend)
+        @test Threads.nthreads() >= 2  # the offload uploads on a second thread
+        # Without a store: every expert, at load.
+        @test_throws "blk.0.ffn_down_exps.weight holds the BF16 value 65536.0 at value 4098 (0-based); weights the tile products take must lie below 65504 in magnitude" AnviLLM.ExpertOffload(f, DevArray, 1 << 20)
+        # The host tier, as `fill_tiers!` reads it.
+        store = AnviLLM.ExpertStore(f, counts; backend, vram_static_bytes = 0, host_bytes = 1 << 20)
+        @test_throws "blk.0.ffn_down_exps.weight, expert 2, holds the BF16 value 65536.0 at value 2 (0-based)" AnviLLM.ExpertOffload(f, DevArray, 1 << 20; store)
+        # The disk tier, as the read task reads a miss: its error reaches the caller waiting for the upload.
+        store = AnviLLM.ExpertStore(f, counts; backend, vram_static_bytes = 0, host_bytes = 0)
+        off, plan = AnviLLM.ExpertOffload(f, DevArray, 1 << 20; store)
+        try
+            pool = plan.layers[1][4]
+            r = AnviLLM.ReadRequest(pool, 1, 2, AnviLLM.source(store, 1, 2), len, len, len, true, Int(time_ns()))
+            AnviLLM.submit_read!(off.uploader, r, true)
+            @test_throws "blk.0.ffn_down_exps.weight, expert 2, holds the BF16 value 65536.0 at value 2 (0-based)" AnviLLM.wait_idle!(off.uploader)
+        finally
+            AnviLLM.release_offload!(off)
+        end
+    else
+        store = AnviLLM.ExpertStore(f, counts; backend = HostOnly(), vram_static_bytes = 0, host_bytes = 0)
+        try
+            @test store.bf16 == [(nothing, nothing, nothing)]
+            @test isnothing(AnviLLM.check_read_bf16(store, request, read2(store)))
+        finally
+            AnviLLM.close_store!(store)
+        end
+    end
+end

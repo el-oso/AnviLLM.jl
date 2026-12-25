@@ -195,6 +195,8 @@ function load_dflash(f::GGUFForge.GGUFFile, to_device, target::Model)
         host32(name) = Float32.(vec(collect(GGUFForge.tensor_data(f, name))))
         v32(name) = loader(host32(name))
         q(name) = QWeight(f, name, loader)
+        # The selector tables are read by rows (`bf16_rows!`, as `Float32`), never multiplied.
+        table(name) = QWeight(f, name, loader; products = false)
         nl = Int(key("block_count"))
         window = Int(get(md, "dflash.attention.sliding_window", 0))
         pattern = get(md, "dflash.attention.sliding_window_pattern", nothing)
@@ -215,7 +217,7 @@ function load_dflash(f::GGUFForge.GGUFFile, to_device, target::Model)
             )
             DFlashLayer(mats, vecs, window > 0 && Bool(pattern[i]) ? window : 0)
         end
-        selector = (; hidden = q("selector_hidden.weight"), predecessor = q("selector_predecessor.weight"), successor = q("selector_successor.weight"))
+        selector = (; hidden = q("selector_hidden.weight"), predecessor = table("selector_predecessor.weight"), successor = table("selector_successor.weight"))
         return DFlashHead(
             layers, target.embed, target.output.w, q("fc.weight"), selector, v32("enc.output_norm.weight"), v32("output_norm.weight"),
             Int.(collect(key("target_layers"))), Int(key("embedding_length")), Int(key("attention.head_count")), Int(key("attention.head_count_kv")),
@@ -573,8 +575,9 @@ end
 
 # Output `t`'s channel `c` of the block convolution: the taps `0:min(K, T) - 1` of the weights `dyn + base` of token `t`
 # (coefficient of group `c ÷ g`, tap, `side` in the column of `ld` values of `dyn`; `base` is channel fastest, then tap,
-# then side) times the inputs of `t - tap`, none before the block's first token.
-@kernel function block_conv_kernel!(out, x, dyn, base, side, ld, ::Val{G}, ::Val{E}, ::Val{K}) where {G, E, K}
+# then side) times the inputs of `t - tap`, none before the block's first token. With `Val(true)` the output is added to
+# `out`'s value, a single `Float32` sum.
+@kernel function block_conv_kernel!(out, x, dyn, base, side, ld, ::Val{G}, ::Val{E}, ::Val{K}, ::Val{A}) where {G, E, K, A}
     i = @index(Global, Linear) - 1
     t, c = divrem(i, E)
     ng = E ÷ G
@@ -586,19 +589,15 @@ end
             acc = muladd(w, x[(t - tap) * E + c + 1], acc)
         end
     end
-    out[i + 1] = acc
+    out[i + 1] = A ? out[i + 1] + acc : acc
 end
 
-function block_conv!(out, x, dyn, base, side, head)
+# `out` = the block convolution of `x`, or with `accumulate` `out` plus it.
+function block_conv!(out, x, dyn, base, side, head; accumulate::Bool = false)
     E = head.nembd
     ld = 2 * head.conv_kernel * (E ÷ head.conv_group)
-    block_conv_kernel!(get_backend(out), 256)(out, x, dyn, base, side, ld, Val(head.conv_group), Val(E), Val(head.conv_kernel); ndrange = length(x))
+    block_conv_kernel!(get_backend(out), 256)(out, x, dyn, base, side, ld, Val(head.conv_group), Val(E), Val(head.conv_kernel), Val(accumulate); ndrange = length(x))
     return out
-end
-
-@kernel function add_kernel!(x, y)
-    i = @index(Global, Linear)
-    x[i] += y[i]
 end
 
 # One workgroup of `HD` threads per (token, query head). Token `t` is at position `pos0 + t` and attends the
@@ -917,8 +916,7 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
             )
         end
         mm!(o, L.mats.o, att)
-        block_conv!(h, o, dyn, L.vecs.attn_conv_base, 1, head)
-        add_kernel!(get_backend(x), 256)(x, h; ndrange = length(x))
+        block_conv!(x, o, dyn, L.vecs.attn_conv_base, 1, head; accumulate = true)
         rmsnorm!(h, x, L.vecs.ffn_norm, head.eps, E)
         mm!(dyn, L.mats.ffn_conv_proj, h)
         block_conv!(o, h, dyn, L.vecs.ffn_conv_base, 0, head)
@@ -926,8 +924,7 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
         # Gate and up multiply the same activations: up reads those gate's product stored.
         mm!(up, L.mats.up, o; stored = few_stored(L.mats.gate, L.mats.up, T, get_backend(o), prefer))
         mm!(h, L.mats.down, gate; pair = (up, silu_glu))
-        block_conv!(o, h, dyn, L.vecs.ffn_conv_base, 1, head)
-        add_kernel!(get_backend(x), 256)(x, o; ndrange = length(x))
+        block_conv!(x, h, dyn, L.vecs.ffn_conv_base, 1, head; accumulate = true)
     end
     rmsnorm!(h, x, head.out_norm, head.eps, E)
     # Rows 1..n only: the anchor's row has no logits.

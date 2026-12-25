@@ -282,6 +282,9 @@ device (tier `TIER_STATIC`), the next `host_bytes` of a pinned host buffer (`TIE
 the rest stay in the file (`TIER_DISK`), which a miss reads into one of `staging` pinned buffers. The tiers are
 prefixes of the ranking: an expert that does not fit ends its tier. `source` says where an expert not in the static set is.
 With `mtp`, the layers include the next-token-prediction block's experts, after the model's own; `counts` has a row for it too.
+On a backend whose tile products split weights into `Float16` parts (`has_mma_tile`), each BF16 expert is checked with
+`check_bf16_range` when its bytes are read from the file: at `fill_tiers!` for the static and host tiers, at each miss
+for the disk tier (`bf16` names the checked tensors of each layer).
 """
 mutable struct ExpertStore
     backend::Any
@@ -298,6 +301,7 @@ mutable struct ExpertStore
     host::Vector{UInt8}
     staging::Vector{Vector{UInt8}}
     closed::Bool
+    bf16::Vector{NTuple{3, Union{Nothing, String}}}
 end
 
 # The tier of each expert of layers whose experts take `bytes[l]` bytes, given `counts[l, e]` calls.
@@ -326,7 +330,7 @@ end
 function ExpertStore(f::GGUFForge.GGUFFile, counts::AbstractMatrix{<:Integer}; backend, vram_static_bytes::Integer, host_bytes::Integer, staging::Integer = 8, mtp::Bool = false)
     vram_static_bytes >= 0 && host_bytes >= 0 || throw(ArgumentError("the static and host tiers cannot have negative sizes"))
     staging >= 1 || throw(ArgumentError(lazy"staging = $staging buffers; at least one is needed"))
-    _, tensors = expert_layers(f; mtp)
+    blocks, tensors = expert_layers(f; mtp)
     size(counts, 1) == length(tensors) ||
         throw(DimensionMismatch(lazy"the counts have $(size(counts, 1)) layers; the file has $(length(tensors)) routed layers"))
     E = size(counts, 2)
@@ -364,7 +368,7 @@ function ExpertStore(f::GGUFForge.GGUFFile, counts::AbstractMatrix{<:Integer}; b
     end
     return ExpertStore(
         backend, path, io, [at(t[1]) for t in tensors], [at(t[2]) for t in tensors], [at(t[3]) for t in tensors],
-        gate_len, up_len, down_len, tier, host_at, host, bufs, false,
+        gate_len, up_len, down_len, tier, host_at, host, bufs, false, expert_checks(f, blocks, tensors, backend),
     )
 end
 
@@ -458,6 +462,7 @@ function fill_tiers!(off, store::ExpertStore, plan)
                         pread_exact!(store, pointer(chunk), (e1 - e) * len, at + e * len)
                         for x in e:(e1 - 1)
                             src = pointer(chunk) + (x - e) * len
+                            check_expert_bf16(store.bf16, l, pi, x, src, len)
                             if store.tier[l, x + 1] == TIER_HOST
                                 unsafe_copyto!(pointer(store.host) + store.host_at[l, x + 1] + within, src, len)
                             else

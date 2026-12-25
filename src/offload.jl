@@ -516,10 +516,21 @@ function read_loop(rd::DiskReader, u::Uploader)
         buf = store.staging[i]
         t0 = time_ns()
         read_expert!(store, r.src, r.gate_len, r.up_len, r.down_len, buf)
+        check_read_bf16(store, r, buf)
         handoff = time_ns()
         p = pointer(buf)
         r_up = UploadRequest(r.pool, r.slot, r.key, p, p + r.gate_len, p + r.gate_len + r.up_len, r.gate_len, r.up_len, r.down_len, r.demand, i, r.t_submit, Int(handoff), Int(handoff - t0))
         enqueue!(u, r_up, r.demand)
+    end
+    return nothing
+end
+
+# Checks the disk-tier expert that request `r` (its `key`, `gate_len`, `up_len`, `down_len`) read into `buf`, each part
+# with `check_expert_bf16`.
+function check_read_bf16(store, r, buf)
+    l, e = divrem(r.key, size(store.tier, 2))
+    GC.@preserve buf for (i, at, n) in ((1, 0, r.gate_len), (2, r.gate_len, r.up_len), (3, r.gate_len + r.up_len, r.down_len))
+        n > 0 && check_expert_bf16(store.bf16, l + 1, i, e, pointer(buf) + at, n)
     end
     return nothing
 end
@@ -1681,6 +1692,33 @@ function expert_tensors(f::GGUFForge.GGUFFile, L::Integer)
     return nothing
 end
 
+# The name in `f` of part `i` of block `L`'s experts: 1 the gate (or the fused gate and up), 2 the up, 3 the down tensor.
+function expert_tensor_name(f::GGUFForge.GGUFFile, L::Integer, i::Integer)
+    p = "blk.$L."
+    i == 3 && return p * "ffn_down_exps.weight"
+    i == 1 && haskey(f.index, p * "ffn_gate_up_exps.weight") && return p * "ffn_gate_up_exps.weight"
+    return p * (i == 1 ? "ffn_gate_exps.weight" : "ffn_up_exps.weight")
+end
+
+# For each routed layer (blocks `blocks`, tensors `layers` as `expert_tensors` gives them), the names of its expert tensors
+# whose bytes `check_expert_bf16` checks when they are read: the BF16 ones where the tile products split weights into
+# `Float16` parts (`has_mma_tile(backend)`); `nothing` for the others.
+function expert_checks(f::GGUFForge.GGUFFile, blocks, layers, backend)
+    tiles = has_mma_tile(backend)
+    return [
+        ntuple(i -> tiles && l[i][3] isa BF16Format && !isempty(l[i][1]) ? expert_tensor_name(f, L, i) : nothing, 3)
+            for (L, l) in zip(blocks, layers)
+    ]
+end
+
+# Checks the `n` bytes at `p`, expert `e` (0-based) of part `i` of routed layer `l` (1-based), with `check_bf16_range`
+# when `checks[l][i]` names the tensor.
+function check_expert_bf16(checks, l::Integer, i::Integer, e::Integer, p::Ptr{UInt8}, n::Integer)
+    name = checks[l][i]
+    isnothing(name) || check_bf16_range(unsafe_wrap(Array, p, n), lazy"$name, expert $e,")
+    return nothing
+end
+
 # The blocks of `f` that hold experts (`blocks`, 0-based) and their `expert_tensors`. The next-token-prediction blocks
 # after the model's own layers hold experts too, which only a draft head reads: with `mtp` they are the last layers of the list.
 function expert_layers(f::GGUFForge.GGUFFile; mtp::Bool = false)
@@ -1734,6 +1772,9 @@ served from its host tier or read from the file. The offload owns the store and 
 
 With `mtp`, the experts of the file's next-token-prediction block are one more routed layer after the model's own (the store's layers include it
 too): its pool class, tiers and slots are those of the other layers, and a draft head adds its layer to the offload with `expert_layer!`.
+
+On a backend whose tile products split weights into `Float16` parts (`has_mma_tile`), BF16 expert tensors are checked with
+`check_bf16_range`: all of them here without a store, as each expert is read from the file with one (see `ExpertStore`).
 """
 function ExpertOffload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer; trace::Bool = false, prefetch::Integer = 0, predict::Bool = true, store = nothing, mtp::Bool = false)
     return try
@@ -1799,6 +1840,12 @@ function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, t
     isnothing(store) || size(store.tier, 1) == length(layers) ||
         throw(DimensionMismatch(lazy"the store has $(size(store.tier, 1)) layers; the file has $(length(layers)) routed layers"))
     isnothing(store) && foreach(l -> foreach(t -> isempty(t[1]) || prefault!(t[1]), l), layers)
+    if isnothing(store)
+        checks = expert_checks(f, blocks, layers, backend)
+        for (l, t) in enumerate(layers), i in 1:3
+            isnothing(checks[l][i]) || check_bf16_range(t[i][1], checks[l][i])
+        end
+    end
     g1, u1 = layers[1][1], layers[1][2]
     ref = isempty(g1[1]) ? u1 : g1
     E = n_experts(ref[3], ref[1], ref[4], ref[5])

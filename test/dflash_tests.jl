@@ -430,6 +430,42 @@ end
     host = AnviLLM.QWeight(AnviLLM.HostRows(UInt8[]), Q8_0Format(), target.embed.K, target.embed.M)
     ht = AnviLLM.Model(target.kinds, target.order, host, target.embed_scale, target.embed_norm, target.output, target.nembd, target.eps, target.ids0, target.offload, target.streams, target.host)
     @test_throws "the target's embedding table (512 rows of 256) is kept on the host" load_dflash(syn(), DevArray, ht)
+    # `check_bf16_range` refuses exactly the BF16 values whose magnitude is not below 65504, of either sign.
+    below(b) = abs(reinterpret(Float32, UInt32(b) << 16)) < 65504
+    bits = collect(0x0000:0xffff)
+    @test isnothing(AnviLLM.check_bf16_range(filter(below, bits), "w"))
+    @test all(filter(!below, bits)) do b
+        try
+            AnviLLM.check_bf16_range([b], "w")
+            false
+        catch e
+            e isa ArgumentError
+        end
+    end
+    # Where the tile products split each weight into `Float16` parts (`has_mma_tile`), a BF16 weight they take must
+    # lie below 65504 in magnitude: 65536, the next BF16 value above 65280, and NaN are refused at load, through the
+    # single, fused and stacked loaders; 65280 loads, and so does 65536 in a selector table, which is read by rows only.
+    # Other backends load all of them.
+    f = syn()
+    conv = reinterpret(UInt16, GGUFForge.raw_tensor_bytes(f, "blk.0.attn_conv_proj.weight"))
+    tiles = AnviLLM.has_mma_tile(AnviLLM.weight_backend(DevArray))
+    pair = ["blk.1.attn_conv_proj.weight", "blk.0.attn_conv_proj.weight"]
+    msg = "blk.0.attn_conv_proj.weight holds the BF16 value 65536.0 at value 2 (0-based); weights the tile products take must lie below 65504 in magnitude"
+    conv[3] = 0x4780
+    if tiles
+        @test_throws msg load_dflash(f, DevArray, target)
+        @test_throws msg AnviLLM.QWeight(f, pair, DevArray)
+        @test_throws msg AnviLLM.projections(f, pair, DevArray)
+        conv[3] = 0x7fc0
+        @test_throws "blk.0.attn_conv_proj.weight holds the BF16 value NaN at value 2" load_dflash(f, DevArray, target)
+    else
+        release!(load_dflash(f, DevArray, target))
+        @test AnviLLM.QWeight(f, pair, DevArray).M == 2 * AnviLLM.QWeight(f, pair[2], DevArray).M
+        @test length(AnviLLM.projections(f, pair, DevArray)) == 1
+    end
+    conv[3] = 0x477f
+    reinterpret(UInt16, GGUFForge.raw_tensor_bytes(f, "selector_predecessor.weight"))[1] = 0x4780
+    release!(load_dflash(f, DevArray, target))
     # Other variants and backbones, by the tensors and keys llama.cpp detects them with.
     @test_throws "the drafter is the DSPARK variant; only DFLASH2 is supported" load_dflash(syn(; extra = (("markov_w1.weight", :Float32, [4, 4]),)), DevArray, target)
     f = syn(; selector = false)
@@ -926,9 +962,10 @@ end
         # compiles few.
         types === first(typesets) || filter!(p -> p[1] in ("q", "down", "fc"), products)
         for (name, qw, W, tensor) in products
-            dec = qw.fmt isa AnviLLM.Q4KFormat ? ProductBound.q4k_decode(reinterpret(UInt32, collect(GGUFForge.raw_tensor_bytes(c.f, tensor))), 1:qw.M, qw.K) : nothing
             K, M = qw.K, qw.M
             tb = ProductBound.weight_tables(qw)
+            dec = qw.fmt isa AnviLLM.Q4KFormat ? ProductBound.q4k_decode(reinterpret(UInt32, collect(GGUFForge.raw_tensor_bytes(c.f, tensor))), 1:qw.M, qw.K) :
+                qw.fmt isa AnviLLM.BF16Format ? ProductBound.BF16Rows(tb.W) : nothing
             # The chunk walk reproduces the reference weights.
             @test maximum(abs, tb.W .- W) <= 1.0e-12 * maximum(abs, W)
             for T in (1, 4, 8, 9, 16)
@@ -1032,9 +1069,14 @@ end
                     got = reshape(block_h(c, E, T), E, T)
                     if route === :few
                         few_within_bound(recs)
-                        # `dflash_product!` falls back silently where the few route is unavailable: every Q4_K weight must resolve to it.
+                        # `dflash_product!` falls back silently where the few route is unavailable: every Q4_K weight and the BF16
+                        # convolution projections must resolve to it.
                         for L in c.head.layers, w in values(L.mats)
                             w.fmt isa AnviLLM.Q4KFormat && @test AnviLLM.resolve_route(w, T, backend, :few) === :few
+                        end
+                        for L in c.head.layers, w in (L.mats.attn_conv_proj, L.mats.ffn_conv_proj)
+                            @test w.fmt isa AnviLLM.BF16Format
+                            @test AnviLLM.resolve_route(w, T, backend, :few) === :few
                         end
                         draft_block!(c.ds, c.head, 301, c.pos0, n; prefer = route)
                         @test reinterpret(UInt32, vec(got)) == reinterpret(UInt32, block_h(c, E, T))
@@ -1043,6 +1085,17 @@ end
                         @test got ≈ expected rtol = block_rtol[route] atol = block_rtol[route] * scale
                     end
                 end
+            end
+            # The residual add folded into the convolution (`accumulate = true`, as `draft_block!` runs it) is bitwise the
+            # convolution into a separate output followed by its own add: both form one `Float32` sum per value.
+            for (Lv, base) in ((c.head.layers[1].vecs, :attn_conv_base), (c.head.layers[1].vecs, :ffn_conv_base))
+                T = c.head.block_size
+                xr, o = DevArray(randn(rng, Float32, E * T)), DevArray(randn(rng, Float32, E * T))
+                dyn = DevArray(randn(rng, Float32, length(c.ds.blk.dyn)))
+                conv = AnviLLM.block_conv!(similar(xr), o, dyn, getproperty(Lv, base), 1, c.head)
+                want = Array(xr .+ conv)
+                AnviLLM.block_conv!(xr, o, dyn, getproperty(Lv, base), 1, c.head; accumulate = true)
+                @test reinterpret(UInt32, Array(xr)) == reinterpret(UInt32, want)
             end
             # Injection writes `T` positions from 10, past the window of 6, into a state of its own.
             ds = DFlashState(c.head, c.target; ctx = 64, chunk = 16, cache_k = F32Format(), cache_v = F32Format())

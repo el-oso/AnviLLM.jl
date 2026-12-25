@@ -123,7 +123,7 @@ function recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device)
     offload = offload_of(to_device)
     # No layer predicts the next layer's experts (`link_layers!`): the streams' mix is a poor stand-in for the next
     # router's input, and uploading on demand alone decodes faster.
-    embd = qwen4exp_host_embedding(f) ? host_qweight(f, "token_embd.weight") : q("token_embd.weight")
+    embd = qwen4exp_host_embedding(f) ? host_qweight(f, "token_embd.weight") : QWeight(f, "token_embd.weight", to_device; products = !haskey(f.index, "output.weight"))
     out = haskey(f.index, "output.weight") ? q("output.weight") : embd
     head = HCMix(v32("output_hc_norm.weight"), q("output_hc_down.weight"), q("output_hc_up.weight"), S, n, 0)
     return Model(
@@ -150,7 +150,7 @@ function draft_recipe(::Val{:qwen4exp}, f::GGUFForge.GGUFFile, to_device, target
         w = from_target(target, :output).w
         isnothing(vocab) ? w : output_rows(w, vocab, to_device)
     end
-    embd = !shared && haskey(f.index, "token_embd.weight") ? q("token_embd.weight") : on_device(from_target(target, :embed), to_device)
+    embd = !shared && haskey(f.index, "token_embd.weight") ? QWeight(f, "token_embd.weight", to_device; products = false) : on_device(from_target(target, :embed), to_device)
     mix = HCMix(v32(p * "hc_head_norm.weight"), q(p * "hc_head_down.weight"), q(p * "hc_head_up.weight"), S, n, 0)
     head = Model([layer(L)]; embed = embd, embed_scale = 1, output = OutputHead(out, mix, 0.0f0), eps, ids0 = to_device(Int32[0]), streams = S)
     ids = isnothing(vocab) ? nothing : to_device(vocab)

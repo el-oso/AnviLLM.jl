@@ -24,10 +24,20 @@
 #   lane issues a unit's 16 loads of parts before its first tile multiply, with `Val(:step)`
 #   each sub-block's 2 before that sub-block's (`few_loads`).
 # With at most 8 columns (`H = 8`), the lanes of columns 8 to 15 load no activations.
+#
+# A BF16 weight takes `Val(:f16x2)` only, in units of 256 values of a row as well. Per 16-value
+# step a lane loads its row's 8 values `8 * (l ÷ 16) .+ (0:7)` (one 16-byte load), widens them to
+# `Float32` and rounds each to one `Float16` part (`few_bf16_parts`); two tile multiplies,
+# by the activations' two parts, add straight into the lane's sums, with no scale and no minimum
+# term.
 
 const FEW_ROWS = 16
 const FEW_WAVES = 4
 const FEW_COLS = 3:16
+# Values of a row in one unit, and the unit's `UInt32` words: one Q4_K block, or 256 BF16 values.
+const FEW_UNIT_VALUES = 256
+few_unit_words(fmt::Q4KFormat) = block_stride(fmt)
+few_unit_words(::BF16Format) = FEW_UNIT_VALUES ÷ 2
 # The few-column variant DFlash multiplies with.
 const FEW_VARIANT = Val(:f16x2)
 const FEW_WG = 32 * FEW_WAVES
@@ -54,6 +64,7 @@ function mma_tile_i8 end
 # The formats with a few-column kernel.
 few_format(fmt) = false
 few_format(::Q4KFormat) = true
+few_format(::BF16Format) = true
 
 """
     has_few(backend, fmt) -> Bool
@@ -173,6 +184,27 @@ end
     return map((a, ci) -> muladd(-dmin, ci, a), acc, cm)
 end
 
+# The `Float16` parts a BF16 weight enters the tile as. A second part would always be 0: a BF16 value's 8
+# significant bits fit in `Float16`'s 11 from 2^-17 to 65280, and below 2^-17 the remainder, at most 2^-25, rounds to 0.
+few_bf16_parts(backend) = Val(1)
+
+# One unit of a BF16 row, `Val(:f16x2)`: `base` is the unit's first word. Per step `s`, the lane's
+# 8 weights `16s + 8h .+ (0:7)` of the unit, as `Float32`, as `few_bf16_parts` parts, times the
+# activations' two parts: two tile multiplies into `acc`. The activations' loads follow each
+# step whatever `loads` says.
+@inline function few_unit(::Val{:f16x2}, acc, fmt::BF16Format, w, xs, base, u, r, h, has, T, ::Val{K}, loads::Val, backend) where {K}
+    checkbounds(w, base + few_unit_words(fmt))
+    p = reinterpret(Core.LLVMPtr{NTuple{4, VecElement{UInt32}}, 1}, pointer(w))
+    xo = r * K + u * FEW_UNIT_VALUES
+    return few_fold(acc, Val(16)) do acc, s
+        @inline
+        ws = map(v -> v.value, unsafe_load(p, (base + 8s + 4h) ÷ 4 + 1, Val(16)))
+        wf = ntuple(k -> reinterpret(Float32, gather_byte(fmt, ws[(k - 1) ÷ 2 + 1], 0, (k - 1) % 2)), Val(8))
+        a = has ? few_planes(xs, xo + 16s + 8h) : few_zero_planes()
+        mma_parts_sum(a, tile_parts(wf, few_bf16_parts(backend)), acc, backend)
+    end
+end
+
 # Q4_K's scales (`ksc` 0 and 1) or minimums (2 and 3) of 4 sub-blocks, one per byte, from the three words `s` of the
 # block's scales field (ggml's `unpack_scales_q45_K`).
 @inline few_unpack(s::NTuple{3, UInt32}, ksc) =
@@ -222,7 +254,7 @@ end
 # `row0 + lane % 16` (the last row for lanes past `M`) times the columns `8 * (lane ÷ 16) .+ (0:7)`,
 # over the wavefront's units.
 @inline function few_lane(variant::Val, fmt, w, xs, pair, row0, wave, lane, T, ::Val{K}, ::Val{M}, ::Val{H}, loads::Val, backend) where {K, M, H}
-    NU = K ÷ block_elems(fmt)
+    NU = K ÷ FEW_UNIT_VALUES
     r = lane % 16
     h = lane ÷ 16
     row = min(row0 + r, M - 1)
@@ -230,7 +262,7 @@ end
     acc = zero8()
     u = wave
     while u < NU
-        base = (row * NU + u) * block_stride(fmt)
+        base = (row * NU + u) * few_unit_words(fmt)
         acc = few_lane_unit(variant, acc, fmt, w, xs, pair, base, u, r, h, has, T, Val(K), loads, backend)
         u += FEW_WAVES
     end
@@ -372,14 +404,15 @@ or `Val(:f16x2)`, which multiplies the activations as two `Float16` parts each. 
 multiplies the quants exactly in `Int32`. For each 256-value block of a row (scales `d` and
 `dmin`; per 32 values the weight's `sc` and `m`, the activations' scale `dx` and scaled sum `sx`)
 it sums `dx * (c * sc)`, with `c` the integer dot, into `sd` and `m * sx` into `sm` in `Float32`,
-then adds `-dmin * sm` and then `d * sd` to the output. Either forms
+then adds `-dmin * sm` and then `d * sd` to the output. A `BF16Format` weight takes
+`Val(:f16x2)` only, each weight rounded to one `Float16` (`few_bf16_parts`). Either forms
 its activations in `scratch` (a 16-byte-aligned `Int8` vector of at least
 [`few_scratch_length`](@ref) values) before the products. `FEW_VARIANT` is the variant DFlash
 uses. With `stored = true` the product reads the activations `scratch` holds and forms none: those of the
 last call with the same `variant`, activations, `T` and `w.K`, which nothing has written over since.
 
-For `Val(:f16x2)` the activations must lie below 65504 in magnitude: they enter the tile as
-`Float16` parts. `Val(:int8)` takes any finite activations; a 32-value block whose largest
+For `Val(:f16x2)` the activations, and BF16 weights, must lie below 65504 in magnitude: they
+enter the tile as `Float16` parts. `Val(:int8)` takes any finite activations; a 32-value block whose largest
 magnitude is below `127 * floatmin(Float32)` multiplies as zeros. With either variant a NaN
 activation makes its column of `y` NaN. Throws `ArgumentError` for a `T`, format or backend without a
 few-column kernel and for mismatched sizes.
@@ -392,16 +425,17 @@ function matmul_few!(
     variant in (Val(:int8), Val(:f16x2)) || throw(ArgumentError(lazy"unknown few-column variant $variant: use Val(:int8) or Val(:f16x2)"))
     T in FEW_COLS || throw(ArgumentError(lazy"T = $T is outside the few-column range $FEW_COLS"))
     few_format(fmt) || throw(ArgumentError(lazy"matmul_few! has no kernel for $(nameof(typeof(fmt)))"))
+    variant === Val(:f16x2) || fmt isa Q4KFormat || throw(ArgumentError(lazy"matmul_few! has no $variant kernel for $(nameof(typeof(fmt)))"))
     backend = get_backend(y)
     has_few(backend, fmt) || throw(ArgumentError(lazy"matmul_few! needs has_few, which $(nameof(typeof(backend))) does not provide for $(nameof(typeof(fmt)))"))
-    nu, rem = divrem(K, block_elems(fmt))
-    nu > 0 && iszero(rem) || throw(ArgumentError(lazy"K = $K is not a positive multiple of $(block_elems(fmt))"))
+    nu, rem = divrem(K, FEW_UNIT_VALUES)
+    nu > 0 && iszero(rem) || throw(ArgumentError(lazy"K = $K is not a positive multiple of $FEW_UNIT_VALUES"))
     length(x) >= T * K || throw(ArgumentError(lazy"x has $(length(x)) values, $T columns of K = $K need $(T * K)"))
     isnothing(pair) || length(first(pair)) >= T * K || throw(DimensionMismatch(lazy"the pair's u has $(length(first(pair))) values, $T columns of K = $K need $(T * K)"))
     ldy >= M && yoff >= 0 || throw(ArgumentError(lazy"ldy = $ldy must be at least M = $M and yoff = $yoff not negative"))
     length(y) >= (T - 1) * ldy + yoff + M || throw(ArgumentError(lazy"y has $(length(y)) values but $T columns of M = $M need $((T - 1) * ldy + yoff + M)"))
     check_weight_eltype(fmt, w.data)
-    sizeof(w.data) >= M * nu * block_bytes(fmt) || throw(ArgumentError(lazy"w has $(sizeof(w.data)) bytes but $M rows need $(M * nu * block_bytes(fmt))"))
+    sizeof(w.data) >= M * nu * 4 * few_unit_words(fmt) || throw(ArgumentError(lazy"w has $(sizeof(w.data)) bytes but $M rows need $(M * nu * 4 * few_unit_words(fmt))"))
     H = T <= 8 ? 8 : 16
     ndrange = cld(M, FEW_ROWS) * FEW_WG
     if variant === Val(:int8)
@@ -424,40 +458,41 @@ end
 const ROUTE_LOGS = (
     T3r = "bench/remeasure/dflash7b/T3r_route_all_T.log",
     T6r = "bench/remeasure/dflash7b/T6r_route_glimmer_qkv.log",
+    D2r = "bench/remeasure/dflash7b/D2r_route_bf16.log",
 )
 const PRODUCT_ROUTES = Dict{Tuple{Symbol, Int, Int, Int}, @NamedTuple{route::Symbol, us::Float64, log::Symbol}}(
-    (:BF16Format, 6656, 256, 1) => (route = :cols, us = 40.6, log = :T3r),
-    (:BF16Format, 6656, 256, 2) => (route = :cols, us = 39.2, log = :T3r),
-    (:BF16Format, 6656, 256, 3) => (route = :cols, us = 45.2, log = :T3r),
-    (:BF16Format, 6656, 256, 4) => (route = :cols, us = 46.1, log = :T3r),
-    (:BF16Format, 6656, 256, 5) => (route = :cols, us = 50.5, log = :T3r),
-    (:BF16Format, 6656, 256, 6) => (route = :cols, us = 51.8, log = :T3r),
-    (:BF16Format, 6656, 256, 7) => (route = :cols, us = 56.0, log = :T3r),
-    (:BF16Format, 6656, 256, 8) => (route = :cols, us = 58.5, log = :T3r),
-    (:BF16Format, 6656, 256, 9) => (route = :cols, us = 65.2, log = :T3r),
-    (:BF16Format, 6656, 256, 10) => (route = :cols, us = 66.2, log = :T3r),
-    (:BF16Format, 6656, 256, 11) => (route = :cols, us = 67.0, log = :T3r),
-    (:BF16Format, 6656, 256, 12) => (route = :cols, us = 65.4, log = :T3r),
-    (:BF16Format, 6656, 256, 13) => (route = :cols, us = 69.2, log = :T3r),
-    (:BF16Format, 6656, 256, 14) => (route = :cols, us = 69.7, log = :T3r),
-    (:BF16Format, 6656, 256, 15) => (route = :cols, us = 73.8, log = :T3r),
-    (:BF16Format, 6656, 256, 16) => (route = :cols, us = 75.4, log = :T3r),
-    (:BF16Format, 6656, 1664, 1) => (route = :cols, us = 52.9, log = :T3r),
-    (:BF16Format, 6656, 1664, 2) => (route = :cols, us = 55.7, log = :T3r),
-    (:BF16Format, 6656, 1664, 3) => (route = :cols, us = 65.7, log = :T3r),
-    (:BF16Format, 6656, 1664, 4) => (route = :cols, us = 75.4, log = :T3r),
-    (:BF16Format, 6656, 1664, 5) => (route = :cols, us = 103.2, log = :T3r),
-    (:BF16Format, 6656, 1664, 6) => (route = :cols, us = 113.8, log = :T3r),
-    (:BF16Format, 6656, 1664, 7) => (route = :tile, us = 139.0, log = :T3r),
-    (:BF16Format, 6656, 1664, 8) => (route = :tile, us = 138.1, log = :T3r),
-    (:BF16Format, 6656, 1664, 9) => (route = :tile, us = 138.2, log = :T3r),
-    (:BF16Format, 6656, 1664, 10) => (route = :tile, us = 138.1, log = :T3r),
-    (:BF16Format, 6656, 1664, 11) => (route = :tile, us = 128.7, log = :T3r),
-    (:BF16Format, 6656, 1664, 12) => (route = :tile, us = 129.1, log = :T3r),
-    (:BF16Format, 6656, 1664, 13) => (route = :tile, us = 129.1, log = :T3r),
-    (:BF16Format, 6656, 1664, 14) => (route = :tile, us = 128.8, log = :T3r),
-    (:BF16Format, 6656, 1664, 15) => (route = :tile, us = 129.3, log = :T3r),
-    (:BF16Format, 6656, 1664, 16) => (route = :tile, us = 130.3, log = :T3r),
+    (:BF16Format, 6656, 256, 1) => (route = :cols, us = 41.2, log = :D2r),
+    (:BF16Format, 6656, 256, 2) => (route = :cols, us = 41.3, log = :D2r),
+    (:BF16Format, 6656, 256, 3) => (route = :cols, us = 46.8, log = :D2r),
+    (:BF16Format, 6656, 256, 4) => (route = :cols, us = 48.8, log = :D2r),
+    (:BF16Format, 6656, 256, 5) => (route = :cols, us = 52.4, log = :D2r),
+    (:BF16Format, 6656, 256, 6) => (route = :cols, us = 51.6, log = :D2r),
+    (:BF16Format, 6656, 256, 7) => (route = :cols, us = 55.9, log = :D2r),
+    (:BF16Format, 6656, 256, 8) => (route = :cols, us = 58.2, log = :D2r),
+    (:BF16Format, 6656, 256, 9) => (route = :few, us = 59.6, log = :D2r),
+    (:BF16Format, 6656, 256, 10) => (route = :few, us = 59.5, log = :D2r),
+    (:BF16Format, 6656, 256, 11) => (route = :few, us = 59.3, log = :D2r),
+    (:BF16Format, 6656, 256, 12) => (route = :few, us = 57.1, log = :D2r),
+    (:BF16Format, 6656, 256, 13) => (route = :few, us = 57.1, log = :D2r),
+    (:BF16Format, 6656, 256, 14) => (route = :few, us = 57.4, log = :D2r),
+    (:BF16Format, 6656, 256, 15) => (route = :few, us = 57.3, log = :D2r),
+    (:BF16Format, 6656, 256, 16) => (route = :few, us = 57.4, log = :D2r),
+    (:BF16Format, 6656, 1664, 1) => (route = :cols, us = 52.5, log = :D2r),
+    (:BF16Format, 6656, 1664, 2) => (route = :cols, us = 55.9, log = :D2r),
+    (:BF16Format, 6656, 1664, 3) => (route = :few, us = 64.4, log = :D2r),
+    (:BF16Format, 6656, 1664, 4) => (route = :few, us = 64.0, log = :D2r),
+    (:BF16Format, 6656, 1664, 5) => (route = :few, us = 64.2, log = :D2r),
+    (:BF16Format, 6656, 1664, 6) => (route = :few, us = 64.5, log = :D2r),
+    (:BF16Format, 6656, 1664, 7) => (route = :few, us = 64.8, log = :D2r),
+    (:BF16Format, 6656, 1664, 8) => (route = :few, us = 64.8, log = :D2r),
+    (:BF16Format, 6656, 1664, 9) => (route = :few, us = 66.2, log = :D2r),
+    (:BF16Format, 6656, 1664, 10) => (route = :few, us = 64.9, log = :D2r),
+    (:BF16Format, 6656, 1664, 11) => (route = :few, us = 63.3, log = :D2r),
+    (:BF16Format, 6656, 1664, 12) => (route = :few, us = 63.5, log = :D2r),
+    (:BF16Format, 6656, 1664, 13) => (route = :few, us = 63.5, log = :D2r),
+    (:BF16Format, 6656, 1664, 14) => (route = :few, us = 63.5, log = :D2r),
+    (:BF16Format, 6656, 1664, 15) => (route = :few, us = 63.8, log = :D2r),
+    (:BF16Format, 6656, 1664, 16) => (route = :few, us = 65.8, log = :D2r),
     (:Q4KFormat, 4096, 6656, 1) => (route = :cols, us = 50.4, log = :T3r),
     (:Q4KFormat, 4096, 6656, 2) => (route = :cols, us = 53.0, log = :T3r),
     (:Q4KFormat, 4096, 6656, 3) => (route = :cols, us = 58.0, log = :T3r),
@@ -608,7 +643,7 @@ const PRODUCT_ROUTES = Dict{Tuple{Symbol, Int, Int, Int}, @NamedTuple{route::Sym
 function route_available(route::Symbol, w::QWeight, T::Integer, backend)
     route === :tile && return true
     route === :cols && return 0 < T <= SHORT_MAX
-    route === :few && return T in FEW_COLS && has_few(backend, w.fmt) && iszero(w.K % block_elems(w.fmt))
+    route === :few && return T in FEW_COLS && has_few(backend, w.fmt) && iszero(w.K % FEW_UNIT_VALUES)
     throw(ArgumentError(lazy"unknown product route $route: use :few, :cols or :tile"))
 end
 

@@ -1751,6 +1751,49 @@ scratch the pass wrote, `int8_full` the pass and the product):
 | 8 | 136.2 / 140.5 / 174.7 | 136.5 / 145.4 / 168.8 | 35.7 / 42.1 / 43.8 |
 | 16 | 138.6 / 143.2 / 176.4 | 138.3 / 149.2 / 174.1 | 36.2 / 42.5 / 47.8 |
 
+**BF16 weights** (2026-12-25). `matmul_few!` takes BF16 weights with `Val(:f16x2)`, in units of 256
+values of a row. Per 16-value step a lane loads its row's 8 weights in one 16-byte load, widens them
+to `Float32` and rounds each to one `Float16`. A BF16 value's 8 significant bits fit in `Float16`'s
+11 from 2^-17 to 65280, and below 2^-17 the remainder, at most 2^-25, rounds to 0, so the second
+part of the split is always 0. The one-part product is bitwise equal to the two-part one on the host
+emulation and on the R9700. Two tile multiplies per step, by the activations' two parts, add
+straight into the lane's sums. On a backend whose tile products split weights into `Float16` parts
+(`has_mma_tile`, gfx12), loading a BF16 weight the products take (`QWeight(f, name, to_device)`, the fused
+`QWeight(f, names, to_device)`, `projections`, `output_rows`, and the experts of `ExpertOffload` and `ExpertStore`
+when their bytes are read from the file: at load without a store, at `fill_tiers!` for the static and host tiers, at
+each miss for the disk tier) refuses a magnitude of
+65504 or more, or a NaN; tables read by rows only (an untied `token_embd`, the drafter's selector tables)
+are not checked, and other backends check nothing.
+
+The drafter's BF16 products (`bench/dflash/route_products.jl`, `NAMES=conv_proj,selector`,
+`bench/remeasure/dflash7b/D2r_route_bf16.log`, µs per call, the pass included on `few`):
+
+| T | 6656 × 1664 (conv_proj) tile / cols / few | 6656 × 256 (selector) tile / cols / few |
+|---|---|---|
+| 3 | 138.6 / 65.7 / 64.4 | 128.7 / 46.8 / 58.8 |
+| 8 | 140.2 / 155.9 / 64.8 | 134.2 / 58.2 / 59.5 |
+| 16 | 130.5 / 256.9 / 65.8 | 125.2 / 75.1 / 57.4 |
+
+The conv_proj shape takes `few` from T = 3 and the selector shape from T = 9 (`PRODUCT_ROUTES`).
+The second side of each block convolution adds into the residual in the convolution kernel
+(`block_conv!(…; accumulate = true)`), with no separate add.
+
+In `bench/dflash/draft_stages.jl` (Muse Glimmer 1.5 with its drafter, d = 15, three prompts, device
+busy ms per cycle at T = 16 over the 5 layers), against a run with the conv_proj products
+on `:tile` and a separate add:
+
+| stage | before | BF16 `few`, add folded |
+|---|---|---|
+| attn norm+conv_proj+conv | 0.808 | 0.481 |
+| o product+conv+add | 0.389 | 0.342 |
+| ffn norm+conv_proj+conv | 0.803 | 0.478 |
+| down product+conv+add | 0.994 | 0.952 |
+| sum | 2.994 | 2.253 |
+
+The all-T mean of an unsynchronized `cycle!` goes from 41.85 to 41.13 ms, and `bench/dflash/accept.jl` (six
+prompts, 1024 tokens) gives 65.38 / 75.50 / 79.95 tok/s at d = 3 / 7 / 15, from 65.11 / 74.42 / 78.64, with the same
+accepted drafts per cycle (1.886 / 2.587 / 2.935).
+
 ### 3.23 DFlash verify and cycle against llama.cpp (2026-12-24)
 
 Muse Glimmer 1.5 30B Q4_K with its drafter, six prompts, `P_MIN=0.5`, `NTOKENS=1024`,
