@@ -902,16 +902,16 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
         mm!(q, L.mats.q, o)
         mm!(kb, L.mats.k, o)
         mm!(vb, L.mats.v, o)
-        launch_q_heads!(q, L.vecs.q_norm, c.k, c.v, positions, head, 1 / sqrt(hd))
+        launch_q_heads!(q, L.vecs.q_norm, c.k, c.v, positions, head, 1)
         launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, nkv, hd, false, 1.0f0)
-        if mma_attention(backend, W, nh ÷ nkv, (q, c.k, c.v))
+        if false && mma_attention(backend, W, nh ÷ nkv, (q, c.k, c.v))
             # The partials share `logits`: the combine reads them before the logits product writes `logits`.
             span = pos0 + n - first_position(pos0, L.window) + 1
             scratch = prefix(b.logits, attention_scratch_length(span, nh, hd; tokens = T))
             block_attention!(att, q, c.k, c.v, scratch, positions, pos0, n, hd, nh, nkv, c.nslots; window = L.window, causal = head.causal)
         else
             block_attention_kernel!(backend, hd)(
-                att, q, c.k, c.v, Int(pos0), L.window, Int(pos0 + n), head.causal, 1.0f0, Val(c.nslots), Val(hd), Val(nh), Val(nkv);
+                att, q, c.k, c.v, Int(pos0), L.window, Int(pos0 + n), head.causal, 1.0f0 / sqrt(Float32(hd)), Val(c.nslots), Val(hd), Val(nh), Val(nkv);
                 ndrange = hd * nh * T,
             )
         end
