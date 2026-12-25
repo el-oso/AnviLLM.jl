@@ -1695,8 +1695,7 @@ end
             push!(blocks, ds.last_n[])
         end
         resize!(got, 200)
-        # Each logit is one product of exact weights and a normalized one-hot row, and every reference gap is
-        # the whole largest logit: no gap is a near tie, so the tokens are plain decoding's.
+        # The rigged target gives every token a positive reference gap (no tie), and its tokens are plain decoding's.
         @test minimum(margins) > 0
         @test got == want
         # The block is a full one (7 masks) in every cycle away from the context's end.

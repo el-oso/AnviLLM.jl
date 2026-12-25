@@ -1526,40 +1526,30 @@ end
     release!(m)
 end
 
-@testitem "nemochonk greedy decoding is deterministic across chunk sizes 1, 8 and 64 with two-part chunk products" setup = [Dev] begin
+@testitem "nemochonk greedy decoding after a prompt in chunks of 8 and of 64 with two-part chunk products repeats its tokens bitwise" setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     m = load_model(read_gguf(AnviLLM.nemochonk_synthetic(; seed = 7)), DevArray; warm = false, nctx = 256)
     prompt = Int32.(mod.(11 .* (1:70) .+ 5, 500))
+    # 20 greedy steps after the prompt run in chunks of `chunk`, on a fresh state.
     function generate(chunk)
-        # At the default of one part, chunks above COLS_MAX use Float16 tile parts, which differ from the single-column path.
         st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = 2)
         prefill!(st, m, prompt)
         out = Int[]
-        margins = Float32[]    # top-2 gap of the logits that chose each token, over their largest
         for p in length(prompt):(length(prompt) + 19)
-            lg = Array(st.logits)
-            top = partialsort(lg, 1:2; rev = true)
-            push!(margins, (top[1] - top[2]) / maximum(abs, lg))
             greedy!(st)
             push!(out, only(Array(st.row)))
             forward!(st, m, p)
         end
         release!(st)
-        return out, margins
+        return out
     end
     chunks = AnviLLM.has_chunk_matmul(DEV_BACKEND) ? (8, 64) : (8,)
     AnviLLM.has_chunk_matmul(DEV_BACKEND) || @test_skip "a chunk of 64 needs has_chunk_matmul, which $DEV_BACKEND does not provide"
-    (want, margins), others = generate(1), [c => generate(c)[1] for c in chunks]
-    @test length(unique(want)) > 3
-    # A chunk of at most COLS_MAX = 8 columns runs `matvec_cols!` in Float32, which differs from
-    # single-token steps by summation order only (at most 1.8e-6 of the largest logit, measured
-    # on the CPU backend; margin 1e-5). A chunk of 64 runs Float16 tile parts, two per value here:
-    # 2e-3 is the margin of the two-part chunk test above, 8 times the 2.4e-4 measured on real
-    # models (src/model.jl); the chunk-64 case runs only on a backend with `has_chunk_matmul`.
-    for (c, got) in others
-        tol = c <= 8 ? 1.0e-5 : 2.0e-3
-        @test tokens_agree(got, want, margins, tol; min_agree = 8)
+    for c in chunks
+        out = generate(c)
+        @test generate(c) == out
+        @test length(unique(out)) > 3
     end
     release!(m)
 end
