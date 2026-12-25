@@ -1467,14 +1467,16 @@ mma_attention(backend, W, G, arrays) = has_mma_tile(backend) && W == 32 && G <= 
 
 # The kernel of the mma path and its arguments for `tg` tokens per workgroup, with the
 # split count in `args[9]` a placeholder (it only scales the grid, so the compiled kernel is
-# the same for every value). `blast` and `block` are the kernel's block mode.
-function attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg, tg = 1, blast = -1, block = Val(false))
+# the same for every value). `blast` and `block` are the kernel's block mode;
+# outside it `blast` is `nothing`, which adds no kernel argument, so verify's kernel takes
+# the arguments it takes without block mode.
+function attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg, tg = 1, blast = nothing, block = Val(false))
     W = default_reduction_width(backend)
     GR = tg * (nh ÷ nkv)
     NDS = wg ÷ W ÷ (ATTN_CHUNK ÷ 16)
     kern = attention_mma_kernel!(backend, (wg, 1))
     tr = has_tile_load(backend) && vcache isa AbstractVector{Float16}
-    args = (scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), lastp, win, 1, 1, Int(hd * nh), Int(blast), block, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * GR * ATTN_CHUNK), Val(GR * ATTN_CHUNK), Val(tr), Val(Int(tg)), Val(cld(GR, 16)), backend)
+    args = (scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), lastp, win, 1, 1, Int(hd * nh), blast, block, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * GR * ATTN_CHUNK), Val(GR * ATTN_CHUNK), Val(tr), Val(Int(tg)), Val(cld(GR, 16)), backend)
     return kern, args
 end
 
