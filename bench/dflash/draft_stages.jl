@@ -56,6 +56,7 @@ function staged_draft!(ds, head, anchor, pos0, n, mark!)
     AnviLLM.launch_dequant_rows!(head.embed.fmt, x, head.embed.data, tok, E)
     mark!("embed")
     backend = KA.get_backend(x)
+    W = AnviLLM.default_reduction_width(backend)
     for (l, (L, c)) in enumerate(zip(head.layers, ds.caches))
         AnviLLM.rmsnorm!(h, x, L.vecs.attn_norm, head.eps, E)
         mm!(dyn, L.mats.attn_conv_proj, h)
@@ -65,13 +66,19 @@ function staged_draft!(ds, head, anchor, pos0, n, mark!)
         mm!(kb, L.mats.k, o)
         mm!(vb, L.mats.v, o)
         mark!("L$l q,k,v products")
-        AnviLLM.launch_q_heads!(q, L.vecs.q_norm, c.k, c.v, positions, head)
+        AnviLLM.launch_q_heads!(q, L.vecs.q_norm, c.k, c.v, positions, head, 1 / sqrt(hd))
         AnviLLM.launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, nkv, hd, false, 1.0f0)
         mark!("L$l q/k norm+rope, cache write")
-        AnviLLM.block_attention_kernel!(backend, hd)(
-            att, q, c.k, c.v, Int(pos0), L.window, Int(pos0 + n), head.causal, 1.0f0 / sqrt(Float32(hd)), Val(c.nslots), Val(hd), Val(nh), Val(nkv);
-            ndrange = hd * nh * T,
-        )
+        if AnviLLM.mma_attention(backend, W, nh ÷ nkv, (q, c.k, c.v))
+            span = pos0 + n - AnviLLM.first_position(pos0, L.window) + 1
+            scratch = prefix(b.logits, AnviLLM.attention_scratch_length(span, nh, hd; tokens = T))
+            AnviLLM.block_attention!(att, q, c.k, c.v, scratch, positions, pos0, n, hd, nh, nkv, c.nslots; window = L.window, causal = head.causal)
+        else
+            AnviLLM.block_attention_kernel!(backend, hd)(
+                att, q, c.k, c.v, Int(pos0), L.window, Int(pos0 + n), head.causal, 1.0f0, Val(c.nslots), Val(hd), Val(nh), Val(nkv);
+                ndrange = hd * nh * T,
+            )
+        end
         mark!("L$l block attention")
         mm!(o, L.mats.o, att)
         AnviLLM.block_conv!(h, o, dyn, L.vecs.attn_conv_base, 1, head)

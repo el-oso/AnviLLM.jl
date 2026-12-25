@@ -168,7 +168,7 @@ end
 # product's bound is that of the route `dflash_product!` resolves for it (`perturbed_bound`); the head's weights are
 # read back from the device.
 @testmodule DFlashBound begin
-    export inject_v, context_v, first_keys_v, bound_ratio, clear_tables!
+    export inject_v, context_v, first_keys_v, bound_ratio, clear_tables!, attend_mma_v, within
     using AnviLLM, LinearAlgebra, Random, Test
     include(joinpath(pkgdir(AnviLLM), "test", "product_bound.jl"))
     include(joinpath(pkgdir(AnviLLM), "test", "path_bound.jl"))
@@ -1350,6 +1350,77 @@ end
     release!(c.ds)
     release!(c.head)
     release!(c.target)
+end
+
+@testitem "attend_mma_v holds the exact attention and rejects a value at twice its bound" setup = [DFlashBound] begin
+    using Random
+    rng = Xoshiro(54)
+    for (kparts, vparts) in ((1, 1), (2, 2)), nsplits in (1, 3)
+        K, Vs, q = randn(rng, 64, 64), randn(rng, 64, 64), randn(rng, Float32, 64) ./ 8
+        want = attend_mma_v(K, Vs, q, nsplits, 64; kparts, vparts)
+        w = exp.(K' * Float64.(q) .- maximum(K' * Float64.(q)))
+        exact = Vs * w ./ sum(w)
+        @test within(exact, want) == (0, true)
+        off = copy(exact)
+        off[5] += 2 * want[5].e
+        r, ok = within(off, want)
+        @test !ok
+        @test r ≈ 2
+    end
+end
+
+@testitem "block_attention! is within its derived bound of the Float64 softmax at every row's span" setup = [Dev, DFlashBound] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM, Random
+    rng = Xoshiro(53)
+    # The stored values of key/value head `kvh` at the positions of `span`, as an `hd × length(span)` matrix.
+    cells(X, cache, span, kvh, hd, nkv, ns) = reduce(hcat, [Float64.(cache.(X[((p % ns) * nkv + kvh) * hd .+ (1:hd)])) for p in span])
+    # A `Ref`: a loop at an item's top level does not assign to an outer variable.
+    worst = Ref(0.0)
+    for (hd, nh, nkv, ns, window) in ((128, 32, 8, 2559, 2048), (64, 4, 2, 300, 200)), cache in (Float16, Float32)
+        for (pos0, T, causal) in ((10, 16, false), (2 * ns - 5, 16, false), (ns + 900, 2, false), (3 * ns, 9, true))
+            Kc, Vc = randn(rng, Float32, hd * nkv * ns), randn(rng, Float32, hd * nkv * ns)
+            # Cells of the positions just above pos0 + n hold NaN: a read of one poisons its row.
+            for p in (pos0 + T):(pos0 + T + 3)
+                Kc[(p % ns) * nkv * hd .+ (1:(nkv * hd))] .= NaN32
+            end
+            kc, vc = DevArray(cache.(Kc)), DevArray(cache.(Vc))
+            q = randn(rng, Float32, hd * nh * T) ./ sqrt(Float32(hd))
+            out = DevArray(fill(NaN32, hd * nh * T))
+            scratch = DevArray(zeros(Float32, AnviLLM.attention_scratch_length(ns, nh, hd; tokens = T)))
+            positions = DevArray(Int32.(pos0:(pos0 + T - 1)))
+            info = Ref(0)
+            AnviLLM.block_attention!(out, DevArray(q), kc, vc, scratch, positions, pos0, T - 1, hd, nh, nkv, ns; window, causal, info)
+            got = reshape(Array(out), hd, nh, T)
+            for t in 0:(T - 1), h in 0:(nh - 1)
+                lo, hi = AnviLLM.first_position(pos0 + t, window), causal ? pos0 + t : pos0 + T - 1
+                K, Vs = cells(Kc, cache, lo:hi, h ÷ (nh ÷ nkv), hd, nkv, ns), cells(Vc, cache, lo:hi, h ÷ (nh ÷ nkv), hd, nkv, ns)
+                want = attend_mma_v(K, Vs, q[(t * nh + h) * hd .+ (1:hd)], info[], AnviLLM.ATTN_CHUNK; kparts = cache === Float16 ? 1 : 2, vparts = cache === Float16 ? 1 : 2)
+                r, ok = within(got[:, h + 1, t + 1], want)
+                worst[] = max(worst[], r)
+                @test ok
+            end
+        end
+    end
+    @test worst[] >= 0.01   # the bound is not vacuous
+    @info "largest error / bound: block_attention!" worst[]
+    # A non-causal block run causal: rows t < n miss positions pos0 + t + 1 : pos0 + n, so they leave the non-causal
+    # bound.
+    let hd = 64, nh = 4, nkv = 2, ns = 300, window = 200, pos0 = 595, T = 16
+        Kc, Vc = randn(rng, Float32, hd * nkv * ns), randn(rng, Float32, hd * nkv * ns)
+        q = randn(rng, Float32, hd * nh * T) ./ sqrt(Float32(hd))
+        out = DevArray(fill(NaN32, hd * nh * T))
+        scratch = DevArray(zeros(Float32, AnviLLM.attention_scratch_length(ns, nh, hd; tokens = T)))
+        info = Ref(0)
+        AnviLLM.block_attention!(out, DevArray(q), DevArray(Float16.(Kc)), DevArray(Float16.(Vc)), scratch, DevArray(Int32.(pos0:(pos0 + T - 1))), pos0, T - 1, hd, nh, nkv, ns; window, causal = true, info)
+        got = reshape(Array(out), hd, nh, T)
+        missed = minimum(Iterators.product(0:(T - 2), 0:(nh - 1))) do (t, h)
+            span = AnviLLM.first_position(pos0 + t, window):(pos0 + T - 1)
+            K, Vs = cells(Kc, Float16, span, h ÷ (nh ÷ nkv), hd, nkv, ns), cells(Vc, Float16, span, h ÷ (nh ÷ nkv), hd, nkv, ns)
+            first(within(got[:, h + 1, t + 1], attend_mma_v(K, Vs, q[(t * nh + h) * hd .+ (1:hd)], info[], AnviLLM.ATTN_CHUNK; kparts = 1, vparts = 1)))
+        end
+        @test missed > 1
+        @info "smallest error / bound of a row run causal against its non-causal span" missed
+    end
 end
 
 @testitem "topk_rows! takes the k best of each column, the lower id first among equal values, at any V" setup = [Dev] begin

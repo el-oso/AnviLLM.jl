@@ -1467,14 +1467,14 @@ mma_attention(backend, W, G, arrays) = has_mma_tile(backend) && W == 32 && G <= 
 
 # The kernel of the mma path and its arguments for `tg` tokens per workgroup, with the
 # split count in `args[9]` a placeholder (it only scales the grid, so the compiled kernel is
-# the same for every value).
-function attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg, tg = 1)
+# the same for every value). `blast` and `block` are the kernel's block mode.
+function attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg, tg = 1, blast = -1, block = Val(false))
     W = default_reduction_width(backend)
     GR = tg * (nh ÷ nkv)
     NDS = wg ÷ W ÷ (ATTN_CHUNK ÷ 16)
     kern = attention_mma_kernel!(backend, (wg, 1))
     tr = has_tile_load(backend) && vcache isa AbstractVector{Float16}
-    args = (scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), lastp, win, 1, 1, Int(hd * nh), Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * GR * ATTN_CHUNK), Val(GR * ATTN_CHUNK), Val(tr), Val(Int(tg)), Val(cld(GR, 16)), backend)
+    args = (scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), lastp, win, 1, 1, Int(hd * nh), Int(blast), block, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * GR * ATTN_CHUNK), Val(GR * ATTN_CHUNK), Val(tr), Val(Int(tg)), Val(cld(GR, 16)), backend)
     return kern, args
 end
 
@@ -1672,11 +1672,12 @@ end
 # `m` the running maximum, the sums of earlier chunks rescaled by `exp(m_old - m)` (`al`,
 # per row). Values: each wavefront keeps the sums of dimension tiles `wave + j * NW` in
 # registers across chunks and multiplies the weights (`GR` rows) by the values of each
-# position tile. Every input enters the tile multiplies as its `mma_parts`.
+# position tile. Every input enters the tile multiplies as its `mma_parts`. Token `t` attends
+# `first_position(lastp[t], window)` to `lastp[t]`; with `BLOCK`, to `blast` instead.
 @kernel function attention_mma_kernel!(
-        part, q, kcache, vcache, kfmt, vfmt, lastp, window, nsplits, ntok, qstride,
+        part, q, kcache, vcache, kfmt, vfmt, lastp, window, nsplits, ntok, qstride, blast, ::Val{BLOCK},
         ::Val{HD}, ::Val{NH}, ::Val{NKV}, ::Val{NS}, ::Val{C}, ::Val{WG}, ::Val{SP}, ::Val{SC}, ::Val{TR}, ::Val{TG}, ::Val{NA}, backend
-    ) where {HD, NH, NKV, NS, C, WG, SP, SC, TR, TG, NA}
+    ) where {BLOCK, HD, NH, NKV, NS, C, WG, SP, SC, TR, TG, NA}
     li = @index(Local, Linear)
     gk, gs = @index(Group, NTuple)
     tg, kvh = divrem(gk - 1, NKV)
@@ -1701,10 +1702,10 @@ end
         al = @localmem Float32 (32,)
         rb = @localmem Int (64,)
         first = first_position(last_position(lastp, t0), window)
-        last = last_position(lastp, t0 + nt - 1)
+        last = BLOCK ? blast : last_position(lastp, t0 + nt - 1)
         nchunks = cld(last - first + 1, C)
         # Every workgroup splits the longest span, so same-split workgroups read the same chunks.
-        per = cld(ntok == 1 ? nchunks : most_chunks(lastp, ntok, window, Val(TG), Val(C)), nsplits)
+        per = cld(ntok == 1 ? nchunks : most_chunks(lastp, ntok, window, blast, Val(BLOCK), Val(TG), Val(C)), nsplits)
         cs0 = s * per
         cs1 = min(cs0 + per, nchunks) - 1
         pt = wave % NPT
@@ -1720,7 +1721,7 @@ end
             lt = (li - 1) ÷ G
             lr = last_position(lastp, min(t0 + lt, ntok - 1))
             rb[2li - 1] = lt < nt ? first_position(lr, window) : 1
-            rb[2li] = lt < nt ? lr : 0
+            rb[2li] = lt < nt ? (BLOCK ? blast : lr) : 0
         end
         os = zeros8(Val(NJ * NA))
         ci = cs0
@@ -2156,13 +2157,15 @@ end
     min(t0 + rt, ntok - 1) * qstride + (kvh * G + rg) * HD + 8 * half
 end
 
-# The most `C`-position chunks the joint span of any `TG` consecutive tokens of `ntok` has.
-@inline function most_chunks(lastp, ntok, window, ::Val{TG}, ::Val{C}) where {TG, C}
+# The most `C`-position chunks the joint span of any `TG` consecutive tokens of `ntok` has
+# (each token's span ending at `blast` with `BLOCK`).
+@inline function most_chunks(lastp, ntok, window, blast, ::Val{BLOCK}, ::Val{TG}, ::Val{C}) where {BLOCK, TG, C}
     n = 0
     t0 = 0
     while t0 < ntok
         f = first_position(last_position(lastp, t0), window)
-        n = max(n, cld(last_position(lastp, min(t0 + TG, ntok) - 1) - f + 1, C))
+        l = BLOCK ? blast : last_position(lastp, min(t0 + TG, ntok) - 1)
+        n = max(n, cld(l - f + 1, C))
         t0 += TG
     end
     return n

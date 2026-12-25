@@ -339,10 +339,12 @@ function DFlashState(head::DFlashHead, target::Model; ctx::Integer, chunk::Integ
             KVCache(kv_array(td, cache_k, head.headdim, head.nkv * ns), kv_array(td, cache_v, head.headdim, head.nkv * ns), ns)
         end
         scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk), (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...))
-        DFlashState(
+        ds = DFlashState(
             caches, td(zeros(Float32, chunk * E)), td(zeros(Float32, chunk * nk)), td(zeros(Float32, chunk * nk)),
-            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head, chunk), [fill(-1, c.nslots) for c in caches], Ref(0), Ref(0), Int(ctx), Int(chunk), head.topk,
+            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head, chunk, maximum(c -> c.nslots, caches)), [fill(-1, c.nslots) for c in caches], Ref(0), Ref(0), Int(ctx), Int(chunk), head.topk,
         )
+        check_block_dims(head, ds)
+        ds
     end
 end
 
@@ -517,8 +519,9 @@ end
 # (the anchor, then the candidates of rows 1..n-1) with their table rows `prows`, the successors' `srows`,
 # and the lattice `lat` of `k + k^2` values per row; `probs`, the probabilities of a sampled draft's candidates;
 # `tids` and `tvals`, the best `k` of each span of the vocabulary that `topk_rows!` merges; `few`, the scratch of
-# any `matmul_few!` of the block's `T` columns or of up to `chunk` injected ones.
-function block_buffers(td, head::DFlashHead, chunk::Integer)
+# any `matmul_few!` of the block's `T` columns or of up to `chunk` injected ones. `logits` also holds `block_attention!`'s
+# partials over rings of up to `nslots` positions.
+function block_buffers(td, head::DFlashHead, chunk::Integer, nslots::Integer)
     T, E, k, r = head.block_size, head.nembd, head.topk, head.rank
     n = T - 1
     nq, nk = head.nheads * head.headdim, head.nkv * head.headdim
@@ -535,7 +538,7 @@ function block_buffers(td, head::DFlashHead, chunk::Integer)
     i32(len) = td(zeros(Int32, len))
     return (;
         tok = i32(T), bpos = i32(T), x = f32(E * T), h = f32(E * T), o = f32(E * T), dyn = f32(cd * T), q = f32(nq * T), kb = f32(nk * T),
-        vb = f32(nk * T), att = f32(nq * T), gate = f32(ff * T), up = f32(ff * T), res = f32(E * n), logits = f32(head.output.M * n),
+        vb = f32(nk * T), att = f32(nq * T), gate = f32(ff * T), up = f32(ff * T), res = f32(E * n), logits = f32(max(head.output.M * n, attention_scratch_length(nslots, head.nheads, head.headdim; tokens = T))),
         cand = i32(k * n), unary = f32(k * n), sgate = f32(r * n), pids = i32(npred), prows = f32(r * npred), srows = f32(r * k * n),
         lat = f32(n * (k + k * k)), probs = f32(k * n), tids = i32(k * n * nspan), tvals = f32(k * n * nspan), packed = td(zeros(Float16, scratch)),
         act = f32(ff_in * T), few = td(zeros(Int8, few)),
@@ -567,6 +570,14 @@ function check_block_dims(head::DFlashHead)
     ((s.hidden.K, s.hidden.M), (s.predecessor.K, s.predecessor.M), (s.successor.K, s.successor.M)) == ((E, head.rank), (head.rank, V), (head.rank, V)) ||
         throw(DimensionMismatch(lazy"the selector tables are not $E by $(head.rank) and $(head.rank) by $V"))
     length(head.out_norm) == E || throw(DimensionMismatch(lazy"out_norm has $(length(head.out_norm)) values, not $E"))
+    return nothing
+end
+
+# Throws `DimensionMismatch` unless `ds.blk.logits` holds `block_attention!`'s partials of a block over the longest ring.
+function check_block_dims(head::DFlashHead, ds::DFlashState)
+    need = attention_scratch_length(maximum(c -> c.nslots, ds.caches), head.nheads, head.headdim; tokens = head.block_size)
+    length(ds.blk.logits) >= need ||
+        throw(DimensionMismatch(lazy"the block's logits buffer has $(length(ds.blk.logits)) values; the block attention's partials need $need"))
     return nothing
 end
 
@@ -654,14 +665,56 @@ end
     out[(t * NH + h) * HD + li] = acc / z
 end
 
-# The queries of the block's tokens, normed and rotated in place at `positions`: `attn_heads_kernel!` with no key or value heads.
-function launch_q_heads!(q, qw, kcache, vcache, positions, head)
+"""
+    block_attention!(out, q, kcache, vcache, scratch, positions, pos0, n, hd, nh, nkv, ns; window, causal, qstride = hd * nh, groups = nothing, info = nothing) -> out
+
+The drafter's attention of the block at positions `pos0 .. pos0 + n` (`positions`, a device array of them) on
+`attention!`'s mma path: row `t` (from 0) attends `first_position(pos0 + t, window)` to `pos0 + t` when `causal`, else
+to `pos0 + n`, of the caches (`hd × nkv × ns`, position `p` in slot `p % ns`). The queries (token `t` from
+`t * qstride`) are already scaled. `groups` workgroups in all, else as many as can be resident; `scratch` needs
+`attention_scratch_length(pos0 + n - first_position(pos0, window) + 1, nh, hd; tokens = n + 1)` values. With `info`, a
+`Ref`, stores the number of splits launched in it.
+"""
+function block_attention!(
+        out, q, kcache, vcache, scratch, positions, pos0::Integer, n::Integer, hd, nh, nkv, ns;
+        window::Integer, causal::Bool, qstride::Integer = hd * nh, groups = nothing, info = nothing,
+    )
+    T = n + 1
+    backend = get_backend(q)
+    W = default_reduction_width(backend)
+    wg = 256
+    G = nh ÷ nkv
+    mma_attention(backend, W, G, (q, kcache, vcache)) && iszero(qstride % 8) ||
+        throw(ArgumentError(lazy"block_attention! needs the mma path: $G query heads per key/value head, reduction width $W, 16-byte aligned arrays, qstride $qstride a multiple of 8"))
+    length(positions) >= T || throw(DimensionMismatch(lazy"positions has $(length(positions)) entries, the block $T"))
+    blast = Int(pos0 + n)
+    span = blast - first_position(pos0, window) + 1
+    span <= ns || throw(ArgumentError(lazy"a span of $span positions does not fit a cache of $ns slots"))
+    need = attention_scratch_length(span, nh, hd; tokens = T)
+    length(scratch) >= need || throw(DimensionMismatch(lazy"scratch has $(length(scratch)) values, the block needs $need"))
+    length(out) >= hd * nh * T || throw(DimensionMismatch(lazy"out has $(length(out)) values, the block needs $(hd * nh * T)"))
+    tg = mma_tokens(T, G)
+    kern, args = attention_mma_setup(backend, scratch, q, kcache, vcache, positions, Int(window), hd, nh, nkv, ns, wg, tg, blast, Val(!causal))
+    total = isnothing(groups) ? prod(resident_groups(kern, args, wg)) : Int(groups)
+    nsplits = attention_splits(cld(span, ATTN_CHUNK), nkv, total)
+    isnothing(info) || (info[] = nsplits)
+    ngx = cld(T, tg) * Int(nkv)
+    gxs = padded_groups(ngx * nsplits, wg) == ngx * nsplits ? ngx : ngx + 1
+    kern(Base.setindex(Base.setindex(Base.setindex(args, nsplits, 9), T, 10), Int(qstride), 11)...; ndrange = (wg * gxs, nsplits))
+    DP = combine_values(Int(hd))
+    attention_combine_kernel!(backend, wg)(out, scratch, nsplits, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * T * (Int(hd) ÷ DP))
+    return out
+end
+
+# The queries of the block's tokens, normed, rotated and scaled by `qscale` in place at `positions`: `attn_heads_kernel!`
+# with no key or value heads.
+function launch_q_heads!(q, qw, kcache, vcache, positions, head, qscale)
     backend = get_backend(q)
     W = default_reduction_width(backend)
     wg = 256
     nh, hd = head.nheads, head.headdim
     attn_heads_kernel!(backend, wg)(
-        q, q, q, cache_data(kcache), cache_data(vcache), nothing, nothing, qw, nothing, nothing, positions, head.rope_base, 1.0f0, head.eps, 1.0f0,
+        q, q, q, cache_data(kcache), cache_data(vcache), nothing, nothing, qw, nothing, nothing, positions, head.rope_base, 1.0f0, head.eps, Float32(qscale),
         0, 0, 0, nh * hd, Val(false), Val(hd), Val(hd), Val(nh), Val(0), Val(1), Val(wg), Val(W), backend; ndrange = wg * nh * length(positions)
     )
     return q
@@ -840,6 +893,8 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
     copyto!(tok, Int32[anchor; fill(head.mask_token, n)])
     copyto!(positions, Int32.(pos0:(pos0 + n)))
     launch_dequant_rows!(head.embed.fmt, x, head.embed.data, tok, E)
+    backend = get_backend(x)
+    W = default_reduction_width(backend)
     for (L, c) in zip(head.layers, ds.caches)
         rmsnorm!(h, x, L.vecs.attn_norm, head.eps, E)
         mm!(dyn, L.mats.attn_conv_proj, h)
@@ -847,12 +902,19 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
         mm!(q, L.mats.q, o)
         mm!(kb, L.mats.k, o)
         mm!(vb, L.mats.v, o)
-        launch_q_heads!(q, L.vecs.q_norm, c.k, c.v, positions, head)
+        launch_q_heads!(q, L.vecs.q_norm, c.k, c.v, positions, head, 1 / sqrt(hd))
         launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, nkv, hd, false, 1.0f0)
-        block_attention_kernel!(get_backend(att), hd)(
-            att, q, c.k, c.v, Int(pos0), L.window, Int(pos0 + n), head.causal, 1.0f0 / sqrt(Float32(hd)), Val(c.nslots), Val(hd), Val(nh), Val(nkv);
-            ndrange = hd * nh * T,
-        )
+        if mma_attention(backend, W, nh ÷ nkv, (q, c.k, c.v))
+            # The partials share `logits`: the combine reads them before the logits product writes `logits`.
+            span = pos0 + n - first_position(pos0, L.window) + 1
+            scratch = prefix(b.logits, attention_scratch_length(span, nh, hd; tokens = T))
+            block_attention!(att, q, c.k, c.v, scratch, positions, pos0, n, hd, nh, nkv, c.nslots; window = L.window, causal = head.causal)
+        else
+            block_attention_kernel!(backend, hd)(
+                att, q, c.k, c.v, Int(pos0), L.window, Int(pos0 + n), head.causal, 1.0f0, Val(c.nslots), Val(hd), Val(nh), Val(nkv);
+                ndrange = hd * nh * T,
+            )
+        end
         mm!(o, L.mats.o, att)
         block_conv!(h, o, dyn, L.vecs.attn_conv_base, 1, head)
         add_kernel!(get_backend(x), 256)(x, h; ndrange = length(x))

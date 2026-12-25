@@ -1788,6 +1788,21 @@ against the reference tokens), the change of plain decoding's top-2 gap over its
 sampled chunks with its derived bound. The products gate on their bounds; the routed chunks gate
 on the spread of the all-`:cols` pairs, a statistical comparison, not a derived bound.
 
+The drafter's attention (`block_attention!`) runs on verify's `attention_mma_kernel!` in its block
+mode, in which every row's span ends at the block's last position, then
+`attention_combine_kernel!`; `block_attention_kernel!` remains for backends without `mma_tile`.
+Measured with `bench/dflash/draft_stages.jl` (three prompts, `DRAFT_MAX=15`, prompt date pinned,
+device busy time per draft, five layers): block attention 0.374 ms, against 2.887 and 2.901 ms
+with `block_attention_kernel!` (by kernel: `attention_mma_kernel!` 0.171 ms, the combine 0.196 ms).
+The draft phase falls from 9.89 to 7.47 ms (median), and the mean unsynchronized `cycle!` from
+44.29 to 41.82 ms. `accept.jl dflash` (six prompts) gives 65.27 / 74.35 / 78.55 tok/s at `DRAFT_MAX`
+3 / 7 / 15 (from 62.99 / 71.78 / 74.35), with the same accepted drafts per cycle (1.886 / 2.587 /
+2.935) and llama.cpp at 63.69 / 77.33 / 81.20. Verify's attention computes the same values in
+block mode's off setting (stepcheck's table16 rows are identical), but its time is not unchanged:
+back to back on 2026-12-25, the verify sweep (`cycle_breakdown.jl`, two prompts) measured 0.1 to
+0.9 ms more per T from T = 2 to 16 than at the commit before (44.89 against 43.98 ms replayed at
+T = 16); T = 1, which does not use the kernel, is unchanged.
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,
