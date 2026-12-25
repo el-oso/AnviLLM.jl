@@ -15,57 +15,21 @@
 # position's row (and their median), then the drafts of `draft_block!` + `select_drafts!` at pos0 from AnviLLM's own
 # features and from llama.cpp's (injected with `inject!`), against llama.cpp's walk of its lattice, and per lattice row
 # the overlap of the candidate ids and the largest score difference over the (predecessor, successor) pairs both share.
+# With SAVE set, also writes the block from llama.cpp's features as SAVE/anvillm_NAME.bin in compare_dump.jl's format
+# (`l_out-` of the last layer, `result_norm` and `result_output` of the masks).
 include(joinpath(@__DIR__, "accept.jl"))
 using Statistics
 
 const DUMP = ENV["DUMP"]
 const PROMPT = get(ENV, "PROMPT", "dispatch_types_03")
 
-# The last dumped row of each position below pos0, as a K × pos0 matrix; throws when a position is missing.
-function llama_features(path, K, pos0)
-    raw = read(path)
-    rec = 4 + 4K
-    iszero(length(raw) % rec) || error("$path holds $(length(raw)) bytes, not records of $rec")
-    F = fill(NaN32, K, pos0)
-    for r in 0:(length(raw) ÷ rec - 1)
-        p = reinterpret(Int32, raw[(r * rec + 1):(r * rec + 4)])[1]
-        p < pos0 && (F[:, p + 1] = reinterpret(Float32, raw[(r * rec + 5):((r + 1) * rec)]))
+# Four Int32 dimensions, then the values as Float32: the format of ref_block.jl and compare_dump.jl.
+function save_tensor(path, x, dims)
+    open(path, "w") do io
+        write(io, Int32[dims...; ones(Int32, 4 - length(dims))])
+        write(io, Float32.(x))
     end
-    any(isnan, F) && error("$path lacks a row for some position below $pos0")
-    return F
-end
-
-function read_lattice(path)
-    raw = read(path)
-    pos0, anchor, k, n = reinterpret(Int32, raw[1:16])
-    lat = reinterpret(Float32, raw[17:end])
-    length(lat) == n * (k + k * k) || error("$path: $(length(lat)) values, not $n rows of $(k + k * k)")
-    return (; pos0 = Int(pos0), anchor = Int(anchor), k = Int(k), n = Int(n), lat = collect(lat))
-end
-
-walk(lat, k, n) = walk_margins(lat, k, n)[1]
-
-leading_count(a, b) = something(findfirst(k -> a[k] != b[k], 1:min(length(a), length(b))), min(length(a), length(b)) + 1) - 1
-
-# Per row: shared candidate ids, and the largest score difference over the (predecessor, successor) pairs both hold.
-# Row 1's predecessor is the anchor, whose rows are all equal: its first row stands for it.
-function lattice_rows(a, b, k, n)
-    row = k + k * k
-    out = []
-    for i in 0:(n - 1)
-        ca, cb = Int.(a[(i * row + 1):(i * row + k)]), Int.(b[(i * row + 1):(i * row + k)])
-        pa = iszero(i) ? [-1] : Int.(a[((i - 1) * row + 1):((i - 1) * row + k)])
-        pb = iszero(i) ? [-1] : Int.(b[((i - 1) * row + 1):((i - 1) * row + k)])
-        d = 0.0
-        for (jb, t) in pairs(pb), (sb, c) in pairs(cb)
-            ja = findfirst(==(t), pa)
-            sa = findfirst(==(c), ca)
-            (isnothing(ja) || isnothing(sa)) && continue
-            d = max(d, abs(a[i * row + k + (ja - 1) * k + sa] - b[i * row + k + (jb - 1) * k + sb]))
-        end
-        push!(out, (; shared = length(intersect(ca, cb)), dmax = d))
-    end
-    return out
+    return path
 end
 
 function main(target, drafter)
@@ -121,6 +85,12 @@ function main(target, drafter)
         println("DRAFT $name: [$(ids_string(drafts))]; common prefix with llama.cpp's walk $(leading_count(drafts, ref)) of $(L.n)")
         println("  lattice rows, shared candidates of $(L.k): ", join((r.shared for r in rows), ' '))
         println("  lattice rows, max |score difference| over shared pairs: ", join((round(r.dmax; sigdigits = 3) for r in rows), ' '))
+        if name == "llama.cpp features" && haskey(ENV, "SAVE")
+            E, T, V = head.nembd, L.n + 1, head.output.M
+            save_tensor(joinpath(ENV["SAVE"], "anvillm_l_out-$(length(head.layers) - 1).bin"), Array(view(ds.blk.x, 1:(E * T))), (E, T))
+            save_tensor(joinpath(ENV["SAVE"], "anvillm_result_norm.bin"), Array(view(ds.blk.res, 1:(E * L.n))), (E, L.n))
+            save_tensor(joinpath(ENV["SAVE"], "anvillm_result_output.bin"), Array(view(ds.blk.logits, 1:(V * L.n))), (V, L.n))
+        end
     end
     println("DRAFT llama.cpp walk of its lattice: [$(ids_string(ref))]")
     flush(stdout)
