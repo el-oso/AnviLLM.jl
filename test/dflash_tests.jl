@@ -1760,23 +1760,24 @@ end
     nctx, chunk, n = 512, 16, 15
     attention_inputs!(t) = randomize!(t, Xoshiro(3), [i.name for i in t.tensor_infos if occursin(r"\.attn_(norm|k|v|k_norm)\.weight$", i.name)])
     caches(s) = [c for kind in s.states for layer in kind for c in layer if c isa AnviLLM.KVCache]
-    # The cells of token `tok` at `pos`, column `t` of a verification block of `T` positions, in the running bounds of
-    # test/path_bound.jl (`B.V`s, `hd × nkv` keys then values): every sublayer output is exactly zero, so each layer's
-    # input is the token's embedding row RMS-normalized; its RMS norm times the attention norm; the key and value rows
-    # of the projection on the route `dflash_product!` resolves for `T` columns (`cols_project!` without chunk
-    # products), with the state's `parts` on the tile; each key head's RMS norm times its weight, rotated in a
-    # sliding layer; the `Float16` rounding of the cache (`u16` of the value, `2^-25` below the normal range).
-    function cell_v(m, sub, tok, pos, T, t, parts, tabs)
+    # The cells of token `tok` at `pos`, column `t` of a verification block of `T` positions whose projections took
+    # `route`, in the running bounds of test/path_bound.jl (`B.V`s, `hd × nkv` keys then values): every sublayer output
+    # is exactly zero, so each layer's input is the token's embedding row RMS-normalized; its RMS norm times the
+    # attention norm; the key and value rows of the projection (rows q, gate, k, v) on `route`, with the state's
+    # `parts` on the tile; each key head's RMS norm times its weight, rotated in a sliding layer; the `Float16` rounding
+    # of the cache (`u16` of the value, `2^-25` below the normal range).
+    function cell_v(m, sub, tok, pos, T, t, route, parts, tabs)
         a = sub.block
         S = A.spec(a)
         hd, nkv, nh = S.hd, S.nkv, S.nh
-        S.rot in (0, hd) && S.rope_mscale == 1 && !S.vnorm || error("no cell bound for $S")
+        w = only(a.proj)
+        S.rot in (0, hd) && S.rope_mscale == 1 && !S.vnorm && S.gated && w.M == 2nh * hd + 2nkv * hd ||
+            error("no cell bound for $S and a projection of $(w.M) rows")
+        m.embed_norm && m.embed_scale == 1 || error("no cell bound without the embedding norm or with a scale")
         eps = Float64(m.eps)
         e = B.weight_tables(m.embed; rows = [tok + 1]).W[1, :]
         xn = B.rms_v(B.rms_v(B.val.(e), nothing, eps), Array(only(sub.pre)), eps)
-        w = only(a.proj)
         backend = A.get_backend(w.data)
-        route = A.has_chunk_matmul(backend) ? A.resolve_route(w, T, backend, nothing) : :cols
         tb = get!(() -> B.weight_tables(w; rows = (2nh * hd + 1):w.M), tabs, w)
         X, E = repeat(B.zs(xn), 1, T), repeat(B.es(xn), 1, T)
         y = B.V.(tb.W * X[:, t], B.perturbed_bound(route, tb, backend, X, E; parts)[:, t])
@@ -1806,93 +1807,137 @@ end
         cells = ((p % c.nslots) * E + 1):((p % c.nslots + 1) * E)
         return Float64.([view(Kc, cells); view(Vc, cells)])
     end
-    # The largest `|cell - z| / e` of the cells `differing` compares, against `cell_v` of the block that wrote each
-    # position (`blocks[p] = (T, t)`); `memo` keeps the bounds already formed.
-    function cell_ratio(sp, m, blocks, memo, tabs)
-        top = 0.0
+    # Raises `top[route]` to the largest `|cell - z| / e` of the cells `differing` compares, against `cell_v` of the
+    # block that wrote each position (`blocks[p] = (T, t, route)`); `memo` keeps the bounds already formed.
+    function cell_ratio!(top, sp, m, blocks, memo, tabs)
         subs = [first(layer) for kind in m.kinds for layer in kind]
         for (l, (c, sub)) in enumerate(zip(caches(sp.st), subs))
             Kc, Vc = Array(c.k), Array(c.v)
             for p in max(0, sp.n + chunk - 1 - c.nslots):(sp.n - 1)
-                T, t = blocks[p]
+                T, t, route = blocks[p]
                 tok = sp.history[p + 1]
-                want = get!(memo, (l, tok, p, T, t)) do
-                    v = cell_v(m, sub, tok, p, T, t, sp.st.pre.parts, tabs)
+                want = get!(memo, (l, tok, p, T, t, route)) do
+                    v = cell_v(m, sub, tok, p, T, t, route, sp.st.pre.parts, tabs)
                     @test all(w -> isfinite(w.e) && w.e > 0, v)
                     v
                 end
                 got = cell_values(Kc, Vc, c, p)
                 @test any(!iszero, got)
-                top = max(top, first(B.within(got, want)))
+                top[route] = max(get(top, route, 0.0), first(B.within(got, want)))
             end
         end
         return top
     end
-    worst = Ref(0.0)
+    worst = Dict{Symbol, Float64}()
+    # Every product `dflash_product!` runs: its weight, column count and route. A backend without chunk products runs
+    # the target's chunks through `cols_project!`, which records nothing.
+    routes = Tuple{Any, Int, Symbol}[]
+    hook(y, w, x, T, route, pair, ldy, yoff, parts) = push!(routes, (w, T, route))
+    # The route of the target's projections in a chunk of `T` positions: the one route `routes` records for them at
+    # `T`, or `:cols` without chunk products. A chunk replayed from a recorded graph runs no host code, so the route
+    # is the one recorded with the graph (the state records its chunks as it is made, or at their first run).
+    function chunk_route(m, T)
+        projections = [only(first(layer).block.proj) for kind in m.kinds for layer in kind]
+        rs = unique(r for (w, Tw, r) in routes if Tw == T && any(p -> p === w, projections))
+        A.has_chunk_matmul(A.get_backend(m.ids0)) || (isempty(rs) ? (return :cols) : error("cols_project! recorded $rs"))
+        length(rs) == 1 || error("the target's projections at $T columns took the routes $rs")
+        return only(rs)
+    end
     # With `wrong`, the drafter proposes a wrong token after `cyc[4]`, so a cycle whose walk passes it keeps part of its
     # draft and rolls the rest back. Its walk then skips `cyc[5]`, so its rows fall for at most 14 rows: no threshold
     # cuts it at 14.
-    for (wrong, lengths) in ((false, 1:n), (true, [1:13; n]))
-        r = rigged_pair(DevArray; nctx, wrong, lifts = range(7, 0.1; length = 15), block_size = 16, edit! = attention_inputs!)
-        st = ModelState(r.m, DevArray; nctx, chunk, capture = r.head.target_layers)
-        ds = DFlashState(r.head, r.m; ctx = nctx, chunk)
-        sp = Speculator(r.m, r.head, st, ds; nmax = n)
-        ref = ModelState(r.m, DevArray; nctx, chunk)
-        prompt = [r.cyc[3], r.cyc[15]]
-        AnviLLM.start!(sp, prompt)
-        prefill!(ref, r.m, prompt)
-        # Each length in turn: a cycle whose walk can be cut there is cut there by `p_min`, set from the walk's
-        # probabilities read beforehand (the cycle drafts the same block again); any other cycle is cut to no draft.
-        todo = collect(lengths)
-        rolled = Ref(0)
-        blocks = Dict(p => (length(prompt), p + 1) for p in 0:(length(prompt) - 1))
-        memo, tabs = Dict{Any, Any}(), IdDict{Any, Any}()
-        for _ in 1:300
-            isempty(todo) && break
-            sp.p_min = 0
-            AnviLLM.drafter_propose!(sp, r.head, n)
-            _, probs = walk_values(ds, n)
-            θ = cut_threshold(probs, first(todo))
-            j = isnothing(θ) ? 0 : popfirst!(todo)
-            sp.p_min = something(θ, cut_threshold(probs, 0))
-            pos0, d0, a0 = sp.n, sp.drafted, sp.accepted
-            AnviLLM.cycle!(sp)
-            k, a = sp.drafted - d0, sp.accepted - a0
-            @test k == j
-            @test sp.n == pos0 + a + 1
-            @test ds.valid[] == sp.n
-            # A block of the verification's `k + 1` positions holding the kept tokens, then token 511 (in no draft) at
-            # the rolled-back positions, which the next block writes again. A chunk's length picks its products' route
-            # (on a GPU, the tile multiplies of `Float16` parts above `COLS_MAX` positions), so only a block of the
-            # same length stores the same bits.
-            prefill!(ref, r.m, [sp.history[(pos0 + 1):(pos0 + a + 1)]; fill(511, k - a)], pos0)
-            @test isempty(differing(sp, ref))
-            # Independently of `ref`, each cell lies within the bound of the route its own block took.
-            for i in 0:a
-                blocks[pos0 + i] = (k + 1, i + 1)
+    seen = Set{Tuple{Int, Symbol}}()    # the column count and route of every verification block
+    B.with_product_hook(hook) do
+        for (wrong, lengths) in ((false, 1:n), (true, [1:13; n]))
+            empty!(routes)
+            r = rigged_pair(DevArray; nctx, wrong, lifts = range(7, 0.1; length = 15), block_size = 16, edit! = attention_inputs!)
+            st = ModelState(r.m, DevArray; nctx, chunk, capture = r.head.target_layers)
+            ds = DFlashState(r.head, r.m; ctx = nctx, chunk)
+            sp = Speculator(r.m, r.head, st, ds; nmax = n)
+            ref = ModelState(r.m, DevArray; nctx, chunk)
+            prompt = [r.cyc[3], r.cyc[15]]
+            AnviLLM.start!(sp, prompt)
+            route0 = chunk_route(r.m, length(prompt))
+            prefill!(ref, r.m, prompt)
+            # Each length in turn: a cycle whose walk can be cut there is cut there by `p_min`, set from the walk's
+            # probabilities read beforehand (the cycle drafts the same block again); any other cycle is cut to no draft.
+            todo = collect(lengths)
+            rolled = Ref(0)
+            blocks = Dict(p => (length(prompt), p + 1, route0) for p in 0:(length(prompt) - 1))
+            memo, tabs = Dict{Any, Any}(), IdDict{Any, Any}()
+            last_block = (0, 0)
+            for _ in 1:300
+                isempty(todo) && break
+                sp.p_min = 0
+                AnviLLM.drafter_propose!(sp, r.head, n)
+                _, probs = walk_values(ds, n)
+                θ = cut_threshold(probs, first(todo))
+                j = isnothing(θ) ? 0 : popfirst!(todo)
+                sp.p_min = something(θ, cut_threshold(probs, 0))
+                pos0, d0, a0 = sp.n, sp.drafted, sp.accepted
+                AnviLLM.cycle!(sp)
+                route = chunk_route(r.m, j + 1)
+                k, a = sp.drafted - d0, sp.accepted - a0
+                @test k == j
+                @test sp.n == pos0 + a + 1
+                @test ds.valid[] == sp.n
+                push!(seen, (k + 1, route))
+                # A block of the verification's `k + 1` positions holding the kept tokens, then token 511 (in no draft)
+                # at the rolled-back positions, which the next block writes again. A chunk's length picks its products'
+                # route (on a GPU, the tile multiplies of `Float16` parts above `COLS_MAX` positions), so only a block of
+                # the same length stores the same bits.
+                prefill!(ref, r.m, [sp.history[(pos0 + 1):(pos0 + a + 1)]; fill(511, k - a)], pos0)
+                @test isempty(differing(sp, ref))
+                # Independently of `ref`, each cell lies within the bound of the route its own block took.
+                for i in 0:a
+                    blocks[pos0 + i] = (k + 1, i + 1, route)
+                end
+                cell_ratio!(worst, sp, r.m, blocks, memo, tabs)
+                last_block = (pos0, a)
+                0 < k && a < k && (rolled[] += 1)
             end
-            worst[] = max(worst[], cell_ratio(sp, r.m, blocks, memo, tabs))
-            0 < k && a < k && (rolled[] += 1)
+            @test isempty(todo)
+            @test wrong == (rolled[] > 0)
+            @test all(c -> maximum(abs, Array(c.k)) > 0 && maximum(abs, Array(c.v)) > 0, caches(st))
+            # The drafter's sliding ring wrapped.
+            @test sp.n > 2 * ds.caches[1].nslots
+            # A key moved by twice its bound fails the bound check.
+            p = sp.n - 1
+            c = first(caches(st))
+            want = memo[(1, sp.history[p + 1], p, blocks[p]...)]
+            got = cell_values(Array(c.k), Array(c.v), c, p)
+            @test last(B.within(got, want))
+            got[1] += 2 * want[1].e
+            @test !last(B.within(got, want))
+            # The last block (16 columns) again, one position per chunk, fails the bitwise check where that takes
+            # another route (the tile multiplies against `:cols`); without chunk products, a token changed at its
+            # last kept position does.
+            pos0, a = last_block
+            @test blocks[pos0][1] == n + 1
+            if A.has_chunk_matmul(A.get_backend(r.m.ids0))
+                @test blocks[pos0][3] === :tile
+                for i in 0:a
+                    prefill!(ref, r.m, sp.history[(pos0 + i + 1):(pos0 + i + 1)], pos0 + i)
+                end
+            else
+                prefill!(ref, r.m, [511], pos0 + a)
+            end
+            @test !isempty(differing(sp, ref))
+            foreach(release!, (sp, st, ds, ref))
+            release!(r.head)
+            release!(r.m)
         end
-        # A key moved by twice its bound fails the check.
-        p = sp.n - 1
-        c = first(caches(st))
-        want = memo[(1, sp.history[p + 1], p, blocks[p]...)]
-        got = cell_values(Array(c.k), Array(c.v), c, p)
-        @test last(B.within(got, want))
-        got[1] += 2 * want[1].e
-        @test !last(B.within(got, want))
-        @test isempty(todo)
-        @test wrong == (rolled[] > 0)
-        @test all(c -> maximum(abs, Array(c.k)) > 0 && maximum(abs, Array(c.v)) > 0, caches(st))
-        # The drafter's sliding ring wrapped.
-        @test sp.n > 2 * ds.caches[1].nslots
-        foreach(release!, (sp, st, ds, ref))
-        release!(r.head)
-        release!(r.m)
     end
-    @info "largest cell error / bound" worst[]
-    @test 0 < worst[] <= 1
+    @info "largest cell error / bound, by route" worst
+    @test all(r -> 0 < r <= 1, values(worst))
+    if A.has_chunk_matmul(DEV_BACKEND)
+        long = [route for (T, route) in seen if T > A.COLS_MAX]
+        @test !isempty(long) && all(==(:tile), long)
+        @test haskey(worst, :tile)
+    else
+        @test keys(worst) == Set([:cols])
+    end
+    @test haskey(worst, :cols)
 end
 
 # 0.5 is the `p_min` that bench/dflash/stop_rule.jl chose on Muse Glimmer 1.5's recorded cycles, on a plateau where
