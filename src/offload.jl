@@ -516,7 +516,7 @@ function read_loop(rd::DiskReader, u::Uploader)
         buf = store.staging[i]
         t0 = time_ns()
         read_expert!(store, r.src, r.gate_len, r.up_len, r.down_len, buf)
-        nothing
+        check_read_bf16(store, r, buf)
         handoff = time_ns()
         p = pointer(buf)
         r_up = UploadRequest(r.pool, r.slot, r.key, p, p + r.gate_len, p + r.gate_len + r.up_len, r.gate_len, r.up_len, r.down_len, r.demand, i, r.t_submit, Int(handoff), Int(handoff - t0))
@@ -1843,7 +1843,7 @@ function build_offload(f::GGUFForge.GGUFFile, to_device, cache_bytes::Integer, t
     if isnothing(store)
         checks = expert_checks(f, blocks, layers, backend)
         for (l, t) in enumerate(layers), i in 1:3
-            nothing
+            isnothing(checks[l][i]) || check_bf16_range(t[i][1], checks[l][i])
         end
     end
     g1, u1 = layers[1][1], layers[1][2]
