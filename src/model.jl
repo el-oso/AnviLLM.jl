@@ -524,7 +524,7 @@ function build_state(
     buf = NamedTuple{names}(map(n -> to_device(zeros(lens[n]...)), names))
     return ModelState(
         states, buf, z(m.streams * m.nembd), z(ncopies * m.nembd), z(m.streams * m.nembd), z(m.output.w.M), to_device(Int32[0]), to_device(Int32[0]),
-        z(GREEDY_GROUPS), to_device(zeros(Int32, GREEDY_GROUPS)), Int(nctx), persistent ? GridSync(to_device) : nothing,
+        z(GREEDY_GROUPS * max(1, Int(chunk))), to_device(zeros(Int32, GREEDY_GROUPS * max(1, Int(chunk)))), Int(nctx), persistent ? GridSync(to_device) : nothing,
         graphs ? StepGraphs(m, get_backend(m.ids0)) : nothing,
         iszero(chunk) ? nothing : prefill_buffers(m, to_device, Int(chunk), Int(prefill_parts); cache_k, cache_v, nctx = Int(nctx), capture = collect(Int, capture)),
         make_aux(m.host, m, to_device, Int(nctx)),

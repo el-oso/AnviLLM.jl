@@ -459,3 +459,24 @@ end
     resample!(out, xd, s, mask)
     @test Int(Array(out)[1]) in allowed
 end
+
+@testitem "greedy_rows! picks each row's argmax as greedy! does, ties to the lower index" setup = [Dev] begin
+    using AnviLLM, Random
+    rng = Xoshiro(5)
+    V, n = 202048, 16
+    L = randn(rng, Float32, V, n)
+    L[[7, 7 + 4096 * 3], 2] .= 9.0f0         # a tie across workgroup shares
+    L[:, 3] .= -Inf32                         # every value -Inf
+    L[100, 4] = NaN32; L[101, 4] = 50.0f0     # a NaN does not win
+    st = (bestv = DevArray(zeros(Float32, n * AnviLLM.GREEDY_GROUPS)), besti = DevArray(zeros(Int32, n * AnviLLM.GREEDY_GROUPS)))
+    out = DevArray(zeros(Int32, n))
+    AnviLLM.greedy_rows!(out, DevArray(vec(L)), V, n, st.bestv, st.besti)
+    one = map(1:n) do i
+        o = DevArray(zeros(Int32, 1))
+        AnviLLM.greedy!(o, DevArray(L[:, i]), st.bestv, st.besti)
+        Array(o)[1]
+    end
+    @test Array(out) == one
+    @test Array(out)[2] == 6
+    @test_throws "scratch" AnviLLM.greedy_rows!(out, DevArray(vec(L)), V, n, st.bestv[1:10], st.besti)
+end
