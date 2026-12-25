@@ -378,7 +378,7 @@ end
         # their matmul scratch.
         rings = sum(c -> c.nslots < ctx ? sizeof(c.k) + sizeof(c.v) : 0, ds.caches)
         @test rings > 0
-        state = nbytes(ds.caches) + nbytes((ds.g, ds.k, ds.v, ds.pos, ds.packed)) + nbytes(ds.blk) + sizeof(st.pre.cap)
+        state = nbytes(ds.caches) + nbytes((ds.g, ds.k, ds.pos, ds.packed)) + nbytes(ds.blk) + sizeof(st.pre.cap)
         # Those are all of the drafter state's arrays but its host records.
         @test nbytes(ds) == state - sizeof(st.pre.cap) + nbytes(ds.slot_pos)
         @test S.state_bytes(with, ctx) - S.state_bytes(base, ctx) == state + snapshots * rings

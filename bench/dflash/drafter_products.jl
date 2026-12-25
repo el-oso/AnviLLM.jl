@@ -6,8 +6,8 @@
 #
 #   PRODUCT set name fmt K M T path kernels µs bytes floor_µs ratio
 #
-# `set` is drafter (the 9 layer products, the head and the selector's hidden table), inject (the fc; the k and v of
-# every layer are the drafter's k and v) or glimmer (the target's 6 distinct shapes). `path` is `matmul` for every T
+# `set` is drafter (the 9 layer products, the head and the selector's hidden table), inject (the fc and the kv
+# product, each layer's keys and values in one) or glimmer (the target's 6 distinct shapes). `path` is `matmul` for every T
 # and `cols` (`matvec_cols!`) for T <= COLS_MAX; the down product's `cols` input is the precomputed `silu_glu.(gate, up)`
 # and its `matmul` input the fused pair form. `kernels` lists the kernel labels one call launches with their counts.
 # `µs` is the median of 50 calls, each between two device synchronizations, after 5 warm calls. `floor_µs` is `bytes`
@@ -67,12 +67,12 @@ function product_list(f, m, head, to_device)
         ("conv_proj", L.attn_conv_proj), ("q", L.q), ("k", L.k), ("o", L.o), ("gate", L.gate), ("down", L.down),
         ("head", head.output), ("selector", head.selector.hidden),
     ]
-    inject = [("fc", head.fc)]
-    # Inject's k and v, which the drafter set holds as its k: layer 1's v has its k's shape and every layer's k and v its (K, M).
-    (L.v.fmt, L.v.K, L.v.M) == (L.k.fmt, L.k.K, L.k.M) || error("the drafter's v is not the shape of its k")
-    for (i, l) in enumerate(head.layers), n in (:k, :v)
-        w = getproperty(l.mats, n)
-        (w.K, w.M) == (L.k.K, L.k.M) || error("layer $i's $n is $(w.K) by $(w.M), not the size of layer 1's k")
+    # Inject's products: the fc and every layer's kv, which all have layer 1's shape.
+    isnothing(L.kv) && error("the drafter's layer 1 has no kv: its q, k and v differ in format or width")
+    inject = [("fc", head.fc), ("kv", L.kv)]
+    for (i, l) in enumerate(head.layers)
+        w = l.mats.kv
+        !isnothing(w) && (w.fmt, w.K, w.M) == (L.kv.fmt, L.kv.K, L.kv.M) || error("layer $i's kv is not the shape of layer 1's")
     end
     q(name) = AnviLLM.QWeight(f, name, to_device)
     glimmer = [

@@ -331,7 +331,6 @@ struct DFlashState{C <: Tuple, A, P, I, B <: NamedTuple}
     caches::C
     g::A
     k::A
-    v::A
     packed::P
     pos::I
     blk::B
@@ -370,9 +369,9 @@ function DFlashState(head::DFlashHead, target::Model; ctx::Integer, chunk::Integ
             ns = iszero(L.window) ? Int(ctx) : min(Int(ctx), L.window + Int(chunk) - 1)
             KVCache(kv_array(td, cache_k, head.headdim, head.nkv * ns), kv_array(td, cache_v, head.headdim, head.nkv * ns), ns)
         end
-        scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk), (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...))
+        scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk), injected_weights(head))
         DFlashState(
-            caches, td(zeros(Float32, chunk * E)), td(zeros(Float32, chunk * nk)), td(zeros(Float32, chunk * nk)),
+            caches, td(zeros(Float32, chunk * E)), td(zeros(Float32, chunk * 2nk)),
             td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head, chunk), [fill(-1, c.nslots) for c in caches], Ref(0), Ref(0), Int(ctx), Int(chunk), head.topk,
         )
     end
@@ -385,7 +384,7 @@ Frees the state's device memory now.
 """
 function release!(ds::DFlashState)
     backend = get_backend(ds.g)
-    foreach(free_arrays!, (ds.caches, ds.g, ds.k, ds.v, ds.packed, ds.pos, values(ds.blk)...))
+    foreach(free_arrays!, (ds.caches, ds.g, ds.k, ds.packed, ds.pos, values(ds.blk)...))
     settle_frees!(backend)
     return nothing
 end
@@ -402,7 +401,8 @@ pos + T - 1` to `ds.caches`. `feats` holds `T` columns of `head.fc.K` values: th
 inputs at `head.target_layers`, concatenated in that order, of each position. Each column goes
 through `fc` and the encoder norm; every layer's `attn_k` and `attn_v` then read the result with
 no layer norm or convolution, the keys are normed per head and rotated at their own position, and
-the values are stored as they are. All `T` columns are multiplied at once. `T` must be at most
+the values are stored as they are. All `T` columns are multiplied at once, the keys and values of
+a layer with `mats.kv` in one product. `T` must be at most
 `ds.chunk` and `pos + T` at most `ds.ctx`.
 
 When `pos` is at most `ds.valid[]`, the written positions continue the sequence and
@@ -415,19 +415,17 @@ function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVec{Float32}, po
     0 < T <= ds.chunk || throw(ArgumentError(lazy"T = $T must be in 1:$(ds.chunk)"))
     0 <= pos && pos + T <= ds.ctx || throw(ArgumentError(lazy"positions $pos:$(pos + T - 1) are not within the state's $(ds.ctx) positions"))
     length(feats) == T * head.fc.K || throw(DimensionMismatch(lazy"feats has $(length(feats)) values, not $T columns of $(head.fc.K)"))
-    E, nk, hd = head.nembd, head.nkv * head.headdim, head.headdim
+    E, nk = head.nembd, head.nkv * head.headdim
     g = prefix(ds.g, E * T)
     scratch = (; packed = ds.packed, act = nothing, few = ds.blk.few)
     dflash_product!(g, head.fc, feats, T, scratch; prefer)
     rmsnorm!(g, g, head.enc_norm, head.eps, E)
     positions = prefix(ds.pos, T)
     copyto!(positions, Int32.(pos:(pos + T - 1)))
-    kb, vb = prefix(ds.k, nk * T), prefix(ds.v, nk * T)
+    kvb = prefix(ds.k, 2nk * T)
+    prev = nothing
     for (L, c) in zip(head.layers, ds.caches)
-        dflash_product!(kb, L.mats.k, g, T, scratch; prefer)
-        dflash_product!(vb, L.mats.v, g, T, scratch; prefer)
-        # No query heads: the keys are normed and rotated into the cache, the values stored as they are.
-        launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, head.nkv, hd, false, 1.0f0)
+        prev = inject_kv!(kvb, L, c, prev, g, positions, head, scratch, prefer)
     end
     for (record, c) in zip(ds.slot_pos, ds.caches), p in pos:(pos + T - 1)
         record[p % c.nslots + 1] = p
@@ -436,6 +434,32 @@ function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVec{Float32}, po
     pos <= ds.valid[] && (ds.valid[] = pos + T)
     return ds
 end
+
+# Layer `L`'s keys and values of the `T` columns of `g` into its cache `c`, the keys normed and rotated at `positions`,
+# the values stored as they are. With `L.mats.kv`, one product writes each column's `nk` keys followed by its `nk`
+# values into `kvb`, reusing the few-column activations of `prev`, the previous layer's `kv` product of the same `g`,
+# where `few_stored` allows; without it, products of `k` and `v` write the keys of all columns, then their values.
+# Returns the `kv` multiplied, or `nothing`.
+function inject_kv!(kvb, L, c, prev, g, positions, head, scratch, prefer)
+    hd, T = head.headdim, length(positions)
+    nk = head.nkv * hd
+    # No query heads in either launch.
+    if isnothing(L.mats.kv)
+        kb, vb = view(kvb, 1:(nk * T)), view(kvb, (nk * T + 1):(2nk * T))
+        dflash_product!(kb, L.mats.k, g, T, scratch; prefer)
+        dflash_product!(vb, L.mats.v, g, T, scratch; prefer)
+        launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, head.nkv, hd, false, 1.0f0)
+        return nothing
+    end
+    stored = !isnothing(prev) && few_stored(prev, L.mats.kv, T, get_backend(kvb), prefer)
+    dflash_product!(kvb, L.mats.kv, g, T, scratch; prefer, stored)
+    launch_attn_heads!(kvb, kvb, kvb, 0, 0, nk, 2nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, head.nkv, hd, false, 1.0f0)
+    return L.mats.kv
+end
+
+# The weights `inject!` multiplies: `fc`, then each layer's `kv`, or its `k` and `v` where it has no `kv`.
+injected_weights(head::DFlashHead) =
+    (head.fc, (w for L in head.layers for w in (isnothing(L.mats.kv) ? (L.mats.k, L.mats.v) : (L.mats.kv,)))...)
 
 """
     truncate_injected!(ds::DFlashState, len) -> ds
@@ -561,7 +585,7 @@ function block_buffers(td, head::DFlashHead, chunk::Integer)
     weights = (head.output, head.selector.hidden, (w for L in head.layers for w in values(L.mats) if !isnothing(w))...)
     scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, T), weights)
     ff_in = maximum(L -> L.mats.down.K, head.layers)
-    injected = (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...)
+    injected = injected_weights(head)
     few = max(few_scratch(weights, T), few_scratch(injected, min(chunk, last(FEW_COLS))))
     nspan = cld(head.output.M, TOPK_SPAN)
     f32(len) = td(zeros(Float32, len))
