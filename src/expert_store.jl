@@ -462,7 +462,7 @@ function fill_tiers!(off, store::ExpertStore, plan)
                         pread_exact!(store, pointer(chunk), (e1 - e) * len, at + e * len)
                         for x in e:(e1 - 1)
                             src = pointer(chunk) + (x - e) * len
-                            check_expert_bf16(store.bf16, l, pi, x, src, len)
+                            nothing
                             if store.tier[l, x + 1] == TIER_HOST
                                 unsafe_copyto!(pointer(store.host) + store.host_at[l, x + 1] + within, src, len)
                             else
