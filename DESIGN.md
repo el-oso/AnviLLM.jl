@@ -1759,7 +1759,9 @@ part of the split is always 0. The one-part product is bitwise equal to the two-
 emulation and on the R9700. Two tile multiplies per step, by the activations' two parts, add
 straight into the lane's sums. On a backend whose tile products split weights into `Float16` parts
 (`has_mma_tile`, gfx12), loading a BF16 weight the products take (`QWeight(f, name, to_device)`, the fused
-`QWeight(f, names, to_device)`, `projections`, `output_rows`) refuses a magnitude of
+`QWeight(f, names, to_device)`, `projections`, `output_rows`, and the experts of `ExpertOffload` and `ExpertStore`
+when their bytes are read from the file: at load without a store, at `fill_tiers!` for the static and host tiers, at
+each miss for the disk tier) refuses a magnitude of
 65504 or more, or a NaN; tables read by rows only (an untied `token_embd`, the drafter's selector tables)
 are not checked, and other backends check nothing.
 

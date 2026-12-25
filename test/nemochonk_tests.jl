@@ -1075,7 +1075,7 @@ end
             lens = fill(len, L)
             store = AnviLLM.ExpertStore(
                 FakeBackend(), path, open(path), at, at .+ len * E, at .+ 2 * len * E, lens, lens, lens, tier, host_at,
-                zeros(UInt8, nhost), [zeros(UInt8, 3 * len) for _ in 1:2], false,
+                zeros(UInt8, nhost), [zeros(UInt8, 3 * len) for _ in 1:2], false, fill((nothing, nothing, nothing), L),
             )
         end
         u = AnviLLM.Uploader(FakeBackend(), mail.tab; store, trace)

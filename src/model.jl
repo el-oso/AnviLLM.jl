@@ -8,9 +8,10 @@
 
 A weight matrix on the device: `M` rows of `K` values in quantization format `fmt`. On a backend whose tile products
 split each weight into `Float16` parts (`has_mma_tile`), loading a BF16 weight the products take from a GGUF file
-(`QWeight(f, name, to_device)`, the fused `QWeight(f, names, to_device)`, `projections`, `output_rows`) refuses a
-magnitude of 65504 or more, or NaN; tables read by rows only pass `products = false`. On other backends, and in this
-constructor, from data already on the device, nothing is checked.
+(`QWeight(f, name, to_device)`, the fused `QWeight(f, names, to_device)`, `projections`, `output_rows`, and the experts of
+`ExpertOffload`, as they are read from the file) refuses a magnitude of 65504 or more, or NaN; tables read by rows only
+pass `products = false`. On other backends, and in this constructor, from data already on the device, nothing is
+checked.
 """
 struct QWeight{W, F <: AbstractQuantFormat}
     data::W
