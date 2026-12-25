@@ -1,0 +1,102 @@
+ab7969d Few-column BF16 unit; conv adds into x
+vr 25 dec 2026 21:57:56 CET
+pathof(AnviLLM) = /home/el_oso/Documents/claude/AnviLLM-t2/src/AnviLLM.jl
+LOAD Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf: 46.3 s
+MEM after loading the target: host peak 1.41 GiB, anon 1.26 GiB, file 0.06 GiB; VRAM used 15679 MB (amd-smi)
+LOAD dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf: 4.7 s
+MEM after loading the drafter: host peak 1.58 GiB, anon 1.38 GiB, file 0.07 GiB; VRAM used 17505 MB (amd-smi)
+ROUTE drafter conv_proj BF16Format 6656 1664 1 tile 134.2 22151168 34.6 3.88
+ROUTE drafter conv_proj BF16Format 6656 1664 1 cols 52.5 22151168 34.6 1.52
+ROUTE drafter conv_proj BF16Format 6656 1664 2 tile 139.5 22151168 34.6 4.03
+ROUTE drafter conv_proj BF16Format 6656 1664 2 cols 55.9 22151168 34.6 1.62
+ROUTE drafter conv_proj BF16Format 6656 1664 3 tile 138.6 22151168 34.6 4.00
+ROUTE drafter conv_proj BF16Format 6656 1664 3 cols 65.7 22151168 34.6 1.90
+ROUTE drafter conv_proj BF16Format 6656 1664 3 few 64.4 22151168 34.6 1.86
+ROUTE drafter conv_proj BF16Format 6656 1664 4 tile 139.0 22151168 34.6 4.02
+ROUTE drafter conv_proj BF16Format 6656 1664 4 cols 74.6 22151168 34.6 2.15
+ROUTE drafter conv_proj BF16Format 6656 1664 4 few 64.0 22151168 34.6 1.85
+ROUTE drafter conv_proj BF16Format 6656 1664 5 tile 139.8 22151168 34.6 4.04
+ROUTE drafter conv_proj BF16Format 6656 1664 5 cols 103.0 22151168 34.6 2.98
+ROUTE drafter conv_proj BF16Format 6656 1664 5 few 64.2 22151168 34.6 1.86
+ROUTE drafter conv_proj BF16Format 6656 1664 6 tile 139.5 22151168 34.6 4.03
+ROUTE drafter conv_proj BF16Format 6656 1664 6 cols 115.1 22151168 34.6 3.32
+ROUTE drafter conv_proj BF16Format 6656 1664 6 few 64.5 22151168 34.6 1.86
+ROUTE drafter conv_proj BF16Format 6656 1664 7 tile 140.7 22151168 34.6 4.07
+ROUTE drafter conv_proj BF16Format 6656 1664 7 cols 149.7 22151168 34.6 4.32
+ROUTE drafter conv_proj BF16Format 6656 1664 7 few 64.8 22151168 34.6 1.87
+ROUTE drafter conv_proj BF16Format 6656 1664 8 tile 140.2 22151168 34.6 4.05
+ROUTE drafter conv_proj BF16Format 6656 1664 8 cols 155.9 22151168 34.6 4.50
+ROUTE drafter conv_proj BF16Format 6656 1664 8 few 64.8 22151168 34.6 1.87
+ROUTE drafter conv_proj BF16Format 6656 1664 9 tile 140.0 22151168 34.6 4.04
+ROUTE drafter conv_proj BF16Format 6656 1664 9 cols 172.2 22151168 34.6 4.97
+ROUTE drafter conv_proj BF16Format 6656 1664 9 few 66.2 22151168 34.6 1.91
+ROUTE drafter conv_proj BF16Format 6656 1664 10 tile 140.7 22151168 34.6 4.07
+ROUTE drafter conv_proj BF16Format 6656 1664 10 cols 175.2 22151168 34.6 5.06
+ROUTE drafter conv_proj BF16Format 6656 1664 10 few 64.9 22151168 34.6 1.87
+ROUTE drafter conv_proj BF16Format 6656 1664 11 tile 140.0 22151168 34.6 4.04
+ROUTE drafter conv_proj BF16Format 6656 1664 11 cols 170.1 22151168 34.6 4.92
+ROUTE drafter conv_proj BF16Format 6656 1664 11 few 63.3 22151168 34.6 1.83
+ROUTE drafter conv_proj BF16Format 6656 1664 12 tile 130.8 22151168 34.6 3.78
+ROUTE drafter conv_proj BF16Format 6656 1664 12 cols 177.0 22151168 34.6 5.11
+ROUTE drafter conv_proj BF16Format 6656 1664 12 few 63.5 22151168 34.6 1.84
+ROUTE drafter conv_proj BF16Format 6656 1664 13 tile 130.3 22151168 34.6 3.76
+ROUTE drafter conv_proj BF16Format 6656 1664 13 cols 205.0 22151168 34.6 5.92
+ROUTE drafter conv_proj BF16Format 6656 1664 13 few 63.5 22151168 34.6 1.83
+ROUTE drafter conv_proj BF16Format 6656 1664 14 tile 130.9 22151168 34.6 3.78
+ROUTE drafter conv_proj BF16Format 6656 1664 14 cols 209.5 22151168 34.6 6.05
+ROUTE drafter conv_proj BF16Format 6656 1664 14 few 63.5 22151168 34.6 1.83
+ROUTE drafter conv_proj BF16Format 6656 1664 15 tile 129.9 22151168 34.6 3.75
+ROUTE drafter conv_proj BF16Format 6656 1664 15 cols 251.0 22151168 34.6 7.25
+ROUTE drafter conv_proj BF16Format 6656 1664 15 few 63.8 22151168 34.6 1.84
+ROUTE drafter conv_proj BF16Format 6656 1664 16 tile 130.5 22151168 34.6 3.77
+ROUTE drafter conv_proj BF16Format 6656 1664 16 cols 256.9 22151168 34.6 7.42
+ROUTE drafter conv_proj BF16Format 6656 1664 16 few 65.8 22151168 34.6 1.90
+ROUTE drafter selector BF16Format 6656 256 1 tile 129.2 3407872 5.3 24.27
+ROUTE drafter selector BF16Format 6656 256 1 cols 41.2 3407872 5.3 7.73
+ROUTE drafter selector BF16Format 6656 256 2 tile 128.7 3407872 5.3 24.16
+ROUTE drafter selector BF16Format 6656 256 2 cols 41.3 3407872 5.3 7.76
+ROUTE drafter selector BF16Format 6656 256 3 tile 128.7 3407872 5.3 24.17
+ROUTE drafter selector BF16Format 6656 256 3 cols 46.8 3407872 5.3 8.79
+ROUTE drafter selector BF16Format 6656 256 3 few 58.8 3407872 5.3 11.04
+ROUTE drafter selector BF16Format 6656 256 4 tile 133.5 3407872 5.3 25.08
+ROUTE drafter selector BF16Format 6656 256 4 cols 48.8 3407872 5.3 9.17
+ROUTE drafter selector BF16Format 6656 256 4 few 58.9 3407872 5.3 11.07
+ROUTE drafter selector BF16Format 6656 256 5 tile 133.6 3407872 5.3 25.09
+ROUTE drafter selector BF16Format 6656 256 5 cols 52.4 3407872 5.3 9.85
+ROUTE drafter selector BF16Format 6656 256 5 few 59.1 3407872 5.3 11.10
+ROUTE drafter selector BF16Format 6656 256 6 tile 134.1 3407872 5.3 25.18
+ROUTE drafter selector BF16Format 6656 256 6 cols 51.6 3407872 5.3 9.69
+ROUTE drafter selector BF16Format 6656 256 6 few 59.1 3407872 5.3 11.10
+ROUTE drafter selector BF16Format 6656 256 7 tile 134.4 3407872 5.3 25.23
+ROUTE drafter selector BF16Format 6656 256 7 cols 55.9 3407872 5.3 10.50
+ROUTE drafter selector BF16Format 6656 256 7 few 59.7 3407872 5.3 11.22
+ROUTE drafter selector BF16Format 6656 256 8 tile 134.2 3407872 5.3 25.21
+ROUTE drafter selector BF16Format 6656 256 8 cols 58.2 3407872 5.3 10.94
+ROUTE drafter selector BF16Format 6656 256 8 few 59.5 3407872 5.3 11.18
+ROUTE drafter selector BF16Format 6656 256 9 tile 134.2 3407872 5.3 25.20
+ROUTE drafter selector BF16Format 6656 256 9 cols 65.1 3407872 5.3 12.23
+ROUTE drafter selector BF16Format 6656 256 9 few 59.6 3407872 5.3 11.20
+ROUTE drafter selector BF16Format 6656 256 10 tile 134.7 3407872 5.3 25.29
+ROUTE drafter selector BF16Format 6656 256 10 cols 65.7 3407872 5.3 12.34
+ROUTE drafter selector BF16Format 6656 256 10 few 59.5 3407872 5.3 11.17
+ROUTE drafter selector BF16Format 6656 256 11 tile 134.4 3407872 5.3 25.24
+ROUTE drafter selector BF16Format 6656 256 11 cols 67.0 3407872 5.3 12.59
+ROUTE drafter selector BF16Format 6656 256 11 few 59.3 3407872 5.3 11.13
+ROUTE drafter selector BF16Format 6656 256 12 tile 133.8 3407872 5.3 25.12
+ROUTE drafter selector BF16Format 6656 256 12 cols 64.9 3407872 5.3 12.18
+ROUTE drafter selector BF16Format 6656 256 12 few 57.1 3407872 5.3 10.72
+ROUTE drafter selector BF16Format 6656 256 13 tile 125.0 3407872 5.3 23.48
+ROUTE drafter selector BF16Format 6656 256 13 cols 68.9 3407872 5.3 12.93
+ROUTE drafter selector BF16Format 6656 256 13 few 57.1 3407872 5.3 10.72
+ROUTE drafter selector BF16Format 6656 256 14 tile 125.1 3407872 5.3 23.50
+ROUTE drafter selector BF16Format 6656 256 14 cols 69.7 3407872 5.3 13.10
+ROUTE drafter selector BF16Format 6656 256 14 few 57.4 3407872 5.3 10.77
+ROUTE drafter selector BF16Format 6656 256 15 tile 125.6 3407872 5.3 23.58
+ROUTE drafter selector BF16Format 6656 256 15 cols 73.4 3407872 5.3 13.79
+ROUTE drafter selector BF16Format 6656 256 15 few 57.3 3407872 5.3 10.75
+ROUTE drafter selector BF16Format 6656 256 16 tile 125.2 3407872 5.3 23.52
+ROUTE drafter selector BF16Format 6656 256 16 cols 75.1 3407872 5.3 14.09
+ROUTE drafter selector BF16Format 6656 256 16 few 57.4 3407872 5.3 10.78
+route_products rc=0
+vr 25 dec 2026 21:59:24 CET
+rc=0

@@ -381,8 +381,8 @@ end
     @test length(AnviLLM.PRODUCT_ROUTES) == 16 * length(shapes)
     @test all(s -> all(T -> haskey(AnviLLM.PRODUCT_ROUTES, (s..., T)), 1:16), shapes)
     @test (:Q4KFormat, 6656, 202048) in shapes
-    # `cols_project!` at 9 to 16 columns is faster than the tile product on the BF16 6656 × 256 weight.
-    @test all(T -> (r = AnviLLM.PRODUCT_ROUTES[(:BF16Format, 6656, 256, T)]; r.route === :cols), 9:16)
+    # At 9 to 16 columns the tile product is not the fastest path for the BF16 6656 × 256 weight.
+    @test all(T -> (r = AnviLLM.PRODUCT_ROUTES[(:BF16Format, 6656, 256, T)]; r.route !== :tile), 9:16)
     # Shapes and column counts with no entry: cols up to COLS_MAX, then the tile product.
     @test AnviLLM.product_route(q4k(256, 512), 8, FewBackend()) === :cols
     @test AnviLLM.product_route(q4k(256, 512), 9, FewBackend()) === :tile
