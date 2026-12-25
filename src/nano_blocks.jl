@@ -45,6 +45,10 @@ nc_products(moe::LatentMoE, chunk, parts) = (
     (moe.up_exps, moe.k * chunk, parts), (moe.down_exps, moe.k * chunk, parts), nc_products(moe.shared, chunk, parts)...,
 )
 chunk_packed(b::NCBlock, chunk, parts) = maximum(((w, cols, p),) -> matmul_scratch_length(w.fmt, w.K, cols; parts = p), nc_products(b.ffn, chunk, parts); init = 0)
+few_weights(b::NCBlock) = nc_few_weights(b.ffn)
+nc_few_weights(::Nothing) = ()
+nc_few_weights(f::ReluSqFFN) = (f.up, f.down)
+nc_few_weights(moe::LatentMoE) = (moe.router, moe.latent_down, moe.latent_up, nc_few_weights(moe.shared)...)
 
 nc_chunk_buffers(d::HouseholderDeltaNet, chunk, nctx) = hdn_buffers(d; tokens = chunk)
 nc_chunk_buffers(ia::IndexedAttention, chunk, nctx) = indexed_buffers(ia, nctx; tokens = chunk)

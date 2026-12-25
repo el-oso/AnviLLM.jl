@@ -1666,6 +1666,128 @@ had 125 GiB of host RAM (51.89 GiB of experts in host memory, 76 to 84 percent o
 hit VRAM) and Q4_K_M weights; this run has a 20 GiB scope and IQ3_M weights, with part of the
 experts read from disk. It is not a like-for-like comparison.
 
+### 3.22 The few-column product's activations (2026-12-23)
+
+`matmul_few!` (`Val(:f16x2)`, `src/quant/few.jl`) multiplies a Q4_K weight by 3 to 16 columns with
+each activation as two `Float16` parts. A pass before the product (`few_pre_kernel!`, one thread
+per 32 values of a column) stores the parts and the `Float32` sum of each 32 values in an `Int8`
+scratch of `4 T K + 4 T (K ÷ 32)` bytes: each 8 activations as their 8 first parts and then their 8
+second parts, so a lane's 32-byte load is the two operands of its tile multiplies; then the sums,
+column after column. `few_kernel!` reads the parts, and takes the minimum term of a unit as the
+row's 8 sub-block minimums times the stored sums of each of the lane's 8 columns, in `Float32`.
+The sums are added in pairs: the error of a sum enters every output of its column. With a pair
+(the gated down product) a lane issues a unit's 16 loads of parts before its first tile multiply;
+without one, each sub-block's 2 before that sub-block's.
+
+Splitting the activations inside the product kernel instead costs registers and time: that kernel
+measures 222 vector registers (6 waves per SIMD) and 211.3 µs per launch on the 6656 × 19968
+weight in the model.
+
+**In the model** (Muse Glimmer 1.5 Q4_K with its drafter, `bench/dflash/verify_kernels.jl`,
+`SHAPE_LABELS=1 DEPTHS=1024 VERIFY_T=16`, state `capture`; device time per launch, mean over the
+launches of one verify pass):
+
+| product (K × M) | launches | `few_kernel!` µs | `few_pre_kernel!` µs | sum µs |
+|---|---|---|---|---|
+| gate, up (6656 × 19968) | 104 | 170.3 | 10.5 (one per layer) | 351.1 per layer |
+| down (19968 × 6656), paired | 52 | 160.5 | 15.2 | 175.7 |
+| o (4096 × 6656) | 52 | 47.1 | 10.6 | 57.7 |
+| output (6656 × 202048) | 1 | 1466.2 | 10.5 | 1476.7 |
+
+A layer's gate and up products multiply the same activations, so the pass runs once for the two (`stored = true`
+for up, where `few_stored` holds): its launches of 3328 sub-blocks are the 52 layers' and the output's (53).
+`WALL 1024 16 capture` is 45.44 ms.
+
+**On synthetic weights** (`bench/dflash/few_ablate.jl`, 52 copies of each weight, µs per launch):
+
+| variant | 6656 × 19968 | 19968 × 6656, paired | 4096 × 6656 |
+|---|---|---|---|
+| `full` (pass and product) | 175.6 | 174.6 | 47.9 |
+| `pre` | 5.1 | 8.0 | 4.8 |
+| `step` | 172.3 | 179.9 | 42.6 |
+| `hoist` | 181.3 | 176.4 | 40.9 |
+| `stream` (weight loads only) | 132.9 | 126.4 | 31.6 |
+| `stream_x` (and the activation loads) | 178.1 | 179.8 | 47.8 |
+
+`stream_x` folds every loaded value with `xor`, so it is not a floor for the product: it costs as
+much as the product itself on the two large shapes.
+
+**`Val(:int8)`** (2026-12-24) rounds each 32 activations of a column to `Int8` with a `Float32`
+scale `dx` and stores `dx` times their sum (`few_quant_kernel!`), and follows llama.cpp's
+`mul_mat_q_few_wmma` for Q4_K: per sub-block two integer tile multiplies on the nibbles as loaded,
+`sd += dx * Float32(c * sc)` and `sm += m * sx`; per unit `acc - dmin * sm + d * sd`. A lane of a
+column past `T` loads no activations; it issues its 8 sub-blocks' loads of activations before the
+first tile multiply. With one branch on that per sub-block instead, between the tile multiplies,
+the kernel measured 236 vector registers (6 waves per SIMD) and 171.5 µs on the 6656 × 19968
+weight at T = 16.
+
+`Val(:int8)` is not the default: on Muse Glimmer 1.5 over six prompts (`bench/dflash/stepcheck.jl`,
+1024 tokens, `DRAFT_MAX` 3, 7 and 15), its routed chunks' p99 of the relative top-2 gap difference
+to plain decoding (`dgap_rel`) is 2.39e-2 against f16x2's 3.90e-4, with 49 argmax disagreements
+against 2, while every one of its products stays within its derived bound.
+
+Three rewrites of the unit that keep its products bitwise were measured against it, alternating
+in one process (6 rounds, median difference): loading each chunk's quant words once for both of
+its sub-blocks, and unpacking the 8 scales and minimums once per unit, compile to the same
+instructions (138 registers, 10 waves), because the compiler already shares those loads and
+unpackings. The `has` branch as a select on loads every lane issues takes 145 registers (9 waves)
+and moves the time by shape: −0.4 µs on 6656 × 19968 and −1.7 µs on 4096 × 6656, but +1.6 µs on
+19968 × 6656 at T = 16, and +2.8 to +2.9 µs there at T = 3 and 8. The run-to-run spread is 0.3 µs.
+
+| T = 16, gfx1201 | `Val(:int8)` | `Val(:f16x2)` (`step`) | llama.cpp `mul_mat_q_few_wmma<Q4_K,false>` |
+|---|---|---|---|
+| vector registers | 138 | 150 | 106 |
+| waves per SIMD | 10 | 9 | 12 |
+| tile multiplies per unit | 16 `iu8` | 32 `f16` | 16 `iu8` |
+| `v_cvt_*` | 72 | 272 | 73 |
+| global loads | 41 b128 + 8 b64 | 49 b128 + 8 b64 | 25 b128 + 16 b64 |
+
+µs per launch (`bench/dflash/few_ablate.jl`, `TS=3,8,16`; `int8` is the product alone on the
+scratch the pass wrote, `int8_full` the pass and the product):
+
+| T | 6656 × 19968 `int8` / `int8_full` / f16x2 `full` | 19968 × 6656, paired | 4096 × 6656 |
+|---|---|---|---|
+| 3 | 132.8 / 137.2 / 160.4 | 133.7 / 142.9 / 153.2 | 34.9 / 41.2 / 44.4 |
+| 8 | 136.2 / 140.5 / 174.7 | 136.5 / 145.4 / 168.8 | 35.7 / 42.1 / 43.8 |
+| 16 | 138.6 / 143.2 / 176.4 | 138.3 / 149.2 / 174.1 | 36.2 / 42.5 / 47.8 |
+
+### 3.23 DFlash verify and cycle against llama.cpp (2026-12-24)
+
+Muse Glimmer 1.5 30B Q4_K with its drafter, six prompts, `P_MIN=0.5`, `NTOKENS=1024`,
+`bench/dflash/cycle_breakdown.jl` and `accept.jl`. The verify chunk at T = 16 (the last token and
+15 drafts), mean of the six prompts' medians, `cycle_breakdown.jl` at `DRAFT_MAX=15`: 45.7 ms replayed
+and 47.3 ms recorded; the sweep below measures 53.1 and 54.0 ms with the earlier few-column product. With
+the drafter and the other phases (11.9 ms), the T = 16 cycle is 57.7 ms replayed and 58.8 ms
+recorded, against 66.9 and 67.2 ms.
+
+Verify time at every T (two prompts, 30 rounds, mean of the prompts' medians, replayed path):
+
+| T | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 12 | 16 |
+|---|---|---|---|---|---|---|---|---|---|
+| ms before | 29.65 | 30.33 | 32.08 | 36.07 | 40.72 | 43.28 | 48.20 | 50.31 | 53.06 |
+| ms now | 29.57 | 30.23 | 32.06 | 35.52 | 37.45 | 38.24 | 41.88 | 43.41 | 45.78 |
+
+T = 1 to 3 do not use `few_kernel!` and are unchanged to 0.3 percent; T = 5 to 16 are 8 to 15
+percent faster.
+
+Decode speed of `accept.jl dflash` (mean over the six prompts) against llama.cpp's means:
+
+| `DRAFT_MAX` | tok/s | llama.cpp tok/s | accepted drafts per cycle (AnviLLM, llama.cpp) |
+|---|---|---|---|
+| 3 | 62.35 | 63.69 | 1.866, 1.939 |
+| 7 | 70.60 | 77.33 | 2.628, 2.723 |
+| 15 | 74.97 | 81.20 | 3.070, 3.193 |
+
+Acceptance is within 4 percent of llama.cpp's at every `DRAFT_MAX`, and the first draft equals
+llama.cpp's on all 18 prompt and `DRAFT_MAX` pairs. A fixed reference-margin limit (such as 2e-3
+for a near-tie) does not decide accuracy: it is not a bound on how far two valid paths differ. The
+accuracy check is `bench/dflash/stepcheck.jl`. It measures, at
+every step of teacher-forced paths (chunks as routed, all-`:cols` chunks, DFlash cycles verifying
+against the reference tokens), the change of plain decoding's top-2 gap over its largest logit
+(`dgap_rel`) and whether the path's top token is plain's. It compares every matrix product of
+sampled chunks with its derived bound. The products gate on their bounds; the routed chunks gate
+on the spread of the all-`:cols` pairs, a statistical comparison, not a derived bound.
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,

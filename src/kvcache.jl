@@ -309,14 +309,19 @@ end
     for j in 1:32
         finite &= isfinite(x[xo + j])
     end
-    finite || nan_block!(y, yo, fmt)
+    nan_block!(y, yo, fmt, finite)
     return y
 end
 
-nan_block!(y, yo, ::Union{Q8_0Format, Q4_0Format, Q5_0Format, IQ4_NLFormat}) = put_bytes!(y, yo, NaN16)
-nan_block!(y, yo, ::Union{Q4_1Format, Q5_1Format}) = (put_bytes!(y, yo, NaN16); put_bytes!(y, yo + 2, NaN16))
+# Rewrites the block's scale (and minimum) as NaN unless `finite`, as a select rather than a
+# branch. With a branch on `finite` here, PoCL 7.2 (the CPU backend) builds `attn_heads_kernel!`
+# with a work-item loop that has no exit, and the kernel writes far outside the cache; with
+# the select it does not. On an AMD R9700 the select is no slower than the branch.
+@inline nan_scale(y, o, finite) = put_bytes!(y, o, ifelse(finite, get_bytes(Float16, y, o), NaN16))
+@inline nan_block!(y, yo, ::Union{Q8_0Format, Q4_0Format, Q5_0Format, IQ4_NLFormat}, finite) = nan_scale(y, yo, finite)
+@inline nan_block!(y, yo, ::Union{Q4_1Format, Q5_1Format}, finite) = (nan_scale(y, yo, finite); nan_scale(y, yo + 2, finite))
 # FP8 has no scale: `f8_e4m3_encode` already stores a NaN as a NaN and saturates infinities.
-nan_block!(y, yo, ::F8E4M3Format) = y
+@inline nan_block!(y, yo, ::F8E4M3Format, finite) = y
 
 """
     dequantize_kv_row!(x, fmt, src) -> x

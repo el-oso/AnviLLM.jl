@@ -26,6 +26,10 @@ const MM_NTW_E = 1
 expert_tn(E, n) = n <= 16 * E ? MM_TN_E_NARROW : MM_TN_E
 # 16-token tiles per wavefront: a wavefront takes 32 rows by `16 * MM_NTW` tokens.
 const MM_NTW = 2
+# `matmul!` of at most 16 tokens takes one 16-token tile (TN = 16, NTW = 1): every wavefront of the
+# wide tile multiplies, so at 16 tokens three quarters of its multiplies are of copies of the last
+# token. Measured on Muse Glimmer's Q4_K shapes at 16 tokens: 46.7 ms of products per call against
+# 88.9 with the wide tile (floor 23.3; bench/remeasure/cols16_kernels.jl).
 mm_workgroup(TM, TN, NTW) = TM ÷ 32 * (TN ÷ (16 * NTW)) * 32
 # Values of K per pass with `P` parts: 128 with one part, 64 with two (measured on the 31B's
 # products at 512 tokens: 464 ms against 518 with one part, 1250 against 1200 with two).
@@ -276,7 +280,7 @@ end
 
 Whether `matmul!` on `backend` multiplies all of its columns together, through `mma_tile`
 or through the backend's own `packed_matmul!`, rather than one matvec per column. Prompt
-chunks of more than `COLS_MAX` positions need it.
+chunks of more than `SHORT_MAX` positions need it.
 """
 has_chunk_matmul(backend) = mma_products(backend)
 
@@ -338,10 +342,11 @@ function matmul!(
         xp = isnothing(packed) ? similar(x, Float16, need) : packed
         if mma
             mm_pack_kernel!(backend, 256)(xp, x, pair, nothing, Int(T), fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
-            WG = mm_workgroup(MM_TM, MM_TN, MM_NTW)
+            TN, NTW = T <= 16 ? (16, 1) : (MM_TN, MM_NTW)
+            WG = mm_workgroup(MM_TM, TN, NTW)
             mm_kernel!(backend, (WG, 1))(
-                y, w, xp, nothing, nothing, fmt, Int(T), Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(MM_TN), Val(MM_NTW), backend;
-                ndrange = (cld(M, MM_TM) * WG, cld(T, MM_TN)),
+                y, w, xp, nothing, nothing, fmt, Int(T), Int(T), Int(ldy), Int(yoff), Val(Int(K)), Val(Int(M)), Val(KT), Val(Int(parts)), Val(MM_TM), Val(TN), Val(NTW), backend;
+                ndrange = (cld(M, MM_TM) * WG, cld(T, TN)),
             )
         else
             packed_matmul!(y, w, x, pair, xp, fmt, Int(K), Int(M), Int(T), KT, Int(parts), Int(ldy), Int(yoff), backend)

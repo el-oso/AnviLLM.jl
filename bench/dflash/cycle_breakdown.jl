@@ -2,7 +2,8 @@
 #
 #   julia -t 4 --project=AnviLLMServer bench/dflash/cycle_breakdown.jl TARGET DRAFTER
 #
-# Settings come from the environment (common.jl): the first DRAFT_MAX value (3), PROMPTS (the first two), NTOKENS (256).
+# Settings come from the environment (common.jl): each DRAFT_MAX value (3, 7, 15), PROMPTS (the first two), NTOKENS (256),
+# P_MIN (0, the speculators' `p_min`).
 # Per prompt, from the same `start!`:
 #
 #   pass 1  `cycle!` as the engine runs it, unsynchronized: ms per cycle, tokens per cycle, the first three cycles'
@@ -15,6 +16,10 @@
 #           rows into the drafter, and the host bookkeeping. Each phase's wall time and AMDGPU kernel launches.
 #   pass 3  NPROF (20) phased cycles with a timing event pair around every launch: device time per kernel label and
 #           phase. A replayed graph's kernels do not pass through the launch call, so a replayed verify shows none.
+#
+# With NVERIFY = n (> 0), in place of the passes and plain decoding, per prompt phased cycles whose verify chunks take
+# every length T = 1 to draft_max + 1 in turn, n rounds, with each T's verify median per path (replayed, recorded or
+# direct): the cost of a walk cut to T - 1 drafts, the block still drafted in full.
 #
 # Then plain decoding for reference: `forward!` steps with graphs (ms per token, launches per token: none while a
 # recorded step replays), and with a second state made without graphs, the launches of one `forward!` and of one
@@ -32,22 +37,56 @@ const KA = AnviLLM.KernelAbstractions
 include(joinpath(@__DIR__, "accept.jl"))
 
 const NPROF = parse(Int, get(ENV, "NPROF", "20"))
+# With NVERIFY > 0, `verify_sweep` of NVERIFY rounds replaces the passes and plain decoding.
+const NVERIFY = parse(Int, get(ENV, "NVERIFY", "0"))
 const LAUNCHES = Ref(0)
 const PROF = Ref(false)
 const COUNT = Ref(false)
 const EVENTS = Tuple{String, HIP.HIPEvent, HIP.HIPEvent}[]
 const KERNEL_LABELS = Dict{Any, String}()
+const RANGE = Ref(false)
+# With SHAPE_LABELS=1 a kernel label ends with the integer `Val` parameters of the launch (`shape_suffix`).
+const SHAPE_LABELS = get(ENV, "SHAPE_LABELS", "0") == "1"
+# Largest |activation| entering a `few_kernel!` launch, by (K, M, T) of the product.
+const RANGES = Dict{Tuple{Int, Int, Int}, Float64}()
 
+# The label of a launch: the kernel's, and for `few_pre_kernel!` its number of sub-blocks (the last `Int` argument), which
+# tells the products apart.
+function launch_label(ker, args)
+    l = kernel_label(ker)
+    return occursin("few_pre_kernel", l) ? string(l, " nsub=", last(filter(a -> a isa Int, args))) : l
+end
 kernel_label(ker) = get!(KERNEL_LABELS, typeof(ker)) do
     s = string(typeof(ker))
     mt = match(r"gpu_[A-Za-z0-9_!]+", s)
     fmt = match(r"AnviLLM\.([A-Za-z0-9_]+Format)", s)
-    string(isnothing(mt) ? first(s, 60) : mt.match, isnothing(fmt) ? "" : " " * fmt.captures[1])
+    string(isnothing(mt) ? first(s, 60) : mt.match, isnothing(fmt) ? "" : " " * fmt.captures[1], SHAPE_LABELS ? shape_suffix(s) : "")
+end
+
+# Records the largest |activation| of a `few_kernel!` launch from its arguments: the arrays y, w and the `Int8` scratch of
+# `Val(:f16x2)` (each 8 activations as their 8 first `Float16` parts, then their 8 second parts), the `Int`s T, ldy and yoff,
+# and the integer `Val`s K, M and H (`Val(6656)` is a `Val` whose parameter is an `Int` value, not a `Val{<:Integer}`).
+# Synchronizes the device.
+function note_range(args)
+    arrays = filter(a -> a isa AbstractArray, args)
+    ints = filter(a -> a isa Int, args)
+    vals = map(a -> only(typeof(a).parameters), filter(a -> a isa Val && only(typeof(a).parameters) isa Integer, args))
+    length(arrays) == 3 && length(ints) == 3 && length(vals) == 3 ||
+        error("note_range: a few_kernel! launch with arguments $(map(typeof, args)), not y, w, xs, T, ldy, yoff, Val(K), Val(M), Val(H)")
+    K, M = vals[1], vals[2]
+    T = ints[1]
+    AMDGPU.synchronize()
+    parts = reshape(Float32.(reinterpret(Float16, Array(arrays[3])[1:(4K * T)])), 8, 2, :)
+    x = sum(parts; dims = 2)
+    key = (K, M, T)
+    RANGES[key] = max(get(RANGES, key, 0.0), Float64(maximum(abs, x)))
+    return nothing
 end
 
 @eval AMDGPU.Runtime function launch_tuple(ker::HIPKernel, args::Tuple; stream::HIP.HIPStream = AMDGPU.stream(), call_kwargs...)
     AMDGPU.throw_if_exception(stream.device)
     counting = $COUNT[]
+    $RANGE[] && !HIP.is_capturing(stream) && occursin("few_kernel", $kernel_label(ker)) && $note_range(args)
     capturing = counting && HIP.is_capturing(stream)
     counting && !capturing && ($LAUNCHES[] += 1)
     prof = counting && $PROF[] && !capturing
@@ -62,7 +101,7 @@ end
     if prof
         e1 = HIP.HIPEvent(stream; do_record = false, timing = true)
         HIP.hipEventRecord(e1.handle, stream.stream)
-        push!($EVENTS, ($kernel_label(ker), e0, e1))
+        push!($EVENTS, ($launch_label(ker, args), e0, e1))
     end
     return nothing
 end
@@ -118,11 +157,13 @@ function phased_cycle!(sp, nmax; prof = false)
     k = length(drafts)
     chunk = [last_token; drafts]
     T = k + 1
+    # `launch_chunk!`'s choice for a verify chunk (every position's logits, so `head` is false).
     g = st.graphs
-    graphed = !isnothing(g) && T <= AnviLLM.COLS_MAX
+    key = isnothing(g) ? nothing : AnviLLM.chunk_key(g.keys, sp.n, T, false)
+    graphed = !isnothing(key) && T <= AnviLLM.SHORT_MAX && (T <= AnviLLM.COLS_MAX || isnothing(m.offload))
     before = graphed ? (g.chunks[T].exec, g.chunks[T].key) : nothing
     prefill!(st, m, chunk, sp.n; logits = sp.logits)
-    path = !graphed ? :direct : isnothing(before[1]) || before[2] != g.chunks[T].key ? :recorded : :replayed
+    path = !graphed ? :direct : isnothing(before[1]) || before[2] != key ? :recorded : :replayed
     mark!(:verify)
     for j in 1:(k + 1)
         row = view(sp.logits, ((j - 1) * V + 1):(j * V))
@@ -228,6 +269,18 @@ function breakdown(sp, tok, name, prompt, d, n)
         end
         new
     end
+    # Pass 4: the largest |activation| entering each `few` product (the f16x2 variant needs it below 65504) in 3 phased cycles;
+    # a replayed verify graph passes no launch hook, so the verify products are read in `plain_reference`.
+    empty!(RANGES)
+    nr = Ref(0)
+    run_cycles(sp, tok, prompt, d, n) do nmax
+        RANGE[] = nr[] < 3
+        nr[] += 1
+        new = first(phased_cycle!(sp, nmax))
+        RANGE[] = false
+        new
+    end
+    report_ranges("draft and inject, $name d=$d")
     COUNT[] = false
     for p in PHASES
         ks = sort([(l, v...) for ((q, l), v) in sums if q == p]; by = x -> -x[2])
@@ -239,6 +292,35 @@ function breakdown(sp, tok, name, prompt, d, n)
     end
     flush(stdout)
     return out
+end
+
+# Phased cycles from one `start!` whose verify chunks take every length T = 1 to d + 1 in turn (T - 1 of the walk's
+# drafts of a block of `d` masks; T = 1 drafts no block), NVERIFY rounds. Per T and verify path: the cycles, the
+# verify median and the median of the other phases' sum.
+function verify_sweep(sp, name, prompt, d, rounds)
+    AnviLLM.start!(sp, prompt)
+    rows = []
+    for _ in 1:rounds, T in 1:(d + 1)
+        sp.n + d + 1 < sp.st.nctx || error("the sweep needs more than the context's $(sp.st.nctx) positions")
+        _, times, _, path, Tv, _ = phased_cycle!(sp, T - 1)
+        Tv == T || error("a cycle limited to $(T - 1) drafts verified $Tv positions")
+        push!(rows, (; T, path, verify = times[:verify], other = sum(values(times)) - times[:verify]))
+    end
+    for T in 1:(d + 1), path in (:replayed, :direct, :recorded)
+        rs = [r for r in rows if r.T == T && r.path == path]
+        isempty(rs) && continue
+        @printf("VERIFY %s d=%d T=%d %s: %d cycles, verify median %.2f ms, other phases median %.2f ms\n", name, d, T, path, length(rs), med([r.verify for r in rs]) / 1.0e3, med([r.other for r in rs]) / 1.0e3)
+    end
+    return flush(stdout)
+end
+
+# One line per few-routed product (K, M, T) with the largest |activation| seen.
+function report_ranges(what)
+    for ((K, M, T), v) in sort!(collect(RANGES))
+        @printf("RANGE %s K=%d M=%d T=%d max|x|=%.4g\n", what, K, M, T, v)
+    end
+    empty!(RANGES)
+    return flush(stdout)
 end
 
 # Plain decoding after `prompt` with the speculator's state (graphs as made), and the launches of one step and one
@@ -275,7 +357,11 @@ function plain_reference(sp, bare, prompt, T, nsteps)
     step_launches = LAUNCHES[] - l1
     logits = similar(st.logits, T * m.output.w.M)
     chunk = fill(Int(only(Array(bare.row))), T)
+    RANGE[] = true
     prefill!(bare, m, chunk, length(prompt) + 2; logits)
+    KA.synchronize(backend)
+    RANGE[] = false
+    report_ranges("verify chunk of $T positions")
     KA.synchronize(backend)
     l2 = LAUNCHES[]
     prefill!(bare, m, chunk, length(prompt) + 2; logits)
@@ -291,7 +377,6 @@ end
 
 function main(target, drafter)
     println("pathof(AnviLLM) = ", pathof(AnviLLM))
-    d = first(DRAFT_MAX)
     dir = target_dir(target)
     f0 = read_gguf(target)
     tok = GGUFTokenizer(f0)
@@ -302,15 +387,23 @@ function main(target, drafter)
     st = ModelState(m, ROCArray; nctx, chunk = 512, capture = head.target_layers)
     ds = DFlashState(head, m; ctx = nctx, chunk = 512)
     bare = ModelState(m, ROCArray; nctx = maximum(p -> length(ids[p]), ALL_PROMPTS) + 64, chunk = 512, graphs = false)
-    sp = Speculator(m, head, st, ds; nmax = d)
     report("after loading the target, the drafter and the states")
     names = haskey(ENV, "PROMPTS") ? PROMPTS : ALL_PROMPTS[1:2]
-    for p in names
-        breakdown(sp, tok, p, ids[p], d, NTOKENS)
+    for d in DRAFT_MAX
+        println("DRAFT_MAX = $d")
+        sp = Speculator(m, head, st, ds; nmax = d, p_min = P_MIN)
+        if NVERIFY > 0
+            foreach(p -> verify_sweep(sp, p, ids[p], d, NVERIFY), names)
+        else
+            for p in names
+                breakdown(sp, tok, p, ids[p], d, NTOKENS)
+            end
+            plain_reference(sp, bare, ids[first(names)], d + 1, 64)
+        end
+        release!(sp)
     end
-    plain_reference(sp, bare, ids[first(names)], d + 1, 64)
     report("at the end")
-    foreach(release!, (sp, bare, ds, st, head, m))
+    foreach(release!, (bare, ds, st, head, m))
     return nothing
 end
 

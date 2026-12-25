@@ -212,17 +212,25 @@ end
 # where it has none for these arguments.
 single_matvec!(fmt, y, w, x, ids, K, M, backend) = false
 
+# The launch of `mv_id!` for `nu` slots of a `K × M`-weight: `L` chunks per row, the reduction `width`, `Lphys` lanes per row
+# segment, `R` rows per lane and `SK` segments per row.
+function mv_schedule(fmt, K, M, nu, backend)
+    L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
+    width, _ = tiling(L, backend)
+    Lphys = min(mv_lanes(fmt, K, nu, backend), width)
+    WG = workgroup(fmt)
+    R = rows_per_segment(fmt, K, M, nu, backend)
+    SK = split_segments(M, R, nu, Lphys, L, WG, Lphys < width ? cols_split_lanes(fmt) : SPLIT_LANES)
+    return (; L, width, Lphys, WG, R, SK)
+end
+
 function launch_mv_id!(fmt, y::DenseVec{Float32}, w::DenseVec, x::DenseVec{Float32}, ids::DenseVec{<:Integer}, K, M, xstride)
     nu = length(ids)
     check_matvec_args(K, M, xstride, nu, length(w) * sizeof(eltype(w)), block_bytes(fmt), block_elems(fmt), length(x), length(y))
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
     backend = KernelAbstractions.get_backend(w)
     single_matvec!(fmt, y, w, x, ids, K, M, backend) && return nothing
-    width, _ = tiling(L, backend)
-    Lphys = min(mv_lanes(fmt, K, nu, backend), width)
-    WG = workgroup(fmt)
-    R = rows_per_segment(fmt, K, M, nu, backend)
-    SK = split_segments(M, R, nu, Lphys, L, WG, Lphys < width ? cols_split_lanes(fmt) : SPLIT_LANES)
+    (; width, Lphys, WG, R, SK) = mv_schedule(fmt, K, M, nu, backend)
     # `combine_segments!` stores `R` sums per segment in `WG` values of workgroup memory.
     SK == 1 || R <= Lphys || throw(ArgumentError(lazy"$R rows per lane exceed the $Lphys lanes of a segment, with $SK segments per row"))
     nreps = cld(L, Lphys * SK)

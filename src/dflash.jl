@@ -162,7 +162,7 @@ function check_dflash(f::GGUFForge.GGUFFile, target::Model)
     for name in ("selector_predecessor.weight", "selector_successor.weight")
         fmt = quant_format(GGUFForge.tensor_meta(f, name).dtype)
         fmt isa BF16Format || iszero(rank % block_elems(fmt)) ||
-            throw(ArgumentError(lazy"$name is $(nameof(typeof(fmt)))(), whose blocks of $(block_elems(fmt)) values do not divide selector_rank = $rank; such a table must be BF16"))
+            throw(ArgumentError(lazy"$name is $(nameof(typeof(fmt))), whose blocks of $(block_elems(fmt)) values do not divide selector_rank = $rank; such a table must be BF16"))
     end
     kernel, group = Int(key("conv_kernel_size")), Int(key("conv_group_size"))
     (group > 0 && iszero(E % group)) || throw(ArgumentError(lazy"conv_group_size = $group does not divide the embedding width $E"))
@@ -341,7 +341,7 @@ function DFlashState(head::DFlashHead, target::Model; ctx::Integer, chunk::Integ
         scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, chunk), (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...))
         DFlashState(
             caches, td(zeros(Float32, chunk * E)), td(zeros(Float32, chunk * nk)), td(zeros(Float32, chunk * nk)),
-            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head), [fill(-1, c.nslots) for c in caches], Ref(0), Ref(0), Int(ctx), Int(chunk), head.topk,
+            td(zeros(Float16, scratch)), td(zeros(Int32, chunk)), block_buffers(td, head, chunk), [fill(-1, c.nslots) for c in caches], Ref(0), Ref(0), Int(ctx), Int(chunk), head.topk,
         )
     end
 end
@@ -363,7 +363,7 @@ end
 prefix(a, n) = n == length(a) ? a : view(a, 1:n)
 
 """
-    inject!(ds::DFlashState, head::DFlashHead, feats, pos, T) -> ds
+    inject!(ds::DFlashState, head::DFlashHead, feats, pos, T; prefer = nothing) -> ds
 
 Writes the keys and values of every drafter layer for the `T` positions `pos, pos + 1, ...,
 pos + T - 1` to `ds.caches`. `feats` holds `T` columns of `head.fc.K` values: the target's layer
@@ -376,21 +376,24 @@ the values are stored as they are. All `T` columns are multiplied at once. `T` m
 When `pos` is at most `ds.valid[]`, the written positions continue the sequence and
 `ds.valid[]` becomes `pos + T` (cells of later positions belong to a sequence this one
 replaces); after a gap it is left as it is.
+
+The products take the paths `product_route` gives them; `prefer` is as for [`draft_block!`](@ref).
 """
-function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVec{Float32}, pos::Integer, T::Integer)
+function inject!(ds::DFlashState, head::DFlashHead, feats::DenseVec{Float32}, pos::Integer, T::Integer; prefer = nothing)
     0 < T <= ds.chunk || throw(ArgumentError(lazy"T = $T must be in 1:$(ds.chunk)"))
     0 <= pos && pos + T <= ds.ctx || throw(ArgumentError(lazy"positions $pos:$(pos + T - 1) are not within the state's $(ds.ctx) positions"))
     length(feats) == T * head.fc.K || throw(DimensionMismatch(lazy"feats has $(length(feats)) values, not $T columns of $(head.fc.K)"))
     E, nk, hd = head.nembd, head.nkv * head.headdim, head.headdim
     g = prefix(ds.g, E * T)
-    matmul!(g, head.fc.data, feats, head.fc.fmt, head.fc.K, head.fc.M; packed = ds.packed)
+    scratch = (; packed = ds.packed, act = nothing, few = ds.blk.few)
+    dflash_product!(g, head.fc, feats, T, scratch; prefer)
     rmsnorm!(g, g, head.enc_norm, head.eps, E)
     positions = prefix(ds.pos, T)
     copyto!(positions, Int32.(pos:(pos + T - 1)))
     kb, vb = prefix(ds.k, nk * T), prefix(ds.v, nk * T)
     for (L, c) in zip(head.layers, ds.caches)
-        matmul!(kb, L.mats.k.data, g, L.mats.k.fmt, E, nk; packed = ds.packed)
-        matmul!(vb, L.mats.v.data, g, L.mats.v.fmt, E, nk; packed = ds.packed)
+        dflash_product!(kb, L.mats.k, g, T, scratch; prefer)
+        dflash_product!(vb, L.mats.v, g, T, scratch; prefer)
         # No query heads: the keys are normed and rotated into the cache, the values stored as they are.
         launch_attn_heads!(kb, kb, vb, 0, 0, 0, nk, c.k, c.v, nothing, L.vecs.k_norm, nothing, positions, head.rope_base, 1.0f0, head.eps, hd, 0, head.nkv, hd, false, 1.0f0)
     end
@@ -512,8 +515,10 @@ end
 # feed-forward gate and up activations; the final hidden rows `res` of rows 1..n, their `logits`, the
 # top-k candidates `cand` with their logits `unary`, the selector's `sgate`, the predecessor ids `pids`
 # (the anchor, then the candidates of rows 1..n-1) with their table rows `prows`, the successors' `srows`,
-# and the lattice `lat` of `k + k^2` values per row; `probs`, the probabilities of a sampled draft's candidates.
-function block_buffers(td, head::DFlashHead)
+# and the lattice `lat` of `k + k^2` values per row; `probs`, the probabilities of a sampled draft's candidates;
+# `tids` and `tvals`, the best `k` of each span of the vocabulary that `topk_rows!` merges; `few`, the scratch of
+# any `matmul_few!` of the block's `T` columns or of up to `chunk` injected ones.
+function block_buffers(td, head::DFlashHead, chunk::Integer)
     T, E, k, r = head.block_size, head.nembd, head.topk, head.rank
     n = T - 1
     nq, nk = head.nheads * head.headdim, head.nkv * head.headdim
@@ -522,13 +527,18 @@ function block_buffers(td, head::DFlashHead)
     npred = 1 + (n - 1) * k
     weights = (head.output, head.selector.hidden, (w for L in head.layers for w in values(L.mats))...)
     scratch = maximum(w -> matmul_scratch_length(w.fmt, w.K, T), weights)
+    ff_in = maximum(L -> L.mats.down.K, head.layers)
+    injected = (head.fc, (L.mats.k for L in head.layers)..., (L.mats.v for L in head.layers)...)
+    few = max(few_scratch(weights, T), few_scratch(injected, min(chunk, last(FEW_COLS))))
+    nspan = cld(head.output.M, TOPK_SPAN)
     f32(len) = td(zeros(Float32, len))
     i32(len) = td(zeros(Int32, len))
     return (;
         tok = i32(T), bpos = i32(T), x = f32(E * T), h = f32(E * T), o = f32(E * T), dyn = f32(cd * T), q = f32(nq * T), kb = f32(nk * T),
         vb = f32(nk * T), att = f32(nq * T), gate = f32(ff * T), up = f32(ff * T), res = f32(E * n), logits = f32(head.output.M * n),
         cand = i32(k * n), unary = f32(k * n), sgate = f32(r * n), pids = i32(npred), prows = f32(r * npred), srows = f32(r * k * n),
-        lat = f32(n * (k + k * k)), probs = f32(k * n), packed = td(zeros(Float16, scratch)),
+        lat = f32(n * (k + k * k)), probs = f32(k * n), tids = i32(k * n * nspan), tvals = f32(k * n * nspan), packed = td(zeros(Float16, scratch)),
+        act = f32(ff_in * T), few = td(zeros(Int8, few)),
     )
 end
 
@@ -657,28 +667,42 @@ function launch_q_heads!(q, qw, kcache, vcache, positions, head)
     return q
 end
 
-# The `k` best of each of the `n` columns of `V` values of `logits`: ids (0-based) to `ids[(row - 1) * k + 1 : row * k]`
-# and their values to `vals`, best first, the lower id first among equal values. One workgroup takes a row and
-# finds the best value after the previous one in that order, `k` times.
-@kernel function topk_rows_kernel!(ids, vals, logits, V, k, ::Val{WG}) where {WG}
+# Values per workgroup of `topk_rows!`'s first launch.
+const TOPK_SPAN = 4096
+
+# The `k` best of each span of `S` values of each column of `L` values of `src`, `P = cld(L, S)` spans per column:
+# workgroup `g` (0-based) takes span `g % P` of column `g ÷ P` and writes its ids to `ids[g * k + 1 : (g + 1) * k]`
+# and their values to `vals`, best first, the lower id first among equal values. The ids are `srcids`' entries
+# beside the values, or with `srcids === nothing` the 0-based positions in the column. A span of fewer than `k`
+# values fills the rest with `-Inf32` at id `typemax(Int32)`, which any value of the column beats. The workgroup
+# finds the best value after the previous one in that order, `k` times. Each work-item holds its `R` values of the
+# span (`S <= R * WG`) in registers across the passes; slots past the span hold NaN, which no comparison selects.
+@kernel function topk_rows_kernel!(ids, vals, src, srcids, L, S, P, k, ::Val{WG}, ::Val{R}) where {WG, R}
     li = @index(Local, Linear)
-    row = @index(Group, Linear) - 1
+    g = @index(Group, Linear) - 1
+    row, part = divrem(g, P)
+    hi = min(L, (part + 1) * S)
     bv = @localmem Float32 (WG,)
     bi = @localmem Int32 (WG,)
+    xs = @private Float32 (R,)
+    js = @private Int32 (R,)
+    for q in 1:R
+        i = part * S + li + (q - 1) * WG
+        xs[q] = i <= hi ? src[row * L + i] : NaN32
+        js[q] = i > hi ? typemax(Int32) : isnothing(srcids) ? (i - 1) % Int32 : srcids[row * L + i]
+    end
     pv = Inf32
     pj = Int32(-1)
     for r in 0:(k - 1)
         v = -Inf32
         idx = Int32(typemax(Int32))
-        i = li
-        while i <= V
-            a = logits[row * V + i]
-            j = (i - 1) % Int32
+        for q in 1:R
+            a = xs[q]
+            j = js[q]
             if (a < pv || (a == pv && j > pj)) && better(v, idx, a, j)
                 v = a
                 idx = j
             end
-            i += WG
         end
         bv[li] = v
         bi[li] = idx
@@ -694,27 +718,45 @@ end
         pv = bv[1]
         pj = bi[1]
         if li == 1
-            ids[row * k + r + 1] = pj
-            vals[row * k + r + 1] = pv
+            ids[g * k + r + 1] = pj
+            vals[g * k + r + 1] = pv
         end
         @synchronize
     end
 end
 
 """
-    topk_rows!(ids, vals, logits, V, k) -> ids
+    topk_rows!(ids, vals, logits, V, k; part_ids, part_vals) -> ids
 
 The `k` largest values of each of the `length(logits) ÷ V` columns of `V` logits: their 0-based ids to `ids` and
 the values to `vals` (`k` per column, largest first, the lower id first among equal values). Any `V`, unlike
 [`route_topk!`](@ref), which takes at most 1024.
+
+Columns longer than `TOPK_SPAN` values take two launches: the `k` best of each span of `TOPK_SPAN`, to `part_ids`
+and `part_vals` (at least `k * cld(V, TOPK_SPAN)` values per column; allocated when not given), then the `k` best
+of those.
 """
-function topk_rows!(ids::DenseVec{Int32}, vals::DenseVec{Float32}, logits::DenseVec{Float32}, V::Integer, k::Integer)
+function topk_rows!(
+        ids::DenseVec{Int32}, vals::DenseVec{Float32}, logits::DenseVec{Float32}, V::Integer, k::Integer;
+        part_ids = nothing, part_vals = nothing,
+    )
     V > 0 && iszero(length(logits) % V) || throw(ArgumentError(lazy"length(logits) = $(length(logits)) is not a multiple of V = $V"))
     n = length(logits) ÷ V
     1 <= k <= V || throw(ArgumentError(lazy"cannot select $k of $V values"))
     length(ids) == k * n && length(vals) == k * n || throw(DimensionMismatch(lazy"ids and vals need $k values for each of $n columns, got $(length(ids)) and $(length(vals))"))
-    wg = 256
-    topk_rows_kernel!(get_backend(logits), wg)(ids, vals, logits, Int(V), Int(k), Val(wg); ndrange = wg * n)
+    backend, wg = get_backend(logits), 256
+    P = cld(Int(V), TOPK_SPAN)
+    if P == 1
+        topk_rows_kernel!(backend, wg)(ids, vals, logits, nothing, Int(V), Int(V), 1, Int(k), Val(wg), Val(TOPK_SPAN ÷ wg); ndrange = wg * n)
+        return ids
+    end
+    L = P * Int(k)
+    tids = isnothing(part_ids) ? similar(ids, L * n) : part_ids
+    tvals = isnothing(part_vals) ? similar(vals, L * n) : part_vals
+    length(tids) >= L * n && length(tvals) >= L * n ||
+        throw(DimensionMismatch(lazy"part_ids and part_vals need $L values for each of $n columns, got $(length(tids)) and $(length(tvals))"))
+    topk_rows_kernel!(backend, wg)(tids, tvals, logits, nothing, Int(V), TOPK_SPAN, P, Int(k), Val(wg), Val(TOPK_SPAN ÷ wg); ndrange = wg * n * P)
+    topk_rows_kernel!(backend, wg)(ids, vals, tvals, tids, L, L, 1, Int(k), Val(wg), Val(cld(L, wg)); ndrange = wg * n)
     return ids
 end
 
@@ -738,7 +780,7 @@ end
 end
 
 """
-    draft_block!(ds::DFlashState, head::DFlashHead, anchor, pos0, n) -> ds
+    draft_block!(ds::DFlashState, head::DFlashHead, anchor, pos0, n; prefer = nothing) -> ds
 
 Runs the block `[anchor; mask × n]` at the positions `pos0 .. pos0 + n` through the drafter and leaves its
 selector lattice in `ds.blk.lat`, for [`select_drafts!`](@ref). The rows are the embeddings of the block's
@@ -755,13 +797,15 @@ row has no logits. The `head.topk` best tokens of each row over the whole vocabu
 selector's scores (`lat`, `head.topk + head.topk^2` values per row: the candidates' ids, then the score of successor `c` after
 predecessor `j` at `head.topk + j * head.topk + c`, 0-based) are computed on the device.
 
+Each product takes the path `product_route` gives it (`dflash_product!`); `prefer = :few`, `:cols` or `:tile` takes that path wherever the weight and the number of columns allow it.
+
 `n + 1` is at most `head.block_size`, and the positions must be inside the state's `ctx`. Every position from
 `first_position(pos0, window)` to `pos0 - 1` of each layer must be held by its ring as an injected cell: the host
 record `ds.slot_pos[layer][p % nslots + 1]` is `p` after `inject!` wrote `p` there, the number of the later position that took the
 slot, or `-1` for a slot never injected or taken by a block's own cell. Otherwise the call throws before launching anything (a zero or
 overwritten cell would be attended as a key, not skipped). A layer without a window needs `0` to `pos0 - 1`.
 """
-function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::Integer, n::Integer)
+function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::Integer, n::Integer; prefer = nothing)
     T = n + 1
     n > 0 && T <= head.block_size ||
         throw(ArgumentError(lazy"a block of $T positions (the anchor and $n masks) does not fit the drafter's block size of $(head.block_size)"))
@@ -788,7 +832,7 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
     E, hd, nh, nkv = head.nembd, head.headdim, head.nheads, head.nkv
     nq, nk, k = nh * hd, nkv * hd, head.topk
     V = head.output.M
-    mm!(y, w, x; kw...) = matmul!(y, w.data, x, w.fmt, w.K, w.M; packed = b.packed, kw...)
+    mm!(y, w, x, t = T; kw...) = dflash_product!(y, w, x, t, b; prefer, kw...)
     x, h, o, dyn = prefix(b.x, E * T), prefix(b.h, E * T), prefix(b.o, E * T), prefix(b.dyn, length(b.dyn) ÷ head.block_size * T)
     q, kb, vb, att = prefix(b.q, nq * T), prefix(b.kb, nk * T), prefix(b.vb, nk * T), prefix(b.att, nq * T)
     gate, up = prefix(b.gate, length(b.gate) ÷ head.block_size * T), prefix(b.up, length(b.up) ÷ head.block_size * T)
@@ -816,7 +860,8 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
         mm!(dyn, L.mats.ffn_conv_proj, h)
         block_conv!(o, h, dyn, L.vecs.ffn_conv_base, 0, head)
         mm!(gate, L.mats.gate, o)
-        mm!(up, L.mats.up, o)
+        # Gate and up multiply the same activations: up reads those gate's product stored.
+        mm!(up, L.mats.up, o; stored = few_stored(L.mats.gate, L.mats.up, T, get_backend(o), prefer))
         mm!(h, L.mats.down, gate; pair = (up, silu_glu))
         block_conv!(o, h, dyn, L.vecs.ffn_conv_base, 1, head)
         add_kernel!(get_backend(x), 256)(x, o; ndrange = length(x))
@@ -826,11 +871,11 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
     res = prefix(b.res, E * n)
     copyto!(res, 1, h, E + 1, E * n)
     logits = prefix(b.logits, V * n)
-    matmul!(logits, head.output.data, res, head.output.fmt, head.output.K, head.output.M; packed = b.packed)
+    mm!(logits, head.output, res, n)
     cand, unary = prefix(b.cand, k * n), prefix(b.unary, k * n)
-    topk_rows!(cand, unary, logits, V, k)
+    topk_rows!(cand, unary, logits, V, k; part_ids = b.tids, part_vals = b.tvals)
     sgate = prefix(b.sgate, head.rank * n)
-    mm!(sgate, head.selector.hidden, res)
+    mm!(sgate, head.selector.hidden, res, n)
     # Predecessors: the anchor for row 1, then the candidates of the row before.
     pids = prefix(b.pids, 1 + (n - 1) * k)
     copyto!(pids, 1, Int32[anchor], 1, 1)

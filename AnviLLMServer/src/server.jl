@@ -469,7 +469,7 @@ end
 """
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
-          ssl_key = nothing, draft = nothing, draft_max = 2, draft_min = 0, draft_p_min = 0.0, draft_sampling = :greedy,
+          ssl_key = nothing, draft = nothing, draft_max = 2, draft_min = 0, draft_p_min = nothing, draft_sampling = :greedy,
           spec_type = nothing, lookup_options = (;), ui = nothing, watchdog = WATCHDOG,
           cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0, expert_cache_mib = nothing,
           expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing, host_budget_mib = 16384,
@@ -513,7 +513,7 @@ function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
         chunk::Integer = 512, alias = nothing, api_key = nothing, api_key_file = nothing,
         ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2,
-        draft_min::Integer = 0, draft_p_min::Real = 0.0, draft_sampling::Symbol = :greedy, spec_type::Union{Nothing, AbstractString} = nothing, lookup_options::NamedTuple = (;), ui = nothing, watchdog::Real = WATCHDOG,
+        draft_min::Integer = 0, draft_p_min::Union{Nothing, Real} = nothing, draft_sampling::Symbol = :greedy, spec_type::Union{Nothing, AbstractString} = nothing, lookup_options::NamedTuple = (;), ui = nothing, watchdog::Real = WATCHDOG,
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16",
         context_shift::Bool = false, keep::Integer = 0,
         expert_cache_mib::Union{Nothing, Integer} = nothing,
@@ -533,7 +533,7 @@ function serve(
     defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
     prefill_assistant || (defaults["prefill_assistant"] = false)
     reasoning_budget_defaults!(defaults, reasoning_budget, reasoning_budget_message)
-    isnothing(draft) && (draft_min != 0 || draft_p_min != 0 || draft_sampling !== :greedy) &&
+    isnothing(draft) && (draft_min != 0 || something(draft_p_min, 0) != 0 || draft_sampling !== :greedy) &&
         throw(ArgumentError("draft_min, draft_p_min and draft_sampling need a draft file"))
     draft, draft_max, spec_type, lookup_options = speculation_options(draft, draft_max, spec_type, lookup_options)
     lookup = spec_lookup(spec_type, draft, lookup_options)
@@ -625,7 +625,7 @@ options:
                    --spec-draft-n-max. A DFlash
                    drafter proposes at most its block size less one; more is clamped with a warning
   --spec-draft-n-min N      a DFlash block's drafts are dropped below N (default 0)
-  --spec-draft-p-min P      a DFlash block's drafts stop before a token less likely than P (default 0; also --draft-p-min)
+  --spec-draft-p-min P      a DFlash block's drafts stop before a token less likely than P (default 0.5; also --draft-p-min)
   --spec-draft-sampling S   greedy or probabilistic: how a DFlash block is proposed under sampling (default greedy)
   --spec-type T    comma-separated speculative types as llama.cpp: draft-mtp (the --draft head), draft-dflash or
                    draft-dflash2 (the --draft DFlash drafter; only the DFLASH2 variant is supported), ngram-simple,

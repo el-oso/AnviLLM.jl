@@ -277,10 +277,17 @@ function dflash_layout(draft, f, chunk::Integer, snapshots::Integer)
     fmt(g, name) = (AnviLLM.quant_format(GGUFForge.tensor_meta(g, name).dtype), Int(GGUFForge.tensor_meta(g, name).dims[end]))
     packed(T, ws) = 2 * maximum(((fm, K),) -> AnviLLM.matmul_scratch_length(fm, K, T), ws)
     mats(s) = [fmt(draft, "blk.$L.$s.weight") for L in 0:(nl - 1)]
-    inject += packed(chunk, [fmt(draft, "fc.weight"); mats("attn_k"); mats("attn_v")])
+    injected = [fmt(draft, "fc.weight"); mats("attn_k"); mats("attn_v")]
+    inject += packed(chunk, injected)
     output = haskey(f.index, "output.weight") ? "output.weight" : "token_embd.weight"
     names = ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down", "attn_conv_proj", "ffn_conv_proj")
-    block += packed(T, [fmt(f, output); fmt(draft, "selector_hidden.weight"); reduce(vcat, mats.(names))])
+    weights = [fmt(f, output); fmt(draft, "selector_hidden.weight"); reduce(vcat, mats.(names))]
+    block += packed(T, weights)
+    # The feed-forward activations the down product reads, and the few-column scratch of any product.
+    few(T, ws) = AnviLLM.few_scratch([(; fmt = fm, K) for (fm, K) in ws], T)
+    block += 4 * T * maximum(last, mats("ffn_down")) + max(few(T, weights), few(min(chunk, last(AnviLLM.FEW_COLS)), injected))
+    # The best `k` of each span of the vocabulary, as ids and values.
+    block += 2 * 4 * k * n * cld(V, AnviLLM.TOPK_SPAN)
     return per_position, sliding * kv * ring * (1 + snapshots) + capture + inject + block, snapshot
 end
 

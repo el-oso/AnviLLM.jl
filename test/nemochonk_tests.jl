@@ -338,7 +338,7 @@ end
         run!(r, p) = AnviLLM.householder_mix!(DevArray(zeros(Float32, n * p)), d, r, view(X, 1:(n * p)), p)
 
         # The rolled-back state and a fresh run of `p` tokens are compared bit for bit only where both do the same arithmetic
-        # on every column: the products take `COLS_MAX` columns per launch from the chunk's start (`hdn_project!`), so the
+        # on every column: the products take `COLS_MAX` columns per launch from the chunk's start (`cols_project!`), so the
         # runs differ only in the launch that holds column `p`, and there every projection must have the same schedule
         # (`cols_schedule`) in both. A column's sums otherwise add in another order (src/quant/cols.jl).
         # Equal schedules give equal bits only while the code compiled for each column count (`Val(T)`) does the same operations
@@ -1425,13 +1425,11 @@ end
     indexed_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.IndexedState]
     # One-part chunk products round to Float16 once more than forward!'s float32 columns do. On the CPU backend a chunk
     # of at most COLS_MAX = 8 runs `matvec_cols!` in Float32 whatever the parts: at most 2.4e-6 of the largest value
-    # (logits, states and caches, one or two parts), margin 1e-4; other backends keep the parts' margins.
+    # (logits, states and caches, one or two parts), margin 1e-4; longer chunks and other backends keep the parts'
+    # margins. Without has_chunk_matmul a chunk holds at most SHORT_MAX positions.
     cpu = DEV_BACKEND isa AnviLLM.KernelAbstractions.CPU
-    for (parts, ptol) in ((1, 2.0e-2), (2, 2.0e-3)), chunk in (8, 16, 70)
-        if chunk > AnviLLM.COLS_MAX && !AnviLLM.has_chunk_matmul(DEV_BACKEND)
-            @test_skip "a chunk of $chunk needs has_chunk_matmul, which $DEV_BACKEND does not provide"
-            continue
-        end
+    chunks = unique((8, 16, AnviLLM.has_chunk_matmul(DEV_BACKEND) ? 70 : AnviLLM.SHORT_MAX))
+    for (parts, ptol) in ((1, 2.0e-2), (2, 2.0e-3)), chunk in chunks
         tol = cpu && chunk <= AnviLLM.COLS_MAX ? 1.0e-4 : ptol
         st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = parts, cache_k = F32Format(), cache_v = F32Format())
         logits = prefill!(st, m, toks)

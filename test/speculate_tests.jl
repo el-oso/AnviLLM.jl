@@ -93,6 +93,95 @@ end
     @test_throws "y has" matvec_cols!(devzeros(Float32, 1), w, devzeros(Float32, 512), 2)
 end
 
+@testitem "cols_project! over 1 to SHORT_MAX columns: each column within rounding of its Float64 product, the rest of a strided y untouched" setup = [Dev] begin
+    using AnviLLM, Random
+
+    # Float32 weights, and Q8_0 weights of scale 2^-6 (every value exact), so the Float64 product of
+    # the stored values is the exact product. A term rounds at most four times (its value's scale
+    # products, the value, its product with x) and a sum of K terms in any order K - 1 times:
+    # |y - W x| <= γ(K + 4) Σ |w x|, γ(n) = n u / (1 - n u), u = eps(Float32) / 2.
+    u = eps(Float32) / 2
+    γ(n) = n * u / (1 - n * u)
+    rng = MersenneTwister(16)
+    for (fmt, K, M) in ((F32Format(), 320, 37), (Q8_0Format(), 320, 300), (Q8_0Format(), 4096, 40))
+        if fmt isa F32Format
+            W = randn(rng, Float32, M, K)
+            w = QWeight(DevArray(vec(permutedims(W))), fmt, K, M)
+        else
+            q = rand(rng, Int8, K, M)
+            raw = UInt8[]
+            for r in 1:M, b in 0:(K ÷ 32 - 1)
+                append!(raw, reinterpret(UInt8, [Float16(1 / 64)]), reinterpret(UInt8, q[(32b + 1):(32b + 32), r]))
+            end
+            W = Float32.(permutedims(q)) ./ 64
+            w = QWeight(DevArray(collect(reinterpret(AnviLLM.weight_eltype(fmt), raw))), fmt, K, M)
+        end
+        Wd = Float64.(W)
+        for T in 1:AnviLLM.SHORT_MAX
+            x = randn(rng, Float32, K * T)
+            ldy, yoff = M + 5, 3
+            y = DevArray(fill(NaN32, T * ldy + yoff))
+            AnviLLM.cols_project!(y, w, DevArray(x), T; ldy, yoff)
+            yh = Array(y)
+            for t in 1:T
+                xt = Float64.(x[((t - 1) * K + 1):(t * K)])
+                got = yh[((t - 1) * ldy + yoff + 1):((t - 1) * ldy + yoff + M)]
+                @test all(abs.(got .- Wd * xt) .<= γ(K + 4) .* (abs.(Wd) * abs.(xt)))
+            end
+            written = falses(length(yh))
+            foreach(t -> written[((t - 1) * ldy + yoff + 1):((t - 1) * ldy + yoff + M)] .= true, 1:T)
+            @test all(isnan, yh[.!written])
+        end
+    end
+end
+
+@testitem "prefill! of up to SHORT_MAX positions gives every position's logits within rounding of the output head's Float64 product" setup = [Dev, GGMLRef, ProductBound] begin
+    using AnviLLM, GGUFForge, KernelAbstractions
+
+    # Random weights. Each position's logits against the Float64 product of the output head's
+    # dequantized rows (ggml's) with the position's normalized output, which `prefill!` leaves in
+    # `pre.h`. The head's shape has no measured route, so `prefill!` takes `cols_project!`: a Q6_K
+    # value is `d * sc * q` rounded once, as ggml rounds it, so the bound is the product's,
+    # |l - W h| <= γ(n + 4) Σ |w h| (see the `cols_project!` item). The tile product a measured
+    # route can take is checked on the same `pre.h` with the state's parts, within `ProductBound`'s bound.
+    f = read_gguf(AnviLLM.nemochonk_synthetic(; seed = 5))
+    m = load_model(f, DevArray; warm = false, nctx = 128)
+    raw, dtype, fmt, n, V = AnviLLM.tensor_layout(f, "output.weight")
+    @test n == m.nembd && iszero(m.output.softcap)
+    rowbytes = n ÷ block_elems(fmt) * block_bytes(fmt)
+    W = permutedims(reduce(hcat, [Float64.(ggml_row(raw, dtype, r * rowbytes, n, rowbytes)) for r in 0:(V - 1)]))
+    u = eps(Float32) / 2
+    γ(k) = k * u / (1 - k * u)
+    st = ModelState(m, DevArray; nctx = 128, chunk = AnviLLM.SHORT_MAX)
+    backend = get_backend(st.logits)
+    mma = AnviLLM.has_mma_tile(backend) && AnviLLM.default_reduction_width(backend) == 32
+    tb = ProductBound.weight_tables(m.output.w)
+    @test maximum(abs, tb.W .- W) <= 1.0e-12 * maximum(abs, W)
+    @test all(T -> isnothing(AnviLLM.measured_route(m.output.w, T, backend)), 1:AnviLLM.SHORT_MAX)
+    # Chunks past `COLS_MAX`, a whole `SHORT_MAX`, and one of at most `COLS_MAX`.
+    sizes = (9, 12, AnviLLM.SHORT_MAX, 3)
+    for (T, p) in zip(sizes, cumsum((0, sizes[1:(end - 1)]...)))
+        toks = Int32.(mod.(7 .* (p .+ (1:T)) .+ 3, 500))
+        logits = devzeros(Float32, V * T)
+        prefill!(st, m, toks, p; logits)
+        got = reshape(Array(logits), V, T)
+        h = reshape(Float64.(Array(st.pre.h)[1:(n * T)]), n, T)
+        @test all(abs.(got .- W * h) .<= γ(n + 4) .* (abs.(W) * abs.(h)))
+        @test got[:, T] == Array(st.logits)
+        # A backend's own `packed_matmul!` (`has_chunk_matmul` without `mma_tile`) has no documented order of
+        # operations, so no bound exists for its tile product.
+        if mma || !AnviLLM.has_chunk_matmul(backend)
+            y = devzeros(Float32, V * T)
+            scratch = (; packed = st.pre.packed, act = nothing, few = nothing)
+            AnviLLM.dflash_product!(y, m.output.w, view(st.pre.h, 1:(n * T)), T, scratch; parts = st.pre.parts, prefer = :tile)
+            e = ProductBound.product_bound(:tile, tb, nothing, backend, h; parts = st.pre.parts)
+            @test all(abs.(reshape(Array(y), V, T) .- W * h) .<= e)
+        end
+    end
+    release!(st)
+    release!(m)
+end
+
 @testitem "lookup-only speculation on a synthetic muse-glimmer with window 64 and a context past the ring, with rejections, equals plain decoding" setup = [Dev] begin
     using AnviLLM, GGUFForge
 

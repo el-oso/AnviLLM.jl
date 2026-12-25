@@ -446,6 +446,16 @@ end
     finally
         close(engine)
     end
+    # Without draft_p_min a block stops at DFLASH_P_MIN; 0 keeps the whole block.
+    for (over, want) in ((Dict("draft" => fs.drafter), S.DFLASH_P_MIN), (Dict("draft" => fs.drafter, "draft_p_min" => 0), 0.0))
+        engine = S.load_engine(entry(fs, over); chunk = 8, free = () -> 1 << 40)
+        try
+            @test engine.draft.speculator.p_min == want
+        finally
+            close(engine)
+        end
+    end
+    @test S.DFLASH_P_MIN == 0.5
     e = entry(fs, Dict("draft" => fs.target, "draft_min" => 1))
     @test occursin("apply to a DFlash drafter", e.error) && occursin("a draft head", e.error)
     e = entry(fs, Dict("draft" => false, "draft_min" => 1))

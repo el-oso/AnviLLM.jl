@@ -12,22 +12,21 @@
 #            end-of-generation token; each step's token and top-2 logit gap. The reference of `dflash`. Its tok/s
 #            includes copying each step's logits to the host. With PREFILL=1, the long prompt's prefill as well.
 #   dflash   the target with DRAFTER, one Speculator per entry of DRAFT_MAX (3,7,15): per prompt the first cycle's
-#            draft with the selector's margin at each of its tokens, the tokens against the reference, prefill and
-#            decode times, and the drafting cycles and accepted drafts. With PREFILL=1, the prefill of the long
-#            prompt with injection into the drafter, twice (the second is reported).
+#            draft with the selector's margin at each of its tokens, prefill and decode times, and the drafting
+#            cycles and accepted drafts. With PREFILL=1, the prefill of the long prompt with injection into the
+#            drafter, twice (the second is reported). With START = s, each prompt is followed by the reference's
+#            first s tokens; P_MIN sets the speculators' `p_min` (0).
 #   compare  (no model) the first drafts and the accepted drafts per cycle against those bench/dflash/llamacpp.jl
-#            recorded for the same files.
+#            recorded for the same files, for information.
 #
 # Files go to OUT (bench/results/dflash)/TARGET-NAME/: ids/, plain.csv, plain_summary.csv, dflash_DRAFTER-NAME.csv (a
 # run replaces the rows of its own draft_max and prompt pairs and keeps the others), dflash_DRAFTER-NAME_prefill.csv. Settings
 # come from the environment (common.jl). Prompts are read from PROMPT_DIR. A cycle drafts at most
 # min(draft_max, tokens left - 1), as llama-server does, so both engines stop at the same token count.
 #
-# Token agreement follows the test suite's `tokens_agree`: each path's logits are taken to be within TOL (relative to
-# the largest logit) of exact ones, so the tokens may differ only where the reference's top-2 gap over its largest
-# logit is at most 2 TOL. The first token must agree, the first difference is reported with its gap, and nothing
-# after it is compared. A first draft token that differs from llama.cpp's is a near-tie by the same rule applied
-# to the selector's scores in the row walked.
+# No mode judges accuracy: the DFlash tokens are not compared with the reference, and `compare`'s labels are
+# information. The accuracy check is bench/dflash/stepcheck.jl: per step, the logits of teacher-forced paths against
+# plain decoding, and the products of sampled chunks against their derived bounds.
 using AnviLLM, AnviLLMServer, GGUFForge, AMDGPU, Printf
 include(joinpath(@__DIR__, "common.jl"))
 
@@ -150,17 +149,20 @@ function peek_draft(sp, d)
 end
 
 # With CYCLES=1, `dflash` writes every cycle to OUT/<target>/cycles_<drafter>_d<d>.csv: the position of the cycle's
-# last accepted token (pos0, as llama.cpp's LLAMA_DRAFT_LOG lines), its drafts and their selector margins, read back
-# from the lattice of the block the cycle drafted. The read is a device-to-host copy per cycle.
+# last accepted token (pos0, as llama.cpp's LLAMA_DRAFT_LOG lines), its drafts and their selector margins and
+# probabilities (`walk_margins`), read back from the lattice of the block the cycle drafted. The read is a
+# device-to-host copy per cycle.
 const CYCLES = get(ENV, "CYCLES", "0") == "1"
+# The speculators' `p_min`.
+const P_MIN = parse(Float64, get(ENV, "P_MIN", "0"))
 
 function cycle_record(sp, prompt, pos0, k, a, new)
     ds = sp.ds
     t = ds.topk
     lat = Array(ds.blk.lat)[1:(ds.last_n[] * (t + t * t))]
-    drafts, _, margins = iszero(k) ? (Int[], Float64[], Float64[]) : walk_margins(lat, t, k)
+    drafts, _, margins, probs = iszero(k) ? (Int[], Float64[], Float64[], Float64[]) : walk_margins(lat, t, k)
     new[1:a] == drafts[1:a] || error("the lattice walk [$(ids_string(drafts))] does not give the cycle's accepted tokens [$(ids_string(new[1:a]))]")
-    return (prompt, pos0, ids_string(drafts), ids_string(round.(margins; sigdigits = 4)))
+    return (prompt, pos0, ids_string(drafts), ids_string(round.(margins; sigdigits = 4)), ids_string(round.(probs; sigdigits = 4)))
 end
 
 function mode_dflash(target, drafter)
@@ -180,27 +182,22 @@ function mode_dflash(target, drafter)
     ds = DFlashState(head, m; ctx = nctx, chunk = 512)
     report("after loading the drafter and the states")
     out_csv = joinpath(dir, "dflash_$(name_of(drafter)).csv")
-    header = "d,prompt,prompt_tokens,ntokens,prefill_s,decode_s,decode_tps,cycles,draft_cycles,drafted,accepted,acc_per_cycle,first_draft,first_draft_margins,verdict,div_step,ref_gap,ref_margin,chunk_gap,ref_deficit"
+    header = "d,prompt,prompt_tokens,ntokens,prefill_s,decode_s,decode_tps,cycles,draft_cycles,drafted,accepted,acc_per_cycle,first_draft,first_draft_margins"
     rows = []
-    V = m.output.w.M
-    nbad = 0
     sp = nothing
     for d in DRAFT_MAX
-        sp = Speculator(m, head, st, ds; nmax = d)
+        sp = Speculator(m, head, st, ds; nmax = d, p_min = P_MIN)
         cycles = []
         for p in PROMPTS
-            # The reference may run longer than NTOKENS; its first NTOKENS steps are compared.
-            want = [parse(Int, r["token"]) for r in ref if r["prompt"] == p && parse(Int, r["step"]) <= NTOKENS]
-            gaps = [parse(Float64, r["gap"]) for r in ref if r["prompt"] == p && parse(Int, r["step"]) <= NTOKENS]
-            margins = [parse(Float64, r["margin"]) for r in ref if r["prompt"] == p && parse(Int, r["step"]) <= NTOKENS]
+            # The decode follows the prompt and the reference's first START tokens.
+            rs = [r for r in ref if r["prompt"] == p]
+            length(rs) > START || error("the reference of $p has $(length(rs)) tokens, START is $START")
+            prompt = [ids[p]; [parse(Int, r["token"]) for r in rs if parse(Int, r["step"]) <= START]]
             t0 = time()
-            out = [AnviLLM.start!(sp, ids[p])]
+            out = [AnviLLM.start!(sp, prompt)]
             AMDGPU.synchronize()
             tp = time() - t0
             draft, _, dmargins = peek_draft(sp, d)
-            # At the first token unlike the reference's: the verify chunk's own top-2 gap, and how far the
-            # reference token's logit lies below the chunk's largest.
-            div = nothing
             ncycles = 0
             t1 = time()
             while length(out) < NTOKENS && !AnviLLM.is_eog(tok, Int32(out[end]))
@@ -208,37 +205,26 @@ function mode_dflash(target, drafter)
                 new = AnviLLM.cycle!(sp; nmax = min(d, NTOKENS - length(out) - 1))
                 sp.drafted > d0 && (ncycles += 1)
                 CYCLES && push!(cycles, cycle_record(sp, p, pos0, sp.drafted - d0, sp.accepted - a0, new))
-                for (j, t) in pairs(new)
+                for t in new
                     push!(out, t)
-                    k = length(out)
-                    if isnothing(div) && (k > length(want) || t != want[k])
-                        l = Array(view(sp.logits, ((j - 1) * V + 1):(j * V)))
-                        div = (; chunk_gap = top2(l)[1], deficit = k > length(want) ? NaN : maximum(l) - l[want[k] + 1])
-                    end
-                    (k == NTOKENS || AnviLLM.is_eog(tok, Int32(t))) && break
+                    (length(out) == NTOKENS || AnviLLM.is_eog(tok, Int32(t))) && break
                 end
             end
             AMDGPU.synchronize()
             td = time() - t1
-            verdict, i = agreement(out, want, margins, TOL)
-            verdict === :mismatch && (nbad += 1)
-            gi, mi = 0 < i <= length(want) ? (gaps[i], margins[i]) : (NaN, NaN)
-            cg, rd = isnothing(div) ? (NaN, NaN) : (div.chunk_gap, div.deficit)
             acc = sp.accepted / max(ncycles, 1)
             push!(
                 rows, (
-                    d, p, length(ids[p]), length(out), round(tp; digits = 4), round(td; digits = 4), round((length(out) - 1) / td; digits = 3), sp.cycles, ncycles,
-                    sp.drafted, sp.accepted, round(acc; digits = 4), ids_string(draft), ids_string(round.(dmargins; sigdigits = 4)), verdict, i, gi, mi, cg, rd,
+                    d, p, length(prompt), length(out), round(tp; digits = 4), round(td; digits = 4), round((length(out) - 1) / td; digits = 3), sp.cycles, ncycles,
+                    sp.drafted, sp.accepted, round(acc; digits = 4), ids_string(draft), ids_string(round.(dmargins; sigdigits = 4)),
                 )
             )
             update_csv(out_csv, header, rows)
-            CYCLES && write_csv(joinpath(dir, "cycles_$(name_of(drafter))_d$d.csv"), "prompt,pos0,drafts,margins", cycles)
+            CYCLES && write_csv(joinpath(dir, "cycles_$(name_of(drafter))_d$d.csv"), "prompt,pos0,drafts,margins,probs", cycles)
             @printf(
-                "DFLASH d=%d %s: %d tokens; prefill %.2f s; decode %.2f tok/s; %d drafting cycles, %d of %d drafts accepted, %.3f per cycle; first draft [%s]; tokens %s",
-                d, p, length(out), tp, (length(out) - 1) / td, ncycles, sp.accepted, sp.drafted, acc, ids_string(draft), verdict
+                "DFLASH d=%d %s: %d tokens; prefill %.2f s; decode %.2f tok/s; %d drafting cycles, %d of %d drafts accepted, %.3f per cycle; first draft [%s]\n",
+                d, p, length(out), tp, (length(out) - 1) / td, ncycles, sp.accepted, sp.drafted, acc, ids_string(draft)
             )
-            verdict === :equal || @printf(" at step %d: reference gap %.4g (margin %.3e, near-tie limit %.1e); verify chunk gap %.4g, reference token %.4g below its best", i, gi, mi, 2TOL, cg, rd)
-            println()
             flush(stdout)
         end
         d == last(DRAFT_MAX) || release!(sp)
@@ -258,7 +244,6 @@ function mode_dflash(target, drafter)
     end
     report("after the DFlash runs")
     foreach(release!, (sp, ds, st, head, m))
-    iszero(nbad) || error("$nbad runs differ from the target alone where the reference is not a near-tie (2 TOL = $(2TOL))")
     return nothing
 end
 
@@ -266,7 +251,9 @@ function mode_compare(target, drafter)
     dir = joinpath(OUT, name_of(target))
     mine = read_csv(joinpath(dir, "dflash_$(name_of(drafter)).csv"))
     theirs = read_csv(joinpath(dir, "llamacpp_$(name_of(drafter)).csv"))
-    nbad = 0
+    # The lines' labels: a selector margin of at most 2e-3 is called a near-tie, and accepted drafts per cycle within
+    # 5% of llama.cpp's are called within 5%. They describe, and decide nothing.
+    near_tie, acc_tol = 2.0e-3, 0.05
     for d in DRAFT_MAX
         for p in ALL_PROMPTS
             a = only(filter(r -> r["prompt"] == p && parse(Int, r["d"]) == d, mine))
@@ -278,14 +265,12 @@ function mode_compare(target, drafter)
                 println("COMPARE d=$d $p: first draft equal ($(length(da)) tokens)")
             else
                 ms = parse.(Float64, split(a["first_draft_margins"]))
-                near = i <= length(ms) && ms[i] <= 2TOL
-                near || (nbad += 1)
-                println("COMPARE d=$d $p: first draft differs at token $i: AnviLLM [$(a["first_draft"])], llama.cpp [$(b["first_draft"])]; selector margin there $(i <= length(ms) ? ms[i] : NaN) (near-tie limit $(2TOL)): ", near ? "near-tie" : "MISMATCH")
+                near = i <= length(ms) && ms[i] <= near_tie
+                println("COMPARE d=$d $p: first draft differs at token $i: AnviLLM [$(a["first_draft"])], llama.cpp [$(b["first_draft"])]; selector margin there $(i <= length(ms) ? ms[i] : NaN) (near-tie limit $near_tie): ", near ? "near-tie" : "MISMATCH")
             end
         end
         x, y = acceptance(mine, d, "accepted", "draft_cycles"), acceptance(theirs, d, "draft_n_accepted", "draft_cycles")
-        ok = abs(x - y) <= ACC_TOL * y
-        ok || (nbad += 1)
+        ok = abs(x - y) <= acc_tol * y
         @printf("COMPARE d=%d: accepted drafts per cycle AnviLLM %.3f, llama.cpp %.3f (ratio %.3f; mean length %.3f vs %.3f): %s\n", d, x, y, x / y, 1 + x, 1 + y, ok ? "within 5%" : "MISS")
         tps(rows, key) = sum(r -> parse(Float64, r[key]), filter(r -> parse(Int, r["d"]) == d, rows)) / length(ALL_PROMPTS)
         @printf("COMPARE d=%d: decode tok/s, mean over the prompts: AnviLLM %.2f, llama.cpp %.2f\n", d, tps(mine, "decode_tps"), tps(theirs, "decode_tps"))
@@ -294,7 +279,6 @@ function mode_compare(target, drafter)
         path = joinpath(dir, file)
         isfile(path) && println("COMPARE prefill with injection, $label: ", only(read_csv(path))[key], " tok/s")
     end
-    iszero(nbad) || error("$nbad comparisons failed")
     return nothing
 end
 

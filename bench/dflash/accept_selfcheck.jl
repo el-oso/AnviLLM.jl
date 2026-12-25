@@ -8,14 +8,6 @@ using Test
     @test top2([1.0, 3.0, 2.5]) == (0.5, 0.5 / 3)
     @test top2(Float32[-4, -1, -2])[1] == 1
 
-    margins = [0.5, 0.5, 1.0e-3, 0.5]
-    @test agreement([1, 2, 3, 4], [1, 2, 3, 4], margins, 1.0e-3) == (:equal, 0)
-    @test agreement([1, 2, 9, 7, 7], [1, 2, 3, 4], margins, 1.0e-3) == (:near_tie, 3)   # lengths differ past it
-    @test agreement([1, 2, 9, 4], [1, 2, 3, 4], margins, 1.0e-4) == (:mismatch, 3)
-    @test agreement([5, 2, 3, 4], [1, 2, 3, 4], [1.0e-6, 0.5, 0.5, 0.5], 1.0e-3) == (:mismatch, 1)   # the first token must agree
-    @test agreement([1, 2, 3, 9], [1, 2, 3, 4], margins, 1.0e-3) == (:mismatch, 4)
-    @test_throws "equal tokens but lengths 3 and 4" agreement([1, 2, 3], [1, 2, 3, 4], margins, 1.0e-3)
-
     @test isnothing(first_difference([1, 2], [1, 2]))
     @test first_difference([1, 2], [1, 3]) == 2
     @test first_difference([1, 2], [1, 2, 3]) == 3
@@ -26,10 +18,11 @@ using Test
     # predecessor 1's scores and takes candidate 1 (score 3 over 1).
     k = 2
     lat = Float32[10, 11, 4, 5, 9, 9, 20, 21, 0, 0, 3, 1]
-    tokens, gaps, ms = walk_margins(lat, k, 2)
+    tokens, gaps, ms, ps = walk_margins(lat, k, 2)
     @test tokens == [11, 20]
     @test gaps == [1.0, 2.0]
     @test ms ≈ [1 / 5, 2 / 3]
+    @test ps ≈ [1 / (1 + exp(-1)), 1 / (1 + exp(-2))]
     @test walk_margins(lat, k, 1)[1] == [11]
 
     mktempdir() do dir
@@ -50,6 +43,13 @@ using Test
         @test [(r["d"], r["prompt"], r["first_draft"]) for r in read_csv(path)] == [("3", "a", "1 2 3"), ("7", "a", "9"), ("7", "b", "8"), ("3", "b", "4")]
         @test_throws "not d,x" update_csv(path, "d,x", [])
     end
+end
+
+@testset "shape_suffix" begin
+    few = "HIPKernel{typeof(gpu_few_kernel!), Tuple{ROCDeviceVector{Float32, 1}, Val{6656}, Val{19968}, Val{16}, Int64}}"
+    @test shape_suffix(few) == " K=6656 M=19968 H=16"
+    @test shape_suffix("HIPKernel{typeof(gpu_rmsnorm_kernel!), Tuple{ROCDeviceVector{Float32, 1}, Int64}}") == ""
+    @test shape_suffix("HIPKernel{typeof(gpu_x!), Tuple{Val{4}, Val{8}}}") == " V1=4 V2=8"
 end
 
 @testset "llamacpp.jl log parsing" begin

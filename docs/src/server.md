@@ -493,8 +493,9 @@ A `--draft` file of architecture `dflash` is a DFlash drafter (Muse Glimmer; see
 needs no `--spec-type`. `--spec-type draft-dflash` or `draft-dflash2` names it as llama.cpp does, both refusing a
 file that is not the DFLASH2 variant, naming the variant. `--draft-max 0` (`--spec-draft-n-max 0`, `draft_max = 0` in an override file) turns speculation off, lookups included. `--draft-max` above the drafter's `block_size - 1` is clamped with a
 warning. Three options shape a drafter's block, and a draft head refuses them: `--spec-draft-n-min N` (default 0) drops a
-block's drafts when fewer than N come out, `--spec-draft-p-min P` (default 0; also `--draft-p-min`) stops the block before a
-token the drafter gives a probability below P, and `--spec-draft-sampling greedy|probabilistic` (default `greedy`) sets
+block's drafts when fewer than N come out, `--spec-draft-p-min P` (default 0.5; also `--draft-p-min`) stops the block before a
+token the drafter gives a probability below P (0 keeps the whole block; with Muse Glimmer 1.5 and its 15-token drafter, 0.5
+decodes about 12% faster than 0), and `--spec-draft-sampling greedy|probabilistic` (default `greedy`) sets
 whether a block under sampling proposes its most likely tokens or draws them. An override file sets the same as
 `draft_min`, `draft_p_min` and `draft_sampling`.
 
