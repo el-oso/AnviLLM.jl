@@ -1421,6 +1421,34 @@ end
         @test missed > 1
         @info "smallest error / bound of a row run causal against its non-causal span" missed
     end
+    # A scratch of two splits launches two, within the bound for two.
+    let hd = 128, nh = 32, nkv = 8, ns = 2559, window = 2048, pos0 = 3000, T = 16
+        Kc, Vc = randn(rng, Float32, hd * nkv * ns), randn(rng, Float32, hd * nkv * ns)
+        q = randn(rng, Float32, hd * nh * T) ./ sqrt(Float32(hd))
+        out = DevArray(fill(NaN32, hd * nh * T))
+        scratch = DevArray(zeros(Float32, 2 * AnviLLM.block_split_length(nh, hd, T)))
+        info = Ref(0)
+        AnviLLM.block_attention!(out, DevArray(q), DevArray(Float16.(Kc)), DevArray(Float16.(Vc)), scratch, DevArray(Int32.(pos0:(pos0 + T - 1))), pos0, T - 1, hd, nh, nkv, ns; window, causal = false, info)
+        @test info[] == 2
+        got = reshape(Array(out), hd, nh, T)
+        for t in (0, T - 1), h in (0, nh - 1)
+            span = AnviLLM.first_position(pos0 + t, window):(pos0 + T - 1)
+            K, Vs = cells(Kc, Float16, span, h ÷ (nh ÷ nkv), hd, nkv, ns), cells(Vc, Float16, span, h ÷ (nh ÷ nkv), hd, nkv, ns)
+            @test last(within(got[:, h + 1, t + 1], attend_mma_v(K, Vs, q[(t * nh + h) * hd .+ (1:hd)], 2, AnviLLM.ATTN_CHUNK; kparts = 1, vparts = 1)))
+        end
+    end
+    # Arguments the kernel cannot take throw, naming the sizes.
+    let hd = 64, nh = 4, nkv = 2, ns = 300, window = 200, pos0 = 595, T = 16
+        cache(d = hd) = DevArray(zeros(Float16, d * nkv * ns))
+        q, out, positions = DevArray(zeros(Float32, hd * nh * T)), DevArray(zeros(Float32, hd * nh * T)), DevArray(Int32.(pos0:(pos0 + T - 1)))
+        scratch = DevArray(zeros(Float32, AnviLLM.block_split_length(nh, hd, T)))
+        attend(q, k, v, scratch, hd) = AnviLLM.block_attention!(out, q, k, v, scratch, positions, pos0, T - 1, hd, nh, nkv, ns; window, causal = false)
+        @test_throws "head size 80 is not a multiple of the reduction width 32" attend(DevArray(zeros(Float32, 80 * nh * T)), cache(80), cache(80), scratch, 80)
+        @test_throws "6 query heads are not a multiple of 4 key/value heads" AnviLLM.block_attention!(out, q, cache(), cache(), scratch, positions, pos0, T - 1, hd, 6, 4, ns; window, causal = false)
+        @test_throws "the caches have 38400 and 38400 values, hd * nkv * ns = 38528" AnviLLM.block_attention!(out, q, cache(), cache(), scratch, positions, pos0, T - 1, hd, nh, nkv, 301; window, causal = false)
+        @test_throws "q has 4095 values, the block needs n * qstride + hd * nh = 4096" attend(DevArray(zeros(Float32, hd * nh * T - 1)), cache(), cache(), scratch, hd)
+        @test_throws "scratch has 4223 values, one split of the block needs 4224" attend(q, cache(), cache(), DevArray(zeros(Float32, AnviLLM.block_split_length(nh, hd, T) - 1)), hd)
+    end
 end
 
 @testitem "topk_rows! takes the k best of each column, the lower id first among equal values, at any V" setup = [Dev] begin
