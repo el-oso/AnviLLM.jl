@@ -431,7 +431,7 @@ end
     foreach(release!, (head, m))
 end
 
-@testitem "a speculator refuses an nmax whose cycle needs more rows than the draft state's capped chunk" setup = [Dev, RandomQwen4] begin
+@testitem "a speculator refuses an nmax whose cycle needs more rows than the draft state's capped chunk" setup = [Dev, Qwen4Random] begin
     using AnviLLM, GGUFForge, Random
 
     f = randomize!(AnviLLM.qwen4exp_synthetic(16; mtp = true), Xoshiro(11))

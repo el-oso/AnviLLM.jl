@@ -1925,7 +1925,7 @@ end
     include(joinpath(pkgdir(AnviLLM), "bench", "remeasure", "qwen35_f64_math.jl"))
 end
 
-@testitem "a 21-token prompt with chunk = 512 equals the Float64 forward pass where the chunk is capped at SHORT_MAX" setup = [Dev, RandomQwen4, Qwen35F64] begin
+@testitem "a 21-token prompt with chunk = 512 equals the Float64 forward pass where the chunk is capped at SHORT_MAX" setup = [Dev, Qwen4Random, Qwen35F64] begin
     using AnviLLM, GGUFForge, Random
 
     if AnviLLM.has_chunk_matmul(DEV_BACKEND)
