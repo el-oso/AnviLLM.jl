@@ -502,7 +502,7 @@ With `constraint`, a [`Constraint`](@ref), replies to requests that give no `gra
 With `expert_cache_mib`, a mixture-of-experts model's experts stay in host memory and the device holds
 that many MiB of expert slots (see [`Engine`](@ref)).
 With `expert_host_mib` or an `expert_calibration`, the experts are held in tiers: `expert_static_mib` MiB of device slots, `expert_host_mib` MiB of pinned host memory, the rest in the file (see [`Engine`](@ref)).
-The host tier and the prompt cache (`cache_ram_mib`) must fit in `host_budget_mib` MiB together, or `serve` throws `ArgumentError`.
+The host tier, the prompt cache (`cache_ram_mib`) and the page cache the disk tier's reads leave behind (`disk_tier_mib`) must fit in `host_budget_mib` MiB together, or `serve` throws `ArgumentError`.
 With `chat_template_kwargs`, an object, its entries are the chat template's variables for every request, under the entries of the request's own `chat_template_kwargs`.
 Without `prefill_assistant`, a request whose last message is the assistant's keeps it as a whole message instead of continuing it.
 With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.cpp's `--rope-scaling` and `--yarn-*` options do (see [`Engine`](@ref)).
@@ -528,7 +528,9 @@ function serve(
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
-    msg = host_budget_error(expert_host_mib, cache_ram_mib, host_budget_mib)
+    tiered = expert_host_mib > 0 || !isnothing(expert_calibration)
+    disk_mib = tiered ? disk_tier_mib(AnviLLM.read_split_gguf(model_path), expert_static_mib, expert_host_mib, tiered) : 0
+    msg = host_budget_error(expert_host_mib, cache_ram_mib, host_budget_mib, disk_mib)
     isnothing(msg) || throw(ArgumentError(msg))
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
     defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
@@ -667,8 +669,8 @@ options:
                    of the tiers; --expert-calibration must then count the head with --draft-max drafts per cycle
   --expert-calibration PATH   a file AnviLLM.write_calibration wrote for this model: the experts' use counts that rank
                    them for the tiers (with --models-dir, set it in the model's .anvillm.toml file)
-  --host-budget-mib N   host memory the expert host tier and --cache-ram may take together (default 16384);
-                   a model whose two exceed it is refused
+  --host-budget-mib N   host memory the expert host tier, --cache-ram and the disk tier's page cache may take together (default 16384);
+                   a model whose three exceed it is refused
   --rope-scaling T  RoPE frequency scaling method: none, linear or yarn (default: the model's, linear when it gives none)
   --rope-scale N   RoPE context scaling factor: frequencies are divided by N (--rope-freq-scale 1/N)
   --rope-freq-base N   RoPE base frequency (default: the model's); not for sliding-window layers

@@ -782,7 +782,7 @@ function discover_models!(
         expert_static_mib, expert_host_mib = Int(get(o, "expert_static_mib", 0)), Int(get(o, "expert_host_mib", 0))
         expert_calibration = get(o, "expert_calibration", nothing)
         entry_cache_ram = Int(get(o, "cache_ram_mib", cache_ram_mib))
-        isnothing(err) && (err = host_budget_error(expert_host_mib, entry_cache_ram, host_budget_mib))
+        isnothing(err) && (err = host_budget_error(expert_host_mib, entry_cache_ram, host_budget_mib, disk_tier_mib(f, expert_static_mib, expert_host_mib, expert_host_mib > 0 || !isnothing(expert_calibration))))
         expert_options = !isnothing(expert_cache_mib) || expert_static_mib > 0 || expert_host_mib > 0 || !isnothing(expert_calibration)
         if expert_options && isnothing(err) && iszero(expert_bytes(f))
             err = "the expert options need a model with expert tensors; $p has none"

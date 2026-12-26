@@ -1183,8 +1183,8 @@ end
     @test occursin("--expert-cache-mib N", S.USAGE)
 end
 
-@testitem "the host budget bounds the expert host tier and the prompt cache together" begin
-    using AnviLLMServer
+@testitem "the host budget bounds the expert host tier, the prompt cache and the disk tier together" begin
+    using AnviLLMServer, AnviLLM, GGUFForge
     const S = AnviLLMServer
 
     @test isnothing(S.host_budget_error(8192, 8192, 16384))
@@ -1194,6 +1194,16 @@ end
     @test occursin("no limit", msg) && occursin("finite --cache-ram", msg) && occursin("host_budget_mib = 16384", msg)
     msg = S.host_budget_error(10000, 8192, 16384)
     @test occursin("expert_host_mib = 10000", msg) && occursin("cache_ram_mib = 8192", msg) && occursin("host_budget_mib = 16384", msg)
+    # The disk tier's page cache counts too.
+    @test isnothing(S.host_budget_error(4096, 8192, 16384, 4096))
+    @test S.host_budget_error(4096, 8192, 16384, 4097) == "expert_host_mib = 4096 and cache_ram_mib = 8192 and the disk tier's 4097 MiB of page cache take 16385 MiB of host memory, over host_budget_mib = 16384 (--host-budget-mib)"
+    # Every expert tensor, the next-token-prediction block's included (beyond the trunk's `expert_bytes`), less both tiers.
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true)
+    total = sum(t -> endswith(t.name, "_exps.weight") ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos)
+    @test total > S.expert_bytes(f) > 0
+    @test S.disk_tier_mib(f, 0, 0, true) == cld(total, 1 << 20)
+    @test iszero(S.disk_tier_mib(f, 0, 0, false))
+    @test iszero(S.disk_tier_mib(f, 1, 1 << 20, true))
     _, o = S.parse_serve_args(["m.gguf", "--expert-static-mib", "0", "--expert-host-mib=4096", "--expert-calibration", "c.bin"])
     @test o[:expert_static_mib] == 0 && o[:expert_host_mib] == 4096 && o[:expert_calibration] == "c.bin"
     @test_throws "--expert-host-mib needs a non-negative integer" S.parse_serve_args(["m.gguf", "--expert-host-mib", "-1"])

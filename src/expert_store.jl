@@ -403,8 +403,11 @@ function close_store!(store::ExpertStore)
     return nothing
 end
 
-# Reads `n` bytes at file offset `off` into `ptr`; a file that ends before them is an error.
-function pread_exact!(store::ExpertStore, ptr::Ptr{UInt8}, n::Integer, off::Integer)
+# Reads `n` bytes at file offset `off` into `ptr`; a file that ends before them is an error. With `drop`, the pages read are
+# dropped from the page cache with posix_fadvise(DONTNEED), the range rounded out to whole pages since the kernel keeps a
+# partly covered page. Without it they stay, so that reading the same bytes again is served from memory; the page cache they
+# take is charged to the process's memory cgroup.
+function pread_exact!(store::ExpertStore, ptr::Ptr{UInt8}, n::Integer, off::Integer; drop::Bool)
     fd = Base.fd(store.io)
     done = 0
     while done < n
@@ -413,22 +416,21 @@ function pread_exact!(store::ExpertStore, ptr::Ptr{UInt8}, n::Integer, off::Inte
         r == 0 && throw(ErrorException(lazy"short read of $(store.path): $(n - done) of $n bytes at offset $off are missing; the file ends at $(off + done)"))
         done += r
     end
-    # Reads are buffered, and the pages are dropped with posix_fadvise(DONTNEED) so the page cache does not grow; the
-    # range is rounded out to whole pages, since the kernel keeps a partly covered page.
+    drop || return nothing
     first_page = off - off % 4096
     rc = ccall(:posix_fadvise, Cint, (Cint, Int64, Int64, Cint), fd, first_page, cld(off + n - first_page, 4096) * 4096, 4)
     iszero(rc) || throw(SystemError(lazy"posix_fadvise(DONTNEED) of $(store.path)", rc))
     return nothing
 end
 
-# Reads a disk-tier expert's gate, up and down bytes into `buf`, one after another.
+# Reads a disk-tier expert's gate, up and down bytes into `buf`, one after another, leaving their pages in the page cache.
 function read_expert!(store::ExpertStore, src::DiskSrc, gate_len::Integer, up_len::Integer, down_len::Integer, buf::AbstractVector{UInt8})
     length(buf) >= gate_len + up_len + down_len || throw(ArgumentError("a staging buffer is smaller than an expert"))
     GC.@preserve buf begin
         p = pointer(buf)
-        gate_len > 0 && pread_exact!(store, p, gate_len, src.gate)
-        up_len > 0 && pread_exact!(store, p + gate_len, up_len, src.up)
-        pread_exact!(store, p + gate_len + up_len, down_len, src.down)
+        gate_len > 0 && pread_exact!(store, p, gate_len, src.gate; drop = false)
+        up_len > 0 && pread_exact!(store, p + gate_len, up_len, src.up; drop = false)
+        pread_exact!(store, p + gate_len + up_len, down_len, src.down; drop = false)
     end
     return nothing
 end
@@ -468,7 +470,7 @@ function fill_tiers!(off, store::ExpertStore, plan)
                         e1 += 1
                     end
                     GC.@preserve chunk begin
-                        pread_exact!(store, pointer(chunk), (e1 - e) * len, at + e * len)
+                        pread_exact!(store, pointer(chunk), (e1 - e) * len, at + e * len; drop = true)
                         for x in e:(e1 - 1)
                             src = pointer(chunk) + (x - e) * len
                             check_expert_bf16(store.bf16, l, pi, x, src, len)

@@ -8,20 +8,36 @@ const DEFAULT_CHECKPOINT_MIN_STEP = 8192
 "Default `--cache-ram`, in MiB: host memory for prompts the engine is not holding."
 const DEFAULT_CACHE_RAM_MIB = 8192
 
-# Host memory, in MiB, that one loaded model's expert host tier and prompt cache may take together.
+# Host memory, in MiB, that one loaded model's expert host tier, prompt cache and disk tier page cache may take together.
 const DEFAULT_HOST_BUDGET_MIB = 16384
 
 """
-    host_budget_error(expert_host_mib, cache_ram_mib, host_budget_mib) -> Union{Nothing, String}
+    host_budget_error(expert_host_mib, cache_ram_mib, host_budget_mib, disk_tier_mib = 0) -> Union{Nothing, String}
 
-The message that says the expert host tier and the prompt cache (`cache_ram_mib`) together exceed `host_budget_mib`, or that
-the cache is unlimited (`cache_ram_mib` negative), which no budget bounds; `nothing` when they fit.
+The message that says the expert host tier, the prompt cache (`cache_ram_mib`) and the page cache the disk tier's reads
+leave behind (`disk_tier_mib`) together exceed `host_budget_mib`, or that the cache is unlimited
+(`cache_ram_mib` negative), which no budget bounds; `nothing` when they fit.
 """
-function host_budget_error(expert_host_mib::Integer, cache_ram_mib::Integer, host_budget_mib::Integer)
+function host_budget_error(expert_host_mib::Integer, cache_ram_mib::Integer, host_budget_mib::Integer, disk_tier_mib::Integer = 0)
     cache_ram_mib < 0 && return "cache_ram_mib = $cache_ram_mib sets no limit on the prompt cache, which host_budget_mib = $host_budget_mib (--host-budget-mib) cannot bound; set a finite --cache-ram (cache_ram_mib in the toml file)"
-    total = expert_host_mib + cache_ram_mib
+    total = expert_host_mib + cache_ram_mib + disk_tier_mib
     total <= host_budget_mib && return nothing
-    return "expert_host_mib = $expert_host_mib and cache_ram_mib = $cache_ram_mib take $total MiB of host memory, over host_budget_mib = $host_budget_mib (--host-budget-mib)"
+    disk = iszero(disk_tier_mib) ? "" : " and the disk tier's $disk_tier_mib MiB of page cache"
+    return "expert_host_mib = $expert_host_mib and cache_ram_mib = $cache_ram_mib$disk take $total MiB of host memory, over host_budget_mib = $host_budget_mib (--host-budget-mib)"
+end
+
+"""
+    disk_tier_mib(f, expert_static_mib, expert_host_mib, tiered) -> Int
+
+MiB of the experts of GGUF file `f` that a tiered store (`tiered`: a host tier or a calibration) reads from the file on
+demand, leaving their pages in the page cache: every expert tensor, the next-token-prediction block's included, less the
+static and host tiers. 0 without tiers.
+"""
+function disk_tier_mib(f, expert_static_mib::Integer, expert_host_mib::Integer, tiered::Bool)
+    tiered || return 0
+    bytes = sum(t -> endswith(t.name, "_exps.weight") ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos; init = 0)
+    # shortcut: the draft head's device bytes, which come out of expert_static_mib with expert_mtp, are not added back; count them if a head's share grows.
+    return max(0, cld(bytes, 1 << 20) - expert_static_mib - expert_host_mib)
 end
 
 # llama-server's `--slot-prompt-similarity`: the held prompt serves a request that shares this

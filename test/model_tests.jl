@@ -2649,6 +2649,52 @@ end
     end
 end
 
+@testitem "a second read of a disk-tier expert does not drop the file's pages" begin
+    using AnviLLM, GGUFForge, KernelAbstractions, Mmap
+
+    struct HostOnly <: KernelAbstractions.Backend end
+    AnviLLM.host_alloc(::HostOnly, ::Type{T}, n, coherent::Bool = false) where {T} = Vector{T}(undef, n)
+    AnviLLM.host_free(::HostOnly, ::Vector) = nothing
+
+    K, M, E = 64, 32, 4
+    md = Dict{String, Any}("general.architecture" => "qwen35moe", "qwen35moe.block_count" => UInt32(1))
+    bf16 = AnviLLM.BF16_DTYPE
+    f0 = AnviLLM.synthetic_gguf(
+        md, [
+            ("blk.0.ffn_gate_exps.weight", bf16, [K, M, E]), ("blk.0.ffn_up_exps.weight", bf16, [K, M, E]),
+            ("blk.0.ffn_down_exps.weight", bf16, [M, K, E]),
+        ]
+    )
+    # A directory on a disk-backed file system: a tmpfs /tmp holds every page in memory whatever is dropped.
+    dir = mktempdir(pkgdir(AnviLLM))
+    path = AnviLLM.write_synthetic_gguf(joinpath(dir, "experts.gguf"), f0)
+    open(io -> @test(iszero(ccall(:fsync, Cint, (Cint,), fd(io)))), path, "r+")
+    f = read_gguf(path)
+    len = K * M * 2
+    store = AnviLLM.ExpertStore(f, ones(Int, 1, E); backend = HostOnly(), vram_static_bytes = 0, host_bytes = 0)
+    map = Mmap.mmap(path, Vector{UInt8})
+    try
+        src = AnviLLM.source(store, 1, 2)
+        page = 4096
+        pages = unique(p for at in (src.gate, src.up, src.down) for p in (at ÷ page):((at + len - 1) ÷ page))
+        function resident()
+            v = zeros(UInt8, cld(length(map), page))
+            @test iszero(ccall(:mincore, Cint, (Ptr{Cvoid}, Csize_t, Ptr{UInt8}), map, length(map), v))
+            return [isodd(v[p + 1]) for p in pages]
+        end
+        open(io -> @test(iszero(ccall(:posix_fadvise, Cint, (Cint, Int64, Int64, Cint), fd(io), 0, 0, 4))), path)
+        @test !any(resident()) # the file system drops pages on request
+        AnviLLM.read_expert!(store, src, len, len, len, store.staging[1])
+        @test all(resident())
+        AnviLLM.read_expert!(store, src, len, len, len, store.staging[1])
+        @test all(resident())
+    finally
+        finalize(map)
+        AnviLLM.close_store!(store)
+        rm(dir; recursive = true)
+    end
+end
+
 @testitem "fits_with_reserve refuses what would leave less than DEVICE_RESERVE free" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cpu" begin
     using AnviLLM
     # `fits_with_reserve` reclaims the pool's cache before it reads the free memory; do the same first

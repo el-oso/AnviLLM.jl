@@ -768,7 +768,8 @@ With `expert_host_mib` or an `expert_calibration` (the path of a file [`write_ca
 experts are kept in three tiers (src/expert_store.jl) instead of the mapped file, which is then not read at all: the experts
 that the calibration's counts rank highest per byte fill `expert_static_mib` of device slots for good, the next
 `expert_host_mib` live in pinned host memory (read from the file once, at load), and the rest are read from the file when
-a miss needs them. `expert_cache_mib` still sizes the slots filled by use. Without a calibration, experts are ranked in
+a miss needs them, their pages left in the page cache so that a second read is served from memory (the cache grows by up
+to the size of these experts and is charged to the process's memory). `expert_cache_mib` still sizes the slots filled by use. Without a calibration, experts are ranked in
 layer and expert order. `expert_static_mib` needs one of the other two.
 
 With `expert_mtp`, the experts of the file's next-token-prediction block are one more layer of the offload, for the draft head
