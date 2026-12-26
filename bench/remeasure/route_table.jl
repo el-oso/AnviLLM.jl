@@ -5,6 +5,7 @@
 #   T6r_route_glimmer_qkv.log: the same lines for Glimmer's fused qkv (set glimmer_qkv), which T3r does not hold.
 #   D2r_route_bf16.log: the same lines for the drafter's BF16 shapes (conv_proj, selector), with the few path BF16
 #   has; it supersedes T3r for those shapes.
+#   D3r_route_kv.log: the same lines for the drafter's kv product (set inject), a shape no other log holds.
 # Where several weights share a shape the fastest measurement of a log counts. A key that two logs both hold is an
 # error unless one of them names the other as the log it supersedes; then that log's measurements alone count.
 const DIR = joinpath(@__DIR__, "dflash7b")
@@ -14,6 +15,7 @@ const LOGS = [
     (:T3r, joinpath(DIR, "T3r_route_all_T.log"), nothing),
     (:T6r, joinpath(DIR, "T6r_route_glimmer_qkv.log"), nothing),
     (:D2r, joinpath(DIR, "D2r_route_bf16.log"), :T3r),
+    (:D3r, joinpath(DIR, "D3r_route_kv.log"), nothing),
 ]
 const SUPERSEDES = Dict(tag => sup for (tag, _, sup) in LOGS)
 function offer!(key, route, us, log)
