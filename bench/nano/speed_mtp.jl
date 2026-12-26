@@ -11,7 +11,8 @@
 # MTP=0 loads the model without the head (`expert_mtp = false`) and runs the plain cells only: plain decoding with the
 # whole static budget for the model's own experts. CELLS limits the run to the cells whose names ("same-prompt 1K", ...)
 # it lists, separated by commas. PREDICT=1 loads the model with next-layer expert prediction (`expert_predict = true`);
-# the default, PREDICT=0, loads it without. Lines starting with "MTP T" give the seconds since the start.
+# the default, PREDICT=0, loads it without. CAL=1 reads the calibration file beside the model, CAL=0 none, and any other
+# value is the path of the calibration file to read. Lines starting with "MTP T" give the seconds since the start.
 using AnviLLM, GGUFForge, AMDGPU, Printf
 
 const T0 = time()
@@ -24,7 +25,8 @@ function free_gib(stage)
 end
 
 function load(path, mtp, nmax)
-    cal = get(ENV, "CAL", "0") == "1" ? string(first(splitext(path)), ".experts.toml") : nothing
+    c = get(ENV, "CAL", "0")
+    cal = c == "1" ? string(first(splitext(path)), ".experts.toml") : c == "0" ? nothing : c
     mib(k, d) = parse(Int, get(ENV, k, string(d)))
     predict = parse(Bool, get(ENV, "PREDICT", "0"))
     f = read_gguf(path)
