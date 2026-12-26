@@ -194,7 +194,7 @@ function load_dflash(f::GGUFForge.GGUFFile, to_device, target::Model)
     key(k) = md["dflash." * k]
     loader = WeightLoader(to_device)
     try
-        host32(name) = Float32.(vec(collect(GGUFForge.tensor_data(f, name))))
+        host32(name) = vec(ggml_order(GGUFForge.tensor_data(f, name)))
         v32(name) = loader(host32(name))
         q(name) = QWeight(f, name, loader)
         # The selector tables are read by rows (`bf16_rows!`, as `Float32`), never multiplied.

@@ -1864,6 +1864,14 @@ unsynchronized `cycle!` was 41.07 ms against 41.13 ms; `accept.jl dflash` gave 6
 75.78 / 80.07 tok/s at `DRAFT_MAX` 3 / 7 / 15 (from 65.38 / 75.50 / 79.95) with the same accepted drafts per cycle.
 The targets were inject 0.40 / 0.62 ms and accept 0.05 / 0.06 ms (all T / T = 16).
 
+The drafter's `attn_conv_base` and `ffn_conv_base` have ggml dimensions `[E, kernel, 2]` (channel
+fastest, then tap, then side), the order `block_conv_kernel!` indexes; `load_dflash` reads every
+per-layer vector through `ggml_order`, since `GGUFForge.tensor_data` returns the dimensions
+reversed. With the bases in that order, `accept.jl dflash` (six prompts, `P_MIN=0.5`) accepts 1.967 /
+2.757 / 3.097 drafts per cycle at `DRAFT_MAX` 3 / 7 / 15 (from 1.886 / 2.587 / 2.935 with the
+reversed order) and runs at 67.51 / 79.25 / 84.46 tok/s, against llama.cpp's 1.906 / 2.729 / 3.159
+and 62.78 / 78.72 / 81.61 tok/s on the same pinned prompts.
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,
