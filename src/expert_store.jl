@@ -371,6 +371,10 @@ function ExpertStore(f::GGUFForge.GGUFFile, counts::AbstractMatrix{<:Integer}; b
     bufs = Vector{UInt8}[]
     io = open(path)
     try
+        # POSIX_FADV_RANDOM: no readahead on this descriptor, so an expert's reads bring in only its own pages, the ones the
+        # disk tier's page-cache cap counts and drops.
+        rc = ccall(:posix_fadvise, Cint, (Cint, Int64, Int64, Cint), Base.fd(io), 0, 0, 1)
+        iszero(rc) || throw(SystemError(lazy"posix_fadvise(RANDOM) of $path", rc))
         if nhost > 0
             host = try
                 HOST_TIER_ALLOC[](backend, UInt8, nhost)
@@ -406,13 +410,23 @@ function source(store::ExpertStore, layer::Integer, e::Integer)
     throw(ArgumentError(lazy"expert $e of layer $layer is in the static set, which is never read again"))
 end
 
-# Frees the store's host memory and closes its file; nothing happens the second time.
+# Frees the store's host memory, drops the disk tier's cached pages and closes its file; nothing happens the second time.
 function close_store!(store::ExpertStore)
     store.closed && return nothing
     store.closed = true
     foreach(b -> host_free(store.backend, b), store.staging)
     isempty(store.host) || host_free(store.backend, store.host)
-    close(store.io)
+    try
+        for (src, (_, g, u, d)) in store.cached
+            g > 0 && drop_pages!(store, src.gate, g)
+            u > 0 && drop_pages!(store, src.up, u)
+            drop_pages!(store, src.down, d)
+        end
+        empty!(store.cached)
+        store.cached_bytes = 0
+    finally
+        close(store.io)
+    end
     return nothing
 end
 
@@ -432,11 +446,28 @@ function pread_exact!(store::ExpertStore, ptr::Ptr{UInt8}, n::Integer, off::Inte
 end
 
 # Drops the pages of `n` bytes at file offset `off` from the page cache with posix_fadvise(DONTNEED), the range rounded out
-# to whole pages since the kernel keeps a partly covered page; a page shared with a neighboring expert goes too.
-function drop_pages!(store::ExpertStore, off::Integer, n::Integer)
+# to whole pages since the kernel keeps a partly covered page. With `keep_first` / `keep_last`, a partly covered first / last
+# page stays: a cached neighbor shares it.
+function drop_pages!(store::ExpertStore, off::Integer, n::Integer; keep_first::Bool = false, keep_last::Bool = false)
     first_page = off - off % 4096
-    rc = ccall(:posix_fadvise, Cint, (Cint, Int64, Int64, Cint), Base.fd(store.io), first_page, cld(off + n - first_page, 4096) * 4096, 4)
+    keep_first && !iszero(off % 4096) && (first_page += 4096)
+    stop = cld(off + n, 4096) * 4096
+    keep_last && !iszero((off + n) % 4096) && (stop -= 4096)
+    # A length of 0 would advise the whole rest of the file.
+    stop > first_page || return nothing
+    rc = ccall(:posix_fadvise, Cint, (Cint, Int64, Int64, Cint), Base.fd(store.io), first_page, stop - first_page, 4)
     iszero(rc) || throw(SystemError(lazy"posix_fadvise(DONTNEED) of $(store.path)", rc))
+    return nothing
+end
+
+# Drops the pages of cached expert `src` (gate, up and down bytes `g`, `u`, `d`), keeping the boundary pages it shares with
+# the next or previous expert of the same tensors while that one is cached.
+function drop_expert_pages!(store::ExpertStore, src::DiskSrc, g::Integer, u::Integer, d::Integer)
+    keep_first = haskey(store.cached, DiskSrc(src.gate - g, src.up - u, src.down - d))
+    keep_last = haskey(store.cached, DiskSrc(src.gate + g, src.up + u, src.down + d))
+    g > 0 && drop_pages!(store, src.gate, g; keep_first, keep_last)
+    u > 0 && drop_pages!(store, src.up, u; keep_first, keep_last)
+    drop_pages!(store, src.down, d; keep_first, keep_last)
     return nothing
 end
 
@@ -457,9 +488,7 @@ function read_expert!(store::ExpertStore, src::DiskSrc, gate_len::Integer, up_le
     while store.cached_bytes > store.disk_cache_bytes
         old = argmin(k -> first(store.cached[k]), keys(store.cached))
         _, g, u, d = pop!(store.cached, old)
-        g > 0 && drop_pages!(store, old.gate, g)
-        u > 0 && drop_pages!(store, old.up, u)
-        drop_pages!(store, old.down, d)
+        drop_expert_pages!(store, old, g, u, d)
         store.cached_bytes -= g + u + d
     end
     return nothing
