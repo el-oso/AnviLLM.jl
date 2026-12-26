@@ -505,7 +505,7 @@ anvillm serve Qwen3.8-27B-pi-Q4_K_M.gguf --draft mtp-Qwen3.8-27B-pi-Q8_0.gguf --
 
 `--draft` names the GGUF file that holds the model's next-token-prediction block (see
 [speculative decoding](speculative.md); for Qwen3.8-27B it is a separate file) and
-`--draft-max` the proposals per step (default 2; also `--spec-draft-n-max`, and `-md`, `--spec-draft-model` and `--model-draft` for `--draft`; 3 measured faster for Qwen3.8-27B, 1 for Ornith-1.5-35B-A3B, 2 for Qwen4-35B-A3B). Every
+`--draft-max` the proposals per step (default 2, or 1 for a nemochonk model's own head, since Mistral 5 Nano decodes slower than without speculation at 2; also `--spec-draft-n-max`, and `-md`, `--spec-draft-model` and `--model-draft` for `--draft`; 3 measured faster for Qwen3.8-27B, 1 for Ornith-1.5-35B-A3B, 2 for Qwen4-35B-A3B). Every
 completion then decodes with it: both APIs, streaming or not, tool calls, stop strings,
 `max_tokens` and end-of-generation tokens behave as without it. The head and its cache take
 device memory, part of it a trail of `--draft-max` + 1 copies of the recurrent state.

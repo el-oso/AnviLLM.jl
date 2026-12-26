@@ -1414,6 +1414,20 @@ end
     @test S.sampling_params(parse("""{"top_k":1e300,"mirostat":1e300,"temperature":1e300}""")).top_k == typemax(Int32)
 end
 
+@testitem "serve drafts one token per step by default with a nemochonk model's own head" begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+
+    nano = AnviLLM.nemochonk_synthetic(; mtp = true)
+    other = AnviLLM.nemochonk_synthetic(; mtp = true)
+    qwen = AnviLLM.write_synthetic_gguf(joinpath(mktempdir(), "qwen.gguf"), AnviLLM.qwen4exp_synthetic(; mtp = true))
+    @test S.cli_draft_max(nano, nano) == 1
+    @test S.cli_draft_max(nano, other) == 2
+    @test S.cli_draft_max(nano, nothing) == 2
+    @test S.cli_draft_max(qwen, qwen) == 2
+    @test S.DEFAULT_DRAFT_MAX["nemochonk"] == 1
+end
+
 @testitem "an engine reserves the expert layer of a nemochonk head loaded from its own file" begin
     using AnviLLMServer, AnviLLM
     const S = AnviLLMServer

@@ -404,7 +404,15 @@ ModelEntry(args::Vararg{Any, 26}) = ModelEntry(args..., (;))
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
-const DEFAULT_DRAFT_MAX = Dict("qwen35" => 3, "qwen35moe" => 1, "qwen4exp" => 2)
+const DEFAULT_DRAFT_MAX = Dict("qwen35" => 3, "qwen35moe" => 1, "qwen4exp" => 2, "nemochonk" => 1)
+
+# The proposals per step of `serve` when `draft_max` is not given: `DEFAULT_DRAFT_MAX` (1) for a nemochonk model's own head,
+# which decodes slower than plain decoding at 2 (bench/nano/speed_mtp.jl), else 2.
+function cli_draft_max(model_path, draft)
+    (isnothing(draft) || !isfile(draft) || !samefile(draft, model_path)) && return 2
+    arch = get(AnviLLM.read_split_gguf(model_path).metadata, "general.architecture", "")
+    return arch == "nemochonk" ? DEFAULT_DRAFT_MAX[arch] : 2
+end
 
 archs_of(f) = [m.sig.parameters[2].parameters[1] for m in methods(f) if m.sig isa DataType]
 

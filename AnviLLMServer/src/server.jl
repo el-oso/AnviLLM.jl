@@ -469,7 +469,7 @@ end
 """
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
-          ssl_key = nothing, draft = nothing, draft_max = 2, draft_min = 0, draft_p_min = nothing, draft_p_cum = nothing, draft_sampling = :greedy,
+          ssl_key = nothing, draft = nothing, draft_max = nothing, draft_min = 0, draft_p_min = nothing, draft_p_cum = nothing, draft_sampling = :greedy,
           spec_type = nothing, lookup_options = (;), ui = nothing, watchdog = WATCHDOG,
           cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0, expert_cache_mib = nothing,
           expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing, host_budget_mib = 16384,
@@ -486,7 +486,8 @@ token or `x-api-key`; `api_key_file` reads the key from a file instead (its trai
 dropped) and excludes `api_key`. With `ssl_cert` and `ssl_key`, the paths of a PEM certificate
 chain and its private key, the server speaks HTTPS; give both or neither. With `draft`, the path of
 the model's next-token-prediction block, replies are
-decoded speculatively with up to `draft_max` proposals per step (see [`Engine`](@ref)).
+decoded speculatively with up to `draft_max` proposals per step (see [`Engine`](@ref)); without `draft_max`, 1 for the own
+head of a nemochonk model (Mistral 5 Nano) and 2 otherwise.
 With `spec_type`, llama.cpp's comma-separated `--spec-type` names, the n-gram types (`ngram-simple`, `ngram-map-k`,
 `ngram-map-k4v`, `ngram-mod`, `ngram-cache`) also draft from the token history, as long as the types' m-gram sizes and `ngram-mod`'s maximum; `draft-mtp`
 names the draft head and goes with `draft`; the n-gram types also run without it. `lookup_options` holds their parameters (see [`AnviLLM.Lookup`](@ref)).
@@ -512,7 +513,7 @@ With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.c
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
         chunk::Integer = 512, alias = nothing, api_key = nothing, api_key_file = nothing,
-        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2,
+        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Union{Nothing, Integer} = nothing,
         draft_min::Integer = 0, draft_p_min::Union{Nothing, Real} = nothing, draft_p_cum::Union{Nothing, Real} = nothing, draft_sampling::Symbol = :greedy, spec_type::Union{Nothing, AbstractString} = nothing, lookup_options::NamedTuple = (;), ui = nothing, watchdog::Real = WATCHDOG,
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16",
         context_shift::Bool = false, keep::Integer = 0,
@@ -535,6 +536,7 @@ function serve(
     reasoning_budget_defaults!(defaults, reasoning_budget, reasoning_budget_message)
     isnothing(draft) && (draft_min != 0 || something(draft_p_min, 0) != 0 || something(draft_p_cum, 0) != 0 || draft_sampling !== :greedy) &&
         throw(ArgumentError("draft_min, draft_p_min, draft_p_cum and draft_sampling need a draft file"))
+    draft_max = something(draft_max, cli_draft_max(model_path, draft))
     draft, draft_max, spec_type, lookup_options = speculation_options(draft, draft_max, spec_type, lookup_options)
     lookup = spec_lookup(spec_type, draft, lookup_options)
     draft_max = clamp_draft_max(draft, draft_max, "--draft-max (model $(basename(model_path)))")
@@ -621,7 +623,8 @@ options:
   --ssl-key FILE   the certificate's PEM private key (needs --ssl-cert)
   --draft FILE     GGUF file to draft with: the model's next-token-prediction block, or a DFlash drafter
                    (architecture dflash); also -md, --spec-draft-model, --model-draft
-  --draft-max N    tokens proposed per step with --draft (default 2; 0 turns speculation off); also
+  --draft-max N    tokens proposed per step with --draft (default 2, or 1 for a nemochonk model's own head;
+                   0 turns speculation off); also
                    --spec-draft-n-max. A DFlash
                    drafter proposes at most its block size less one; more is clamped with a warning
   --spec-draft-n-min N      a DFlash block's drafts are dropped below N (default 0)
