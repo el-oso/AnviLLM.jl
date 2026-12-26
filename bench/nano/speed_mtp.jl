@@ -1,14 +1,21 @@
 # Decode speed of Mistral 5 Nano with and without its next-token-prediction head, in one process on the same tiers.
 #
-#   STATIC_MIB=22528 CACHE_MIB=4096 HOST_MIB=11264 CAL=1 julia -t 4 --project=bench bench/nano/speed_mtp.jl MODEL.gguf
+#   MTP=1 NMAX=2 STATIC_MIB=22528 CACHE_MIB=4096 HOST_MIB=11264 CAL=1 julia -t 4 --project=bench bench/nano/speed_mtp.jl MODEL.gguf
 #
 # The protocol is `speed` mode of accept.jl: the first 1K and 8K tokens of src/model.jl ("same-prompt", the text the
 # decode passes then continue on) and of src/offload.jl ("other-prompt"), then three passes of 64 tokens, pass 1
-# discarded. Every cell runs plain decoding and the speculator at 1, 2 and 3 drafts per cycle from the same prefill.
-# Greedy speculative output must equal plain output token for token over the 192 tokens of the three passes.
-# PREDICT=1 loads the model with next-layer expert prediction (`expert_predict = true`); the default,
-# PREDICT=0, loads it without.
+# discarded. Every cell runs plain decoding and the speculator at 1 to NMAX (default 2, the server's) drafts per cycle
+# from the same prefill. Greedy speculative output must equal plain output token for token over the 192 tokens of the
+# three passes. The model is loaded with `expert_mtp = true` and `draft_max = NMAX`, so the calibration must have counted
+# the head's experts with the same NMAX, and STATIC_MIB is the device budget of the static experts and the head together.
+# MTP=0 loads the model without the head (`expert_mtp = false`) and runs the plain cells only: plain decoding with the
+# whole static budget for the model's own experts. CELLS limits the run to the cells whose names ("same-prompt 1K", ...)
+# it lists, separated by commas. PREDICT=1 loads the model with next-layer expert prediction (`expert_predict = true`);
+# the default, PREDICT=0, loads it without. Lines starting with "MTP T" give the seconds since the start.
 using AnviLLM, GGUFForge, AMDGPU, Printf
+
+const T0 = time()
+stamp(what) = (@printf("MTP T %.1f s: %s\n", time() - T0, what); flush(stdout))
 
 # Device free memory, printed so that a log shows how close a stage came to the card's limit.
 function free_gib(stage)
@@ -16,18 +23,19 @@ function free_gib(stage)
     return flush(stdout)
 end
 
-function load(path)
+function load(path, mtp, nmax)
     cal = get(ENV, "CAL", "0") == "1" ? string(first(splitext(path)), ".experts.toml") : nothing
     mib(k, d) = parse(Int, get(ENV, k, string(d)))
     predict = parse(Bool, get(ENV, "PREDICT", "0"))
     f = read_gguf(path)
-    println("Threads.nthreads() = ", Threads.nthreads(), "; static ", mib("STATIC_MIB", 0), " MiB, cache ", mib("CACHE_MIB", 4096), " MiB, host ", mib("HOST_MIB", 0), " MiB, calibration ", cal, ", prediction ", predict); flush(stdout)
+    println("Threads.nthreads() = ", Threads.nthreads(), "; static ", mib("STATIC_MIB", 0), " MiB, cache ", mib("CACHE_MIB", 4096), " MiB, host ", mib("HOST_MIB", 0), " MiB, calibration ", cal, ", prediction ", predict, ", expert_mtp ", mtp, ", NMAX ", nmax); flush(stdout)
     t0 = time()
     m = load_model(
         f, ROCArray; nctx = 9000, expert_cache_mib = mib("CACHE_MIB", 4096), expert_static_mib = mib("STATIC_MIB", 0),
-        expert_host_mib = mib("HOST_MIB", 0), expert_calibration = cal, expert_mtp = true, expert_predict = predict,
+        expert_host_mib = mib("HOST_MIB", 0), expert_calibration = cal, expert_mtp = mtp, expert_predict = predict,
+        draft_max = nmax, chunk = 512,
     )
-    head = AnviLLM.load_draft_head(f, ROCArray, m; shared = true)
+    head = mtp ? AnviLLM.load_draft_head(f, ROCArray, m; shared = true) : nothing
     AMDGPU.synchronize()
     @printf("load %.1f s\n", time() - t0); flush(stdout)
     free_gib("after load")
@@ -90,34 +98,42 @@ function spec_cell(sp, prompt, d)
 end
 
 function main(path)
-    f, m, head = load(path)
+    mtp = get(ENV, "MTP", "1") == "1"
+    nmax = parse(Int, get(ENV, "NMAX", "2"))
+    cells = haskey(ENV, "CELLS") ? strip.(split(ENV["CELLS"], ",")) : nothing
+    f, m, head = load(path, mtp, nmax)
+    stamp("loaded")
     tok = GGUFTokenizer(f)
     src = joinpath(@__DIR__, "..", "..", "src")
     corpus = Int32.(tokenize(tok, read(joinpath(src, "model.jl"), String); add_special = false))
     other = Int32.(tokenize(tok, read(joinpath(src, "offload.jl"), String); add_special = false))
     for (label, ctx) in (("1K", 1024), ("8K", 8192)), (kind, text) in (("same-prompt", corpus), ("other-prompt", other))
+        isnothing(cells) || "$kind $label" in cells || continue
         length(text) >= ctx + 1 || (println("MTP skip $kind $label: only $(length(text)) tokens"); flush(stdout); continue)
         prompt = text[1:ctx]
         reset_offload_stats!(m)
         plain, prates = plain_cell(m, prompt, ctx)
-        @printf("MTP RESULT %s %s plain: passes %s tok/s\n", kind, label, join((@sprintf("%.2f", r) for r in prates), ", ")); flush(stdout)
+        @printf("MTP RESULT %s %s plain: passes %s tok/s; tokens hash %s\n", kind, label, join((@sprintf("%.2f", r) for r in prates), ", "), repr(hash(plain))); flush(stdout)
+        stamp("$kind $label plain")
+        mtp || continue
         st = ModelState(m, ROCArray; nctx = ctx + 4N + 16, chunk = 512)
         ds = AnviLLM.DraftState(head, ROCArray; nctx = ctx + 4N + 16, chunk = 512)
-        sp = AnviLLM.Speculator(m, head, st, ds; nmax = 3)
+        sp = AnviLLM.Speculator(m, head, st, ds; nmax)
         free_gib("after building the Speculator ($kind $label)")
-        for d in 1:3
+        for d in 1:nmax
             out, rates, acc = spec_cell(sp, prompt, d)
             n = length(plain)
             same = length(out) >= n && out[1:n] == plain
             c, dr, a = sum(x -> x.c, acc), sum(x -> x.dr, acc), sum(x -> x.a, acc)
             @printf("MTP RESULT %s %s d=%d: passes %s tok/s; accepted %d of %d drafted (%.3f), %.3f per cycle; tokens equal plain over %d: %s\n", kind, label, d, join((@sprintf("%.2f", r) for r in rates), ", "), a, dr, a / dr, a / c, n, same); flush(stdout)
             same || println("MTP MISMATCH at ", findfirst(i -> out[i] != plain[i], 1:min(n, length(out))), " (lengths ", length(out), " ", n, ")"); flush(stdout)
+            stamp("$kind $label d=$d")
         end
         release!(sp)
         release!(ds)
         release!(st)
     end
-    release!(head)
+    isnothing(head) || release!(head)
     return release!(m)
 end
 
