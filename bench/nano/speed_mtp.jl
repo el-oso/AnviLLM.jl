@@ -18,7 +18,7 @@
 # and runs the speculator first for the middle two, so that neither always finds the page cache the other left; cold
 # drops the model file's pages from the page cache before each plain run and each speculator run. A cell of a round other
 # than warm is named with the round first ("cold chat"). After the load and after each cell a line "MTP store" gives the
-# disk tier's size and the bytes of it kept in the page cache. Lines starting with "MTP T" give the seconds since the start.
+# disk tier's size and the bytes of it kept in the page cache, and "MTP cgroup" the memory of the process's cgroup. Lines starting with "MTP T" give the seconds since the start.
 using AnviLLM, GGUFForge, AMDGPU, Printf
 
 const T0 = time()
@@ -113,7 +113,17 @@ function drop_file_pages(path)
     end
 end
 
+# The memory of the process's cgroup: anon, shmem (the pinned host tier), file and mapped file pages, and memory.events.
+function cgroup_line(what)
+    cg = "/sys/fs/cgroup" * last(split(readchomp("/proc/self/cgroup"), ":"))
+    isfile("$cg/memory.stat") || return nothing
+    st = Dict(first(p) => parse(Int, last(p)) >> 20 for p in split.(eachline("$cg/memory.stat")))
+    @printf("MTP cgroup %s: anon %d shmem %d file %d file_mapped %d MiB; events %s\n", what, st["anon"], st["shmem"], st["file"], st["file_mapped"], join(eachline("$cg/memory.events"), ", "))
+    return flush(stdout)
+end
+
 function store_line(m, what)
+    cgroup_line(what)
     store = m.offload.store
     isnothing(store) && return nothing
     disk = sum(store.gate_len[l] + store.up_len[l] + store.down_len[l] for l in axes(store.tier, 1), e in axes(store.tier, 2) if store.tier[l, e] == AnviLLM.TIER_DISK; init = 0)
