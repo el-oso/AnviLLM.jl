@@ -205,7 +205,9 @@ end
         vbase(u, h) = kheads * dk * (1 + r) + (u * heads + h - 1) * dv
         # `hdn_gates_kernel!`.
         beta = [sigmoid_v(pb[u * heads + h]) for u in 0:(r - 1), h in 1:heads]
-        decay = [exp(softplus_v(pa[h] + val(w.dt_bias[h])) * val(w.a[h])) for h in 1:heads]
+        # The exponent is clamped to [decay_min, 0] when decay_min < 0: 1-Lipschitz and exact.
+        clamp_v(e) = w.decay_min < 0 ? map_lip(z -> clamp(z, Float64(w.decay_min), 0.0), e, 1, 0) : e
+        decay = [exp(clamp_v(softplus_v(pa[h] + val(w.dt_bias[h])) * val(w.a[h]))) for h in 1:heads]
         # `hdn_chunk_kernel!`, column by column: the decay, `r` updates `s += k (β (v - sᵀk))`, then `sᵀq / sqrt(dk)` times
         # `silu` of the gate. `muladd` is taken as two roundings (a fused one rounds once).
         o = Vector{V}(undef, heads * dv)
@@ -241,12 +243,17 @@ end
     #     twice the one-position path's error (a) over the same tokens, plus 4γ(N) maximum(abs, want), N the longest
     #     product + 4. This is a measured margin, not a derived bound: the two paths differ only in the projections'
     #     schedules and the trail.
-    # (c) The convolution state of the chunk holds projections, each a dot product of n terms: |error| <= γ(n) A, A the
-    #     largest Σ |w x| of the q, k, v projections.
+    # (c) The convolution state of the chunk holds projections, each within γ(n + 4) Σ |w x| (the products' rule above):
+    #     |error| <= γ(n + 4) A, A the largest Σ |w x| of the q, k, v projections.
     u = 2.0^-24
     γn(k) = k * u / (1 - k * u)
     verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
-    for dims in ((heads = 4, kheads = 2, dk = 64, dv = 32, r = 3, nembd = 64), (heads = 96, kheads = 8, dk = 64, dv = 32, r = 3, nembd = 256))
+    # The third case clamps the decay exponent (decay_min < 0).
+    cases = (
+        (heads = 4, kheads = 2, dk = 64, dv = 32, r = 3, nembd = 64), (heads = 96, kheads = 8, dk = 64, dv = 32, r = 3, nembd = 256),
+        (heads = 4, kheads = 2, dk = 64, dv = 32, r = 3, nembd = 64, decay_min = -0.05f0),
+    )
+    for dims in cases
         rng = Xoshiro(23)
         # dory2's norm group: the value heads of one key head.
         norm_group = dims.heads ÷ dims.kheads * dims.dv
@@ -309,7 +316,7 @@ end
             @test err_s ≤ 2 * pos_s[T] + 4 * γn(N) * maximum(abs, ws)
             wc = Float64.(hcat((Float64.(vcat(w.wq, w.wk, w.wv)) * Float64.(X[:, (T - kw + 2):T]))))
             gc = reshape(Array(sc.conv), ch, kw - 1)
-            @test maximum(abs, gc .- wc) ≤ γn(nembd) * A
+            @test maximum(abs, gc .- wc) ≤ γn(nembd + 4) * A
             verbose && println(
                 "GDP heads = $heads, T = $T: chunk / one-position error: output $(err_out / maximum(pos_out[1:T])), state $(err_s / pos_s[T])"
             )
