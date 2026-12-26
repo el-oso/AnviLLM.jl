@@ -418,7 +418,97 @@ end
     @test tokenize(tok, "[INST]ba[/INST]</s>"; parse_special = true) == [id("<s>"), id("[INST]"), id("ba"), id("[/INST]"), id("</s>")]
     @test tokenize(tok, "<s>["; parse_special = true, add_special = false) == [id("<s>"), id("[")]
     @test tokenize(tok, "[INST"; add_special = false) == id.(["[", "I", "N", "S", "T"])
-    @test_throws "no pre-tokenizer" vocab("tekken")
+    @test_throws "no pre-tokenizer" vocab("tekken2")
+end
+
+@testitem "pixtral pre-tokenizer: single digits, marks inside letter runs, merges ignored (synthetic)" begin
+    using AnviLLM
+
+    # The words of `s`, from `word_end_tekken` in single-digit mode as `fill_words!` calls it.
+    function words(s)
+        src = Vector{UInt8}(s)
+        out = String[]
+        pos = 1
+        rem = 0
+        while pos <= length(src)
+            e, rem = AnviLLM.word_end_tekken(src, pos, length(src), rem, Val(:single))
+            @test e > pos
+            push!(out, String(src[pos:(e - 1)]))
+            pos = e
+        end
+        return out
+    end
+
+    @test words("abc123 Déf\n\nx") == ["abc", "1", "2", "3", " Déf", "\n\n", "x"]
+    @test words("éx y") == ["éx", " y"]
+    @test words("12345") == ["1", "2", "3", "4", "5"]
+    @test words("٣٤x²") == ["٣", "٤", "x", "²"]
+    @test words(" 12") == [" ", "1", "2"]
+    @test words("a.1") == ["a", ".", "1"]
+
+    # Byte-level vocabulary: every byte, the specials, "abcd" and the merge products "ab", "cd"; the
+    # merges build "ab" and "cd" but nothing joins them.
+    function vocab(pre; extra = Dict{String, Any}())
+        tokens = ["<s>", "</s>"]
+        types = Int32[3, 3]
+        for c in AnviLLM.BYTE_CHARS
+            push!(tokens, string(c))
+            push!(types, 1)
+        end
+        append!(tokens, ["ab", "cd", "abcd", "12"])
+        append!(types, Int32[1, 1, 1, 1])
+        md = Dict{String, Any}(
+            "tokenizer.ggml.model" => "gpt2", "tokenizer.ggml.pre" => pre,
+            "tokenizer.ggml.tokens" => tokens, "tokenizer.ggml.token_type" => types,
+            "tokenizer.ggml.merges" => ["a b", "c d"], "tokenizer.ggml.bos_token_id" => UInt32(0),
+            "tokenizer.ggml.eos_token_id" => UInt32(1),
+        )
+        return GGUFTokenizer(merge(md, extra)), tokens
+    end
+    for pre in ("pixtral", "tekken")
+        tok, tokens = vocab(pre)
+        id(s) = Int32(findfirst(==(s), tokens) - 1)
+        @test tok.pre == AnviLLM.PRE_TEKKEN
+        @test tokenize(tok, "12345"; add_special = false) == id.(["1", "2", "3", "4", "5"])
+        @test tokenize(tok, "abcd"; add_special = false) == [id("abcd")]
+        @test tokenize(tok, "abcd") == [id("<s>"), id("abcd")]
+    end
+    # The same vocabulary without `ignore_merges` builds "ab" and "cd".
+    tok, tokens = vocab("llama4")
+    @test tokenize(tok, "abcd"; add_special = false) == Int32[findfirst(==("ab"), tokens) - 1, findfirst(==("cd"), tokens) - 1]
+    # A digit-run word starting a split needs no count: the same ids after a special token.
+    tok, tokens = vocab("pixtral")
+    @test tokenize(tok, "</s>123"; parse_special = true, add_special = false) == Int32[1, [findfirst(==(string(c)), tokens) - 1 for c in "123"]...]
+end
+
+@testitem "pixtral BOS follows add_bos_token (synthetic)" begin
+    using AnviLLM
+
+    function vocab(extra)
+        tokens = ["<s>", "</s>"]
+        types = Int32[3, 3]
+        for c in AnviLLM.BYTE_CHARS
+            push!(tokens, string(c))
+            push!(types, 1)
+        end
+        push!(tokens, "ab")
+        push!(types, 1)
+        md = Dict{String, Any}(
+            "tokenizer.ggml.model" => "gpt2", "tokenizer.ggml.pre" => "pixtral",
+            "tokenizer.ggml.tokens" => tokens, "tokenizer.ggml.token_type" => types,
+            "tokenizer.ggml.merges" => ["a b"], "tokenizer.ggml.bos_token_id" => UInt32(0),
+            "tokenizer.ggml.eos_token_id" => UInt32(1),
+        )
+        return GGUFTokenizer(merge(md, extra))
+    end
+    with_default = vocab(Dict{String, Any}())
+    @test with_default.add_bos
+    @test first(tokenize(with_default, "a")) == 0
+    off = vocab(Dict{String, Any}("tokenizer.ggml.add_bos_token" => false))
+    @test !off.add_bos
+    @test first(tokenize(off, "a")) != 0
+    on = vocab(Dict{String, Any}("tokenizer.ggml.add_bos_token" => true))
+    @test first(tokenize(on, "a")) == 0
 end
 
 @testitem "inkling2 tokenizer: GPT-4o words, whole words before merges, no BOS (synthetic)" begin
@@ -435,6 +525,8 @@ end
         end
         append!(tokens, ["ba", "qz"])
         append!(types, Int32[1, 1])
+        push!(tokens, "ab")
+        push!(types, 1)
         md = Dict{String, Any}(
             "tokenizer.ggml.model" => "gpt2", "tokenizer.ggml.pre" => pre,
             "tokenizer.ggml.tokens" => tokens, "tokenizer.ggml.token_type" => types,

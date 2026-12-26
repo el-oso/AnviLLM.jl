@@ -167,6 +167,8 @@ same token ids as llama.cpp's `llama_tokenize`. The scheme follows the metadata:
 - `tokenizer.ggml.model == "gpt2"` with `tokenizer.ggml.pre == "tekken-num3"`: byte-level BPE
   within the words of llama.cpp's Tekken pattern with numbers in right-aligned groups of
   three digits (`word_end_tekken_num3`), and `ignore_merges`;
+- `tokenizer.ggml.model == "gpt2"` with `tokenizer.ggml.pre == "tekken"` or `"pixtral"`: the same
+  with every digit a word of its own (`word_end_tekken`), and `ignore_merges`;
 - `tokenizer.ggml.model == "gpt2"` with `tokenizer.ggml.pre == "inkling2"`: the same as llama4, with
   `ignore_merges`.
 
@@ -191,7 +193,7 @@ See [`tokenize`](@ref) and [`detokenize`](@ref).
 """
 struct GGUFTokenizer <: AbstractTokenizer
     scheme::UInt8                       # SCHEME_SPACE_MARKER or SCHEME_BYTE_LEVEL
-    pre::UInt8                          # byte-level: PRE_QWEN35, PRE_LLAMA4 or PRE_TEKKEN_NUM3; else PRE_NONE
+    pre::UInt8                          # byte-level: PRE_QWEN35, PRE_LLAMA4, PRE_TEKKEN_NUM3 or PRE_TEKKEN; else PRE_NONE
     nvocab::Int32
     attr::Vector{UInt8}                 # ATTR_* flags per token id + 1
     eog::Vector{Int32}                  # tokens that end generation, sorted
@@ -211,7 +213,7 @@ struct GGUFTokenizer <: AbstractTokenizer
     pair_real::Vector{Int32}            # merge-order number + 1 => id
     pair_bufs::Tuple{HugeVector{UInt32}, HugeVector{UInt64}}
     short_bpe::Bool
-    # Byte-level with `ignore_merges` (pre "qwen4", "tekken-num3" or "inkling2"): the hash (`word_hash`) of the bytes of each
+    # Byte-level with `ignore_merges` (pre "qwen4", "tekken", "pixtral", "tekken-num3" or "inkling2"): the hash (`word_hash`) of the bytes of each
     # normal token => its id; a word that is a token is that token, whatever the merges say.
     # Empty otherwise.
     word_ids::Dict{UInt64, Int32}
@@ -292,6 +294,7 @@ const PRE_NONE = 0x00
 const PRE_QWEN35 = 0x01
 const PRE_LLAMA4 = 0x02
 const PRE_TEKKEN_NUM3 = 0x03
+const PRE_TEKKEN = 0x04
 
 include("tokenizer_unicode.jl")
 
@@ -350,14 +353,14 @@ function GGUFTokenizer(md::AbstractDict{String})
     pre = get(md, "tokenizer.ggml.pre", nothing)
     scheme = if model == "gemma4"
         SCHEME_SPACE_MARKER
-    elseif model == "gpt2" && (pre == "qwen35" || pre == "qwen4" || pre == "llama4" || pre == "tekken-num3" || pre == "inkling2")
+    elseif model == "gpt2" && (pre == "qwen35" || pre == "qwen4" || pre == "llama4" || pre == "tekken-num3" || pre == "tekken" || pre == "pixtral" || pre == "inkling2")
         SCHEME_BYTE_LEVEL
     elseif model == "gpt2"
         throw(ArgumentError(lazy"AnviLLM has no pre-tokenizer for tokenizer.ggml.pre = $(repr(pre)) (tokenizer.ggml.model = \"gpt2\")"))
     else
         throw(ArgumentError(lazy"AnviLLM has no tokenizer for tokenizer.ggml.model = $(repr(model))"))
     end
-    pretok = pre == "qwen35" || pre == "qwen4" ? PRE_QWEN35 : pre == "llama4" || pre == "inkling2" ? PRE_LLAMA4 : pre == "tekken-num3" ? PRE_TEKKEN_NUM3 : PRE_NONE
+    pretok = pre == "qwen35" || pre == "qwen4" ? PRE_QWEN35 : pre == "llama4" || pre == "inkling2" ? PRE_LLAMA4 : pre == "tekken-num3" ? PRE_TEKKEN_NUM3 : pre == "tekken" || pre == "pixtral" ? PRE_TEKKEN : PRE_NONE
     tokens = md["tokenizer.ggml.tokens"]::Vector{String}
     types = md["tokenizer.ggml.token_type"]
     merges = md["tokenizer.ggml.merges"]::Vector{String}
@@ -471,14 +474,14 @@ function GGUFTokenizer(md::AbstractDict{String})
         push!(pieceoff, length(pieces) + 1)
     end
 
-    # llama.cpp adds BOS for gemma4 whatever the metadata says, and by default for tekken-num3.
-    add_bos = scheme == SCHEME_SPACE_MARKER || get(md, "tokenizer.ggml.add_bos_token", pretok == PRE_TEKKEN_NUM3)::Bool
+    # llama.cpp adds BOS for gemma4 whatever the metadata says, and by default for the Tekken pre-tokenizers.
+    add_bos = scheme == SCHEME_SPACE_MARKER || get(md, "tokenizer.ggml.add_bos_token", pretok == PRE_TEKKEN_NUM3 || pretok == PRE_TEKKEN)::Bool
     add_eos = get(md, "tokenizer.ggml.add_eos_token", false)::Bool
     bos = Int32(get(md, "tokenizer.ggml.bos_token_id", -1))
     eos = Int32(get(md, "tokenizer.ggml.eos_token_id", -1))
     add_bos && bos < 0 && throw(ArgumentError("the vocabulary adds BOS but has no tokenizer.ggml.bos_token_id"))
     add_eos && eos < 0 && throw(ArgumentError("the vocabulary adds EOS but has no tokenizer.ggml.eos_token_id"))
-    if pre == "qwen4" || pre == "tekken-num3" || pre == "inkling2"
+    if pre == "qwen4" || pre == "tekken-num3" || pre == "tekken" || pre == "pixtral" || pre == "inkling2"
         for (i, a) in pairs(attr)
             iszero(a & ATTR_NORMAL) && continue
             get!(word_ids, word_hash(pieces, pieceoff[i], pieceoff[i + 1] - 1), Int32(i - 1))
@@ -779,14 +782,14 @@ const PARALLEL_MIN_BYTES = 1 << 20
 # Starts of `n` chunks of `s` (and length(s) + 1), each start just after a run of
 # newlines: with the byte-level scheme, followed by a character other than ASCII
 # whitespace (the pre-tokenizer's whitespace words end at a newline run's end only then),
-# and with llama4's and tekken-num3's, other than '/' (`[\r\n/]*` after punctuation takes it).
+# and with llama4's and the Tekken pre-tokenizers', other than '/' (`[\r\n/]*` after punctuation takes it).
 # llama.cpp always splits text there, and no special token contains a newline, so the
 # chunks tokenize independently.
 function chunk_bounds(s, n, scheme = SCHEME_SPACE_MARKER, pre = PRE_NONE)
     bounds = [1]
     for k in 1:(n - 1)
         p = max(last(bounds), (k * length(s)) ÷ n) + 1
-        while p <= length(s) && !(s[p - 1] == UInt8('\n') && chunk_start(s[p], scheme) && !((pre == PRE_LLAMA4 || pre == PRE_TEKKEN_NUM3) && s[p] == UInt8('/')))
+        while p <= length(s) && !(s[p - 1] == UInt8('\n') && chunk_start(s[p], scheme) && !((pre == PRE_LLAMA4 || pre == PRE_TEKKEN_NUM3 || pre == PRE_TEKKEN) && s[p] == UInt8('/')))
             p += 1
         end
         p <= length(s) && p > last(bounds) && push!(bounds, p)
@@ -1688,7 +1691,9 @@ function split_words!(out, ws, tok, src, a, b)
             k, stop = if tok.pre == PRE_LLAMA4
                 split_words_raw!(RawVec(out), k, ws, tok, RawVec(src), start, b, Llama4Words())
             elseif tok.pre == PRE_TEKKEN_NUM3
-                split_words_raw!(RawVec(out), k, ws, tok, RawVec(src), start, b, TekkenNum3Words())
+                split_words_raw!(RawVec(out), k, ws, tok, RawVec(src), start, b, TekkenWords(Val(:num3)))
+            elseif tok.pre == PRE_TEKKEN
+                split_words_raw!(RawVec(out), k, ws, tok, RawVec(src), start, b, TekkenWords(Val(:single)))
             else
                 split_words_raw!(RawVec(out), k, ws, tok, RawVec(src), start, b)
             end
@@ -1858,7 +1863,8 @@ WordScan(a) = WordScan(a, a, true, false, 0, 0, 0)
 # The byte-level pre-tokenizers, as `fill_words!`'s last argument.
 struct Qwen35Words end
 struct Llama4Words end
-struct TekkenNum3Words end
+struct TekkenWords{D} end
+TekkenWords(::Val{D}) where {D} = TekkenWords{D}()
 
 # `fill_words!` for llama4's pre-tokenizer: every word end from `word_end_llama4`. Only
 # `pos` of the `WordScan` is used.
@@ -1876,16 +1882,16 @@ struct TekkenNum3Words end
     return n, WordScan(pos)
 end
 
-# `fill_words!` for tekken-num3's pre-tokenizer: every word end from `word_end_tekken_num3`.
+# `fill_words!` for the Tekken pre-tokenizers: every word end from `word_end_tekken` (digit mode `D`).
 # After the first batch, `scan` of the `WordScan` holds the digits left in the digit run at
 # `pos`; a new `WordScan` (`first`) starts without that count and recounts the run.
-@noinline function fill_words!(batch, s::WordScan, src, b, icache, ::TekkenNum3Words)
+@noinline function fill_words!(batch, s::WordScan, src, b, icache, ::TekkenWords{D}) where {D}
     pos = s.pos
     rem = s.first ? 0 : s.scan
     tail = length(src) - 15
     n = 0
     while n < WORD_BATCH && pos <= b
-        e, rem = word_end_tekken_num3(src, pos, b, rem)
+        e, rem = word_end_tekken(src, pos, b, rem, Val(D))
         n += 1
         batch[n] = batch_word(src, pos, e, icache, tail)
         pos = e
@@ -2403,7 +2409,7 @@ function word_end_llama4(src, pos, b)
     return q
 end
 
-# Character classes of tekken-num3's pre-tokenizer, over code points as llama.cpp's regex
+# Character classes of the Tekken pre-tokenizers, over code points as llama.cpp's regex
 # sees them (`\p{L}`, `\p{M}`, `\p{N}`, `\s`):
 const TK_UP = 0x01      # [^a-z] among \p{L}\p{M}: a letter or mark that upper-case words take
 const TK_LOW = 0x02     # [^A-Z] among \p{L}\p{M}: a letter or mark that lower-case words take
@@ -2475,13 +2481,17 @@ end
 
 # End (exclusive) of the word that starts at src[pos] and the digits left in its digit run,
 # for valid UTF-8 text ending at `b`, as llama.cpp splits it for
-# `tokenizer.ggml.pre == "tekken-num3"` (`LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3`):
+# `tokenizer.ggml.pre == "tekken-num3"` (`LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3`, digit mode
+# `Val(:num3)`) and for `"tekken"` / `"pixtral"` (`LLAMA_VOCAB_PRE_TYPE_TEKKEN`, `Val(:single)`:
+# every digit is a word, `\p{N}`, and `rem` stays 0):
 # `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`,
 # with the classes of `tk_char` and the alternatives tried in order. A digit run of m digits
 # splits into groups of 3 from its end, so the first group has m mod 3 digits (3 if none);
 # `rem` is the number of digits left in the run at `pos` when `pos` is inside one (0
 # otherwise), so that the run is counted once.
-function word_end_tekken_num3(src, pos, b, rem)
+word_end_tekken_num3(src, pos, b, rem) = word_end_tekken(src, pos, b, rem, Val(:num3))
+
+function word_end_tekken(src, pos, b, rem, ::Val{D}) where {D}
     f, n = tk_char(src, pos, b)
     p1 = pos + n
     # A prefix character, or none; a mark is both a prefix and a letter, so both are tried.
@@ -2504,6 +2514,7 @@ function word_end_tekken_num3(src, pos, b, rem)
         e > 0 && return e, 0
     end
     if !iszero(f & TK_NUM)
+        D === :single && return p1, 0
         if rem <= 0
             rem = 0
             p = pos

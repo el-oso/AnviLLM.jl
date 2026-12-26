@@ -1,0 +1,10 @@
+Digits: 0 1 12 123 1234 12345 123456 1234567 3.14159 2026-12-26 1,000,000 0x1F 007
+Mixed: abc123def 4x4 v2.0.1 A1B2C3 x²³ Ⅷ12 ٣٤٥٦ ６７８
+Accents: Déf café naïve Zoë résumé Ünïcode ÉCOLE éCOLE ÉCOLEx straße Ångström
+Combining: éx é́ á ǅabc abʰcd
+CJK and others: 日本語 한국어 Привет мир العربية
+Whitespace:   two  spaces	tab
+   leading spaces and trailing   
+
+blank lines above; fraction ½ and 12½ 3²
+Combining marks: éx, á́b, ño, 12́3
