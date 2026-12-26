@@ -341,7 +341,7 @@ one model on the GPU at a time. `/v1/models` lists them all; a request loads the
 `model` field names, after the running request has finished and the loaded model has been
 freed (its state, draft head, weights and tokenizer). Requests run one at a time, as with
 one model. The log reports each load and unload with its time, context and the free device
-memory. `--ctx`, `--alias`, `--draft`, `--draft-max`, `--spec-draft-n-min`, `--spec-draft-p-min`, `--spec-draft-sampling`, `--context-shift`, `--keep`, `--expert-cache-mib`, `--expert-static-mib`, `--expert-host-mib` and `--expert-calibration` apply to one model and are
+memory. `--ctx`, `--alias`, `--draft`, `--draft-max`, `--spec-draft-n-min`, `--spec-draft-p-min`, `--spec-draft-p-cum`, `--spec-draft-sampling`, `--context-shift`, `--keep`, `--expert-cache-mib`, `--expert-static-mib`, `--expert-host-mib` and `--expert-calibration` apply to one model and are
 rejected with `--models-dir`; the other options (`--host-budget-mib` among them) are the same, and `--cache-type-k` and
 `--cache-type-v` apply to every model whose override file does not set its own.
 
@@ -492,12 +492,17 @@ device memory, part of it a trail of `--draft-max` + 1 copies of the recurrent s
 A `--draft` file of architecture `dflash` is a DFlash drafter (Muse Glimmer; see [speculative decoding](speculative.md)); it
 needs no `--spec-type`. `--spec-type draft-dflash` or `draft-dflash2` names it as llama.cpp does, both refusing a
 file that is not the DFLASH2 variant, naming the variant. `--draft-max 0` (`--spec-draft-n-max 0`, `draft_max = 0` in an override file) turns speculation off, lookups included. `--draft-max` above the drafter's `block_size - 1` is clamped with a
-warning. Three options shape a drafter's block, and a draft head refuses them: `--spec-draft-n-min N` (default 0) drops a
-block's drafts when fewer than N come out, `--spec-draft-p-min P` (default 0.5; also `--draft-p-min`) stops the block before a
-token the drafter gives a probability below P (0 keeps the whole block; with Muse Glimmer 1.5 and its 15-token drafter, 0.5
-decodes about 12% faster than 0), and `--spec-draft-sampling greedy|probabilistic` (default `greedy`) sets
-whether a block under sampling proposes its most likely tokens or draws them. An override file sets the same as
-`draft_min`, `draft_p_min` and `draft_sampling`.
+warning. Four options shape a drafter's block, and a draft head refuses them: `--spec-draft-n-min N` (default 0) drops a
+block's drafts when fewer than N come out, `--spec-draft-p-min P` (default 0; also `--draft-p-min`) stops the block before a
+token the drafter gives a probability below P, `--spec-draft-p-cum P` stops it before the token that takes
+the product of the drafts' probabilities below P, and `--spec-draft-sampling greedy|probabilistic` (default `greedy`) sets
+whether a block under sampling proposes its most likely tokens or draws them. `--spec-draft-p-cum` defaults to 0.2 when
+`--spec-draft-p-min` is not given and to 0 when it is, so a block configured by `p_min` alone stops by `p_min` alone; both 0
+keep the whole block. The 0.2 default was measured only on Muse Glimmer 1.5 with its drafter, greedy, six prompts, at 3 / 7
+/ 15 drafts (71.38 / 84.44 / 91.59 tok/s); other drafters, other block sizes (the CLI's `--draft-max` default is 2) and
+sampled requests were not measured. With `probabilistic` drafts, both tests use each row's largest probability, not the
+probability of the token drawn, so the product is an upper bound on the drawn chain's probability. An override file sets
+the same as `draft_min`, `draft_p_min`, `draft_p_cum` and `draft_sampling`.
 
 At temperature 0 the reply is the same tokens as without `--draft`. With sampling, the tokens
 are draws from the same distribution (the rejection rule of `Speculator`), but not the same

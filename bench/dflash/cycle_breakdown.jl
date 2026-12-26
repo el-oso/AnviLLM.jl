@@ -149,7 +149,7 @@ function phased_cycle!(sp, nmax; prof = false)
     drafts = Int[]
     if drafting
         drafts = zeros(Int, n)
-        count = AnviLLM.select_drafts!(drafts, ds, n; sp.p_min)
+        count = AnviLLM.select_drafts!(drafts, ds, n; sp.p_min, sp.p_cum)
         count < min(sp.n_min, head.block_size - 1) && (count = 0)
         resize!(drafts, min(count, nmax))
     end

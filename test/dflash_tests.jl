@@ -340,6 +340,29 @@ end
     @test walk_drafts(cand, score; n_min = 3) == Int[]
 end
 
+@testitem "walk_length: the p_min and p_cum stopping rules" begin
+    using AnviLLM: walk_length
+    # Products of the probabilities, exact in Float64: 0.75, 0.375, 0.1875, 0.1875, 0.046875.
+    p = [0.75, 0.5, 0.5, 1.0, 0.25]
+    @test walk_length(p) == 5
+    @test iszero(walk_length(Float64[]; p_min = 0.5, p_cum = 0.5))
+    # p_min: a row exactly at the threshold is kept.
+    @test walk_length(p; p_min = 0.5) == 4
+    @test walk_length(p; p_min = 0.6) == 1
+    @test iszero(walk_length(p; p_min = 0.8))
+    # p_cum: the walk stops before the row that takes the product below it; a product equal to it is kept, and a
+    # row of probability 1 does not lower it.
+    @test walk_length(p; p_cum = 0.375) == 2
+    @test walk_length(p; p_cum = 0.3) == 2
+    @test walk_length(p; p_cum = 0.1875) == 4
+    @test walk_length(p; p_cum = 0.1) == 4
+    @test walk_length(p; p_cum = 0.04) == 5
+    @test iszero(walk_length(p; p_cum = 0.8))
+    # Both: the first row that fails either test stops the walk.
+    @test walk_length(p; p_min = 0.3, p_cum = 0.2) == 2
+    @test walk_length(p; p_min = 0.6, p_cum = 0.1) == 1
+end
+
 @testitem "the Float64 inject and block references agree with a direct computation on a one-layer drafter" setup = [DFlashRef] begin
     using Random
     rng = Xoshiro(2)
@@ -1363,6 +1386,14 @@ end
         @test select_drafts!(drafts, c.ds, n; p_min) == s - 1
         @test drafts[1:(s - 1)] == walk_drafts(cand, score; p_min)
         @test walk_drafts(cand, score; p_min) == walk_drafts(cand, score)[1:(s - 1)]
+        # A `p_cum` between two consecutive products of the chain's probabilities stops after the first of them.
+        cp = cumprod(probs)
+        j = argmax(cp[1:(n - 1)] .- cp[2:n])
+        p_cum = (cp[j] + cp[j + 1]) / 2
+        @test cp[j] - cp[j + 1] > 1.0e-3
+        fill!(drafts, 0)
+        @test select_drafts!(drafts, c.ds, n; p_cum) == j == AnviLLM.walk_length(probs; p_cum)
+        @test drafts[1:j] == walk_drafts(cand, score)[1:j]
         @test select_drafts!(drafts, c.ds, n; p_min = 1.01) == 0
         @test_throws "drafts holds 3 values" select_drafts!(zeros(Int, 3), c.ds, n)
         release!(c.ds)
@@ -1906,13 +1937,13 @@ end
         return vals[j + 1] < head ? (vals[j + 1] + head) / 2 : nothing
     end
 
-    # Greedy decoding of `n` tokens with the rigged pair `r` and a block of 15 masks walked with `p_min`, and plain
+    # Greedy decoding of `n` tokens with the rigged pair `r` and a block of 15 masks walked with `p_min` and `p_cum`, and plain
     # decoding: `(got, want, margins, sp)`.
-    function stop_rule_decode(DevArray, r, prompt, n, p_min; nctx)
+    function stop_rule_decode(DevArray, r, prompt, n, p_min; nctx, p_cum = 0)
         want, margins = plain_greedy(r.m, DevArray, prompt, n; nctx)
         st = ModelState(r.m, DevArray; nctx, chunk = 16, capture = r.head.target_layers)
         ds = DFlashState(r.head, r.m; ctx = nctx, chunk = 16)
-        sp = Speculator(r.m, r.head, st, ds; nmax = 15, p_min)
+        sp = Speculator(r.m, r.head, st, ds; nmax = 15, p_min, p_cum)
         got = [AnviLLM.start!(sp, prompt)]
         while length(got) < n
             append!(got, AnviLLM.cycle!(sp))
@@ -2183,8 +2214,23 @@ end
     @test haskey(worst, :cols)
 end
 
-# 0.5 is the `p_min` that bench/dflash/stop_rule.jl chose on Muse Glimmer 1.5's recorded cycles, on a plateau where
-# 0.45 and 0.55 score within 2%. The rigged drafter's rows have probabilities from 0.99 down to 0.07.
+# The rigged drafter's rows have probabilities from 0.99 down to 0.07, so a `p_min` of 0.5 or a `p_cum` of 0.2 cuts its
+# walks short of the block.
+@testitem "greedy DFlash tokens equal plain decoding with the cumulative stop rule on" setup = [Dev, DFlashSpecFixture] begin
+    using AnviLLM
+    r = rigged_pair(DevArray; nctx = 256, lifts = range(7, 0.1; length = 15), block_size = 16, sliding = (false, false))
+    got, want, margins, sp = stop_rule_decode(DevArray, r, [r.cyc[3], r.cyc[9]], 200, 0.0; nctx = 256, p_cum = 0.2)
+    @test minimum(margins) > 0
+    @test got == want
+    # With p_min 0, only p_cum cuts walks: the mean verify length is below the full block's 16.
+    @test 0 < sp.accepted && 1 + sp.drafted / sp.cycles < 16
+    @test_throws "p_cum = 1.5 must be between 0 and 1" Speculator(r.m, r.head, sp.st, sp.ds; nmax = 15, p_cum = 1.5)
+    @test_throws "p_min = -0.1 must be between 0 and 1" Speculator(r.m, r.head, sp.st, sp.ds; nmax = 15, p_min = -0.1)
+    foreach(release!, (sp, sp.st, sp.ds))
+    release!(r.head)
+    release!(r.m)
+end
+
 @testitem "greedy DFlash tokens equal plain decoding with the stop rule on" setup = [Dev, DFlashSpecFixture] begin
     using AnviLLM
     # Full-attention drafter layers: the drafter's cache does not wrap.
@@ -2286,6 +2332,42 @@ end
     @test differing(sp.n) == [(2, 0)]
     foreach(release!, (sp, st, ds, fst, fds))
     release!(head)
+    release!(r.head)
+    release!(r.m)
+end
+
+@testitem "sample_drafts! stops by p_cum on the product of each drawn row's largest probability" setup = [Dev, DFlashSpecFixture] begin
+    using AnviLLM, Random
+    r = rigged_pair(DevArray; nctx = 64)
+    ds = DFlashState(r.head, r.m; ctx = 64, chunk = 8)
+    k = ds.topk
+    V = r.m.output.w.M
+    row = k + k * k
+    rng = MersenneTwister(6)
+    # A hand-made lattice of six rows: distinct candidate ids per row, and scores per predecessor.
+    n = 6
+    cand = [randperm(rng, V)[1:k] .- 1 for _ in 1:n]
+    lat = zeros(Float32, n * row)
+    for i in 0:(n - 1)
+        lat[(i * row + 1):(i * row + k)] .= cand[i + 1]
+        lat[(i * row + k + 1):((i + 1) * row)] .= 1.5f0 .* randn(rng, Float32, k * k)
+    end
+    copyto!(ds.blk.lat, 1, DevArray(lat), 1, length(lat))
+    copyto!(ds.blk.cand, 1, DevArray(Int32.(reduce(vcat, cand))), 1, n * k)
+    ds.last_n[] = n
+    temperature = 0.8
+    # The whole walk with fixed draws gives each drawn row's probabilities; the walk with `p_cum` between two
+    # consecutive products of the rows' largest probabilities draws the same tokens and stops after the first of them.
+    full, probs = zeros(Int, n), zeros(k, n)
+    @test sample_drafts!(full, probs, ds, n, temperature, Returns(0.3)) == n
+    cp = cumprod(vec(maximum(probs; dims = 1)))
+    j = argmax(cp[1:(n - 1)] .- cp[2:n])
+    @test cp[j] - cp[j + 1] > 1.0e-3
+    drafts = zeros(Int, n)
+    @test sample_drafts!(drafts, zeros(k, n), ds, n, temperature, Returns(0.3); p_cum = (cp[j] + cp[j + 1]) / 2) == j
+    @test drafts[1:j] == full[1:j]
+    @test iszero(sample_drafts!(drafts, zeros(k, n), ds, n, temperature, Returns(0.3); p_cum = (1 + cp[1]) / 2))
+    release!(ds)
     release!(r.head)
     release!(r.m)
 end

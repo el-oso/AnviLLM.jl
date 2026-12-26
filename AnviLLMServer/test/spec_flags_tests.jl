@@ -48,10 +48,17 @@ end
         @test_throws "needs spec_type" S.read_override(file)
         put(Dict("spec_type" => "ngram-mod", "spec_ngram_mod_n_max" => "many"))
         @test_throws "must be an integer" S.read_override(file)
-        put(Dict("draft_min" => 1, "draft_p_min" => 0.5, "draft_sampling" => "probabilistic"))
-        @test S.read_override(file)["draft_sampling"] == "probabilistic"
+        put(Dict("draft_min" => 1, "draft_p_min" => 0.5, "draft_p_cum" => 0.2, "draft_sampling" => "probabilistic"))
+        o = S.read_override(file)
+        @test o["draft_sampling"] == "probabilistic" && o["draft_p_cum"] == 0.2
         put(Dict("draft_p_min" => 2))
         @test_throws "draft_p_min must be a number from 0 to 1" S.read_override(file)
+        for x in (1.5, -0.1, true, "0.2")
+            put(Dict("draft_p_cum" => x))
+            @test_throws "draft_p_cum must be a number from 0 to 1" S.read_override(file)
+        end
+        put(Dict("draft" => false, "draft_p_cum" => 0.2))
+        @test_throws "draft_p_cum needs a draft file" S.read_override(file)
         put(Dict("draft_sampling" => "beam"))
         @test_throws "draft_sampling must be" S.read_override(file)
         put(Dict("draft" => false, "draft_min" => 1))
@@ -107,6 +114,11 @@ end
     @test o[:draft_max] == 5 && o[:draft_min] == 1 && o[:draft_p_min] == 0.25 && o[:draft_sampling] === :probabilistic
     _, o = S.parse_serve_args(["m.gguf", "--spec-draft-p-min", "0"])
     @test o[:draft_p_min] == 0.0
+    @test S.parse_serve_args(["m.gguf", "--spec-draft-p-cum", "0.3"])[2][:draft_p_cum] == 0.3
+    @test_throws "--spec-draft-p-cum needs a number from 0 to 1" S.parse_serve_args(["m.gguf", "--spec-draft-p-cum", "1.5"])
+    @test_throws "need a draft file" S.serve("m.gguf"; draft_p_cum = 0.2)
+    @test_throws "--spec-draft-p-cum applies to one model" S.parse_serve_args(["--models-dir", "/models", "--spec-draft-p-cum", "0.2"])
+    @test redirect_stderr(() -> S.run_cli(["serve", "--spec-draft-p-cum", "0.2", @__FILE__]), devnull) == 2
     @test S.parse_serve_args(["m.gguf", "--spec-draft-n-max", "0"])[2][:draft_max] == 0
     @test S.parse_serve_args(["m.gguf", "--draft-max", "0"])[2][:draft_max] == 0
     @test_throws "needs an integer of at least 0" S.parse_serve_args(["m.gguf", "--spec-draft-n-max", "-1"])

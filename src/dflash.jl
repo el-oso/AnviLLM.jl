@@ -982,16 +982,38 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
     return ds
 end
 
+# Whether a DFlash walk stops before a row of probability `p`, `cum` being the product of the probabilities of the rows
+# kept and this one.
+walk_stops(p, cum, p_min, p_cum) = p < p_min || cum < p_cum
+
 """
-    select_drafts!(drafts, ds::DFlashState, n; p_min = 0) -> Int
+    walk_length(probs; p_min = 0, p_cum = 0) -> Int
+
+The number of rows a DFlash walk keeps when its rows' probabilities are `probs`, as [`select_drafts!`](@ref) applies
+the stopping rule: the rows before the first whose probability is below `p_min` or that takes the product of the
+probabilities so far below `p_cum`.
+"""
+function walk_length(probs; p_min::Real = 0, p_cum::Real = 0)
+    count, cum = 0, 1.0
+    for p in probs
+        cum *= p
+        walk_stops(p, cum, p_min, p_cum) && break
+        count += 1
+    end
+    return count
+end
+
+"""
+    select_drafts!(drafts, ds::DFlashState, n; p_min = 0, p_cum = 0) -> Int
 
 Walks the lattice of the last [`draft_block!`](@ref) of `n` masks on the host, copying its `n × (k + k^2)` values from
 the device, and writes the chosen tokens to `drafts[1:count]`, returning `count`. Row `i`'s token is the
 candidate of the successor with the best score in the row of the predecessor just chosen (the anchor's
-row for `i = 1`: all its rows are equal), so the walk is greedy, not a search. With `p_min > 0` the walk stops before a row
-whose chosen successor has probability `1 / Σ exp(score - best)` below `p_min`.
+row for `i = 1`: all its rows are equal), so the walk is greedy, not a search. The walk stops before a row
+whose chosen successor has probability `1 / Σ exp(score - best)` below `p_min`, or that takes the product of these
+probabilities over the walk below `p_cum` ([`walk_length`](@ref)).
 """
-function select_drafts!(drafts::AbstractVector{<:Integer}, ds::DFlashState, n::Integer; p_min::Real = 0)
+function select_drafts!(drafts::AbstractVector{<:Integer}, ds::DFlashState, n::Integer; p_min::Real = 0, p_cum::Real = 0)
     Base.require_one_based_indexing(drafts)
     n == ds.last_n[] || throw(ArgumentError(lazy"n = $n rows, but the last draft_block! drafted $(ds.last_n[])"))
     k = ds.topk
@@ -1001,10 +1023,13 @@ function select_drafts!(drafts::AbstractVector{<:Integer}, ds::DFlashState, n::I
     lat = Array(prefix(ds.blk.lat, n * row))
     pred = 0
     count = 0
+    cum = 1.0
     for i in 0:(n - 1)
         s = view(lat, (i * row + k + pred * k + 1):(i * row + k + pred * k + k))
         best = argmax(s)
-        p_min > 0 && 1 / sum(x -> exp(x - s[best]), s) < p_min && break
+        p = 1 / sum(x -> exp(x - s[best]), s)
+        cum *= p
+        walk_stops(p, cum, p_min, p_cum) && break
         count += 1
         drafts[count] = Int(lat[i * row + best])
         pred = best - 1
@@ -1013,16 +1038,17 @@ function select_drafts!(drafts::AbstractVector{<:Integer}, ds::DFlashState, n::I
 end
 
 """
-    sample_drafts!(drafts, probs, ds::DFlashState, n, temperature, uniform; p_min = 0) -> Int
+    sample_drafts!(drafts, probs, ds::DFlashState, n, temperature, uniform; p_min = 0, p_cum = 0) -> Int
 
 The walk of [`select_drafts!`](@ref) with each row's token drawn instead of taken as the best: from
 `softmax(scores / temperature)` over the successors in the row of the predecessor just drawn, the
 candidates taken in the order of their token ids and `uniform()` a number in `[0, 1)` for each draw.
 Writes the tokens to `drafts[1:count]` and each drawn row's probabilities, in the order of its
 candidates in `ds.blk.cand`, to `probs[:, i]` (`probs` is `k × n` or larger, on the host), returning
-`count`. With `p_min > 0` the walk stops before a row whose largest probability is below `p_min`.
+`count`. The stopping rule is [`select_drafts!`](@ref)'s with each row's largest probability at `temperature`, not the
+probability of the token drawn, so the product `p_cum` tests is an upper bound on the drawn chain's probability.
 """
-function sample_drafts!(drafts::AbstractVector{<:Integer}, probs::AbstractMatrix{<:Real}, ds::DFlashState, n::Integer, temperature::Real, uniform; p_min::Real = 0)
+function sample_drafts!(drafts::AbstractVector{<:Integer}, probs::AbstractMatrix{<:Real}, ds::DFlashState, n::Integer, temperature::Real, uniform; p_min::Real = 0, p_cum::Real = 0)
     Base.require_one_based_indexing(drafts, probs)
     temperature > 0 || throw(ArgumentError(lazy"temperature = $temperature must be above zero"))
     n == ds.last_n[] || throw(ArgumentError(lazy"n = $n rows, but the last draft_block! drafted $(ds.last_n[])"))
@@ -1033,11 +1059,13 @@ function sample_drafts!(drafts::AbstractVector{<:Integer}, probs::AbstractMatrix
     lat = Array(prefix(ds.blk.lat, n * row))
     pred = 0
     count = 0
+    cum = 1.0
     for i in 0:(n - 1)
         s = view(lat, (i * row + k + pred * k + 1):(i * row + k + pred * k + k))
         w = exp.((Float64.(s) .- maximum(s)) ./ temperature)
         total = sum(w)
-        p_min > 0 && 1 / total < p_min && break
+        cum /= total
+        walk_stops(1 / total, cum, p_min, p_cum) && break
         ids = view(lat, (i * row + 1):(i * row + k))
         target = uniform() * total
         # The best candidate, whose probability is not zero, when rounding leaves the target past the running sum.
@@ -1062,7 +1090,7 @@ end
 # --- In the speculator ----------------------------------------------------------------------
 
 """
-    Speculator(m, head::DFlashHead, st, ds::DFlashState; nmax = 2, block_max = min(nmax, head.block_size - 1), n_min = 0, p_min = 0, lookup = nothing, sampling = nothing, seed = 0, draft_sampling = :greedy)
+    Speculator(m, head::DFlashHead, st, ds::DFlashState; nmax = 2, block_max = min(nmax, head.block_size - 1), n_min = 0, p_min = 0, p_cum = 0, lookup = nothing, sampling = nothing, seed = 0, draft_sampling = :greedy)
 
 Speculative decoding for target `m` with the DFlash drafter `head` and its state `ds`. `st` must
 capture `head.target_layers` (`ModelState(m, to_device; chunk, capture = head.target_layers)`),
@@ -1072,7 +1100,7 @@ runs is injected into `ds`: each prompt chunk whole, and of a cycle's check only
 A cycle drafts with one block of `block_max` masks (by default the smaller of `nmax` and
 `head.block_size - 1`) after the last token (fewer only where the block would pass the end of the target's context) and takes at most the cycle's `nmax` of the
 walk's tokens; `nmax` alone bounds the drafts of `lookup`. The walk stops before a token less
-likely than `p_min`; a walk shorter than
+likely than `p_min` or that takes the product of the walk's probabilities below `p_cum` ([`walk_length`](@ref)); a walk shorter than
 `n_min` (or `head.block_size - 1`, if smaller) is dropped before the draft is cut to the cycle's `nmax`. Under sampling (see
 [`configure!`](@ref)), a draft walked greedily (`draft_sampling = :greedy`) is checked as a
 lookup draft is, each token proposed with certainty; with `draft_sampling = :probabilistic` the
@@ -1088,7 +1116,7 @@ As the draft head's constructor does, it frees its own buffers and throws when l
 `DEVICE_RESERVE` of the device memory is free after its warm-up.
 """
 function Speculator(
-        m::Model, head::DFlashHead, st::ModelState, ds::DFlashState; nmax::Integer = 2, block_max::Integer = min(nmax, head.block_size - 1), n_min::Integer = 0, p_min::Real = 0,
+        m::Model, head::DFlashHead, st::ModelState, ds::DFlashState; nmax::Integer = 2, block_max::Integer = min(nmax, head.block_size - 1), n_min::Integer = 0, p_min::Real = 0, p_cum::Real = 0,
         lookup::Union{Nothing, Lookup} = nothing, sampling::Union{Nothing, SamplingParams} = nothing, seed::Integer = 0, draft_sampling::Symbol = :greedy,
     )
     nmax >= 0 || throw(ArgumentError(lazy"nmax = $nmax must not be negative"))
@@ -1103,13 +1131,14 @@ function Speculator(
     head.embed === m.embed && head.output === m.output.w || throw(ArgumentError("the drafter was loaded for another target model"))
     n_min >= 0 || throw(ArgumentError(lazy"n_min = $n_min must not be negative"))
     0 <= p_min <= 1 || throw(ArgumentError(lazy"p_min = $p_min must be between 0 and 1"))
+    0 <= p_cum <= 1 || throw(ArgumentError(lazy"p_cum = $p_cum must be between 0 and 1"))
     draft_sampling in (:greedy, :probabilistic) || throw(ArgumentError(lazy"draft_sampling = $(repr(draft_sampling)), not :greedy or :probabilistic"))
     z(T, len) = fill!(similar(st.x, T, len), zero(T))
     check_speculator_fits(st, m.output.w.M, 0, nmax)
     enable_trail!(st, nmax + 1)
     sp = Speculator(
         m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, 0), z(Float32, 0), z(Int32, nmax + 1), z(Int32, max(nmax, 1)),
-        Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(block_max), 0, 0, 0, Int(n_min), Float64(p_min), draft_sampling === :probabilistic, false,
+        Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(block_max), 0, 0, 0, Int(n_min), Float64(p_min), Float64(p_cum), draft_sampling === :probabilistic, false,
     )
     try
         warm_chunks!(sp)
@@ -1185,9 +1214,9 @@ function drafter_propose!(sp::Speculator, head::DFlashHead, nmax)
     sampled = !isnothing(r) && sp.probabilistic
     if sampled
         probs = zeros(ds.topk, n)
-        count = sample_drafts!(drafts, probs, ds, n, r.target.params.temperature, () -> uniform!(r.draft); sp.p_min)
+        count = sample_drafts!(drafts, probs, ds, n, r.target.params.temperature, () -> uniform!(r.draft); sp.p_min, sp.p_cum)
     else
-        count = select_drafts!(drafts, ds, n; sp.p_min)
+        count = select_drafts!(drafts, ds, n; sp.p_min, sp.p_cum)
     end
     # As llama.cpp: the whole walk against `n_min` (at most the block's drafts), then the cycle's limit.
     count < min(sp.n_min, head.block_size - 1) && (count = 0)

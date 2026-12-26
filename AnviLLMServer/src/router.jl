@@ -394,7 +394,7 @@ struct ModelEntry
     expert_static_mib::Int
     expert_host_mib::Int
     expert_calibration::Union{Nothing, String}
-    draft_options::NamedTuple           # `draft_min`, `draft_p_min` and `draft_sampling` of `Engine`, as the override file gives them
+    draft_options::NamedTuple           # `draft_min`, `draft_p_min`, `draft_p_cum` and `draft_sampling` of `Engine`, as the override file gives them
 end
 ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING, nothing, (;))
 ModelEntry(args::Vararg{Any, 18}) = ModelEntry(args..., nothing, (;))
@@ -490,7 +490,7 @@ end
 # The n-gram options of `AnviLLM.Lookup` by their llama.cpp flag names with underscores (`spec_ngram_mod_n_match`), and its cache files.
 const LOOKUP_INT_KEYS = Tuple(replace(n[3:end], '-' => '_') for n in LOOKUP_INT_FLAGS)
 const LOOKUP_FILE_KEYS = ("lookup_cache_static", "lookup_cache_dynamic")
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_min", "draft_p_min", "draft_sampling", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", ROPE_OVERRIDE_KEYS...)
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_min", "draft_p_min", "draft_p_cum", "draft_sampling", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", ROPE_OVERRIDE_KEYS...)
 # The request fields an override file's `sampling` table sets, and those of them that are counts.
 const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty_last_n", "min_keep")
 const SAMPLING_KEYS = (
@@ -506,7 +506,8 @@ The settings in the override file `path`, read with the TOML standard library: `
 (the model's id in the API; the file name stays an alias), `ctx`, `draft` (a GGUF file,
 relative to the override file's directory, or `false` for no drafting), `draft_max`,
 `draft_min` (an integer of at least 0), `draft_p_min` (a number from 0 to 1) and `draft_sampling` (`"greedy"` or `"probabilistic"`), as
-`--spec-draft-n-min`, `--spec-draft-p-min` and `--spec-draft-sampling` for a DFlash `draft`,
+`--spec-draft-n-min`, `--spec-draft-p-min` and `--spec-draft-sampling` for a DFlash `draft`, and `draft_p_cum` (a number from 0
+to 1) as `--spec-draft-p-cum`,
 `draft_vocab` (a token id list file for `AnviLLM.read_draft_vocab`, relative to the same
 directory), a `sampling` table of request defaults, `cache_type_k`/`cache_type_v` (names as
 [`cache_format`](@ref) takes them), and `context_shift` (a boolean) and `keep` (an integer of at
@@ -548,8 +549,9 @@ function read_override(path::AbstractString)
     end
     haskey(t, "draft_min") && !(t["draft_min"] isa Integer && t["draft_min"] >= 0) && bad("draft_min must be a non-negative integer")
     haskey(t, "draft_p_min") && !(t["draft_p_min"] isa Real && !(t["draft_p_min"] isa Bool) && 0 <= t["draft_p_min"] <= 1) && bad("draft_p_min must be a number from 0 to 1")
+    haskey(t, "draft_p_cum") && !(t["draft_p_cum"] isa Real && !(t["draft_p_cum"] isa Bool) && 0 <= t["draft_p_cum"] <= 1) && bad("draft_p_cum must be a number from 0 to 1")
     haskey(t, "draft_sampling") && !(t["draft_sampling"] in ("greedy", "probabilistic")) && bad("draft_sampling must be \"greedy\" or \"probabilistic\"")
-    for k in ("draft_min", "draft_p_min", "draft_sampling")
+    for k in ("draft_min", "draft_p_min", "draft_p_cum", "draft_sampling")
         haskey(t, k) && get(t, "draft", nothing) === false && bad("$k needs a draft file")
     end
     for k in ("expert_static_mib", "expert_host_mib")
@@ -731,7 +733,7 @@ function discover_models!(
         # `draft_max = 0` turns speculation off: the keys that configure it are logged and dropped.
         speculation_off = iszero(get(o, "draft_max", 1))
         if speculation_off
-            ignored = [k for k in ("spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "draft_min", "draft_p_min", "draft_sampling") if haskey(o, k)]
+            ignored = [k for k in ("spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "draft_min", "draft_p_min", "draft_p_cum", "draft_sampling") if haskey(o, k)]
             isempty(ignored) || println(log, "model ", id, ": draft_max = 0 turns speculation off; ignoring ", join(ignored, ", "), " in ", override_path(p))
             spec_type, lookup_options = nothing, (;)
         end
@@ -763,9 +765,9 @@ function discover_models!(
             end
         end
         draft_max = clamp_draft_max(draft, draft_max, haskey(o, "draft_max") ? "draft_max in the override file of model $id" : "the default draft_max of model $id")
-        draft_options = (; (Symbol(k) => (k == "draft_sampling" ? Symbol(o[k]) : o[k]) for k in ("draft_min", "draft_p_min", "draft_sampling") if haskey(o, k) && !speculation_off)...)
+        draft_options = (; (Symbol(k) => (k == "draft_sampling" ? Symbol(o[k]) : o[k]) for k in ("draft_min", "draft_p_min", "draft_p_cum", "draft_sampling") if haskey(o, k) && !speculation_off)...)
         draft_kind(draft) === :dflash || isempty(draft_options) ||
-            (err = something(err, "draft_min, draft_p_min and draft_sampling apply to a DFlash drafter; $id has $(isnothing(draft) ? "none" : "a draft head")"))
+            (err = something(err, "draft_min, draft_p_min, draft_p_cum and draft_sampling apply to a DFlash drafter; $id has $(isnothing(draft) ? "none" : "a draft head")"))
         cache_k = cache_format(get(o, "cache_type_k", cache_type_k))
         cache_v = cache_format(get(o, "cache_type_v", cache_type_v))
         expert_cache_mib = get(o, "expert_cache_mib", nothing)
@@ -986,7 +988,7 @@ function router_models_json(r::Router)
             args = Any[]
             isnothing(ctx) || append!(args, ["--ctx", string(ctx)])
             isnothing(e.draft) || append!(args, ["--draft", e.draft, "--draft-max", string(e.draft_max)])
-            for (key, flag) in ((:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_sampling, "--spec-draft-sampling"))
+            for (key, flag) in ((:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_p_cum, "--spec-draft-p-cum"), (:draft_sampling, "--spec-draft-sampling"))
                 haskey(e.draft_options, key) && append!(args, [flag, string(e.draft_options[key])])
             end
             isnothing(e.spec_type) || append!(args, ["--spec-type", e.spec_type])
