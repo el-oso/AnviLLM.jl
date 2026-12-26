@@ -6,7 +6,9 @@
 #
 # For each of TEXTS (default src/dflash.jl, src/tokenizer.jl, src/ops.jl; none of them is a text of
 # bench/nano/speed_mtp.jl or miss_attrib.jl) and each depth of DEPTHS (default 1024 and 8192): a prefill of the first
-# `depth` tokens, then NTOKENS (default 512) greedy decode steps with the model's expert tallies on. Only the decode steps
+# `depth` tokens, then NTOKENS (default 512) greedy decode steps with the model's expert tallies on. CHATS, a comma-separated list of
+# files of whitespace-separated token ids (rendered chat prompts, none of them a prompt the speed benches use), adds one
+# run per file: its whole prompt, then the same NTOKENS steps. Only the decode steps
 # are counted. The counts are written as a calibration file to OUT (default
 # bench/results/calibrate_depth/MODEL.experts.toml).
 #
@@ -51,12 +53,16 @@ function main(path)
     mkpath(dirname(out))
     f = read_gguf(path)
     tok = GGUFTokenizer(f)
-    ids = Dict(name => Int32.(tokenize(tok, read(joinpath(src, name), String); add_special = false)) for name in texts)
-    for (name, v) in ids
+    runs = Tuple{String, Vector{Int32}}[]
+    for name in texts
+        v = Int32.(tokenize(tok, read(joinpath(src, name), String); add_special = false))
         length(v) >= maximum(depths) || error("$name has $(length(v)) tokens; $(maximum(depths)) are needed")
+        append!(runs, ("$name at $depth", v[1:depth]) for depth in depths)
     end
+    chats = haskey(ENV, "CHATS") ? split(ENV["CHATS"], ",") : String[]
+    append!(runs, (basename(c), parse.(Int32, split(read(c, String)))) for c in chats)
     m = load_model(
-        f, ROCArray; nctx = maximum(depths) + ntokens + 32, expert_cache_mib = mib("CACHE_MIB", 4096),
+        f, ROCArray; nctx = maximum(length.(last.(runs))) + ntokens + 32, expert_cache_mib = mib("CACHE_MIB", 4096),
         expert_static_mib = static, expert_host_mib = host, expert_calibration = cal, expert_mtp = hnmax > 0,
         draft_max = calnmax, chunk = 512,
     )
@@ -68,11 +74,12 @@ function main(path)
     heads = isnothing(head) ? AnviLLM.LatentMoE[] : AnviLLM.moe_blocks(head.model)
     hc = zeros(Int, length(heads), size(counts, 2))
     generated = 0
-    for name in texts, depth in depths
+    for (name, prompt) in runs
+        depth = length(prompt)
         t = time()
         st = ModelState(m, ROCArray; nctx = depth + ntokens + 16, chunk = 512, graphs = false)
         try
-            prefill!(st, m, ids[name][1:depth], 0)
+            prefill!(st, m, prompt, 0)
             greedy!(st)
             foreach(b -> AnviLLM.count_experts!(b, true), blocks)
             for i in 0:(ntokens - 1)
@@ -86,7 +93,7 @@ function main(path)
             foreach(b -> AnviLLM.count_experts!(b, false), blocks)
             release!(st)
         end
-        sayf("counted %s at %d: %d tokens in %.1f s (prefill included); total %d", name, depth, ntokens, time() - t, sum(counts))
+        sayf("counted %s (%d tokens of prompt): %d tokens in %.1f s (prefill included); total %d", name, depth, ntokens, time() - t, sum(counts))
         isnothing(head) && continue
         t = time()
         nctx = depth + ntokens + 32
@@ -96,7 +103,7 @@ function main(path)
         try
             ds = AnviLLM.DraftState(head, ROCArray; nctx, chunk = 512)
             sp = AnviLLM.Speculator(m, head, st, ds; nmax = hnmax)
-            AnviLLM.start!(sp, ids[name][1:depth])
+            AnviLLM.start!(sp, prompt)
             foreach(b -> AnviLLM.count_experts!(b, true), heads)
             while g < ntokens
                 g += length(AnviLLM.cycle!(sp))
@@ -111,12 +118,12 @@ function main(path)
             release!(st)
         end
         generated += g
-        sayf("counted the head on %s at %d: %d tokens in %d cycles, %.1f s (prefill included); head total %d", name, depth, g, sp.cycles, time() - t, sum(hc))
+        sayf("counted the head on %s (%d tokens of prompt): %d tokens in %d cycles, %.1f s (prefill included); head total %d", name, depth, g, sp.cycles, time() - t, sum(hc))
     end
     if isnothing(head)
         AnviLLM.write_calibration(out, f, counts)
     else
-        AnviLLM.write_calibration(out, f, vcat(counts, AnviLLM.per_model_tokens(hc, generated, ntokens * length(texts) * length(depths))); nmax = hnmax)
+        AnviLLM.write_calibration(out, f, vcat(counts, AnviLLM.per_model_tokens(hc, generated, ntokens * length(runs))); nmax = hnmax)
         release!(head)
     end
     say("wrote ", out)
