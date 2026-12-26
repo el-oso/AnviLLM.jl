@@ -255,6 +255,10 @@ the allocation fail.
 """
 const HOST_TIER_ALLOC = Ref{Any}(host_alloc)
 
+# MiB of disk-tier experts whose pages stay in the page cache unless a load says otherwise: above the 1.7 GiB of distinct
+# disk-tier experts that Mistral 5 Nano's decode read in a run of bench/nano/miss_attrib.jl over code and chat prompts.
+const DEFAULT_DISK_CACHE_MIB = 2048
+
 # The file and the offset in it of the first byte of `f`'s tensor data, from the process's memory maps: the GGUF reader
 # keeps neither.
 function data_file_offset(f::GGUFForge.GGUFFile)
@@ -274,12 +278,14 @@ function data_file_offset(f::GGUFForge.GGUFFile)
 end
 
 """
-    ExpertStore(f, counts; backend, vram_static_bytes, host_bytes, staging = 8, mtp = false)
+    ExpertStore(f, counts; backend, vram_static_bytes, host_bytes, staging = 8, mtp = false, disk_cache_bytes = DEFAULT_DISK_CACHE_MIB << 20)
 
 Where the experts of the routed layers of `f` live: `counts` (layers × experts, see [`record_expert_counts`](@ref)) rank
 them by calls per byte (ties to the lower layer, then expert); the highest-ranked fill `vram_static_bytes` of the
 device (tier `TIER_STATIC`), the next `host_bytes` of a pinned host buffer (`TIER_HOST`, filled by `fill_tiers!`), and
-the rest stay in the file (`TIER_DISK`), which a miss reads into one of `staging` pinned buffers. The tiers are
+the rest stay in the file (`TIER_DISK`), which a miss reads into one of `staging` pinned buffers. The pages of the disk-tier experts read
+most recently, up to `disk_cache_bytes` of them, stay in the page cache so that reading them again is served from memory; an
+expert pushed out of those bytes has its pages dropped. The tiers are
 prefixes of the ranking: an expert that does not fit ends its tier. `source` says where an expert not in the static set is.
 With `mtp`, the layers include the next-token-prediction block's experts, after the model's own; `counts` has a row for it too.
 On a backend whose tile products split weights into `Float16` parts (`has_mma_tile`), each BF16 expert is checked with
@@ -302,6 +308,11 @@ mutable struct ExpertStore
     staging::Vector{Vector{UInt8}}
     closed::Bool
     bf16::Vector{NTuple{3, Union{Nothing, String}}}
+    disk_cache_bytes::Int
+    # Disk-tier experts whose pages are kept: (last use, gate, up and down bytes), and their bytes in all.
+    cached::Dict{DiskSrc, NTuple{4, Int}}
+    cached_bytes::Int
+    uses::Int
 end
 
 # The tier of each expert of layers whose experts take `bytes[l]` bytes, given `counts[l, e]` calls.
@@ -336,8 +347,9 @@ function simulate_tiers(trace::AbstractMatrix{<:Integer}, counts::AbstractMatrix
     return (; static = served(TIER_STATIC), host = served(TIER_HOST), disk = served(TIER_DISK))
 end
 
-function ExpertStore(f::GGUFForge.GGUFFile, counts::AbstractMatrix{<:Integer}; backend, vram_static_bytes::Integer, host_bytes::Integer, staging::Integer = 8, mtp::Bool = false)
+function ExpertStore(f::GGUFForge.GGUFFile, counts::AbstractMatrix{<:Integer}; backend, vram_static_bytes::Integer, host_bytes::Integer, staging::Integer = 8, mtp::Bool = false, disk_cache_bytes::Integer = DEFAULT_DISK_CACHE_MIB << 20)
     vram_static_bytes >= 0 && host_bytes >= 0 || throw(ArgumentError("the static and host tiers cannot have negative sizes"))
+    disk_cache_bytes >= 0 || throw(ArgumentError(lazy"disk_cache_bytes = $disk_cache_bytes must not be negative"))
     staging >= 1 || throw(ArgumentError(lazy"staging = $staging buffers; at least one is needed"))
     blocks, tensors = expert_layers(f; mtp)
     size(counts, 1) == length(tensors) ||
@@ -378,6 +390,7 @@ function ExpertStore(f::GGUFForge.GGUFFile, counts::AbstractMatrix{<:Integer}; b
     return ExpertStore(
         backend, path, io, [at(t[1]) for t in tensors], [at(t[2]) for t in tensors], [at(t[3]) for t in tensors],
         gate_len, up_len, down_len, tier, host_at, host, bufs, false, expert_checks(f, blocks, tensors, backend),
+        Int(disk_cache_bytes), Dict{DiskSrc, NTuple{4, Int}}(), 0, 0,
     )
 end
 
@@ -404,9 +417,7 @@ function close_store!(store::ExpertStore)
 end
 
 # Reads `n` bytes at file offset `off` into `ptr`; a file that ends before them is an error. With `drop`, the pages read are
-# dropped from the page cache with posix_fadvise(DONTNEED), the range rounded out to whole pages since the kernel keeps a
-# partly covered page. Without it they stay, so that reading the same bytes again is served from memory; the page cache they
-# take is charged to the process's memory cgroup.
+# dropped from the page cache (`drop_pages!`).
 function pread_exact!(store::ExpertStore, ptr::Ptr{UInt8}, n::Integer, off::Integer; drop::Bool)
     fd = Base.fd(store.io)
     done = 0
@@ -416,14 +427,21 @@ function pread_exact!(store::ExpertStore, ptr::Ptr{UInt8}, n::Integer, off::Inte
         r == 0 && throw(ErrorException(lazy"short read of $(store.path): $(n - done) of $n bytes at offset $off are missing; the file ends at $(off + done)"))
         done += r
     end
-    drop || return nothing
+    drop && drop_pages!(store, off, n)
+    return nothing
+end
+
+# Drops the pages of `n` bytes at file offset `off` from the page cache with posix_fadvise(DONTNEED), the range rounded out
+# to whole pages since the kernel keeps a partly covered page; a page shared with a neighboring expert goes too.
+function drop_pages!(store::ExpertStore, off::Integer, n::Integer)
     first_page = off - off % 4096
-    rc = ccall(:posix_fadvise, Cint, (Cint, Int64, Int64, Cint), fd, first_page, cld(off + n - first_page, 4096) * 4096, 4)
+    rc = ccall(:posix_fadvise, Cint, (Cint, Int64, Int64, Cint), Base.fd(store.io), first_page, cld(off + n - first_page, 4096) * 4096, 4)
     iszero(rc) || throw(SystemError(lazy"posix_fadvise(DONTNEED) of $(store.path)", rc))
     return nothing
 end
 
-# Reads a disk-tier expert's gate, up and down bytes into `buf`, one after another, leaving their pages in the page cache.
+# Reads a disk-tier expert's gate, up and down bytes into `buf`, one after another. Its pages stay in the page cache as one
+# of the most recently read `store.disk_cache_bytes`; the least recently read experts beyond those have theirs dropped.
 function read_expert!(store::ExpertStore, src::DiskSrc, gate_len::Integer, up_len::Integer, down_len::Integer, buf::AbstractVector{UInt8})
     length(buf) >= gate_len + up_len + down_len || throw(ArgumentError("a staging buffer is smaller than an expert"))
     GC.@preserve buf begin
@@ -431,6 +449,18 @@ function read_expert!(store::ExpertStore, src::DiskSrc, gate_len::Integer, up_le
         gate_len > 0 && pread_exact!(store, p, gate_len, src.gate; drop = false)
         up_len > 0 && pread_exact!(store, p + gate_len, up_len, src.up; drop = false)
         pread_exact!(store, p + gate_len + up_len, down_len, src.down; drop = false)
+    end
+    store.uses += 1
+    haskey(store.cached, src) || (store.cached_bytes += gate_len + up_len + down_len)
+    store.cached[src] = (store.uses, gate_len, up_len, down_len)
+    # A linear search: the cache holds a few thousand experts at most, and each search follows a read from the disk.
+    while store.cached_bytes > store.disk_cache_bytes
+        old = argmin(k -> first(store.cached[k]), keys(store.cached))
+        _, g, u, d = pop!(store.cached, old)
+        g > 0 && drop_pages!(store, old.gate, g)
+        u > 0 && drop_pages!(store, old.up, u)
+        drop_pages!(store, old.down, d)
+        store.cached_bytes -= g + u + d
     end
     return nothing
 end

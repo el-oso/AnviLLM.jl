@@ -2695,6 +2695,61 @@ end
     end
 end
 
+@testitem "the disk tier keeps at most its cap of pages, dropping the least recently read expert's" begin
+    using AnviLLM, GGUFForge, KernelAbstractions, Mmap
+
+    struct HostOnly <: KernelAbstractions.Backend end
+    AnviLLM.host_alloc(::HostOnly, ::Type{T}, n, coherent::Bool = false) where {T} = Vector{T}(undef, n)
+    AnviLLM.host_free(::HostOnly, ::Vector) = nothing
+
+    # Experts of one page per tensor; experts 1, 3, 5 and 7 share no page, whatever the tensors' alignment.
+    K, M, E = 64, 32, 8
+    md = Dict{String, Any}("general.architecture" => "qwen35moe", "qwen35moe.block_count" => UInt32(1))
+    bf16 = AnviLLM.BF16_DTYPE
+    f0 = AnviLLM.synthetic_gguf(
+        md, [
+            ("blk.0.ffn_gate_exps.weight", bf16, [K, M, E]), ("blk.0.ffn_up_exps.weight", bf16, [K, M, E]),
+            ("blk.0.ffn_down_exps.weight", bf16, [M, K, E]),
+        ]
+    )
+    # A directory on a disk-backed file system: a tmpfs /tmp holds every page in memory whatever is dropped.
+    dir = mktempdir(pkgdir(AnviLLM))
+    path = AnviLLM.write_synthetic_gguf(joinpath(dir, "experts.gguf"), f0)
+    open(io -> @test(iszero(ccall(:fsync, Cint, (Cint,), fd(io)))), path, "r+")
+    f = read_gguf(path)
+    len = K * M * 2
+    @test_throws "disk_cache_bytes = -1 must not be negative" AnviLLM.ExpertStore(f, ones(Int, 1, E); backend = HostOnly(), vram_static_bytes = 0, host_bytes = 0, disk_cache_bytes = -1)
+    store = AnviLLM.ExpertStore(f, ones(Int, 1, E); backend = HostOnly(), vram_static_bytes = 0, host_bytes = 0, disk_cache_bytes = 2 * 3 * len)
+    map = Mmap.mmap(path, Vector{UInt8})
+    try
+        page = 4096
+        function resident(e)
+            src = AnviLLM.source(store, 1, e)
+            v = zeros(UInt8, cld(length(map), page))
+            @test iszero(ccall(:mincore, Cint, (Ptr{Cvoid}, Csize_t, Ptr{UInt8}), map, length(map), v))
+            return [isodd(v[p + 1]) for at in (src.gate, src.up, src.down) for p in (at ÷ page):((at + len - 1) ÷ page)]
+        end
+        read(e) = AnviLLM.read_expert!(store, AnviLLM.source(store, 1, e), len, len, len, store.staging[1])
+        open(io -> @test(iszero(ccall(:posix_fadvise, Cint, (Cint, Int64, Int64, Cint), fd(io), 0, 0, 4))), path)
+        @test !any(resident(1)) # the file system drops pages on request
+        read(1)
+        read(3)
+        @test all(resident(1)) && all(resident(3))
+        read(1) # a second read under the cap keeps the pages; expert 3 is now the least recently read
+        @test all(resident(1)) && store.cached_bytes == 2 * 3 * len
+        read(5) # over the cap: expert 3 goes
+        @test store.cached_bytes <= store.disk_cache_bytes
+        @test !any(resident(3)) && all(resident(1)) && all(resident(5))
+        read(7)
+        @test store.cached_bytes <= store.disk_cache_bytes
+        @test !any(resident(1)) && all(resident(5)) && all(resident(7))
+    finally
+        finalize(map)
+        AnviLLM.close_store!(store)
+        rm(dir; recursive = true)
+    end
+end
+
 @testitem "fits_with_reserve refuses what would leave less than DEVICE_RESERVE free" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cpu" begin
     using AnviLLM
     # `fits_with_reserve` reclaims the pool's cache before it reads the free memory; do the same first

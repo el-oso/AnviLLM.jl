@@ -1082,6 +1082,7 @@ end
             store = AnviLLM.ExpertStore(
                 FakeBackend(), path, open(path), at, at .+ len * E, at .+ 2 * len * E, lens, lens, lens, tier, host_at,
                 zeros(UInt8, nhost), [zeros(UInt8, 3 * len) for _ in 1:2], false, fill((nothing, nothing, nothing), L),
+                0, Dict{AnviLLM.DiskSrc, NTuple{4, Int}}(), 0, 0,
             )
         end
         u = AnviLLM.Uploader(FakeBackend(), mail.tab; store, trace)

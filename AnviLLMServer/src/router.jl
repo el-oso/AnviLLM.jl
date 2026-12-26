@@ -365,7 +365,7 @@ of its override file, `error`, a problem with its override file reported when th
 is requested, the key and value cache formats, `draft_vocab`, the token id list the draft
 head is limited to (`nothing`: the whole vocabulary), the `context_shift`, `keep`, `expert_cache_mib`, `ctx_checkpoints`,
 `checkpoint_min_step` and `cache_ram_mib` settings, and the expert store options `expert_static_mib`, `expert_host_mib`
-and `expert_calibration`, of [`Engine`](@ref), and the `draft_options` that go with a DFlash `draft`.
+and `expert_calibration`, of [`Engine`](@ref), the `draft_options` that go with a DFlash `draft`, and `expert_disk_cache_mib`.
 """
 struct ModelEntry
     id::String
@@ -395,12 +395,14 @@ struct ModelEntry
     expert_host_mib::Int
     expert_calibration::Union{Nothing, String}
     draft_options::NamedTuple           # `draft_min`, `draft_p_min`, `draft_p_cum` and `draft_sampling` of `Engine`, as the override file gives them
+    expert_disk_cache_mib::Int
 end
 ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING, nothing, (;))
 ModelEntry(args::Vararg{Any, 18}) = ModelEntry(args..., nothing, (;))
 ModelEntry(args::Vararg{Any, 20}) = ModelEntry(args..., DEFAULT_CTX_CHECKPOINTS, DEFAULT_CHECKPOINT_MIN_STEP, DEFAULT_CACHE_RAM_MIB)
 ModelEntry(args::Vararg{Any, 23}) = ModelEntry(args..., 0, 0, nothing)
 ModelEntry(args::Vararg{Any, 26}) = ModelEntry(args..., (;))
+ModelEntry(args::Vararg{Any, 27}) = ModelEntry(args..., AnviLLM.DEFAULT_DISK_CACHE_MIB)
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
@@ -498,7 +500,7 @@ end
 # The n-gram options of `AnviLLM.Lookup` by their llama.cpp flag names with underscores (`spec_ngram_mod_n_match`), and its cache files.
 const LOOKUP_INT_KEYS = Tuple(replace(n[3:end], '-' => '_') for n in LOOKUP_INT_FLAGS)
 const LOOKUP_FILE_KEYS = ("lookup_cache_static", "lookup_cache_dynamic")
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_min", "draft_p_min", "draft_p_cum", "draft_sampling", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", ROPE_OVERRIDE_KEYS...)
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_min", "draft_p_min", "draft_p_cum", "draft_sampling", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_disk_cache_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", ROPE_OVERRIDE_KEYS...)
 # The request fields an override file's `sampling` table sets, and those of them that are counts.
 const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty_last_n", "min_keep")
 const SAMPLING_KEYS = (
@@ -521,7 +523,8 @@ directory), a `sampling` table of request defaults, `cache_type_k`/`cache_type_v
 [`cache_format`](@ref) takes them), and `context_shift` (a boolean) and `keep` (an integer of at
 least -1) as [`Engine`](@ref) takes them, and `expert_cache_mib` (a positive integer: the MiB of device slots for experts kept in
 host memory, as `--expert-cache-mib`), `expert_static_mib` and `expert_host_mib` (integers of at least 0: MiB of device slots and of pinned host memory for the
-experts the calibration ranks highest, as `--expert-static-mib` and `--expert-host-mib`), `expert_calibration` (a file, relative to the override file's
+experts the calibration ranks highest, as `--expert-static-mib` and `--expert-host-mib`), `expert_disk_cache_mib` (an integer of at least 0, as
+`--expert-disk-cache-mib`), `expert_calibration` (a file, relative to the override file's
 directory, that must exist; `--expert-calibration`), `spec_type` (llama.cpp's `--spec-type` list; without `draft-mtp` the model runs without its
 draft head), the n-gram options named as the flags with underscores (`spec_ngram_mod_n_match`, `spec_ngram_simple_size_m`, ...; integers),
 `lookup_cache_static` / `lookup_cache_dynamic` (files, relative to the override file's directory; the static one must exist), and
@@ -562,7 +565,7 @@ function read_override(path::AbstractString)
     for k in ("draft_min", "draft_p_min", "draft_p_cum", "draft_sampling")
         haskey(t, k) && get(t, "draft", nothing) === false && bad("$k needs a draft file")
     end
-    for k in ("expert_static_mib", "expert_host_mib")
+    for k in ("expert_static_mib", "expert_host_mib", "expert_disk_cache_mib")
         haskey(t, k) && !(t[k] isa Integer && t[k] >= 0) && bad("$k must be a non-negative integer")
     end
     if haskey(t, "expert_calibration")
@@ -780,9 +783,10 @@ function discover_models!(
         cache_v = cache_format(get(o, "cache_type_v", cache_type_v))
         expert_cache_mib = get(o, "expert_cache_mib", nothing)
         expert_static_mib, expert_host_mib = Int(get(o, "expert_static_mib", 0)), Int(get(o, "expert_host_mib", 0))
+        expert_disk_cache_mib = Int(get(o, "expert_disk_cache_mib", AnviLLM.DEFAULT_DISK_CACHE_MIB))
         expert_calibration = get(o, "expert_calibration", nothing)
         entry_cache_ram = Int(get(o, "cache_ram_mib", cache_ram_mib))
-        isnothing(err) && (err = host_budget_error(expert_host_mib, entry_cache_ram, host_budget_mib, disk_tier_mib(f, expert_static_mib, expert_host_mib, expert_host_mib > 0 || !isnothing(expert_calibration))))
+        isnothing(err) && (err = host_budget_error(expert_host_mib, entry_cache_ram, host_budget_mib, disk_cache_mib(f, expert_static_mib, expert_host_mib, expert_host_mib > 0 || !isnothing(expert_calibration), expert_disk_cache_mib)))
         expert_options = !isnothing(expert_cache_mib) || expert_static_mib > 0 || expert_host_mib > 0 || !isnothing(expert_calibration)
         if expert_options && isnothing(err) && iszero(expert_bytes(f))
             err = "the expert options need a model with expert tensors; $p has none"
@@ -812,7 +816,7 @@ function discover_models!(
                 trained, layout, sampling, err,
                 cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib, entry_rp, spec_type, lookup_options,
                 Int(get(o, "ctx_checkpoints", ctx_checkpoints)), Int(get(o, "checkpoint_min_step", checkpoint_min_step)), entry_cache_ram,
-                expert_static_mib, expert_host_mib, expert_calibration, draft_options,
+                expert_static_mib, expert_host_mib, expert_calibration, draft_options, expert_disk_cache_mib,
             )
         )
         println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
@@ -1004,6 +1008,7 @@ function router_models_json(r::Router)
             e.expert_static_mib > 0 && append!(args, ["--expert-static-mib", string(e.expert_static_mib)])
             e.expert_host_mib > 0 && append!(args, ["--expert-host-mib", string(e.expert_host_mib)])
             isnothing(e.expert_calibration) || append!(args, ["--expert-calibration", e.expert_calibration])
+            e.expert_disk_cache_mib == AnviLLM.DEFAULT_DISK_CACHE_MIB || append!(args, ["--expert-disk-cache-mib", string(e.expert_disk_cache_mib)])
             status = obj("value" => value, "args" => args)
             if haskey(r.failed, e.id)
                 status["failed"] = true
@@ -1069,7 +1074,7 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
     end
     return Engine(
         e.path; ctx, chunk, alias = e.id, lookup, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
-        e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.expert_static_mib, e.expert_host_mib, e.expert_calibration, e.rope,
+        e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.expert_static_mib, e.expert_host_mib, e.expert_calibration, e.expert_disk_cache_mib, e.rope,
         e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib, e.draft_options...,
     )
 end

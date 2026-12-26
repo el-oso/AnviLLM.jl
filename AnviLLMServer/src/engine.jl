@@ -138,7 +138,7 @@ const DFLASH_P_CUM = 0.2
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2, draft_min = 0, draft_p_min = nothing, draft_p_cum = nothing, draft_sampling = :greedy, lookup = nothing,
            draft_vocab = nothing, defaults = Dict(), constraint = nothing, fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
            context_shift = false, keep = 0, expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0,
-           expert_calibration = nothing, rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192)
+           expert_calibration = nothing, expert_disk_cache_mib = AnviLLM.DEFAULT_DISK_CACHE_MIB, rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192)
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
@@ -179,7 +179,8 @@ dropped one only when it happens to run.
 
 With `expert_host_mib` or an `expert_calibration` (the path of a file `AnviLLM.write_calibration` wrote for this model), the experts
 are held in tiers (`AnviLLM.load_model`): `expert_static_mib` MiB of device slots hold the experts the calibration ranks highest,
-the next `expert_host_mib` MiB live in pinned host memory, and the rest are read from the file. The tiers need `expert_cache_mib`,
+the next `expert_host_mib` MiB live in pinned host memory, and the rest are read from the file, the most recently read
+`expert_disk_cache_mib` MiB of them kept in the page cache. The tiers need `expert_cache_mib`,
 Linux, and 2 or more Julia threads. When the model's own draft head drafts and its experts are in the tiers, they are ranked
 with the model's by the calibration's counts of the head, which must have been recorded with `draft_max` drafts per cycle,
 and the head's tensors, its state of `ctx` positions, the speculator's buffers and its trail come out of `expert_static_mib`
@@ -293,7 +294,7 @@ function Engine(
         fit_ctx = nothing, cache_k::AnviLLM.KVFormat = AnviLLM.F16Format(),
         cache_v::AnviLLM.KVFormat = AnviLLM.F16Format(), context_shift::Bool = false, keep::Integer = 0,
         expert_cache_mib::Union{Nothing, Integer} = nothing, expert_static_mib::Integer = 0, expert_host_mib::Integer = 0,
-        expert_calibration::Union{Nothing, AbstractString} = nothing, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
+        expert_calibration::Union{Nothing, AbstractString} = nothing, expert_disk_cache_mib::Integer = AnviLLM.DEFAULT_DISK_CACHE_MIB, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
         ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
     )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
@@ -337,7 +338,7 @@ function Engine(
     vocab = isnothing(draft) || isnothing(draft_vocab) ? nothing : AnviLLM.read_draft_vocab(draft_vocab)
     model = try
         load_model(
-            f, device(); nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration,
+            f, device(); nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, expert_disk_cache_mib,
             expert_mtp = engine_expert_mtp(f, path, draft, expert_cache_mib), draft_max = max(nspec, 1), mtp_max = draft_max, chunk,
             draft_vocab = vocab, rope,
         )
