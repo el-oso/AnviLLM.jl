@@ -494,7 +494,7 @@ function build_state(
             throw(ArgumentError(lazy"capture = $(repr(capture)) names layers outside 0:$(nlayers(m) - 1)"))
     end
     prefill_parts in (1, 2) || throw(ArgumentError(lazy"prefill_parts must be 1 or 2, got $prefill_parts"))
-    has_chunk_matmul(get_backend(m.ids0)) || (chunk = min(chunk, isnothing(m.offload) ? COLS_MAX : SHORT_MAX))
+    has_chunk_matmul(get_backend(m.ids0)) || (chunk = min(chunk, isnothing(m.offload) ? SHORT_MAX : COLS_MAX))
     chunk <= COLS_MAX || isnothing(m.offload) || mma_products(get_backend(m.ids0)) ||
         throw(ArgumentError(lazy"chunk = $chunk with offloaded experts needs the tile multiplies (mma_tile), which $(get_backend(m.ids0)) does not provide; without them a chunk holds at most $COLS_MAX positions"))
     persistent && !has_grid_sync(get_backend(m.ids0)) &&
