@@ -748,6 +748,7 @@ function launch_q_heads!(q, qw, kcache, vcache, positions, head, qscale)
     W = default_reduction_width(backend)
     wg = 256
     nh, hd = head.nheads, head.headdim
+    check_workgroup_memory("attn_heads_kernel!", 4 * (Int(hd) + wg + 32), backend)
     attn_heads_kernel!(backend, wg)(
         q, q, q, cache_data(kcache), cache_data(vcache), nothing, nothing, qw, nothing, nothing, positions, head.rope_base, 1.0f0, head.eps, Float32(qscale),
         0, 0, 0, nh * hd, Val(false), Val(hd), Val(hd), Val(nh), Val(0), Val(1), Val(wg), Val(W), backend; ndrange = wg * nh * length(positions)
@@ -943,6 +944,7 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
             # The partials share `logits`: the combine reads them before the logits product writes `logits`.
             block_attention!(att, q, c.k, c.v, b.logits, positions, pos0, n, hd, nh, nkv, c.nslots; window = L.window, causal = head.causal)
         else
+            check_workgroup_memory("block_attention_kernel!", 8 * hd, backend)
             block_attention_kernel!(backend, hd)(
                 att, q, c.k, c.v, Int(pos0), L.window, Int(pos0 + n), head.causal, 1.0f0, Val(c.nslots), Val(hd), Val(nh), Val(nkv);
                 ndrange = hd * nh * T,

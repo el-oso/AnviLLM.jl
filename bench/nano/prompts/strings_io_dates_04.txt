@@ -1,0 +1,8 @@
+`age_in_years` is wrong around birthdays because years are not 365 days long. Fix it so it returns the number of completed years between `birth` and `today` (a person born 2000-06-15 is 23 on 2024-06-14 and 24 on 2024-06-15).
+
+```julia
+using Dates
+age_in_years(birth::Date, today::Date) = div(Dates.value(today - birth), 365)
+```
+
+Reply with a single ```julia code block containing the complete code.

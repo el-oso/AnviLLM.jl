@@ -8,7 +8,6 @@ over the models in a directory) does so from the shell.
 """
 module AnviLLMServer
 
-using AMDGPU: ROCArray
 using AnviLLM: Model, ModelState, GGUFTokenizer, SamplingParams, Sampler, Snapshot, forward!, prefill!, reset!, sample!, snapshot, snapshot!, restore!,
     detokenize!, is_eog, release!, load_model
 import AnviLLM
@@ -45,17 +44,42 @@ include("router.jl")
 export ChatTemplate, ChatTemplateError, render, template_context
 export serve, serve_models, ModelServer, Engine, Router, complete, Constraint, GrammarError
 
-# The array type engines load models into: `ROCArray`, or `MtlArray` when the environment
-# variable ANVILLM_DEVICE is "metal" and Metal is loaded (AnviLLMServerMetalExt).
-const DEVICE = Ref{Any}(ROCArray)
+# The array type engines load models into, or `nothing` until the extension of the device package
+# that ANVILLM_DEVICE names ("amdgpu", the default, "cuda" or "metal") sets it: `ROCArray`, `CuArray`
+# or `MtlArray`.
+const DEVICE = Ref{Any}(nothing)
 
-const METAL = Base.PkgId(Base.UUID("dde4c033-4e86-420c-a63e-0dd931031962"), "Metal")
+const DEVICE_PACKAGES = Dict(
+    "amdgpu" => Base.PkgId(Base.UUID("21141c5a-9bdb-4563-92ae-f87d6854732e"), "AMDGPU"),
+    "cuda" => Base.PkgId(Base.UUID("052768ef-5323-5732-b1bb-66c8b64840ba"), "CUDA"),
+    "metal" => Base.PkgId(Base.UUID("dde4c033-4e86-420c-a63e-0dd931031962"), "Metal"),
+)
 
-# Loads the GPU package ANVILLM_DEVICE names ("amdgpu", the default, or "metal").
+device_name() = get(ENV, "ANVILLM_DEVICE", "amdgpu")
+
+# The array type engines load models into; fails when no device package is loaded.
+function device()
+    isnothing(DEVICE[]) && throw(
+        ArgumentError(lazy"ANVILLM_DEVICE is $(repr(device_name())) but no device package is loaded (the server loads it at startup; call load_device_package() first)"),
+    )
+    return DEVICE[]
+end
+
+# Loads the device package ANVILLM_DEVICE names; its extension then sets `DEVICE`.
 function load_device_package()
-    name = get(ENV, "ANVILLM_DEVICE", "amdgpu")
-    name in ("amdgpu", "metal") || throw(ArgumentError(lazy"ANVILLM_DEVICE is $(repr(name)), not \"amdgpu\" or \"metal\""))
-    name == "metal" && Base.require(METAL)
+    name = device_name()
+    pkg = get(DEVICE_PACKAGES, name, nothing)
+    isnothing(pkg) && throw(ArgumentError(lazy"ANVILLM_DEVICE is $(repr(name)), not one of \"amdgpu\", \"cuda\", \"metal\""))
+    try
+        Base.require(pkg)
+    catch err
+        err isa InterruptException && rethrow()
+        throw(ArgumentError(lazy"ANVILLM_DEVICE is $(repr(name)) but its package $(pkg.name) cannot be loaded: $(sprint(showerror, err))"))
+    end
+    # Base logs an extension that fails to load instead of throwing it.
+    isnothing(DEVICE[]) && throw(
+        ArgumentError(lazy"ANVILLM_DEVICE is $(repr(name)) and $(pkg.name) is loaded, but its extension AnviLLMServer$(pkg.name)Ext did not set the device (see the extension's load error above)"),
+    )
     return nothing
 end
 

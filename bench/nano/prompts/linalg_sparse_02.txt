@@ -1,0 +1,15 @@
+`second_diff(n)` builds the `n x n` second-difference matrix (`-2` on the diagonal, `1` on the two neighboring diagonals) as a dense matrix, which wastes memory and time for large `n`. Return a structured or sparse representation instead (it must remain usable as a matrix, including `\`), so that `Base.summarysize(second_diff(2000))` is under 200 kB.
+
+```julia
+function second_diff(n)
+    D = zeros(n, n)
+    for i in 1:n
+        D[i, i] = -2.0
+        i > 1 && (D[i, i-1] = 1.0)
+        i < n && (D[i, i+1] = 1.0)
+    end
+    return D
+end
+```
+
+Reply with a single ```julia code block containing the complete code.

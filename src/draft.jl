@@ -172,6 +172,7 @@ function DraftState(
     )
     st = ModelState(head.model, to_device; nctx, cache_k, cache_v, chunk, graphs = false)
     try
+        chunk = st.pre.chunk    # the state's chunk, capped on a backend without `has_chunk_matmul`
         return freeing_on_error(to_device) do td
             count_device_memory!(td)
             n = head.model.nembd

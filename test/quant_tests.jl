@@ -699,6 +699,29 @@ end
     end
 end
 
+# The same check on a synthetic expert tensor, which needs no model file.
+# The CPU backend has no trap: POCL reads the out-of-range expert outside the buffer and segfaults.
+@testitem "matvec launches trap on out-of-range expert ids and the device stays usable (synthetic)" tags = [:gpu_trap] setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cpu" begin
+    K, M, nexperts = 256, 4, 256
+    w = DevArray(rand(UInt32, nexperts * M * 36))   # Q4_K: 36 words per row of one superblock
+    x = devones(Float32, K)
+    function run!(ids)
+        y = devzeros(Float32, length(ids) * M)
+        AnviLLM.matvec_gather!(AnviLLM.Q4KFormat(), y, w, x, DevArray(ids), K, M, 0)
+        return y
+    end
+    want = Array(run!(Int32[3, 255]))
+    devsync()
+    for bad in (Int32[3, 256], Int32[-1, 3], Int32[3, 1_000_000])
+        @test_throws DEV_TRAP begin
+            run!(bad)
+            devsync()
+        end
+        # A launch after the trap runs and gives the same result as before it.
+        @test isequal(Array(run!(Int32[3, 255])), want)
+    end
+end
+
 @testitem "matmul!: every format, partial tiles, against ggml and a Float64 product (real GGUF)" tags = [:real_model] setup = [GGMLRef, Dev] begin
     using GGUFForge, Random
 

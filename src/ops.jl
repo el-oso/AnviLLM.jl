@@ -378,6 +378,7 @@ function route_topk!(ids::DenseVec{Int32}, rw::DenseVec{Float32}, logits::DenseV
     isnothing(escale) || length(escale) == E || throw(DimensionMismatch(lazy"escale has $(length(escale)) values for $E experts"))
     backend = get_backend(logits)
     wg = max(nextpow(2, E), default_reduction_width(backend))
+    check_workgroup_memory("route_topk_kernel!", 4 * (2 * wg + 2 * k), backend)
     route_topk_kernel!(backend, wg)(ids, rw, logits, escale, Val(E), Val(k), Val(wg); ndrange = wg * T)
     return ids
 end
@@ -524,6 +525,7 @@ function expert_slots!(s::ExpertSlots, ids::DenseVec{Int32}, E::Integer, k::Inte
     E <= 1024 || throw(ArgumentError(lazy"$E experts; expert_slots! takes at most 1024"))
     backend = get_backend(ids)
     nb = cld(n, SLOT_BATCH)
+    check_workgroup_memory("expert_count_kernel!", 4 * (SLOT_BATCH + Int(E)), backend)
     expert_count_kernel!(backend, SLOT_BATCH)(s.slot, s.counts, ids, Int(n), Val(Int(E)), Val(SLOT_BATCH); ndrange = nb * SLOT_BATCH)
     wg = clamp(nextpow(2, E), 256, 1024)
     expert_tiles_kernel!(backend, wg)(s.tiles, s.counts, Int(n), Val(Int(E)), Val(tn), Val(SLOT_BATCH), Val(wg); ndrange = wg)
@@ -796,6 +798,7 @@ function launch_attn_heads!(q, k, v, qo, ko, vo, S, kcache, vcache, qw, kw, fact
     backend = get_backend(q)
     W = default_reduction_width(backend)
     wg = 256
+    check_workgroup_memory("attn_heads_kernel!", 4 * (Int(hd) + wg + 32), backend)
     attn_heads_kernel!(backend, wg)(
         q, k, v, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), qw, kw, factors, positions,
         Float32(base), Float32(mscale), Float32(eps), Float32(qscale), Int(qo), Int(ko), Int(vo), Int(S), Val(vnorm),
@@ -885,6 +888,18 @@ end
 const GREEDY_GROUPS = 64
 
 # --- Attention of one query position over a KV cache ------------------------------------
+
+# The bytes of `@localmem` one workgroup of `backend` can hold. A backend with a smaller limit
+# defines its own; a kernel whose allocations depend on its arguments checks them against it
+# before it launches.
+workgroup_memory_bytes(::KernelAbstractions.Backend) = 65536
+
+# Throws unless `bytes` of workgroup memory fit a workgroup of `backend`, naming `kernel`.
+function check_workgroup_memory(kernel, bytes, backend)
+    limit = workgroup_memory_bytes(backend)
+    bytes <= limit || throw(ArgumentError(lazy"$kernel needs $bytes bytes of workgroup memory, over the $limit bytes a workgroup of $(typeof(backend)) holds"))
+    return nothing
+end
 
 # Sum of `v` over a workgroup of `WG` lanes, every lane receiving it: `tree_reduce!` within
 # each `W`-lane wavefront (`buf`, `WG` entries, is its scratch on backends without
@@ -1212,13 +1227,16 @@ function attention_tokens!(out, q, kcache, vcache, scratch, last_from, last, hd,
     rows = kcache isa BlockRows || vcache isa BlockRows ? min(16, 4096 ÷ hd) : 4096 ÷ hd
     TQ = max(1, rows ÷ (nh ÷ nkv))
     nchunks = cld(last - first_position(last - tokens + 1, window) + 1, ATTN_CHUNK)
-    attention_partials!(scratch, q, kcache, vcache, last_from, Int(window), nchunks, Int(tokens), Int(qstride), Int(hd), Int(nh), Int(nkv), Int(ns), backend) ||
+    G = nh ÷ nkv
+    if !attention_partials!(scratch, q, kcache, vcache, last_from, Int(window), nchunks, Int(tokens), Int(qstride), Int(hd), Int(nh), Int(nkv), Int(ns), backend)
+        check_workgroup_memory("attention_tokens_kernel!", 4 * (TQ * G * (Int(hd) + ATTN_CHUNK + 2) + wg), backend)
         attention_tokens_kernel!(backend, (wg, 1, 1))(
-        scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache),
-        last_from, Int(window), nchunks, Int(tokens), Int(qstride),
-        Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(W), Val(Int(hd) ÷ W), Val(TQ), backend;
-        ndrange = (wg * nkv, nchunks, cld(tokens, TQ)),
-    )
+            scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache),
+            last_from, Int(window), nchunks, Int(tokens), Int(qstride),
+            Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(W), Val(Int(hd) ÷ W), Val(TQ), backend;
+            ndrange = (wg * nkv, nchunks, cld(tokens, TQ)),
+        )
+    end
     combine_attention!(out, scratch, nchunks, hd, nh, tokens, wg, W, backend)
     return out
 end
@@ -1475,6 +1493,7 @@ function attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd
     NDS = wg ÷ W ÷ (ATTN_CHUNK ÷ 16)
     kern = attention_mma_kernel!(backend, (wg, 1))
     tr = has_tile_load(backend) && vcache isa AbstractVector{Float16}
+    check_workgroup_memory("attention_mma_kernel!", 4 * (NDS * GR * ATTN_CHUNK + GR * ATTN_CHUNK + (tr ? 1 : wg ÷ 32 * 272) + 96) + 8 * 64, backend)
     args = (scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), lastp, win, 1, 1, Int(hd * nh), blast, block, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(NDS * GR * ATTN_CHUNK), Val(GR * ATTN_CHUNK), Val(tr), Val(Int(tg)), Val(cld(GR, 16)), backend)
     return kern, args
 end
@@ -1890,8 +1909,11 @@ end
 # key/value head: block caches with `hd` a multiple of 256, key rows of whole 16-byte loads
 # (`load_row`), a value cache whose byte offsets fit 32 bits (`tile_codes8`), and at most
 # 2048 query values per workgroup (`G * hd`), whose `G * hd ÷ 32` value sums per lane stay in
-# registers and whose workgroup memory stays within 64 KiB (Gemma 4's 16 × 512 does not).
+# registers (Gemma 4's 16 × 512 does not). That bound also keeps its workgroup memory, `block_token_bytes`,
+# near 27 KiB at 256 lanes, within every backend's limit.
 block_token_attention(kcache, vcache, hd, G) = false
+# The workgroup memory of `attention_block_token_kernel!` with `WG` lanes.
+block_token_bytes(hd, G, WG) = 4 * (2 * G * hd + G * WG + 3G + G * hd ÷ 4 + 2 * (G * hd ÷ 32))
 function block_token_attention(kcache::BlockRows, vcache::BlockRows, hd, G)
     kf = cache_block_format(kcache)
     return iszero(hd % 256) && G * hd <= 2048 && iszero(hd ÷ block_elems(kf) * block_bytes(kf) % 16) &&
@@ -2367,11 +2389,13 @@ function attention!(
     # added when the grid would otherwise sit on the dispatch-size penalty of `padded_groups`.
     gx = padded_groups(nkv * nchunks, wg) == nkv * nchunks ? Int(nkv) : nkv + 1
     if isone(nchunks)
+        check_workgroup_memory("attention_head_kernel!", 4 * (2wg + wg ÷ W * Int(hd)), backend)
         attention_head_kernel!(backend, wg)(
             out, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), scratch, lastp, win, Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK),
             Val(wg), Val(W), Val(Int(hd) ÷ W), Val(wg ÷ W * Int(hd)), backend; ndrange = wg * nh
         )
     elseif isone(tokens) && block_token_attention(kcache, vcache, hd, G) && mma_attention(backend, W, G, (q, kcache, vcache))
+        check_workgroup_memory("attention_block_token_kernel!", block_token_bytes(Int(hd), G, wg), backend)
         kern = attention_block_token_kernel!(backend, (wg, 1))
         args = (
             scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), lastp, win, 1,
@@ -2397,6 +2421,7 @@ function attention!(
         kern(Base.setindex(Base.setindex(Base.setindex(args, nsplits, 9), Int(tokens), 10), Int(qstride), 11)...; ndrange = (wg * gxs, nsplits))
         combine_attention!(out, scratch, nsplits, hd, nh, tokens, wg, W, backend)
     else
+        check_workgroup_memory("attention_chunk_kernel!", 4 * (G * Int(hd) + G * ATTN_CHUNK + 2 * Int(nh) + wg), backend)
         attention_chunk_kernel!(backend, (wg, 1))(
             scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), lastp, win, nchunks,
             Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(W), Val(Int(hd) ÷ W), Val(G * Int(hd)), Val(G * ATTN_CHUNK), backend;
@@ -2754,6 +2779,8 @@ function chunk_attention!(
     # wavefronts; at hd 256 one tile is fastest).
     NWV = isone(DS) ? 4 : DS
     KT = isone(DS) ? 1 : 2
+    # The kernel's `tile` (without tile loads) and `sx`.
+    check_workgroup_memory("chunk_attention_kernel!", 4 * (NWV * 16 * 17 + (DS > 1 ? 2 * NWV * 32 * 8 * KT : 1)), backend)
     launch(acc, kc, vc, kfmt, vfmt, NS, tr, klo, khi, merge, last) = chunk_attention_kernel!(backend, (32 * NWV, 1))(
         out, acc, y, Int(R), Int(qo), kc, vc, kfmt, vfmt, Int(p0), Int(window), Int(klo), Int(khi),
         Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(NS), Val(DS), Val(NWV), Val(KT), Val(aligned), Val(Int(parts)), Val(tr), Val(merge), Val(last), backend;
@@ -2965,6 +2992,7 @@ function delta_step!(
     jb = gcd(dv, 32)
     ic = gcd(dk, 256 ÷ jb)
     backend = get_backend(o)
+    check_workgroup_memory("delta_step_kernel!", 4 * (2 * Int(dk) + jb * ic), backend)
     delta_step_kernel!(backend, jb * ic)(
         o, state, q, k, v, alpha, beta, dt_bias, a, Val(Int(nk)), Val(Int(nv)), Val(Int(dk)), Val(Int(dv)), Val(jb), Val(ic);
         ndrange = jb * ic * nv * (dv ÷ jb)

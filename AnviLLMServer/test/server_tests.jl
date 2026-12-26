@@ -542,6 +542,58 @@ end
     end
 end
 
+@testitem "ANVILLM_DEVICE=cudax is refused naming amdgpu, cuda and metal" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+
+    withenv("ANVILLM_DEVICE" => "cudax") do
+        @test_throws "ANVILLM_DEVICE is \"cudax\", not one of \"amdgpu\", \"cuda\", \"metal\"" S.load_device_package()
+    end
+    # The package of a valid value that is not installed is named with the variable.
+    if isnothing(Base.find_package("CUDA"))
+        withenv("ANVILLM_DEVICE" => "cuda") do
+            @test_throws "ANVILLM_DEVICE is \"cuda\" but its package CUDA cannot be loaded" S.load_device_package()
+        end
+    end
+end
+
+@testitem "a device package whose extension sets no device is reported" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+
+    saved = S.DEVICE[]
+    pkgs = copy(S.DEVICE_PACKAGES)
+    try
+        S.DEVICE[] = nothing
+        # Base64 loads, and no extension of it sets the device.
+        S.DEVICE_PACKAGES["amdgpu"] = Base.PkgId(Base.UUID("2a0f44e3-6c83-55bd-87e4-b1978d98bd5f"), "Base64")
+        withenv("ANVILLM_DEVICE" => "amdgpu") do
+            @test_throws "ANVILLM_DEVICE is \"amdgpu\" and Base64 is loaded, but its extension AnviLLMServerBase64Ext did not set the device" S.load_device_package()
+        end
+    finally
+        merge!(empty!(S.DEVICE_PACKAGES), pkgs)
+        S.DEVICE[] = saved
+    end
+end
+
+@testitem "an engine without a loaded device package names ANVILLM_DEVICE" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+
+    saved = S.DEVICE[]
+    try
+        S.DEVICE[] = nothing
+        withenv("ANVILLM_DEVICE" => "cuda") do
+            @test_throws "ANVILLM_DEVICE is \"cuda\" but no device package is loaded" S.Engine("/nonexistent/model.gguf")
+        end
+        withenv("ANVILLM_DEVICE" => nothing) do
+            @test_throws "ANVILLM_DEVICE is \"amdgpu\" but no device package is loaded" S.Engine("/nonexistent/model.gguf")
+        end
+    finally
+        S.DEVICE[] = saved
+    end
+end
+
 @testitem "TLS and API key options" begin
     using AnviLLMServer, HTTP, MbedTLS, Sockets
     const S = AnviLLMServer

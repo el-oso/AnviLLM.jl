@@ -1,0 +1,8 @@
+Calling `combine(1, 2)` throws an ambiguity `MethodError`. Add what is needed (without removing or changing the existing methods) so that `combine(1, 2)` returns `"both Int"`, while `combine(1, "x")` and `combine("x", 2)` keep their current results, and the module has no method ambiguities.
+
+```julia
+combine(a::Int, b) = "first is Int"
+combine(a, b::Int) = "second is Int"
+```
+
+Reply with a single ```julia code block containing the complete code.

@@ -160,6 +160,7 @@ function matvec_cols!(y::DenseVec{Float32}, w::QWeight, x::DenseVec{Float32}, T:
     (; L, Lphys, WG, R, SK) = cols_schedule(fmt, K, M, T, backend)
     nreps = cld(L, Lphys * SK)
     groups = padded_groups(cld(M, WG ÷ Lphys ÷ SK * R), WG)
+    check_workgroup_memory("mv_cols!", 4 * (WG + WG ÷ Lphys * R * Int(T)), backend)
     mv_cols!(backend, WG)(y, w.data, x, fmt, Int(ldy), Int(yoff), Val(K), Val(M), Val(Int(T)), Val(Lphys), Val(nreps), Val(WG), Val(R), Val(SK), backend; ndrange = groups * WG)
     return y
 end

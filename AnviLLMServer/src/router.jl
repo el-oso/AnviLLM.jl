@@ -1032,7 +1032,7 @@ given back what it keeps for reuse (a released state stays in the pool until the
 """
 function device_free()
     GC.gc(true)
-    backend = AnviLLM.KernelAbstractions.get_backend(DEVICE[](UInt8[]))
+    backend = AnviLLM.KernelAbstractions.get_backend(device()(UInt8[]))
     AnviLLM.reclaim_device_memory!(backend)
     AnviLLM.settle_frees!(backend)
     return Int(AnviLLM.free_device_memory(backend))

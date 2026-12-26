@@ -15,6 +15,7 @@
 #    editing it changes the chunks and the numbers).
 # and writes test/data/qwen35_27b_f64_ref.txt (qwen35moe_35b_f64_ref.txt).
 using AMDGPU
+using Printf, Statistics
 include("qwen35_f64_math.jl")
 
 const MODEL_FILE, REF, OUT = Dict(

@@ -104,6 +104,7 @@ function route_sigmoid_topk!(ids::DenseVec{Int32}, rw::DenseVec{Float32}, logits
     length(bias) == E || throw(DimensionMismatch(lazy"bias has $(length(bias)) values for $E experts"))
     backend = get_backend(logits)
     wg = max(nextpow(2, E), default_reduction_width(backend))
+    check_workgroup_memory("route_sigmoid_kernel!", 4 * (2 * wg + k), backend)
     route_sigmoid_kernel!(backend, wg)(ids, rw, logits, bias, Float32(scale), Val(E), Val(k), Val(wg); ndrange = wg * T)
     return ids
 end

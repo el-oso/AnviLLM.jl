@@ -1364,13 +1364,14 @@ end
         push!(held, a)
         return a
     end
-    # A freed ROCArray's buffer reference throws when read.
+    # A freed device array's reference to its memory throws when read: `buf` of a ROCArray, `data` of a CuArray or MtlArray.
     isfreed(a) = try
-        a.buf[]
+        getfield(a, hasfield(typeof(a), :buf) ? :buf : :data)[]
         false
     catch
         true
     end
+    DevArray === Array || @test !isfreed(DevArray(zeros(Float32, 4)))
     free() = (devsync(); AnviLLM.reclaim_device_memory!(DEV_BACKEND); AnviLLM.free_device_memory(DEV_BACKEND))
     # A load that succeeds shows how much device memory the weights take, and how many
     # allocations the recipe makes.
@@ -1413,13 +1414,14 @@ end
         push!(held, a)
         return a
     end
-    # A freed ROCArray's buffer reference throws when read.
+    # A freed device array's reference to its memory throws when read: `buf` of a ROCArray, `data` of a CuArray or MtlArray.
     isfreed(a) = try
-        a.buf[]
+        getfield(a, hasfield(typeof(a), :buf) ? :buf : :data)[]
         false
     catch
         true
     end
+    DevArray === Array || @test !isfreed(DevArray(zeros(Float32, 4)))
     # Fails the `k`th allocation, or runs `build` to its end when `k` is `nothing`.
     function attempt(build, k)
         empty!(held)
@@ -1684,18 +1686,22 @@ end
     @test isnothing(AnviLLM.check_fits(f, SmallDevice()))
 end
 
-@testitem "ModelState refuses a chunk above SHORT_MAX on a backend without has_chunk_matmul" begin
+@testitem "ModelState caps a chunk above SHORT_MAX, or COLS_MAX with offloaded experts, on a backend without has_chunk_matmul" begin
     using AnviLLM
 
     m = load_model(first(AnviLLM.synthetic_ggufs(Val(:qwen35))), Array; warm = false)
-    @test_throws "chunk = 64 needs has_chunk_matmul" ModelState(m, Array; nctx = 128, chunk = 64)
-    @test_throws "chunk = $(AnviLLM.SHORT_MAX + 1) needs has_chunk_matmul" ModelState(m, Array; nctx = 128, chunk = AnviLLM.SHORT_MAX + 1)
-    @test ModelState(m, Array; nctx = 128, chunk = AnviLLM.SHORT_MAX).pre.chunk == AnviLLM.SHORT_MAX
-    # With offloaded experts a chunk above COLS_MAX needs the tile multiplies; `ModelState` reads only
-    # whether there is an offload before it refuses.
+    # `ModelState` reads only whether there is an offload before it caps the chunk.
     mo = AnviLLM.Model(ntuple(i -> fieldname(AnviLLM.Model, i) === :offload ? :offload : getfield(m, i), fieldcount(AnviLLM.Model))...)
-    @test_throws "chunk = $(AnviLLM.COLS_MAX + 1) with offloaded experts needs the tile multiplies" ModelState(mo, Array; nctx = 128, chunk = AnviLLM.COLS_MAX + 1)
-    @test ModelState(mo, Array; nctx = 128, chunk = AnviLLM.COLS_MAX).pre.chunk == AnviLLM.COLS_MAX
+    S, C = AnviLLM.SHORT_MAX, AnviLLM.COLS_MAX
+    try
+        for (model, cap) in ((m, S), (mo, C)), requested in (64, cap + 1, cap, 3)
+            st = ModelState(model, Array; nctx = 128, chunk = requested)
+            @test st.pre.chunk == min(requested, cap)
+            release!(st)
+        end
+    finally
+        release!(m)
+    end
 end
 
 @testitem "a chunk is recorded only when its first and last positions have the same grid keys" begin
@@ -1911,6 +1917,67 @@ end
     println("attention of 9 to SHORT_MAX positions: largest error ", worst[], " of the bound")
     release!(st)
     release!(m)
+end
+
+# The Float64 qwen35 forward pass of bench/remeasure, for the output of the final norm.
+@testmodule Qwen35F64 begin
+    using AnviLLM, GGUFForge
+    include(joinpath(pkgdir(AnviLLM), "bench", "remeasure", "qwen35_f64_math.jl"))
+end
+
+@testitem "a 21-token prompt with chunk = 512 equals the Float64 forward pass where the chunk is capped at SHORT_MAX" setup = [Dev, RandomQwen4, Qwen35F64] begin
+    using AnviLLM, GGUFForge, Random
+
+    if AnviLLM.has_chunk_matmul(DEV_BACKEND)
+        @test_skip "$DEV_BACKEND has_chunk_matmul: a chunk of 512 runs whole there, so this item tests nothing new"
+    else
+        # Random weights: the zeros of the plain synthetic file make every logit zero.
+        f = randomize!(first(AnviLLM.synthetic_ggufs(Val(:qwen35))), Xoshiro(3))
+        m = load_model(f, DevArray; warm = false, nctx = 64)
+        st = ModelState(m, DevArray; nctx = 64, chunk = 512, cache_k = F32Format(), cache_v = F32Format())
+        st1 = ModelState(m, DevArray; nctx = 64, cache_k = F32Format(), cache_v = F32Format())
+        try
+            @test st.pre.chunk == AnviLLM.SHORT_MAX
+            toks = Int32.(mod.(7 .* (1:21) .+ 3, 500))
+            n = m.nembd
+            V = m.output.w.M
+            # Float64 reference: the final norm's output at the last position, and the logits from it.
+            h64 = Qwen35F64.reference_hidden(f, toks; verbose = false)[:, end]
+            W = Qwen35F64.weight_rows(f, haskey(f.index, "output.weight") ? "output.weight" : "token_embd.weight", 0:(V - 1))   # n × V
+            want = W' * h64
+            @test maximum(abs, want) > 0.1
+
+            # A chunk of 512 requested runs as two chunks of at most SHORT_MAX = 16 positions, the last one partial;
+            # `st.pre.h` then holds the last chunk's hidden states. `forward!` runs the same tokens one position at a time.
+            got = Array(prefill!(st, m, toks))
+            nlast = length(toks) % AnviLLM.SHORT_MAX
+            h = Float64.(Array(view(st.pre.h, ((nlast - 1) * n + 1):(nlast * n))))
+            for (p, t) in enumerate(toks)
+                forward!(st1, m, t, p - 1)
+            end
+            got1 = Array(st1.logits)
+            h1 = Float64.(Array(AnviLLM.step_hidden(st1, m)))
+
+            # Bounded: the output head's product from the hidden state the run produced,
+            #   |logit_v - W_v . h64| <= sum_k |W_vk| |h_k - h64_k| + gamma sum_k |W_vk h_k|,
+            # gamma = (n + 8) u / (1 - (n + 8) u), u = 2^-24: the n products and sums in Float32, and up to eight more
+            # roundings per weight, which the kernels form from a block's scale and quantized values (the reference
+            # dequantizes the same bytes in Float32). Not bounded: the error of the hidden state itself through the
+            # layers (the delta nets' recurrence and attention): it is required to be at most twice the one-position path's error,
+            # a measured margin (the two paths differ in summation order only), not a derived bound.
+            u = 2.0^-24
+            gamma = (n + 8) * u / (1 - (n + 8) * u)
+            head_bound(hrun) = abs.(W)' * abs.(hrun .- h64) .+ gamma .* (abs.(W)' * abs.(hrun))
+            @test all(isfinite, got)
+            @test all(abs.(Float64.(got) .- want) .<= head_bound(h))
+            @test all(abs.(Float64.(got1) .- want) .<= head_bound(h1))
+            @test maximum(abs.(h .- h64)) <= 2 * maximum(abs.(h1 .- h64)) + 4 * gamma * maximum(abs, h64)
+        finally
+            release!(st)
+            release!(st1)
+            release!(m)
+        end
+    end
 end
 
 @testitem "expert offload (Ornith-1.5-35B, real GGUF): prefill and decode logits equal the all-on-device model's bit for bit" tags = [:real_model] setup = [Dev] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
@@ -2450,13 +2517,14 @@ end
         push!(held, a)
         return a
     end
-    # A freed ROCArray's buffer reference throws when read.
+    # A freed device array's reference to its memory throws when read: `buf` of a ROCArray, `data` of a CuArray or MtlArray.
     isfreed(a) = try
-        a.buf[]
+        getfield(a, hasfield(typeof(a), :buf) ? :buf : :data)[]
         false
     catch
         true
     end
+    DevArray === Array || @test !isfreed(DevArray(zeros(Float32, 4)))
     AnviLLM.warm_mailbox!(m.offload, to_device)
     @test !isempty(held)
     @test all(isfreed, held)
@@ -2579,4 +2647,34 @@ end
             AnviLLM.close_store!(store)
         end
     end
+end
+
+@testitem "fits_with_reserve refuses what would leave less than DEVICE_RESERVE free" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cpu" begin
+    using AnviLLM
+    # `fits_with_reserve` reclaims the pool's cache before it reads the free memory; do the same first
+    # so that the cache of earlier items does not count as used.
+    GC.gc(true)
+    AnviLLM.reclaim_device_memory!(DEV_BACKEND)
+    free = AnviLLM.free_device_memory(DEV_BACKEND)
+    @test free isa Integer && free > AnviLLM.DEVICE_RESERVE
+    @test !AnviLLM.fits_with_reserve(DEV_BACKEND, free - AnviLLM.DEVICE_RESERVE + 2^20)[1]
+    @test AnviLLM.fits_with_reserve(DEV_BACKEND, 0)[1]
+end
+
+@testitem "check_fits names the free memory and the reserve" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cpu" begin
+    using AnviLLM
+    # 272 MB of tensors: uploading them would drop the free memory by far more than the tolerance below.
+    f = AnviLLM.synthetic_gguf(Dict{String, Any}(), [("a", :Q4_K, [256, 7]), ("b", :Q8_0, [64, 4_000_000])])
+    # `speculator` makes the need exceed the free memory, so no reserve can be left.
+    # `check_fits` collects garbage and reclaims the pool's cache before it answers no; do the same first so that
+    # the memory it frees does not count as a change.
+    GC.gc(true)
+    AnviLLM.reclaim_device_memory!(DEV_BACKEND)
+    before = AnviLLM.free_device_memory(DEV_BACKEND)
+    @test_throws "must stay free" AnviLLM.check_fits(f, DEV_BACKEND; speculator = before + 2^20)
+    @test_throws "$(round(AnviLLM.DEVICE_RESERVE / 2^30; digits = 2)) GiB must stay free" AnviLLM.check_fits(f, DEV_BACKEND; speculator = before + 2^20)
+    # Nothing was uploaded; the tolerance covers other processes' allocations in between.
+    GC.gc(true)
+    AnviLLM.reclaim_device_memory!(DEV_BACKEND)
+    @test abs(before - AnviLLM.free_device_memory(DEV_BACKEND)) < 64 * 2^20
 end

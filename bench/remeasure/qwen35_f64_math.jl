@@ -4,48 +4,12 @@
 # `GGUFForge.GGUFFile`, read from a file or produced by `load_hf`. Every weight is
 # dequantized by ggml's own C code (libggml-base); a sequence goes through one layer at a
 # time, all positions together, the delta-net recurrence and the causal convolution position
-# by position. Included by qwen35_f64_reference.jl and hf_forward_cmp.jl.
-using AnviLLM, GGUFForge, LinearAlgebra, Libdl, Printf, Statistics
+# by position. Included by qwen35_f64_reference.jl, hf_forward_cmp.jl, bench/cuda/agree.jl and
+# the tests.
+using AnviLLM, GGUFForge, LinearAlgebra, Libdl
 
-const LIBGGML_BASE = AnviLLM.libggml_base()
+include("f64_weights.jl")
 
-# --- Weights -----------------------------------------------------------------------------
-
-const DEQUANT = Dict(
-    GGUFForge.GGML_TYPE_Q4_0 => :dequantize_row_q4_0, GGUFForge.GGML_TYPE_Q8_0 => :dequantize_row_q8_0,
-    GGUFForge.GGML_TYPE_Q4_K => :dequantize_row_q4_K, GGUFForge.GGML_TYPE_Q5_K => :dequantize_row_q5_K,
-    GGUFForge.GGML_TYPE_Q6_K => :dequantize_row_q6_K,
-    GGUFForge.GGML_TYPE_BF16 => :ggml_bf16_to_fp32_row, GGUFForge.GGML_TYPE_F16 => :ggml_fp16_to_fp32_row,
-)
-
-# Rows `rows` (0-based) of tensor `name` as the columns of a Float64 matrix (`K ×
-# length(rows)`), dequantized by ggml; F32 tensors are read as they are.
-function weight_rows(f, name, rows)
-    info = f.tensor_infos[f.index[name]]
-    K = info.dims[1]
-    raw = GGUFForge.raw_tensor_bytes(f, name)
-    out = Matrix{Float64}(undef, K, length(rows))
-    t = info.ggml_type
-    if t == GGUFForge.GGML_TYPE_F32
-        w = reinterpret(Float32, raw)
-        for (j, r) in pairs(rows)
-            out[:, j] .= w[(r * K + 1):((r + 1) * K)]
-        end
-        return out
-    end
-    haskey(DEQUANT, t) || error("no dequantizer for $t ($name)")
-    rowbytes = K ÷ GGUFForge._GGML_BLCK_SIZE[t] * GGUFForge._GGML_TYPE_SIZE[t]
-    dq = Libdl.dlsym(Libdl.dlopen(LIBGGML_BASE), DEQUANT[t])
-    Threads.@threads for j in eachindex(rows)
-        r = rows[j]
-        bytes = Vector{UInt8}(raw[(r * rowbytes + 1):((r + 1) * rowbytes)])
-        tmp = Vector{Float32}(undef, K)
-        GC.@preserve bytes tmp ccall(dq, Cvoid, (Ptr{UInt8}, Ptr{Float32}, Int64), bytes, tmp, K)
-        out[:, j] .= tmp
-    end
-    return out
-end
-weight(f, name) = weight_rows(f, name, 0:(f.tensor_infos[f.index[name]].dims[2] - 1))
 # A vector in the file's own order.
 vec64(f, name) = Float64.(reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, name)))
 
@@ -54,7 +18,7 @@ vec64(f, name) = Float64.(reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, nam
 # Metadata key `k` of the file's architecture (qwen35 or qwen35moe).
 key(md, k, default...) = AnviLLM.qwen35_key(md, k, default...)
 
-rmsnorm(x, w, eps) = x ./ sqrt.(mean(abs2, x; dims = 1) .+ eps) .* w
+rmsnorm(x, w, eps) = x ./ sqrt.((sum(abs2, x; dims = 1) / size(x, 1)) .+ eps) .* w
 sigmoid(x) = 1 / (1 + exp(-x))
 silu(x) = x * sigmoid(x)
 softplus(x) = x > 20 ? x : log1p(exp(x))
@@ -87,7 +51,7 @@ function gated_attention(f, p, H, md, eps)
     for t in 1:N
         for h in 0:(nkv - 1)
             k = view(K, (h * hd + 1):((h + 1) * hd), t)
-            k .= rope!(k ./ sqrt(mean(abs2, k) + eps) .* kn, rot, base, t - 1)
+            k .= rope!(k ./ sqrt((sum(abs2, k) / length(k)) + eps) .* kn, rot, base, t - 1)
         end
     end
     for h in 0:(nh - 1)
@@ -96,7 +60,7 @@ function gated_attention(f, p, H, md, eps)
         Vh = view(V, (kv * hd + 1):((kv + 1) * hd), :)
         for t in 1:N
             q = QF[(h * 2hd + 1):(h * 2hd + hd), t]
-            q = rope!(q ./ sqrt(mean(abs2, q) + eps) .* qn, rot, base, t - 1)
+            q = rope!(q ./ sqrt((sum(abs2, q) / length(q)) + eps) .* qn, rot, base, t - 1)
             s = (Kh[:, 1:t]' * q) ./ sqrt(hd)
             w = exp.(s .- maximum(s))
             w ./= sum(w)
@@ -141,7 +105,7 @@ function delta_net(f, p, H, md, eps)
             S[h + 1] .+= kk * d'
             o = (S[h + 1]' * qq) ./ sqrt(dk)
             z = Z[(h * dv + 1):((h + 1) * dv), t]
-            O[(h * dv + 1):((h + 1) * dv), t] = o ./ sqrt(mean(abs2, o) + eps) .* nw .* silu.(z)
+            O[(h * dv + 1):((h + 1) * dv), t] = o ./ sqrt((sum(abs2, o) / length(o)) + eps) .* nw .* silu.(z)
         end
     end
     return weight(f, p * "ssm_out.weight")' * O
@@ -180,13 +144,12 @@ function feed_forward(f, p, H, md)
 end
 
 """
-    reference_forward(f, ids; targets = nothing) -> (top2, target_logprob)
+    reference_hidden(f, ids; verbose = true) -> Matrix{Float64}
 
-The Float64 forward pass of tokens `ids` (positions 0, 1, ...). Returns, per position, the
-two best next tokens `((id1, logit1), (id2, logit2))` (ids 0-based) and, when `targets` is
-given, the log-probability of each target.
+The Float64 output of the final norm, one column per token of `ids` (positions 0, 1, ...):
+the input of the output head.
 """
-function reference_forward(f, ids; targets = nothing)
+function reference_hidden(f, ids; verbose = true)
     md = f.metadata
     eps = Float64(key(md, "attention.layer_norm_rms_epsilon"))
     recurrent = AnviLLM.qwen35_recurrent(md)
@@ -198,9 +161,20 @@ function reference_forward(f, ids; targets = nothing)
         X .+= recurrent[L + 1] ? delta_net(f, p, H, md, eps) : gated_attention(f, p, H, md, eps)
         H = rmsnorm(X, vec64(f, p * "post_attention_norm.weight"), eps)
         X .+= feed_forward(f, p, H, md)
-        @printf("  layer %2d done\n", L); flush(stdout)
+        verbose && (println("  layer ", lpad(L, 2), " done"); flush(stdout))
     end
-    H = rmsnorm(X, vec64(f, "output_norm.weight"), eps)
+    return rmsnorm(X, vec64(f, "output_norm.weight"), eps)
+end
+
+"""
+    reference_forward(f, ids; targets = nothing) -> (top2, target_logprob)
+
+The Float64 forward pass of tokens `ids` (positions 0, 1, ...). Returns, per position, the
+two best next tokens `((id1, logit1), (id2, logit2))` (ids 0-based) and, when `targets` is
+given, the log-probability of each target.
+"""
+function reference_forward(f, ids; targets = nothing)
+    H = reference_hidden(f, ids)
     N = size(H, 2)
     head = haskey(f.index, "output.weight") ? "output.weight" : "token_embd.weight"
     vocab = f.tensor_infos[f.index[head]].dims[2]

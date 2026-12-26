@@ -90,6 +90,7 @@ function shift_cache!(c::KVCache, s::AttentionSpec, factors, keep::Integer, disc
             if iszero(s.rot)
                 copyto!(kdata, (a - discard) * ku + 1, kstage, 1, m * ku)
             else
+                check_workgroup_memory("shift_keys_kernel!", 4 * hd, backend)
                 shift_keys_kernel!(backend, wg)(
                     kdata, kstage, cache_block_format(c.k), cache_block_format(c.k), factors, Float32(s.rope_base), s.rope_mscale, discard,
                     (a - discard) * nkv, Val(hd), Val(s.rot), Val(wg); ndrange = wg * m * nkv,

@@ -16,18 +16,21 @@ TypeContracts = "c7a3f1e2-84b5-4d69-9e0a-1f2b3c4d5e6f"
 
 [weakdeps]
 AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
+CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 Metal = "dde4c033-4e86-420c-a63e-0dd931031962"
 
-[sources]
-GGUFForge = {path = "../GGUFForge.jl"}
+[sources.GGUFForge]
+path = "../GGUFForge.jl"
 
 [extensions]
 AnviLLMAMDGPUExt = "AMDGPU"
+AnviLLMCUDAExt = "CUDA"
 AnviLLMMetalExt = "Metal"
 
 [compat]
 AMDGPU = "2.13"
 Adapt = "4"
+CUDA = "6.6"
 GGUFForge = "0.1"
 KernelAbstractions = "0.10.1"
 Libdl = "1"

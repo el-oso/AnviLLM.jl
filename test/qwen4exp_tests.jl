@@ -431,6 +431,28 @@ end
     foreach(release!, (head, m))
 end
 
+@testitem "a speculator refuses an nmax whose cycle needs more rows than the draft state's capped chunk" setup = [Dev, RandomQwen4] begin
+    using AnviLLM, GGUFForge, Random
+
+    f = randomize!(AnviLLM.qwen4exp_synthetic(16; mtp = true), Xoshiro(11))
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    head = load_draft_head(f, DevArray, m; shared = true)
+    # A fully accepted cycle hands the head nmax + 2 rows, so the draft state's chunk must hold them. Without
+    # `has_chunk_matmul` a chunk of 64 is capped at SHORT_MAX = 16, which holds nmax = 14 and not nmax = 15.
+    S = AnviLLM.SHORT_MAX
+    chunk = AnviLLM.has_chunk_matmul(DEV_BACKEND) ? S : 64
+    st = ModelState(m, DevArray; nctx = 256, chunk)
+    ds = DraftState(head, DevArray; nctx = 256, chunk)
+    try
+        @test ds.chunk == S
+        sp = Speculator(m, head, st, ds; nmax = S - 2)
+        release!(sp)
+        @test_throws "nmax = $(S - 1) drafts need $(S + 1) rows of the draft state, which holds a chunk of $S" Speculator(m, head, st, ds; nmax = S - 1)
+    finally
+        foreach(release!, (st, ds, head, m))
+    end
+end
+
 @testitem "QSA selection resolves exactly equal scores to the lower block, in the order of the blocks" setup = [Dev] begin
     using AnviLLM, GGUFForge, Random
 

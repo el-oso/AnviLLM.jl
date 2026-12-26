@@ -235,6 +235,7 @@ function ti_choose!(s::IndexedState, idx::TokenIndexer, work, x, positions, n, n
     cols_project!(w, idx.proj, x, n; ldy = NH, yoff = 0)
     LD = cache_length(s.ik) ÷ D
     nj = min(njmax, LD)
+    check_workgroup_memory("ti_score_kernel!", 4 * (NH * D + NH), backend)
     ti_score_kernel!(backend, 128)(
         work.ia_sc, qi, w, cache_data(s.ik), cache_block_format(s.ik), positions, 1.0f0 / sqrt(Float32(D * NH)), LD, nj, Val(NH), Val(D), Val(128);
         ndrange = 128 * n * cld(nj, 128),

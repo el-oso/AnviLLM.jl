@@ -320,11 +320,13 @@ have the same `grid_key`s; other chunks launch directly.
 With `chunk > 0`, the state can also run prompts `chunk` positions at a time ([`prefill!`](@ref)):
 it holds buffers for a chunk, and each sliding window's cache holds `window + chunk - 1`
 positions. The chunk's matrix products take `prefill_parts` `Float16` parts of each value
-(1 or 2, see `matmul!`). Models with blocks that have no chunk path throw `ArgumentError`, as
-does a `chunk` above `SHORT_MAX` on a backend without `has_chunk_matmul` (products of a
-whole chunk), and a `chunk` above `COLS_MAX` with offloaded experts on a backend without
-`mma_tile`. A chunk of up to `SHORT_MAX` positions, and without `mma_tile` any chunk,
-attends up to `COLS_MAX` positions per launch of `attention!`.
+(1 or 2, see `matmul!`). Models with blocks that have no chunk path throw `ArgumentError`.
+On a backend without `has_chunk_matmul` (products of a whole chunk) the chunk is capped: the
+state's chunk, `st.pre.chunk`, is `min(chunk, SHORT_MAX)`, or `min(chunk, COLS_MAX)` with
+offloaded experts, and `prefill!` runs a longer prompt as several chunks of that size. On a
+backend with `has_chunk_matmul` but without `mma_tile`, a `chunk` above `COLS_MAX` with
+offloaded experts throws `ArgumentError`. A chunk of up to `SHORT_MAX` positions, and without
+`mma_tile` any chunk, attends up to `COLS_MAX` positions per launch of `attention!`.
 
 With `capture`, 0-based layer indices in ascending order (each layer once), every chunk also
 copies the residual stream entering those layers into a buffer of the state, read with
@@ -492,8 +494,7 @@ function build_state(
             throw(ArgumentError(lazy"capture = $(repr(capture)) names layers outside 0:$(nlayers(m) - 1)"))
     end
     prefill_parts in (1, 2) || throw(ArgumentError(lazy"prefill_parts must be 1 or 2, got $prefill_parts"))
-    chunk <= SHORT_MAX || has_chunk_matmul(get_backend(m.ids0)) ||
-        throw(ArgumentError(lazy"chunk = $chunk needs has_chunk_matmul, which $(get_backend(m.ids0)) does not provide; without it a chunk holds at most $SHORT_MAX positions"))
+    has_chunk_matmul(get_backend(m.ids0)) || (chunk = min(chunk, isnothing(m.offload) ? SHORT_MAX : COLS_MAX))
     chunk <= COLS_MAX || isnothing(m.offload) || mma_products(get_backend(m.ids0)) ||
         throw(ArgumentError(lazy"chunk = $chunk with offloaded experts needs the tile multiplies (mma_tile), which $(get_backend(m.ids0)) does not provide; without them a chunk holds at most $COLS_MAX positions"))
     persistent && !has_grid_sync(get_backend(m.ids0)) &&
