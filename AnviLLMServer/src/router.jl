@@ -507,7 +507,7 @@ The settings in the override file `path`, read with the TOML standard library: `
 relative to the override file's directory, or `false` for no drafting), `draft_max`,
 `draft_min` (an integer of at least 0), `draft_p_min` (a number from 0 to 1) and `draft_sampling` (`"greedy"` or `"probabilistic"`), as
 `--spec-draft-n-min`, `--spec-draft-p-min` and `--spec-draft-sampling` for a DFlash `draft`, and `draft_p_cum` (a number from 0
-to 1; `Engine`'s `draft_p_cum`, which has no flag),
+to 1) as `--spec-draft-p-cum`,
 `draft_vocab` (a token id list file for `AnviLLM.read_draft_vocab`, relative to the same
 directory), a `sampling` table of request defaults, `cache_type_k`/`cache_type_v` (names as
 [`cache_format`](@ref) takes them), and `context_shift` (a boolean) and `keep` (an integer of at
@@ -988,7 +988,7 @@ function router_models_json(r::Router)
             args = Any[]
             isnothing(ctx) || append!(args, ["--ctx", string(ctx)])
             isnothing(e.draft) || append!(args, ["--draft", e.draft, "--draft-max", string(e.draft_max)])
-            for (key, flag) in ((:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_sampling, "--spec-draft-sampling"))
+            for (key, flag) in ((:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_p_cum, "--spec-draft-p-cum"), (:draft_sampling, "--spec-draft-sampling"))
                 haskey(e.draft_options, key) && append!(args, [flag, string(e.draft_options[key])])
             end
             isnothing(e.spec_type) || append!(args, ["--spec-type", e.spec_type])

@@ -469,7 +469,7 @@ end
 """
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
-          ssl_key = nothing, draft = nothing, draft_max = 2, draft_min = 0, draft_p_min = nothing, draft_sampling = :greedy,
+          ssl_key = nothing, draft = nothing, draft_max = 2, draft_min = 0, draft_p_min = nothing, draft_p_cum = nothing, draft_sampling = :greedy,
           spec_type = nothing, lookup_options = (;), ui = nothing, watchdog = WATCHDOG,
           cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0, expert_cache_mib = nothing,
           expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing, host_budget_mib = 16384,
@@ -513,7 +513,7 @@ function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
         chunk::Integer = 512, alias = nothing, api_key = nothing, api_key_file = nothing,
         ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2,
-        draft_min::Integer = 0, draft_p_min::Union{Nothing, Real} = nothing, draft_sampling::Symbol = :greedy, spec_type::Union{Nothing, AbstractString} = nothing, lookup_options::NamedTuple = (;), ui = nothing, watchdog::Real = WATCHDOG,
+        draft_min::Integer = 0, draft_p_min::Union{Nothing, Real} = nothing, draft_p_cum::Union{Nothing, Real} = nothing, draft_sampling::Symbol = :greedy, spec_type::Union{Nothing, AbstractString} = nothing, lookup_options::NamedTuple = (;), ui = nothing, watchdog::Real = WATCHDOG,
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16",
         context_shift::Bool = false, keep::Integer = 0,
         expert_cache_mib::Union{Nothing, Integer} = nothing,
@@ -533,12 +533,12 @@ function serve(
     defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
     prefill_assistant || (defaults["prefill_assistant"] = false)
     reasoning_budget_defaults!(defaults, reasoning_budget, reasoning_budget_message)
-    isnothing(draft) && (draft_min != 0 || something(draft_p_min, 0) != 0 || draft_sampling !== :greedy) &&
-        throw(ArgumentError("draft_min, draft_p_min and draft_sampling need a draft file"))
+    isnothing(draft) && (draft_min != 0 || something(draft_p_min, 0) != 0 || something(draft_p_cum, 0) != 0 || draft_sampling !== :greedy) &&
+        throw(ArgumentError("draft_min, draft_p_min, draft_p_cum and draft_sampling need a draft file"))
     draft, draft_max, spec_type, lookup_options = speculation_options(draft, draft_max, spec_type, lookup_options)
     lookup = spec_lookup(spec_type, draft, lookup_options)
     draft_max = clamp_draft_max(draft, draft_max, "--draft-max (model $(basename(model_path)))")
-    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, draft_min, draft_p_min, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
+    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, draft_min, draft_p_min, draft_p_cum, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -608,7 +608,7 @@ model under DIR, one at a time: a request loads the model its "model" field name
 
 options:
   --models-dir DIR serve the models under DIR (not with MODEL.gguf, --ctx, --alias, --draft,
-                   --draft-max, --spec-draft-n-min, --spec-draft-p-min, --spec-draft-sampling, --context-shift, --keep, --expert-cache-mib, --expert-static-mib,
+                   --draft-max, --spec-draft-n-min, --spec-draft-p-min, --spec-draft-p-cum, --spec-draft-sampling, --context-shift, --keep, --expert-cache-mib, --expert-static-mib,
                    --expert-host-mib, --expert-calibration; NAME.anvillm.toml beside NAME.gguf sets those per model)
   --host HOST      address to listen on (default 127.0.0.1)
   --port PORT      port to listen on (default 8080)
@@ -625,7 +625,9 @@ options:
                    --spec-draft-n-max. A DFlash
                    drafter proposes at most its block size less one; more is clamped with a warning
   --spec-draft-n-min N      a DFlash block's drafts are dropped below N (default 0)
-  --spec-draft-p-min P      a DFlash block's drafts stop before a token less likely than P (default 0.5; also --draft-p-min)
+  --spec-draft-p-min P      a DFlash block's drafts stop before a token less likely than P (default 0; also --draft-p-min)
+  --spec-draft-p-cum P      a DFlash block's drafts stop before the token that takes the product of their
+                            probabilities below P (default 0.2)
   --spec-draft-sampling S   greedy or probabilistic: how a DFlash block is proposed under sampling (default greedy)
   --spec-type T    comma-separated speculative types as llama.cpp: draft-mtp (the --draft head), draft-dflash or
                    draft-dflash2 (the --draft DFlash drafter; only the DFLASH2 variant is supported), ngram-simple,
@@ -791,7 +793,7 @@ function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
     rope_args = Dict{Symbol, Any}()
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--spec-draft-model" => :draft, "-md" => :draft, "--model-draft" => :draft, "--draft-max" => :draft_max, "--spec-draft-n-max" => :draft_max, "--spec-draft-n-min" => :draft_min, "--spec-draft-p-min" => :draft_p_min, "--draft-p-min" => :draft_p_min, "--spec-draft-sampling" => :draft_sampling, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--expert-static-mib" => :expert_static_mib, "--expert-host-mib" => :expert_host_mib, "--expert-calibration" => :expert_calibration, "--host-budget-mib" => :host_budget_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--reasoning-budget" => :reasoning_budget, "--reasoning-budget-message" => :reasoning_budget_message, "--chat-template-kwargs" => :chat_template_kwargs, ROPE_FLAGS...)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--spec-draft-model" => :draft, "-md" => :draft, "--model-draft" => :draft, "--draft-max" => :draft_max, "--spec-draft-n-max" => :draft_max, "--spec-draft-n-min" => :draft_min, "--spec-draft-p-min" => :draft_p_min, "--draft-p-min" => :draft_p_min, "--spec-draft-p-cum" => :draft_p_cum, "--spec-draft-sampling" => :draft_sampling, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--expert-static-mib" => :expert_static_mib, "--expert-host-mib" => :expert_host_mib, "--expert-calibration" => :expert_calibration, "--host-budget-mib" => :host_budget_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--reasoning-budget" => :reasoning_budget, "--reasoning-budget-message" => :reasoning_budget_message, "--chat-template-kwargs" => :chat_template_kwargs, ROPE_FLAGS...)
     numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib, :host_budget_mib)
     lookup_args = Dict{Symbol, Any}()
     # llama.cpp's n-gram flags: the keyword of `AnviLLM.Lookup` is the flag's name with underscores; the sizes are checked there.
@@ -859,7 +861,7 @@ function parse_serve_args(args)
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 0) && throw(ArgumentError("$name needs an integer of at least 0, got \"$value\""))
                 options[key] = n
-            elseif key === :draft_p_min
+            elseif key in (:draft_p_min, :draft_p_cum)
                 x = tryparse(Float64, value)
                 (isnothing(x) || !(0 <= x <= 1)) && throw(ArgumentError("$name needs a number from 0 to 1, got \"$value\""))
                 options[key] = x
@@ -895,7 +897,7 @@ function parse_serve_args(args)
         isnothing(path) || throw(ArgumentError("give a model file or --models-dir, not both"))
         # The default, as llama.cpp accepts it for any server.
         get(options, :context_shift, true) || delete!(options, :context_shift)
-        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_sampling, "--spec-draft-sampling"), (:spec_type, "--spec-type"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"), (:expert_static_mib, "--expert-static-mib"), (:expert_host_mib, "--expert-host-mib"), (:expert_calibration, "--expert-calibration"))
+        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_p_cum, "--spec-draft-p-cum"), (:draft_sampling, "--spec-draft-sampling"), (:spec_type, "--spec-type"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"), (:expert_static_mib, "--expert-static-mib"), (:expert_host_mib, "--expert-host-mib"), (:expert_calibration, "--expert-calibration"))
             haskey(options, key) && throw(ArgumentError("$flag applies to one model; with --models-dir, set it in the model's .anvillm.toml file"))
         end
     else
@@ -937,7 +939,7 @@ function run_cli(args::Vector{String})
         isfile(path) || (println(stderr, "anvillm: no such file: $path"); return 1)
         draft = get(options, :draft, nothing)
         isnothing(draft) || isfile(draft) || (println(stderr, "anvillm: no such file: $draft"); return 1)
-        for (key, flag) in ((:draft_max, "--draft-max"), (:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_sampling, "--spec-draft-sampling"))
+        for (key, flag) in ((:draft_max, "--draft-max"), (:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_p_cum, "--spec-draft-p-cum"), (:draft_sampling, "--spec-draft-sampling"))
             haskey(options, key) && !(key === :draft_max && iszero(options[key])) && isnothing(draft) && (println(stderr, "anvillm: $flag needs --draft"); return 2)
         end
         println(stderr, "loading $path")

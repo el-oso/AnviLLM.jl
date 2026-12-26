@@ -1872,6 +1872,12 @@ reversed. With the bases in that order, `accept.jl dflash` (six prompts, `P_MIN=
 reversed order) and runs at 67.51 / 79.25 / 84.46 tok/s, against llama.cpp's 1.906 / 2.729 / 3.159
 and 62.78 / 78.72 / 81.61 tok/s on the same pinned prompts.
 
+Stopping the walk before the token that takes the product of its probabilities below `p_cum` = 0.2 (with `p_min` 0)
+runs `accept.jl dflash` at 71.38 / 84.44 / 91.59 tok/s at `DRAFT_MAX` 3 / 7 / 15 against 68.17 / 79.91 / 85.04 with
+`p_min` 0.5 in the same job, faster on each of the six prompts at each `DRAFT_MAX` (mean gain 3.21 / 4.53 / 6.55
+tok/s, standard error 0.29 / 0.47 / 1.44), with 1.863 / 2.600 / 2.988 drafts accepted per cycle; these are the
+server's defaults (`DFLASH_P_MIN`, `DFLASH_P_CUM`).
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,

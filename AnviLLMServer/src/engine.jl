@@ -129,11 +129,11 @@ function shift_unsupported(md, ctx, chunk)
     return nothing
 end
 
-# A DFlash block's `p_min` when none is given: on Muse Glimmer 1.5 with its 15-mask drafter, stopping the walk before a
-# token less likely than 0.5 decodes six prompts 12% faster than the whole block (bench/dflash/stop_rule.jl, accept.jl).
-const DFLASH_P_MIN = 0.5
-# A DFlash block's `p_cum` when none is given.
-const DFLASH_P_CUM = 0.0
+# A DFlash block's `p_min` and `p_cum` when none is given: on Muse Glimmer 1.5 with its drafter, stopping the walk where
+# the product of its probabilities would fall below 0.2 decodes six prompts 4.7%, 5.7% and 7.7% faster at 3, 7 and 15 drafts than
+# stopping before a token less likely than 0.5 (bench/dflash/stop_rule_sim.jl, accept.jl).
+const DFLASH_P_MIN = 0.0
+const DFLASH_P_CUM = 0.2
 
 """
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2, draft_min = 0, draft_p_min = nothing, draft_p_cum = nothing, draft_sampling = :greedy, lookup = nothing,
@@ -152,7 +152,7 @@ otherwise; without `draft` the lookup is the only source. A `draft` file of arch
 (`AnviLLM.load_dflash`): it drafts a block of `draft_max` tokens from the layer inputs the model captures as it runs, and
 the snapshots, checkpoints and cached prompts below hold its state with the model's. `draft_min`, `draft_p_min`, `draft_p_cum` and `draft_sampling`
 (`:greedy` or `:probabilistic`) are the block's `n_min`, `p_min`, `p_cum` and `draft_sampling` (see `AnviLLM.Speculator`), `p_min`
-`DFLASH_P_MIN` (0.5) when `draft_p_min` is `nothing` and `p_cum` `DFLASH_P_CUM` (0) when `draft_p_cum` is `nothing`; a draft head
+`DFLASH_P_MIN` (0) when `draft_p_min` is `nothing` and `p_cum` `DFLASH_P_CUM` (0.2) when `draft_p_cum` is `nothing`; a draft head
 has none of them and `ArgumentError` refuses a value other than the default (`nothing` or 0).
 With `draft_vocab`, the path of a
 token id list (`AnviLLM.read_draft_vocab`), the block scores and proposes only those tokens
