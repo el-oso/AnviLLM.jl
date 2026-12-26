@@ -124,10 +124,11 @@ end
 
     rng = MersenneTwister(9)
     # One chunk (head kernel), many chunks (mma path), a window, a window wrapping the
-    # cache's slots, a query stride wider than the queries, and more than COLS_MAX tokens.
+    # cache's slots, a query stride wider than the queries, and more than COLS_MAX tokens. At 32 heads of 128 and 4
+    # tokens the combine grid is padded off a multiple of 65536 lanes; the padding writes nothing past `out`.
     for (hd, nh, nkv, ns, window, last, extra) in (
                 (256, 24, 4, 512, 0, 40, 0), (256, 24, 4, 4096, 0, 3000, 0), (256, 24, 4, 4096, 0, 3000, 24), (512, 32, 4, 400, 100, 380, 0),
-                (256, 32, 16, 200, 0, 190, 8), (256, 24, 4, 16384, 0, 12000, 0), (256, 32, 16, 128, 100, 300, 0),
+                (256, 32, 16, 200, 0, 190, 8), (256, 24, 4, 16384, 0, 12000, 0), (256, 32, 16, 128, 100, 300, 0), (128, 32, 2, 4096, 0, 3000, 0),
             ),
             T in (2, 3, 4, 7, 37)
         # The cache holds a window's positions for every one of the tokens (as `prefill!` sizes
@@ -139,8 +140,10 @@ end
         scratch = devzeros(Float32, attention_scratch_length(ns, nh, hd; tokens = T))
         first_of(l) = iszero(window) ? 0 : max(0, l - window + 1)
         lasts = Int32[last - T + 1 + t for t in 0:(T - 1)]
-        out = devzeros(Float32, hd * nh * T)
+        buf = DevArray(fill(7.0f0, hd * nh * (T + 1)))
+        out = view(buf, 1:(hd * nh * T))
         attention!(out, q, kc, vc, scratch, first_of(last), last, hd, nh, nkv, ns; last_from = DevArray(lasts), window, tokens = T, qstride)
+        @test all(==(7.0f0), Array(buf)[(hd * nh * T + 1):end])
         ref = devzeros(Float32, hd * nh * T)
         for t in 0:(T - 1)
             l = Int(lasts[t + 1])
