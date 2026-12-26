@@ -335,9 +335,11 @@ end
     @test (sp.nmax, sp.mtp_max) == (AnviLLM.lookup_limit(lookup), 3)
     @test sp.nmax >= sp.head.block_size
     word(n) = String(Char.(fs.cyc[mod1.(1:n, 15)]))
-    # The prompt repeats nothing until its cycle comes round again: the drafter drafts first, then the lookup.
-    c, drafted = D.run!(e, D.request(word(10); max_tokens = 30))
-    @test c.reply.content == word(40)[11:40]
+    # The prompt repeats nothing until its cycle comes round again: the drafter drafts first, then the lookup. ngram-simple
+    # drafts only from a history longer than n + m + 1 tokens: 11 on the CPU, 61 for the default lookup.
+    ntok = cpu ? 30 : 80
+    c, drafted = D.run!(e, D.request(word(10); max_tokens = ntok))
+    @test c.reply.content == word(10 + ntok)[11:end]
     @test sp.lookup_drafted > 0 && drafted - sp.lookup_drafted > 0
     close(e)
     # The settings out of range, by name.
