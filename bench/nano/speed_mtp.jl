@@ -12,7 +12,8 @@
 # whole static budget for the model's own experts. CELLS limits the run to the cells whose names ("same-prompt 1K", ...)
 # it lists, separated by commas. PREDICT=1 loads the model with next-layer expert prediction (`expert_predict = true`);
 # the default, PREDICT=0, loads it without. CAL=1 reads the calibration file beside the model, CAL=0 none, and any other
-# value is the path of the calibration file to read. Lines starting with "MTP T" give the seconds since the start.
+# value is the path of the calibration file to read. CHAT_IDS, a file of whitespace-separated token ids (a rendered chat
+# prompt), adds the cell "chat" with that prompt. Lines starting with "MTP T" give the seconds since the start.
 using AnviLLM, GGUFForge, AMDGPU, Printf
 
 const T0 = time()
@@ -109,27 +110,32 @@ function main(path)
     src = joinpath(@__DIR__, "..", "..", "src")
     corpus = Int32.(tokenize(tok, read(joinpath(src, "model.jl"), String); add_special = false))
     other = Int32.(tokenize(tok, read(joinpath(src, "offload.jl"), String); add_special = false))
+    runs = Tuple{String, Vector{Int32}}[]
     for (label, ctx) in (("1K", 1024), ("8K", 8192)), (kind, text) in (("same-prompt", corpus), ("other-prompt", other))
-        isnothing(cells) || "$kind $label" in cells || continue
-        length(text) >= ctx + 1 || (println("MTP skip $kind $label: only $(length(text)) tokens"); flush(stdout); continue)
-        prompt = text[1:ctx]
+        length(text) >= ctx + 1 || error("$kind has $(length(text)) tokens; $(ctx + 1) are needed")
+        push!(runs, ("$kind $label", text[1:ctx]))
+    end
+    haskey(ENV, "CHAT_IDS") && push!(runs, ("chat", parse.(Int32, split(read(ENV["CHAT_IDS"], String)))))
+    for (cell, prompt) in runs
+        isnothing(cells) || cell in cells || continue
+        ctx = length(prompt)
         reset_offload_stats!(m)
         plain, prates = plain_cell(m, prompt, ctx)
-        @printf("MTP RESULT %s %s plain: passes %s tok/s; tokens hash %s\n", kind, label, join((@sprintf("%.2f", r) for r in prates), ", "), repr(hash(plain))); flush(stdout)
-        stamp("$kind $label plain")
+        @printf("MTP RESULT %s plain: passes %s tok/s; tokens hash %s\n", cell, join((@sprintf("%.2f", r) for r in prates), ", "), repr(hash(plain))); flush(stdout)
+        stamp("$cell plain")
         mtp || continue
         st = ModelState(m, ROCArray; nctx = ctx + (PASSES + 1) * N + 16, chunk = 512)
         ds = AnviLLM.DraftState(head, ROCArray; nctx = ctx + (PASSES + 1) * N + 16, chunk = 512)
         sp = AnviLLM.Speculator(m, head, st, ds; nmax)
-        free_gib("after building the Speculator ($kind $label)")
+        free_gib("after building the Speculator ($cell)")
         for d in 1:nmax
             out, rates, acc = spec_cell(sp, prompt, d)
             n = length(plain)
             same = length(out) >= n && out[1:n] == plain
             c, dr, a = sum(x -> x.c, acc), sum(x -> x.dr, acc), sum(x -> x.a, acc)
-            @printf("MTP RESULT %s %s d=%d: passes %s tok/s; accepted %d of %d drafted (%.3f), %.3f per cycle; tokens equal plain over %d: %s\n", kind, label, d, join((@sprintf("%.2f", r) for r in rates), ", "), a, dr, a / dr, a / c, n, same); flush(stdout)
+            @printf("MTP RESULT %s d=%d: passes %s tok/s; accepted %d of %d drafted (%.3f), %.3f per cycle; tokens equal plain over %d: %s\n", cell, d, join((@sprintf("%.2f", r) for r in rates), ", "), a, dr, a / dr, a / c, n, same); flush(stdout)
             same || println("MTP MISMATCH at ", findfirst(i -> out[i] != plain[i], 1:min(n, length(out))), " (lengths ", length(out), " ", n, ")"); flush(stdout)
-            stamp("$kind $label d=$d")
+            stamp("$cell d=$d")
         end
         release!(sp)
         release!(ds)
