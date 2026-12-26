@@ -982,7 +982,7 @@ function draft_block!(ds::DFlashState, head::DFlashHead, anchor::Integer, pos0::
     return ds
 end
 
-# Whether a DFlash walk stops before a row of probability `p`, `c` being the product of the probabilities of the rows
+# Whether a DFlash walk stops before a row of probability `p`, `cum` being the product of the probabilities of the rows
 # kept and this one.
 walk_stops(p, cum, p_min, p_cum) = p < p_min || cum < p_cum
 
