@@ -442,6 +442,7 @@ end
     @test words("abc123 Déf\n\nx") == ["abc", "1", "2", "3", " Déf", "\n\n", "x"]
     @test words("éx y") == ["éx", " y"]
     @test words("12345") == ["1", "2", "3", "4", "5"]
+    @test AnviLLM.word_end_tekken_num3(Vector{UInt8}("12345"), 1, 5, 0)[1] == 3  # num3 groups "12", "345"
     @test words("٣٤x²") == ["٣", "٤", "x", "²"]
     @test words(" 12") == [" ", "1", "2"]
     @test words("a.1") == ["a", ".", "1"]
@@ -491,12 +492,10 @@ end
             push!(tokens, string(c))
             push!(types, 1)
         end
-        push!(tokens, "ab")
-        push!(types, 1)
         md = Dict{String, Any}(
             "tokenizer.ggml.model" => "gpt2", "tokenizer.ggml.pre" => "pixtral",
             "tokenizer.ggml.tokens" => tokens, "tokenizer.ggml.token_type" => types,
-            "tokenizer.ggml.merges" => ["a b"], "tokenizer.ggml.bos_token_id" => UInt32(0),
+            "tokenizer.ggml.merges" => String[], "tokenizer.ggml.bos_token_id" => UInt32(0),
             "tokenizer.ggml.eos_token_id" => UInt32(1),
         )
         return GGUFTokenizer(merge(md, extra))
@@ -525,8 +524,6 @@ end
         end
         append!(tokens, ["ba", "qz"])
         append!(types, Int32[1, 1])
-        push!(tokens, "ab")
-        push!(types, 1)
         md = Dict{String, Any}(
             "tokenizer.ggml.model" => "gpt2", "tokenizer.ggml.pre" => pre,
             "tokenizer.ggml.tokens" => tokens, "tokenizer.ggml.token_type" => types,
@@ -549,4 +546,14 @@ end
     # BOS follows tokenizer.ggml.add_bos_token alone.
     withbos, _ = vocab("inkling2"; extra = Dict{String, Any}("tokenizer.ggml.add_bos_token" => true, "tokenizer.ggml.bos_token_id" => UInt32(0)))
     @test tokenize(withbos, "ba") == [id("<|eos|>"), id("ba")]
+end
+
+@testitem "chunk_bounds keeps '/' after a newline run in the previous chunk for the Tekken and llama4 pre-tokenizers (synthetic)" begin
+    using AnviLLM
+    s = Vector{UInt8}("aaaaaaaaaaa\n/bbbbb\ncddddd")
+    # The cut falls after the newline at 12 for qwen35, but "\n/" is one word of punctuation for the others.
+    @test AnviLLM.chunk_bounds(s, 2, AnviLLM.SCHEME_BYTE_LEVEL, AnviLLM.PRE_QWEN35) == [1, 13, 26]
+    for pre in (AnviLLM.PRE_TEKKEN, AnviLLM.PRE_TEKKEN_NUM3, AnviLLM.PRE_LLAMA4)
+        @test AnviLLM.chunk_bounds(s, 2, AnviLLM.SCHEME_BYTE_LEVEL, pre) == [1, 20, 26]
+    end
 end

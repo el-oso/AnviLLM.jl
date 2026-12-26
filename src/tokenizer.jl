@@ -296,6 +296,9 @@ const PRE_LLAMA4 = 0x02
 const PRE_TEKKEN_NUM3 = 0x03
 const PRE_TEKKEN = 0x04
 
+# Capacity of a hash table for `n` entries: a power of two at least 2n and `lo` (n may be 0).
+table_size(n, lo) = max(lo, nextpow(2, max(1, 2n)))
+
 include("tokenizer_unicode.jl")
 
 # Code point classes for the byte-level pre-tokenizer, as llama.cpp's `unicode_cpt_flags`
@@ -404,7 +407,7 @@ function GGUFTokenizer(md::AbstractDict{String})
         l, r = String(codeunits(m)[1:(sp - 1)]), String(codeunits(m)[(sp + 1):end])
         push!(triples, (intern(l), intern(r), Int32(rank - 1), intern(l * r)))
     end
-    merges_buf = HugeVector{NTuple{2, UInt64}}(EMPTY_SLOT, max(16, nextpow(2, 2 * length(triples))))
+    merges_buf = HugeVector{NTuple{2, UInt64}}(EMPTY_SLOT, table_size(length(triples), 16))
     table = merges_buf.v
     # Inserting in rank order keeps a repeated pair's first (lowest) rank.
     for (l, r, rank, m) in triples
@@ -519,7 +522,7 @@ function space_marker_tables(tokens, strs, ids, attr)
             i += n
         end
     end
-    joins = fill(EMPTY_KEY, max(16, nextpow(2, 2 * length(pairs_inside))))
+    joins = fill(EMPTY_KEY, table_size(length(pairs_inside), 16))
     for key in pairs_inside
         i = slot_of(joins, key)
         while joins[i] != EMPTY_KEY
@@ -590,7 +593,7 @@ function seed_pieces!(tok::GGUFTokenizer)
         push!(entries, CachedPiece(short_key(tok.pieces, a, b), length(ids), ids[1], get(ids, 2, 0), get(ids, 3, 0)))
     end
     seed = tok.seed
-    resize!(seed, max(16, nextpow(2, 2 * length(entries))))
+    resize!(seed, table_size(length(entries), 16))
     fill!(seed, CachedPiece(0, 0, 0, 0, 0))
     mask = length(seed) - 1
     for e in entries
@@ -2489,8 +2492,6 @@ end
 # splits into groups of 3 from its end, so the first group has m mod 3 digits (3 if none);
 # `rem` is the number of digits left in the run at `pos` when `pos` is inside one (0
 # otherwise), so that the run is counted once.
-word_end_tekken_num3(src, pos, b, rem) = word_end_tekken(src, pos, b, rem, Val(:num3))
-
 function word_end_tekken(src, pos, b, rem, ::Val{D}) where {D}
     f, n = tk_char(src, pos, b)
     p1 = pos + n
@@ -2561,6 +2562,8 @@ function word_end_tekken(src, pos, b, rem, ::Val{D}) where {D}
     return q, 0
 end
 
+word_end_tekken_num3(src, pos, b, rem) = word_end_tekken(src, pos, b, rem, Val(:num3))
+
 # Units of at most SHORT_BPE_MAX bytes are merged by `merge_short!` (`bpe_short!`,
 # `bpe_piece_short!`); its links are UInt8, so SHORT_BPE_MAX stays below 255.
 const SHORT_BPE_MAX = 128
@@ -2591,7 +2594,7 @@ function pair_tables(scheme, triples, nids, byte_sym)
     end
     foreach(number, 0:(nids - 1))
     dense = HugeVector{UInt32}(NO_PAIR, 1 << (2 * PAIR_DENSE_BITS))
-    flat = HugeVector{UInt64}(typemax(UInt64), max(64, nextpow(2, 2 * length(triples))))
+    flat = HugeVector{UInt64}(typemax(UInt64), table_size(length(triples), 64))
     result = zeros(Int32, nranks)
     mask = length(flat.v) - 1
     shift = 64 - trailing_zeros(length(flat.v))
