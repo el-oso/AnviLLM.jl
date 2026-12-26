@@ -167,82 +167,170 @@ end
     @test AnviLLM.dory2_params(small.metadata).physical == [0, 1, 2, 1, 2, 1, 2, 3]
 end
 
-@testitem "a Dory2 GDP step equals a Float64 transcription of build_gdp, for T = 1, 5 and 64" setup = [Dev, HDNRef] begin
+# One token of the grouped `householder_mix!` in the running bounds of test/path_bound.jl: each value a `V`, its Float64
+# counterpart and a bound on the device's distance from it, operation by operation as the kernels compute it, from a
+# start the device holds exactly (its own Float32 convolution and recurrent state).
+@testmodule GDPBound begin
+    export gdp_step_v, zs, es, within
+    using AnviLLM
+    include(joinpath(pkgdir(AnviLLM), "test", "path_bound.jl"))
+
+    zs(x) = map(v -> v.z, x)
+    es(x) = map(v -> v.e, x)
+    # A product `W a` by `cols_project!`: each term rounds at most four times more than a dot product's (the
+    # `cols_project!` items' γ(K + 4)), plus the bounds the inputs carry.
+    function product_v(W, a)
+        az, ae = zs(a), es(a)
+        aW = abs.(W)
+        return V.(W * az, aW * ae .+ γ(size(W, 2) + 4) .* (aW * (abs.(az) .+ ae)))
+    end
+    # `x / sqrt(sum(x²) + eps)` (`hdn_l2norm!`).
+    l2_v(xs, eps) = (s = val(1) / sqrt(dot_v(xs, xs) + val(eps)); [x * s for x in xs])
+
+    # `conv` (`ch × (kw - 1)`) and `S` (per head `dk × dv`) are the layer's state before the token, `w` the weights of
+    # `hdn_weights` and `x` the token's input. Returns the output, the state after the token and the projections that
+    # become the convolution state's newest column.
+    function gdp_step_v(conv, S, w, x, eps_l2, eps_norm)
+        (; heads, kheads, dk, dv, r, kw, ch, norm_group) = w.dims
+        isinteger(sqrt(dk)) || throw(ArgumentError("dk = $dk: the bounds take sqrt(dk) to be exact"))
+        f64(m) = Float64.(m)
+        xv = val.(Float64.(x))
+        qkv = vcat(product_v(f64(w.wq), xv), product_v(f64(w.wk), xv), product_v(f64(w.wv), xv))
+        pg, pa, pb = product_v(f64(w.wgate), xv), product_v(f64(w.walpha), xv), product_v(f64(w.wbeta), xv)
+        cw = f64(w.conv)
+        # `conv_chunk_kernel!`: kw multiply-adds from zero, then SiLU.
+        mixed = [silu_v(dot_v([val.(conv[c, :]); qkv[c]], val.(cw[:, c]))) for c in 1:ch]
+        q = [l2_v(mixed[(g - 1) * dk .+ (1:dk)], eps_l2) for g in 1:kheads]
+        k = [l2_v(mixed[kheads * dk + (u * kheads + g - 1) * dk .+ (1:dk)], eps_l2) for u in 0:(r - 1), g in 1:kheads]
+        vbase(u, h) = kheads * dk * (1 + r) + (u * heads + h - 1) * dv
+        # `hdn_gates_kernel!`.
+        beta = [sigmoid_v(pb[u * heads + h]) for u in 0:(r - 1), h in 1:heads]
+        decay = [exp(softplus_v(pa[h] + val(w.dt_bias[h])) * val(w.a[h])) for h in 1:heads]
+        # `hdn_chunk_kernel!`, column by column: the decay, `r` updates `s += k (β (v - sᵀk))`, then `sᵀq / sqrt(dk)` times
+        # `silu` of the gate. `muladd` is taken as two roundings (a fused one rounds once).
+        o = Vector{V}(undef, heads * dv)
+        Snew = [Matrix{V}(undef, dk, dv) for _ in 1:heads]
+        for h in 1:heads, j in 1:dv
+            g = (h - 1) ÷ (heads ÷ kheads) + 1
+            s = [val(S[h][i, j]) * decay[h] for i in 1:dk]
+            for u in 0:(r - 1)
+                d = (mixed[vbase(u, h) + j] - dot_v(s, k[u + 1, g])) * beta[u + 1, h]
+                s = [k[u + 1, g][i] * d + s[i] for i in 1:dk]
+            end
+            Snew[h][:, j] = s
+            o[(h - 1) * dv + j] = dot_v(s, q[g]) / val(sqrt(dk)) * silu_v(pg[(h - 1) * dv + j])
+        end
+        # `rmsnorm!` over groups of `norm_group`, then the weight, then `wo`.
+        a = Vector{V}(undef, heads * dv)
+        for grp in 0:(heads * dv ÷ norm_group - 1)
+            idx = grp * norm_group .+ (1:norm_group)
+            scale = val(1) / sqrt(dot_v(o[idx], o[idx]) / val(norm_group) + val(eps_norm))
+            a[idx] = [o[i] * scale * val(w.norm[i]) for i in idx]
+        end
+        return product_v(f64(w.wo), a), Snew, qkv
+    end
+end
+
+@testitem "a Dory2 GDP step equals a Float64 transcription of build_gdp, for T = 1, 5 and 64" setup = [Dev, HDNRef, GDPBound] begin
     using AnviLLM, Random
 
-    # Bounds, with u = 2^-24 and γ(k) = k u / (1 - k u): a dot product of k terms in Float32, in any order and with or
-    # without fused multiply-adds, is within γ(k) Σ |terms| of the exact one (Higham, Thm 3.5). The weights are
-    # Float32, so the layer reads them exactly.
-    # - conv: the state holds the last kw - 1 tokens' q, k and v projections, each a dot product of n terms, so
-    #   |error| <= γ(n) A, A the largest Σ |w x| of those projections. With κ = A / maximum(abs, want) the bound is
-    #   γ(n) κ maximum(abs, want).
-    # - state: to first order, the stages before the first update round the projections (n terms), the convolution
-    #   (kw) and the L2 norm (dk); each of the T r updates rounds the dot Sᵀk (dk terms). An update multiplies the
-    #   error the state carries by g (I - β k kᵀ), of norm at most 1 (0 < g <= 1, 0 < β < 1, |k| <= 1), so carried
-    #   errors do not grow and each update adds its own. The condition factor of every stage is taken to be κ, the
-    #   projections' (computed below; not bounded for the later stages). So
-    #   γ_state = κ (γ(n) + γ(kw) + γ(dk) + T r γ(dk)).
-    # - output: the state's error, then the gate's projection (n), the output dot Sᵀq (dk), the RMS norm's sum over
-    #   norm_group values and wo's dot over heads dv: γ_out = γ_state + κ (γ(n) + γ(dk) + γ(norm_group) + γ(heads dv)).
+    # (a) One token at a time (T = 1), each step checked from the layer's own state: the bounds of `gdp_step_v`, derived
+    #     operation by operation (test/path_bound.jl) from the step's actual values, so every stage's condition comes from
+    #     the values at that stage. The step's Float64 values must also equal `hdn_reference!` restarted from that state.
+    # (b) T = 5 and 64 in one chunk, against the Float64 run from the start: the chunk's error is required to be at most
+    #     twice the one-position path's error (a) over the same tokens, plus 4γ(N) maximum(abs, want), N the longest
+    #     product + 4. This is a measured margin, not a derived bound: the two paths differ only in the projections'
+    #     schedules and the trail.
+    # (c) The convolution state of the chunk holds projections, each a dot product of n terms: |error| <= γ(n) A, A the
+    #     largest Σ |w x| of the q, k, v projections.
     u = 2.0^-24
-    γ(k) = k * u / (1 - k * u)
-    for dims in ((heads = 4, kheads = 2, dk = 64, dv = 32, r = 3, nembd = 64), (heads = 96, kheads = 8, dk = 64, dv = 32, r = 3, nembd = 256)), T in (1, 5, 64)
-        rng = Xoshiro(23 + T)
+    γn(k) = k * u / (1 - k * u)
+    verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
+    for dims in ((heads = 4, kheads = 2, dk = 64, dv = 32, r = 3, nembd = 64), (heads = 96, kheads = 8, dk = 64, dv = 32, r = 3, nembd = 256))
+        rng = Xoshiro(23)
         # dory2's norm group: the value heads of one key head.
         norm_group = dims.heads ÷ dims.kheads * dims.dv
         w = hdn_weights(rng; dims..., norm_group)
         d = hdn_layer(w, DevArray)
         (; heads, kheads, dk, dv, r, ch, kw, nembd) = w.dims
         @test ch == 3 * heads * dv + 4 * kheads * dk
+        Tmax = 64
+        X = randn(rng, Float32, nembd, Tmax)
+        layer_state(st) = (Float64.(reshape(Array(st.conv), ch, kw - 1)), [Float64.(permutedims(M)) for M in eachslice(reshape(Array(st.s), dv, dk, heads); dims = 3)])
+
+        # (a), which is also the one-position path of (b).
         st = AnviLLM.state_for(d, 0, nothing, DevArray)
-        X = randn(rng, Float32, nembd, T)
-        y = DevArray(zeros(Float32, nembd * T))
-        AnviLLM.householder_mix!(y, d, st, DevArray(vec(X)), T)
-
         ref = RefState(zeros(ch, kw - 1), [zeros(dk, dk) for _ in 1:heads])
-        want = reduce(hcat, [hdn_reference!(ref, w, X[:, t], 1.0e-6, 1.0e-6) for t in 1:T])
-        got = reshape(Array(y), nembd, T)
-        # The state: per head S[i, j] at (i - 1) * dv + j.
-        gs = reshape(Array(st.s), dv, dk, heads)
-        ws = cat((permutedims(S[:, 1:dv]) for S in ref.s)...; dims = 3)
-        gc = reshape(Array(st.conv), ch, kw - 1)
+        want = zeros(nembd, Tmax)
+        want_s = Dict{Int, Array{Float64, 3}}()
+        pos_out = zeros(Tmax)
+        pos_s = Dict{Int, Float64}()
+        worst = (out = 0.0, state = 0.0, conv = 0.0)
+        tie = 0.0
+        for t in 1:Tmax
+            conv0, S0 = layer_state(st)
+            yv, Sv, pv = gdp_step_v(conv0, S0, w, X[:, t], 1.0e-6, 1.0e-6)
+            restart = RefState(copy(conv0), [hcat(M, zeros(dk, dk - dv)) for M in S0])
+            yr = hdn_reference!(restart, w, X[:, t], 1.0e-6, 1.0e-6)
+            tie = max(tie, maximum(abs, yr .- zs(yv)) / maximum(abs, yr), maximum(maximum(abs, restart.s[h][:, 1:dv] .- zs(Sv[h])) for h in 1:heads) / maximum(maximum(abs, M) for M in restart.s))
+            y = DevArray(zeros(Float32, nembd))
+            AnviLLM.householder_mix!(y, d, st, DevArray(X[:, t]), 1)
+            conv1, S1 = layer_state(st)
+            ro, oko = within(Array(y), yv)
+            rs, oks = within(reduce(vcat, vec.(S1)), reduce(vcat, vec.(Sv)))
+            rc, okc = within(conv1[:, kw - 1], pv)
+            @test oko && oks && okc && conv1[:, 1:(kw - 2)] == conv0[:, 2:(kw - 1)]
+            worst = (out = max(worst.out, ro), state = max(worst.state, rs), conv = max(worst.conv, rc))
+            # The Float64 run from the start, and the one-position path's error against it.
+            want[:, t] = hdn_reference!(ref, w, X[:, t], 1.0e-6, 1.0e-6)
+            pos_out[t] = maximum(abs, Array(y) .- want[:, t])
+            if t in (5, Tmax)
+                ws = cat((permutedims(M[:, 1:dv]) for M in ref.s)...; dims = 3)
+                want_s[t] = ws
+                pos_s[t] = maximum(abs, reshape(Array(st.s), dv, dk, heads) .- ws)
+            end
+        end
+        @test tie ≤ 1.0e-9
+        verbose && println("GDP heads = $heads, one-position steps: largest error / bound: output $(worst.out), state $(worst.state), conv $(worst.conv)")
 
+        # (b) and (c).
+        N = max(nembd, dk, heads * dv) + 4
         A = maximum(abs.(Float64.(vcat(w.wq, w.wk, w.wv))) * abs.(Float64.(X)))
-        κ = A / maximum(abs, ref.conv)
-        γ_conv = γ(nembd) * κ
-        γ_state = κ * (γ(nembd) + γ(kw) + γ(dk) + T * r * γ(dk))
-        γ_out = γ_state + κ * (γ(nembd) + γ(dk) + γ(norm_group) + γ(heads * dv))
-        @test maximum(abs, gc .- ref.conv) ≤ γ_conv * maximum(abs, ref.conv)
-        @test maximum(abs, gs .- ws) ≤ γ_state * maximum(abs, ws)
-        @test maximum(abs, got .- want) ≤ γ_out * maximum(abs, want)
-        println(
-            "GDP heads = $heads, T = $T: κ = ", round(κ; sigdigits = 3), "; errors / bounds: conv ", maximum(abs, gc .- ref.conv) / (γ_conv * maximum(abs, ref.conv)),
-            ", state ", maximum(abs, gs .- ws) / (γ_state * maximum(abs, ws)), ", output ", maximum(abs, got .- want) / (γ_out * maximum(abs, want))
-        )
+        for T in (5, Tmax)
+            sc = AnviLLM.state_for(d, 0, nothing, DevArray)
+            y = DevArray(zeros(Float32, nembd * T))
+            AnviLLM.householder_mix!(y, d, sc, DevArray(vec(X[:, 1:T])), T)
+            got = reshape(Array(y), nembd, T)
+            wt = want[:, 1:T]
+            ws = want_s[T]
+            err_out = maximum(abs, got .- wt)
+            err_s = maximum(abs, reshape(Array(sc.s), dv, dk, heads) .- ws)
+            @test err_out ≤ 2 * maximum(pos_out[1:T]) + 4 * γn(N) * maximum(abs, wt)
+            @test err_s ≤ 2 * pos_s[T] + 4 * γn(N) * maximum(abs, ws)
+            wc = Float64.(hcat((Float64.(vcat(w.wq, w.wk, w.wv)) * Float64.(X[:, (T - kw + 2):T]))))
+            gc = reshape(Array(sc.conv), ch, kw - 1)
+            @test maximum(abs, gc .- wc) ≤ γn(nembd) * A
+            verbose && println(
+                "GDP heads = $heads, T = $T: chunk / one-position error: output $(err_out / maximum(pos_out[1:T])), state $(err_s / pos_s[T])"
+            )
+        end
     end
 end
 
-@testitem "dory2_conv_order moves [v|k|q] channels to [q|k|v], bit for bit" begin
+@testitem "dory2_conv_order moves the real shape's [v|k|q] channels to [q|k|v]" begin
     using AnviLLM, GGUFForge
 
+    # The synthetic file's shape has vd = kd = 128; the real file's (vd = 3072, kd = 512) tells the parts apart.
     p = AnviLLM.dory2_params(read_gguf(AnviLLM.dory2_synthetic()).metadata)
-    S = p.hdn
-    m, vd, kd = S.r, S.heads * S.dv, S.kheads * S.dk
-    C = AnviLLM.hdn_channels(S)
-    @test C == m * vd + (m + 1) * kd
-    order = AnviLLM.dory2_conv_order(p)
-    @test sort(order) == 1:C
-    # Each of the file's channels holds its own index in every tap.
-    w = repeat(Float32.(1:C)', S.conv, 1)
-    got = w[:, order]
-    @test got == repeat(Float32.(order)', S.conv, 1)
-    # The layer's queries come from the file's channels after v and k, its keys after v, its values first.
-    @test order[1:kd] == m * (vd + kd) .+ (1:kd)
-    @test order[kd .+ (1:(m * kd))] == m * vd .+ (1:(m * kd))
-    @test order[((m + 1) * kd) .+ (1:(m * vd))] == 1:(m * vd)
-    # The real file's shape: 11264 channels.
+    @test sort(AnviLLM.dory2_conv_order(p)) == 1:AnviLLM.hdn_channels(p.hdn)
     real = AnviLLM.HDNSpec(; heads = 96, kheads = 8, dk = 64, dv = 32, r = 3, eps_norm = 1.0f-5, norm_group = 384)
-    @test AnviLLM.hdn_channels(real) == 11264
+    pr = AnviLLM.Dory2Params((f === :hdn ? real : getfield(p, f) for f in fieldnames(AnviLLM.Dory2Params))...)
+    order = AnviLLM.dory2_conv_order(pr)
+    @test AnviLLM.hdn_channels(real) == length(order) == 11264
+    # The file: v 1:9216 (3 × 3072), k 9217:10752 (3 × 512), q 10753:11264 (512). The layer: q, k, v.
+    @test order[1:512] == 10753:11264
+    @test order[513:2048] == 9217:10752
+    @test order[2049:11264] == 1:9216
 end
 
 @testitem "HDNSpec refuses key heads that do not divide the value heads and a norm group that does not divide the values; HouseholderDeltaNet sizes wq by the key heads" begin
@@ -262,14 +350,15 @@ end
     @test_throws "wq gives 256 rows; the spec needs 128" layer(q(16, 256))
 end
 
-@testitem "hdn_l2norm! refuses a workgroup over the backend's workgroup memory" begin
+@testitem "hdn_l2norm! and rmsnorm! refuse a workgroup over the backend's workgroup memory" begin
     using AnviLLM, KernelAbstractions
 
     # A backend whose workgroups hold 383 bytes: one group of 64 values takes a 64-lane workgroup, 4 * (64 + 32) bytes.
     struct SmallLocal <: KernelAbstractions.Backend end
     AnviLLM.workgroup_memory_bytes(::SmallLocal) = 383
-    struct SmallVec <: AbstractVector{Float32} end
+    struct SmallVec <: DenseVector{Float32} end
     Base.size(::SmallVec) = (64,)
     KernelAbstractions.get_backend(::SmallVec) = SmallLocal()
     @test_throws "hdn_l2norm_kernel! needs 384 bytes of workgroup memory" AnviLLM.hdn_l2norm!(SmallVec(), SmallVec(), 1.0f-6, 64)
+    @test_throws "rmsnorm_kernel! needs 384 bytes of workgroup memory" AnviLLM.rmsnorm!(SmallVec(), SmallVec(), nothing, 1.0f-6, 64)
 end

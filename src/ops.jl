@@ -143,6 +143,7 @@ function rmsnorm!(y::DenseVec{Float32}, x::DenseVec{Float32}, weight, eps::Real,
     backend = get_backend(x)
     W = default_reduction_width(backend)
     wg = clamp(nextpow(2, n), W, 256)
+    check_workgroup_memory("rmsnorm_kernel!", 4 * (wg + 32), backend)
     rmsnorm_kernel!(backend, wg)(y, x, weight, gate, gate_cols, act, Float32(eps), Val(Int(n)), Val(wg), Val(W), backend; ndrange = wg * (length(x) ÷ n))
     return y
 end
