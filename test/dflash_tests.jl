@@ -414,6 +414,18 @@ end
     @test (h.selector.predecessor.K, h.selector.predecessor.M) == (16, target.output.w.M)
     @test length(h.layers[1].vecs.attn_conv_base) == target.nembd * 2 * 2
     release!(h)
+    # The convolution bases are loaded in the file's (ggml) order, channel fastest: distinct values make any other
+    # order of the `E × kernel × 2` dimensions visible.
+    names = ("blk.0.attn_conv_base", "blk.1.ffn_conv_base")
+    for (i, name) in enumerate(names)
+        @test GGUFForge.tensor_meta(f, name).dtype === :Float32
+        raw = reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, name))
+        raw .= Float32.(i * 1000 .+ (0:(length(raw) - 1)))
+    end
+    h = load_dflash(f, DevArray, target)
+    @test Array(h.layers[1].vecs.attn_conv_base) == reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, names[1]))
+    @test Array(h.layers[2].vecs.ffn_conv_base) == reinterpret(Float32, GGUFForge.raw_tensor_bytes(f, names[2]))
+    release!(h)
     release!(target)
 end
 
@@ -766,7 +778,7 @@ end
         rowbytes = meta.dtype === Symbol("Core.BFloat16") ? 2K : K ÷ AnviLLM.block_elems(fmt) * AnviLLM.block_bytes(fmt)
         return Float64.(reduce(hcat, ggml_row(raw, meta.dtype, r * rowbytes, K, rowbytes) for r in 0:(M - 1))')
     end
-    vec64(f, name) = Float64.(vec(collect(GGUFForge.tensor_data(f, name))))
+    vec64(f, name) = Float64.(vec(AnviLLM.ggml_order(GGUFForge.tensor_data(f, name))))
     # Columns `ids` (0-based) of the `M × K` table `name`, as a `K × length(ids)` matrix.
     embedding_rows(f, name, ids) = weight(f, name)[ids .+ 1, :]'
 
@@ -1236,7 +1248,7 @@ end
     using AnviLLM
     # Blocks of the drafter's full size and a shorter one.
     for n in (7, 4)
-        c = draft_case(DevArray; seed = 23)
+        c = draft_case(DevArray; seed = 31)
         anchor, pos0 = 302, c.pos0
         k = c.head.topk
         eps = Float64(c.head.eps)
