@@ -4,7 +4,8 @@
     const S = AnviLLMServer
 
     const BACKEND = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu")
-    BACKEND == "cpu" && (S.DEVICE[] = Array)
+    # Elsewhere the device package's extension sets the device as it loads, as at server startup.
+    BACKEND == "cpu" ? (S.DEVICE[] = Array) : withenv(S.load_device_package, "ANVILLM_DEVICE" => BACKEND)
 
     # The 15 tokens of the target's bigram: the letters a to o, which the byte-level vocabulary below gives one token each.
     const C = Int.(collect('a':'o'))
