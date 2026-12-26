@@ -73,5 +73,4 @@ julia +1.13 --project="$tools" -e '
 
 ls -l "$src/build/bin/llama-completion" "$src/build/bin/llama-server" "$src/build/bin/llama-quantize"
 }
-main "$@"
-rc=$?; echo rc=$rc; exit $rc
+rc=0; main "$@" || rc=$?; echo rc=$rc; exit $rc

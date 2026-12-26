@@ -43,18 +43,17 @@ written estimate.
 | `build_llamacpp_galen.sh cpu` (208 steps, -j 6) | 15 min / 19 min | 140 s | 4090 |
 | `build_llamacpp_galen.sh hip` (380 steps, -j 6) | 3 x 140 s = 420 s / 525 s | 367 s | 2016 |
 | `quantize.jl`: Q8_0 55 s, Q4_K_M 88 s (pinned to six cores) | 240 s / 300 s | 146 s | 6144 |
-| CPU reference, k = 1 and k = 4, `-c 2048` | 25 s / 31 s per run | 12 s | 336 |
-| HIP reference, k = 1 and k = 4, `-ngl 99`, under `gpu_safe.sh` | 70 s / 40 s per run | 8 s | 20 |
+| CPU reference, k = 1 and k = 4, `-c 2048` | 25 s for both runs / 31 s per run | 12 s | 336 |
+| HIP reference, k = 1 and k = 4, `-ngl 99`, under `gpu_safe.sh` | 70 s for both runs (35 s each) / 40 s per run; estimate + 25 % would be 44 s per run | 8 s | 20 |
 | `fetch.sh --probe`: 100 MiB range | - / - | 3 s | 12 |
 
-The quantize estimate is not derived from a disk measurement: its compute rate was unknown, and the estimate was a guess
-that the first run replaced. Disk throughput on the same disk (ext4, `anvillm-scratch`), measured afterwards: a 2 GiB
-write with `conv=fdatasync` ran at 153 MB/s (14.1 s), and a 2 GiB sequential read of a file that had not been read
-recently ran at 525 MB/s (4.1 s; `iflag=direct` fails with "Invalid input" on this disk). Hashing the BF16 file took
-17 s, about 485 MB/s.
+The quantize estimate (240 s) comes from no disk measurement; the quantizer's compute rate was unknown. Disk throughput
+on the ext4 disk of `anvillm-scratch`: a 2 GiB write with `conv=fdatasync` runs at 153 MB/s (14.1 s), and a 2 GiB
+sequential read of a file that has not been read recently runs at 525 MB/s (4.1 s). `iflag=direct` fails with "Invalid
+input" on this disk. Hashing the BF16 file takes 17 s (about 485 MB/s) with a warm page cache and 27 s in the last check.
 
 `fetch.sh` probes the first 100 MiB of the download URL before downloading. On galen the probe ran at 40.4 MB/s, which
-gives an estimate of 204 s and a timeout of 255 s for the full file. The BF16 file was already on disk, so the full
+gives an estimate of 204 s and a timeout of 255 s for the full file. The full
 download has no measured time. `fetch.sh` on the complete file runs only the size and sha256 check (rc 0); with a wrong
 `EXPECT_SHA` it fails (nonzero rc).
 
