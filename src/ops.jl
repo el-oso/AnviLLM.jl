@@ -809,18 +809,17 @@ end
 # The larger of two (value, index) candidates; the lower index on equal values.
 @inline better(a, i, b, j) = b > a || (b == a && j < i)
 
-# Row `r` (0-based) of the `V`-value rows of `x` is shared by the `NG` workgroups `r * NG + 1:(r + 1) * NG`, each of
-# which writes the best of its `WG`-strided share of the row to `bestv[g]`, `besti[g]`, the index within the row.
-@kernel function argmax_kernel!(bestv, besti, x, V, ::Val{WG}, ::Val{NG}) where {WG, NG}
+# Each workgroup writes the best of its `WG`-strided share of `x` to `bestv[g]`, `besti[g]`.
+@kernel function argmax_kernel!(bestv, besti, x, ::Val{WG}) where {WG}
     li = @index(Local, Linear)
     g = @index(Group, Linear)
-    r, gr = divrem(g - 1, NG)
+    gl = @index(Global, Linear)
     bv = @localmem Float32 (WG,)
     bi = @localmem Int32 (WG,)
     v = -Inf32
     idx = Int32(typemax(Int32))
-    for i in (gr * WG + li):(WG * NG):V
-        a = x[r * V + i]
+    for i in gl:@ndrange()[1]:length(x)
+        a = x[i]
         if better(v, idx, a, Int32(i - 1))
             v = a
             idx = Int32(i - 1)
@@ -844,14 +843,12 @@ end
     end
 end
 
-# Workgroup `g` writes to `out[g]` the best of the `NG` candidates `bestv[(g - 1) * NG + 1:g * NG]`, `besti[...]`.
 @kernel function argmax_final_kernel!(out, bestv, besti, ::Val{NG}) where {NG}
     li = @index(Local, Linear)
-    g = @index(Group, Linear)
     bv = @localmem Float32 (NG,)
     bi = @localmem Int32 (NG,)
-    bv[li] = bestv[(g - 1) * NG + li]
-    bi[li] = besti[(g - 1) * NG + li]
+    bv[li] = bestv[li]
+    bi[li] = besti[li]
     @synchronize
     o = NG ÷ 2
     while o >= 1
@@ -863,29 +860,8 @@ end
         o ÷= 2
     end
     if isone(li)
-        out[g] = bi[1]
+        out[1] = bi[1]
     end
-end
-
-"""
-    greedy_rows!(out, logits, V, n, bestv, besti) -> out
-
-Writes to `out[i]` the 0-based index of the largest of row `i` of `logits` (the first, on ties),
-for the `n` rows of `V` values `logits[(i - 1) * V + 1:i * V]`, on the device. `bestv` (`Float32`)
-and `besti` (`Int32`) are scratch of `n * GREEDY_GROUPS` values each.
-"""
-function greedy_rows!(out::DenseVec{<:Integer}, logits::DenseVec{Float32}, V::Integer, n::Integer, bestv::DenseVec{Float32}, besti::DenseVec{Int32})
-    V > 0 || throw(ArgumentError("no logits"))
-    n > 0 || throw(ArgumentError(lazy"n = $n rows; at least one is needed"))
-    length(logits) >= n * V || throw(DimensionMismatch(lazy"logits has $(length(logits)) values, fewer than $n rows of $V"))
-    length(out) >= n || throw(DimensionMismatch(lazy"out has $(length(out)) values, fewer than the $n rows"))
-    length(bestv) >= n * GREEDY_GROUPS && length(besti) >= n * GREEDY_GROUPS ||
-        throw(DimensionMismatch(lazy"the scratch bestv and besti hold $(length(bestv)) and $(length(besti)) values; $n rows need $(n * GREEDY_GROUPS) each"))
-    backend = get_backend(logits)
-    wg = 256
-    argmax_kernel!(backend, wg)(bestv, besti, logits, Int(V), Val(wg), Val(GREEDY_GROUPS); ndrange = wg * GREEDY_GROUPS * n)
-    argmax_final_kernel!(backend, GREEDY_GROUPS)(out, bestv, besti, Val(GREEDY_GROUPS); ndrange = GREEDY_GROUPS * n)
-    return out
 end
 
 """
@@ -895,8 +871,16 @@ Writes the 0-based index of the largest of `logits` (the first, on ties) to `out
 device: the next token of greedy decoding, without copying the logits to the host.
 `bestv` (`Float32`) and `besti` (`Int32`) are scratch of `GREEDY_GROUPS` values each.
 """
-greedy!(out::DenseVec{<:Integer}, logits::DenseVec{Float32}, bestv::DenseVec{Float32}, besti::DenseVec{Int32}) =
-    greedy_rows!(out, logits, length(logits), 1, bestv, besti)
+function greedy!(out::DenseVec{<:Integer}, logits::DenseVec{Float32}, bestv::DenseVec{Float32}, besti::DenseVec{Int32})
+    isempty(logits) && throw(ArgumentError("no logits"))
+    length(bestv) >= GREEDY_GROUPS && length(besti) >= GREEDY_GROUPS ||
+        throw(DimensionMismatch(lazy"bestv and besti need $GREEDY_GROUPS values each"))
+    backend = get_backend(logits)
+    wg = 256
+    argmax_kernel!(backend, wg)(bestv, besti, logits, Val(wg); ndrange = wg * GREEDY_GROUPS)
+    argmax_final_kernel!(backend, GREEDY_GROUPS)(out, bestv, besti, Val(GREEDY_GROUPS); ndrange = GREEDY_GROUPS)
+    return out
+end
 
 const GREEDY_GROUPS = 64
 

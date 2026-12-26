@@ -226,9 +226,10 @@ function staged_cycle!(sp, nmax, mode)
     prefill!(st, m, chunk, sp.n; logits = sp.logits)
     mark!(:verify)
     for j in 1:(k + 1)
-        AnviLLM.add_bias!(sp, view(sp.logits, ((j - 1) * V + 1):(j * V)))
+        row = view(sp.logits, ((j - 1) * V + 1):(j * V))
+        AnviLLM.add_bias!(sp, row)
+        greedy!(view(sp.next, j:j), row, st.bestv, st.besti)
     end
-    AnviLLM.greedy_rows!(view(sp.next, 1:(k + 1)), view(sp.logits, 1:((k + 1) * V)), V, k + 1, st.bestv, st.besti)
     chosen = Int.(Array(sp.next))
     a = 0
     while a < k && chosen[a + 1] == drafts[a + 1]

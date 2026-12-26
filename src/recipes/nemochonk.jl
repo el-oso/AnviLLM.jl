@@ -263,7 +263,7 @@ function nemochonk_draft_state_bytes(f::GGUFForge.GGUFFile, backend; nctx, chunk
     named(b) = sum(s -> s isa Integer ? sizeof(Float32) * s : sizeof(s[1]) * s[2], values(b); init = 0)
     caches = kv_array_bytes(backend, cache_k, hd, nctx) + kv_array_bytes(backend, cache_v, hd, nctx) +
         kv_array_bytes(backend, cache_k, idx.dim, nctx)
-    model_state = named(step) + sizeof(Float32) * (3n + vocab_M + GREEDY_GROUPS * max(1, chunk)) + sizeof(Int32) * (2 + GREEDY_GROUPS * max(1, chunk))
+    model_state = named(step) + sizeof(Float32) * (3n + vocab_M + GREEDY_GROUPS) + sizeof(Int32) * (2 + GREEDY_GROUPS)
     products = ((router, chunk, 2), (ldown, chunk, 1), (lup, chunk, 1), (up, k * chunk, 1), (down, k * chunk, 1), (sup, chunk, 1), (sdown, chunk, 1))
     packed = maximum(((w, cols, parts),) -> matmul_scratch_length(w.fmt, w.K, cols; parts), products)
     prefill = named(pre) + sizeof(Float32) * (3n * chunk + 2chunk) + sizeof(Float16) * packed + sizeof(Int32) * (2chunk + sum(expert_slots_lengths(E, k, chunk)))
