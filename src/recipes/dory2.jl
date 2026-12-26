@@ -73,6 +73,15 @@ function dory2_cache_slot(p::Dory2Params, k::Integer, il::Integer, kv_mode::Symb
     return recurrent_attn && kv_mode === :last_loop ? phys : il
 end
 
+# The file's channel of each `HouseholderDeltaNet` convolution channel: the file orders them [v | k | q] (`build_gdp`
+# concatenates the projections so), the layer [q | k | v], each part in the same order inside. The layer's taps are
+# `w[:, dory2_conv_order(p)]` of the file's `conv × channels` matrix `w`.
+function dory2_conv_order(p::Dory2Params)
+    S = p.hdn
+    vd, kd = S.heads * S.dv, S.kheads * S.dk
+    return vcat(S.r * (vd + kd) .+ (1:kd), S.r * vd .+ (1:(S.r * kd)), 1:(S.r * vd))
+end
+
 # The pinned loader's checks, in its order. `md` is a file's metadata.
 function dory2_params(md::AbstractDict)
     get(md, "general.architecture", nothing) == "dory2" || dory2_fail("general.architecture is $(repr(get(md, "general.architecture", nothing))), not \"dory2\"")

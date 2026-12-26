@@ -167,13 +167,109 @@ end
     @test AnviLLM.dory2_params(small.metadata).physical == [0, 1, 2, 1, 2, 1, 2, 3]
 end
 
-@testitem "HouseholderDeltaNet refuses grouped key heads and grouped norms until the layer supports them" begin
+@testitem "a Dory2 GDP step equals a Float64 transcription of build_gdp, for T = 1, 5 and 64" setup = [Dev, HDNRef] begin
+    using AnviLLM, Random
+
+    # Bounds, with u = 2^-24 and γ(k) = k u / (1 - k u): a dot product of k terms in Float32, in any order and with or
+    # without fused multiply-adds, is within γ(k) Σ |terms| of the exact one (Higham, Thm 3.5). The weights are
+    # Float32, so the layer reads them exactly.
+    # - conv: the state holds the last kw - 1 tokens' q, k and v projections, each a dot product of n terms, so
+    #   |error| <= γ(n) A, A the largest Σ |w x| of those projections. With κ = A / maximum(abs, want) the bound is
+    #   γ(n) κ maximum(abs, want).
+    # - state: to first order, the stages before the first update round the projections (n terms), the convolution
+    #   (kw) and the L2 norm (dk); each of the T r updates rounds the dot Sᵀk (dk terms). An update multiplies the
+    #   error the state carries by g (I - β k kᵀ), of norm at most 1 (0 < g <= 1, 0 < β < 1, |k| <= 1), so carried
+    #   errors do not grow and each update adds its own. The condition factor of every stage is taken to be κ, the
+    #   projections' (computed below; not bounded for the later stages). So
+    #   γ_state = κ (γ(n) + γ(kw) + γ(dk) + T r γ(dk)).
+    # - output: the state's error, then the gate's projection (n), the output dot Sᵀq (dk), the RMS norm's sum over
+    #   norm_group values and wo's dot over heads dv: γ_out = γ_state + κ (γ(n) + γ(dk) + γ(norm_group) + γ(heads dv)).
+    u = 2.0^-24
+    γ(k) = k * u / (1 - k * u)
+    for dims in ((heads = 4, kheads = 2, dk = 64, dv = 32, r = 3, nembd = 64), (heads = 96, kheads = 8, dk = 64, dv = 32, r = 3, nembd = 256)), T in (1, 5, 64)
+        rng = Xoshiro(23 + T)
+        # dory2's norm group: the value heads of one key head.
+        norm_group = dims.heads ÷ dims.kheads * dims.dv
+        w = hdn_weights(rng; dims..., norm_group)
+        d = hdn_layer(w, DevArray)
+        (; heads, kheads, dk, dv, r, ch, kw, nembd) = w.dims
+        @test ch == 3 * heads * dv + 4 * kheads * dk
+        st = AnviLLM.state_for(d, 0, nothing, DevArray)
+        X = randn(rng, Float32, nembd, T)
+        y = DevArray(zeros(Float32, nembd * T))
+        AnviLLM.householder_mix!(y, d, st, DevArray(vec(X)), T)
+
+        ref = RefState(zeros(ch, kw - 1), [zeros(dk, dk) for _ in 1:heads])
+        want = reduce(hcat, [hdn_reference!(ref, w, X[:, t], 1.0e-6, 1.0e-6) for t in 1:T])
+        got = reshape(Array(y), nembd, T)
+        # The state: per head S[i, j] at (i - 1) * dv + j.
+        gs = reshape(Array(st.s), dv, dk, heads)
+        ws = cat((permutedims(S[:, 1:dv]) for S in ref.s)...; dims = 3)
+        gc = reshape(Array(st.conv), ch, kw - 1)
+
+        A = maximum(abs.(Float64.(vcat(w.wq, w.wk, w.wv))) * abs.(Float64.(X)))
+        κ = A / maximum(abs, ref.conv)
+        γ_conv = γ(nembd) * κ
+        γ_state = κ * (γ(nembd) + γ(kw) + γ(dk) + T * r * γ(dk))
+        γ_out = γ_state + κ * (γ(nembd) + γ(dk) + γ(norm_group) + γ(heads * dv))
+        @test maximum(abs, gc .- ref.conv) ≤ γ_conv * maximum(abs, ref.conv)
+        @test maximum(abs, gs .- ws) ≤ γ_state * maximum(abs, ws)
+        @test maximum(abs, got .- want) ≤ γ_out * maximum(abs, want)
+        println(
+            "GDP heads = $heads, T = $T: κ = ", round(κ; sigdigits = 3), "; errors / bounds: conv ", maximum(abs, gc .- ref.conv) / (γ_conv * maximum(abs, ref.conv)),
+            ", state ", maximum(abs, gs .- ws) / (γ_state * maximum(abs, ws)), ", output ", maximum(abs, got .- want) / (γ_out * maximum(abs, want))
+        )
+    end
+end
+
+@testitem "dory2_conv_order moves [v|k|q] channels to [q|k|v], bit for bit" begin
+    using AnviLLM, GGUFForge
+
+    p = AnviLLM.dory2_params(read_gguf(AnviLLM.dory2_synthetic()).metadata)
+    S = p.hdn
+    m, vd, kd = S.r, S.heads * S.dv, S.kheads * S.dk
+    C = AnviLLM.hdn_channels(S)
+    @test C == m * vd + (m + 1) * kd
+    order = AnviLLM.dory2_conv_order(p)
+    @test sort(order) == 1:C
+    # Each of the file's channels holds its own index in every tap.
+    w = repeat(Float32.(1:C)', S.conv, 1)
+    got = w[:, order]
+    @test got == repeat(Float32.(order)', S.conv, 1)
+    # The layer's queries come from the file's channels after v and k, its keys after v, its values first.
+    @test order[1:kd] == m * (vd + kd) .+ (1:kd)
+    @test order[kd .+ (1:(m * kd))] == m * vd .+ (1:(m * kd))
+    @test order[((m + 1) * kd) .+ (1:(m * vd))] == 1:(m * vd)
+    # The real file's shape: 11264 channels.
+    real = AnviLLM.HDNSpec(; heads = 96, kheads = 8, dk = 64, dv = 32, r = 3, eps_norm = 1.0f-5, norm_group = 384)
+    @test AnviLLM.hdn_channels(real) == 11264
+end
+
+@testitem "HDNSpec refuses key heads that do not divide the value heads and a norm group that does not divide the values; HouseholderDeltaNet sizes wq by the key heads" begin
     using AnviLLM
 
+    @test_throws "kheads = 3 must divide heads = 4" AnviLLM.HDNSpec(; heads = 4, kheads = 3, dk = 64, dv = 32, eps_norm = 1.0f-5)
+    @test_throws "kheads = 0 must divide heads = 4" AnviLLM.HDNSpec(; heads = 4, kheads = 0, dk = 64, dv = 32, eps_norm = 1.0f-5)
+    @test_throws "norm_group = 48 must divide heads * dv = 128" AnviLLM.HDNSpec(; heads = 4, dk = 64, dv = 32, eps_norm = 1.0f-5, norm_group = 48)
+    @test AnviLLM.HDNSpec(; heads = 4, kheads = 2, dk = 64, dv = 32, eps_norm = 1.0f-5, norm_group = 64).norm_group == 64
+    # The layer checks the projections' rows against the key heads: wq has kheads * dk rows.
     fmt = AnviLLM.quant_format(:Float32)
-    w = AnviLLM.QWeight(zeros(Float32, 256), fmt, 16, 16)
-    v = zeros(Float32, 4)
-    layer(spec) = AnviLLM.HouseholderDeltaNet(spec, w, w, w, w, w, w, v, v, v, v, w)
-    @test_throws "kheads = heads and norm_group = dv only" layer(AnviLLM.HDNSpec(; heads = 4, kheads = 2, dk = 64, dv = 32, eps_norm = 1.0f-5))
-    @test_throws "kheads = heads and norm_group = dv only" layer(AnviLLM.HDNSpec(; heads = 4, dk = 64, dv = 32, eps_norm = 1.0f-5, norm_group = 64))
+    q(K, M) = AnviLLM.QWeight(zeros(Float32, K * M), fmt, K, M)
+    S = AnviLLM.HDNSpec(; heads = 4, kheads = 2, dk = 64, dv = 32, r = 3, eps_norm = 1.0f-5, norm_group = 64)
+    v(len) = zeros(Float32, len)
+    layer(wq) = AnviLLM.HouseholderDeltaNet(S, wq, q(16, 3 * 128), q(16, 3 * 128), q(16, 128), q(16, 4), q(16, 12), v(4 * AnviLLM.hdn_channels(S)), v(4), v(4), v(128), q(128, 16))
+    @test layer(q(16, 128)) isa AnviLLM.HouseholderDeltaNet
+    @test_throws "wq gives 256 rows; the spec needs 128" layer(q(16, 256))
+end
+
+@testitem "hdn_l2norm! refuses a workgroup over the backend's workgroup memory" begin
+    using AnviLLM, KernelAbstractions
+
+    # A backend whose workgroups hold 383 bytes: one group of 64 values takes a 64-lane workgroup, 4 * (64 + 32) bytes.
+    struct SmallLocal <: KernelAbstractions.Backend end
+    AnviLLM.workgroup_memory_bytes(::SmallLocal) = 383
+    struct SmallVec <: AbstractVector{Float32} end
+    Base.size(::SmallVec) = (64,)
+    KernelAbstractions.get_backend(::SmallVec) = SmallLocal()
+    @test_throws "hdn_l2norm_kernel! needs 384 bytes of workgroup memory" AnviLLM.hdn_l2norm!(SmallVec(), SmallVec(), 1.0f-6, 64)
 end

@@ -157,12 +157,12 @@ end
 
     # Random host weights of a layer (`rows × cols` matrices, as the model's projections), with
     # the shape in `dims`.
-    function hdn_weights(rng; heads, dk, dv, nembd, r = 3, kw = 4, decay_min = 0.0f0)
+    function hdn_weights(rng; heads, kheads = heads, dk, dv, nembd, r = 3, kw = 4, decay_min = 0.0f0, norm_group = dv)
         mat(rows, cols) = randn(rng, Float32, rows, cols) ./ sqrt(Float32(cols))
-        ch = heads * (dk + r * (dk + dv))
+        ch = kheads * dk * (1 + r) + r * heads * dv
         return (
-            dims = (; heads, dk, dv, nembd, r, kw, ch),
-            wq = mat(heads * dk, nembd), wk = mat(r * heads * dk, nembd), wv = mat(r * heads * dv, nembd),
+            dims = (; heads, kheads, dk, dv, nembd, r, kw, ch, norm_group),
+            wq = mat(kheads * dk, nembd), wk = mat(r * kheads * dk, nembd), wv = mat(r * heads * dv, nembd),
             wgate = mat(heads * dv, nembd), walpha = mat(heads, nembd), wbeta = mat(r * heads, nembd),
             conv = 0.5f0 .* randn(rng, Float32, kw, ch), dt_bias = randn(rng, Float32, heads),
             a = -abs.(randn(rng, Float32, heads)) .- 0.1f0, norm = 1 .+ 0.2f0 .* randn(rng, Float32, heads * dv),
@@ -177,8 +177,8 @@ end
             bytes = AnviLLM.ggml_quantize(t, Float32.(permutedims(m)))
             return AnviLLM.QWeight(AnviLLM.upload(to_device, AnviLLM.weight_eltype(fmt), (bytes,)), fmt, size(m, 2), size(m, 1))
         end
-        (; heads, dk, dv, r, kw) = w.dims
-        spec = AnviLLM.HDNSpec(; heads, dk, dv, r, conv = kw, eps_norm = 1.0f-6, w.decay_min)
+        (; heads, kheads, dk, dv, r, kw, norm_group) = w.dims
+        spec = AnviLLM.HDNSpec(; heads, kheads, dk, dv, r, conv = kw, eps_norm = 1.0f-6, w.decay_min, norm_group)
         return AnviLLM.HouseholderDeltaNet(
             spec, qw(w.wq), qw(w.wk), qw(w.wv), qw(w.wgate), qw(w.walpha), qw(w.wbeta),
             to_device(vec(w.conv)), to_device(w.dt_bias), to_device(w.a), to_device(w.norm), qw(w.wo),
@@ -188,18 +188,21 @@ end
     # llama.cpp's `build_gdp` and the gated delta net op for one token, in Float64. `st` holds
     # the convolution's previous inputs (`conv`, one column per tap but the last) and per head
     # the state `S[i, j]` of dk × dk (the columns past dv stay zero). Returns the layer's output
-    # for the column `x`.
+    # for the column `x`. With `kheads < heads`, dory2's `build_gdp`: each key head's queries and
+    # keys repeat to `heads ÷ kheads` consecutive value heads, and the output's RMS norm takes
+    # groups of `norm_group` values.
     function hdn_reference!(st, w, x, eps_l2, eps_norm)
-        (; heads, dk, dv, r, kw, ch) = w.dims
+        (; heads, kheads, dk, dv, r, kw, ch, norm_group) = w.dims
         x = f64(x)
         qkv = vcat(f64(w.wq) * x, f64(w.wk) * x, f64(w.wv) * x)
         cw = f64(w.conv)
         mixed = [silu64(sum(cw[j, c] * (j < kw ? st.conv[c, j] : qkv[c]) for j in 1:kw)) for c in 1:ch]
         st.conv = hcat(st.conv[:, 2:end], qkv)
         l2(v) = v ./ sqrt(sum(abs2, v) + eps_l2)
-        q = [l2(mixed[(h - 1) * dk .+ (1:dk)]) for h in 1:heads]
-        kbase(u, h) = heads * dk + (u * heads + h - 1) * dk
-        vbase(u, h) = heads * dk * (1 + r) + (u * heads + h - 1) * dv
+        kh(h) = (h - 1) ÷ (heads ÷ kheads) + 1
+        q = [l2(mixed[(kh(h) - 1) * dk .+ (1:dk)]) for h in 1:heads]
+        kbase(u, h) = kheads * dk + (u * kheads + kh(h) - 1) * dk
+        vbase(u, h) = kheads * dk * (1 + r) + (u * heads + h - 1) * dv
         beta = 1 ./ (1 .+ exp.(-(f64(w.wbeta) * x)))
         g = [softplus64(sum(f64(w.walpha)[h, :] .* x) + w.dt_bias[h]) * w.a[h] for h in 1:heads]
         w.decay_min < 0 && (g = clamp.(g, w.decay_min, 0.0))
@@ -217,9 +220,9 @@ end
             out[(h - 1) * dv .+ (1:dv)] = (S' * q[h])[1:dv] ./ sqrt(dk)
         end
         out .*= silu64.(f64(w.wgate) * x)
-        for h in 1:heads
-            seg = out[(h - 1) * dv .+ (1:dv)]
-            out[(h - 1) * dv .+ (1:dv)] = seg ./ sqrt(sum(abs2, seg) / dv + eps_norm)
+        for grp in 1:(heads * dv ÷ norm_group)
+            seg = out[(grp - 1) * norm_group .+ (1:norm_group)]
+            out[(grp - 1) * norm_group .+ (1:norm_group)] = seg ./ sqrt(sum(abs2, seg) / norm_group + eps_norm)
         end
         return f64(w.wo) * (out .* f64(w.norm))
     end
@@ -311,7 +314,7 @@ end
     o = DevArray(zeros(Float32, H * DV * T))
     st = DevArray(state)
     AnviLLM.hdn_chunk_kernel!(backend, jb * ic)(
-        o, st, st, 0, DevArray(qk), DevArray(v), DevArray(gates), DevArray(y), ldy, 0, T, Val(H), Val(DK), Val(DV), Val(R), Val(jb), Val(ic), Val(false), backend;
+        o, st, st, 0, DevArray(qk), DevArray(v), DevArray(gates), DevArray(y), ldy, 0, T, Val(H), Val(H), Val(DK), Val(DV), Val(R), Val(jb), Val(ic), Val(false), backend;
         ndrange = H * DV * ic
     )
     @test maximum(abs, Array(o) .- want_o) ≤ 1.0e-4 * maximum(abs, want_o)
