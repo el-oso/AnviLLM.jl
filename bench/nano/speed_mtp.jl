@@ -13,7 +13,12 @@
 # it lists, separated by commas. PREDICT=1 loads the model with next-layer expert prediction (`expert_predict = true`);
 # the default, PREDICT=0, loads it without. CAL=1 reads the calibration file beside the model, CAL=0 none, and any other
 # value is the path of the calibration file to read. CHAT_IDS, a file of whitespace-separated token ids (a rendered chat
-# prompt), adds the cell "chat" with that prompt. Lines starting with "MTP T" give the seconds since the start.
+# prompt), adds the cell "chat" with that prompt. MODES (default warm) lists the rounds over the cells, in
+# order: warm runs each cell plain first, then the speculator; abba does so for the first and last of every four cells
+# and runs the speculator first for the middle two, so that neither always finds the page cache the other left; cold
+# drops the model file's pages from the page cache before each plain run and each speculator run. A cell of a round other
+# than warm is named with the round first ("cold chat"). After the load and after each cell a line "MTP store" gives the
+# disk tier's size and the bytes of it kept in the page cache. Lines starting with "MTP T" give the seconds since the start.
 using AnviLLM, GGUFForge, AMDGPU, Printf
 
 const T0 = time()
@@ -100,12 +105,31 @@ function spec_cell(sp, prompt, d)
     return out, rates, acc
 end
 
+# Drops every page of the model file from the page cache (pages mapped into the process stay).
+function drop_file_pages(path)
+    return open(path) do io
+        rc = ccall(:posix_fadvise, Cint, (Cint, Int64, Int64, Cint), fd(io), 0, 0, 4)
+        iszero(rc) || error("posix_fadvise(DONTNEED) of $path failed with $rc")
+    end
+end
+
+function store_line(m, what)
+    store = m.offload.store
+    isnothing(store) && return nothing
+    disk = sum(store.gate_len[l] + store.up_len[l] + store.down_len[l] for l in axes(store.tier, 1), e in axes(store.tier, 2) if store.tier[l, e] == AnviLLM.TIER_DISK; init = 0)
+    @printf("MTP store %s: disk tier %.2f GiB (%d experts), page cache kept for %d experts, %.2f GiB of %.2f GiB\n", what, disk / 2^30, count(==(AnviLLM.TIER_DISK), store.tier), length(store.cached), store.cached_bytes / 2^30, store.disk_cache_bytes / 2^30)
+    return flush(stdout)
+end
+
 function main(path)
     mtp = get(ENV, "MTP", "1") == "1"
     nmax = parse(Int, get(ENV, "NMAX", "2"))
     cells = haskey(ENV, "CELLS") ? strip.(split(ENV["CELLS"], ",")) : nothing
+    modes = strip.(split(get(ENV, "MODES", "warm"), ","))
+    all(in(("cold", "warm", "abba")), modes) || error("MODES must list cold, warm or abba; got $modes")
     f, m, head = load(path, mtp, nmax)
     stamp("loaded")
+    store_line(m, "after load")
     tok = GGUFTokenizer(f)
     src = joinpath(@__DIR__, "..", "..", "src")
     corpus = Int32.(tokenize(tok, read(joinpath(src, "model.jl"), String); add_special = false))
@@ -116,30 +140,48 @@ function main(path)
         push!(runs, ("$kind $label", text[1:ctx]))
     end
     haskey(ENV, "CHAT_IDS") && push!(runs, ("chat", parse.(Int32, split(read(ENV["CHAT_IDS"], String)))))
-    for (cell, prompt) in runs
-        isnothing(cells) || cell in cells || continue
+    isnothing(cells) || filter!(r -> first(r) in cells, runs)
+    for mode in modes, (i, (name, prompt)) in enumerate(runs)
+        cell = mode == "warm" ? name : "$mode $name"
         ctx = length(prompt)
-        reset_offload_stats!(m)
-        plain, prates = plain_cell(m, prompt, ctx)
-        @printf("MTP RESULT %s plain: passes %s tok/s; tokens hash %s\n", cell, join((@sprintf("%.2f", r) for r in prates), ", "), repr(hash(plain))); flush(stdout)
-        stamp("$cell plain")
-        mtp || continue
-        st = ModelState(m, ROCArray; nctx = ctx + (PASSES + 1) * N + 16, chunk = 512)
-        ds = AnviLLM.DraftState(head, ROCArray; nctx = ctx + (PASSES + 1) * N + 16, chunk = 512)
-        sp = AnviLLM.Speculator(m, head, st, ds; nmax)
-        free_gib("after building the Speculator ($cell)")
-        for d in 1:nmax
-            out, rates, acc = spec_cell(sp, prompt, d)
+        function run_plain()
+            mode == "cold" && drop_file_pages(path)
+            reset_offload_stats!(m)
+            plain, prates = plain_cell(m, prompt, ctx)
+            @printf("MTP RESULT %s plain: passes %s tok/s; tokens hash %s\n", cell, join((@sprintf("%.2f", r) for r in prates), ", "), repr(hash(plain))); flush(stdout)
+            stamp("$cell plain")
+            return plain
+        end
+        function run_spec()
+            st = ModelState(m, ROCArray; nctx = ctx + (PASSES + 1) * N + 16, chunk = 512)
+            ds = AnviLLM.DraftState(head, ROCArray; nctx = ctx + (PASSES + 1) * N + 16, chunk = 512)
+            sp = AnviLLM.Speculator(m, head, st, ds; nmax)
+            free_gib("after building the Speculator ($cell)")
+            outs = map(1:nmax) do d
+                mode == "cold" && drop_file_pages(path)
+                out, rates, acc = spec_cell(sp, prompt, d)
+                c, dr, a = sum(x -> x.c, acc), sum(x -> x.dr, acc), sum(x -> x.a, acc)
+                @printf("MTP RESULT %s d=%d: passes %s tok/s; accepted %d of %d drafted (%.3f), %.3f per cycle\n", cell, d, join((@sprintf("%.2f", r) for r in rates), ", "), a, dr, a / dr, a / c); flush(stdout)
+                stamp("$cell d=$d")
+                out
+            end
+            release!(sp)
+            release!(ds)
+            release!(st)
+            return outs
+        end
+        # ABBA: the first and last of every four cells run plain decoding first, the middle two the speculator first.
+        spec_first = mtp && mode == "abba" && mod(i - 1, 4) in (1, 2)
+        outs = spec_first ? run_spec() : nothing
+        plain = run_plain()
+        mtp && isnothing(outs) && (outs = run_spec())
+        for (d, out) in enumerate(something(outs, []))
             n = length(plain)
             same = length(out) >= n && out[1:n] == plain
-            c, dr, a = sum(x -> x.c, acc), sum(x -> x.dr, acc), sum(x -> x.a, acc)
-            @printf("MTP RESULT %s d=%d: passes %s tok/s; accepted %d of %d drafted (%.3f), %.3f per cycle; tokens equal plain over %d: %s\n", cell, d, join((@sprintf("%.2f", r) for r in rates), ", "), a, dr, a / dr, a / c, n, same); flush(stdout)
+            @printf("MTP RESULT %s d=%d tokens equal plain over %d: %s\n", cell, d, n, same); flush(stdout)
             same || println("MTP MISMATCH at ", findfirst(i -> out[i] != plain[i], 1:min(n, length(out))), " (lengths ", length(out), " ", n, ")"); flush(stdout)
-            stamp("$cell d=$d")
         end
-        release!(sp)
-        release!(ds)
-        release!(st)
+        store_line(m, "after $cell")
     end
     isnothing(head) || release!(head)
     return release!(m)
