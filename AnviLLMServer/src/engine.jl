@@ -135,7 +135,7 @@ const DFLASH_P_MIN = 0.0
 const DFLASH_P_CUM = 0.2
 
 """
-    Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2, draft_min = 0, draft_p_min = nothing, draft_p_cum = nothing, draft_sampling = :greedy, lookup = nothing,
+    Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = nothing, draft_min = 0, draft_p_min = nothing, draft_p_cum = nothing, draft_sampling = :greedy, lookup = nothing,
            draft_vocab = nothing, defaults = Dict(), constraint = nothing, fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
            context_shift = false, keep = 0, expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0,
            expert_calibration = nothing, expert_disk_cache_mib = AnviLLM.DEFAULT_DISK_CACHE_MIB, rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192)
@@ -143,7 +143,8 @@ const DFLASH_P_CUM = 0.2
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
 next-token-prediction block, replies are decoded speculatively: the block proposes up to
-`draft_max` tokens after each one and the model checks them in one pass
+`draft_max` tokens after each one (`nothing`: 1 for the own head of a nemochonk model, which decodes slower than without
+speculation at 2, else 2) and the model checks them in one pass
 (`AnviLLM.Speculator`). Greedy replies are the same tokens as without it; sampled replies
 follow the same distribution but not the same random stream. With `lookup`, an `AnviLLM.Lookup`, each step takes the draft the lookup
 copies from the token history when it has one (as long as the lookup's types make it, as in llama.cpp), and the block's proposals
@@ -288,7 +289,7 @@ engine_expert_mtp(f, path, draft, expert_cache_mib) = !isnothing(expert_cache_mi
 
 function Engine(
         path::AbstractString; ctx::Integer = 32768, chunk::Integer = 512, alias = nothing, snapshots::Integer = 4,
-        draft::Union{Nothing, AbstractString} = nothing, draft_max::Integer = 2,
+        draft::Union{Nothing, AbstractString} = nothing, draft_max::Union{Nothing, Integer} = nothing,
         draft_min::Integer = 0, draft_p_min::Union{Nothing, Real} = nothing, draft_p_cum::Union{Nothing, Real} = nothing, draft_sampling::Symbol = :greedy, lookup::Union{Nothing, AnviLLM.Lookup} = nothing, draft_vocab::Union{Nothing, AbstractString} = nothing,
         defaults::AbstractDict = Dict{String, Any}(), constraint::Union{Nothing, Constraint} = nothing,
         fit_ctx = nothing, cache_k::AnviLLM.KVFormat = AnviLLM.F16Format(),
@@ -297,6 +298,7 @@ function Engine(
         expert_calibration::Union{Nothing, AbstractString} = nothing, expert_disk_cache_mib::Integer = AnviLLM.DEFAULT_DISK_CACHE_MIB, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
         ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
     )
+    draft_max = something(draft_max, cli_draft_max(path, draft))
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
     ctx_checkpoints >= 0 || throw(ArgumentError(lazy"ctx_checkpoints = $ctx_checkpoints must not be negative"))
     checkpoint_min_step >= 0 || throw(ArgumentError(lazy"checkpoint_min_step = $checkpoint_min_step must not be negative"))

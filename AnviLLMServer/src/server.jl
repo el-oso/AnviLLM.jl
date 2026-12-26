@@ -530,7 +530,16 @@ function serve(
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
     tiered = expert_host_mib > 0 || !isnothing(expert_calibration)
-    disk_mib = tiered ? disk_cache_mib(AnviLLM.read_split_gguf(model_path), expert_static_mib, expert_host_mib, tiered, expert_disk_cache_mib) : 0
+    disk_mib = if tiered
+        f = AnviLLM.read_split_gguf(model_path)
+        try
+            disk_cache_mib(f, expert_static_mib, expert_host_mib, tiered, expert_disk_cache_mib)
+        finally
+            unmap!(f)
+        end
+    else
+        0
+    end
     msg = host_budget_error(expert_host_mib, cache_ram_mib, host_budget_mib, disk_mib)
     isnothing(msg) || throw(ArgumentError(msg))
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)

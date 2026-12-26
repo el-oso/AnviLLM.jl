@@ -23,7 +23,8 @@ function host_budget_error(expert_host_mib::Integer, cache_ram_mib::Integer, hos
     total = expert_host_mib + cache_ram_mib + disk_cache_mib
     total <= host_budget_mib && return nothing
     disk = iszero(disk_cache_mib) ? "" : " and the disk tier's $disk_cache_mib MiB of page cache"
-    return "expert_host_mib = $expert_host_mib and cache_ram_mib = $cache_ram_mib$disk take $total MiB of host memory, over host_budget_mib = $host_budget_mib (--host-budget-mib)"
+    knob = iszero(disk_cache_mib) ? "" : "; lower --expert-disk-cache-mib (expert_disk_cache_mib in the toml file) or raise --host-budget-mib"
+    return "expert_host_mib = $expert_host_mib and cache_ram_mib = $cache_ram_mib$disk take $total MiB of host memory, over host_budget_mib = $host_budget_mib (--host-budget-mib)$knob"
 end
 
 """

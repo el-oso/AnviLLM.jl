@@ -1198,7 +1198,7 @@ end
     @test occursin("expert_host_mib = 10000", msg) && occursin("cache_ram_mib = 8192", msg) && occursin("host_budget_mib = 16384", msg)
     # The page cache the disk tier keeps counts too.
     @test isnothing(S.host_budget_error(4096, 8192, 16384, 4096))
-    @test S.host_budget_error(4096, 8192, 16384, 4097) == "expert_host_mib = 4096 and cache_ram_mib = 8192 and the disk tier's 4097 MiB of page cache take 16385 MiB of host memory, over host_budget_mib = 16384 (--host-budget-mib)"
+    @test S.host_budget_error(4096, 8192, 16384, 4097) == "expert_host_mib = 4096 and cache_ram_mib = 8192 and the disk tier's 4097 MiB of page cache take 16385 MiB of host memory, over host_budget_mib = 16384 (--host-budget-mib); lower --expert-disk-cache-mib (expert_disk_cache_mib in the toml file) or raise --host-budget-mib"
     # At most the cap, at most every expert tensor (the next-token-prediction block's included, beyond the trunk's `expert_bytes`) less both tiers.
     f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true)
     total = sum(t -> endswith(t.name, "_exps.weight") ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos)
@@ -1442,7 +1442,26 @@ end
     @test S.cli_draft_max(nano, other) == 2
     @test S.cli_draft_max(nano, nothing) == 2
     @test S.cli_draft_max(qwen, qwen) == 2
-    @test S.DEFAULT_DRAFT_MAX["nemochonk"] == 1
+end
+
+@testitem "router: a nemochonk model drafts with its own head only when its override file asks" begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+
+    # Discovery leaves a nemochonk model out: its state has no memory layout.
+    mktempdir() do dir
+        g = AnviLLM.nemochonk_synthetic_gguf(; mtp = true)
+        g.metadata["tokenizer.chat_template"] = "{{ messages }}"
+        AnviLLM.write_synthetic_gguf(joinpath(dir, "Nano.gguf"), g)
+        log = IOBuffer()
+        @test isempty(S.discover_models(dir; log))
+        @test occursin("no memory layout for architecture nemochonk", String(take!(log)))
+    end
+    # Its own head: no drafting by default. A draft file the override file names: the CLI's 2 proposals.
+    @test iszero(S.router_draft_max(Dict{String, Any}(), "nemochonk"))
+    @test S.router_draft_max(Dict{String, Any}("draft" => "head.gguf"), "nemochonk") == 2
+    @test S.router_draft_max(Dict{String, Any}("draft_max" => 1), "nemochonk") == 1
+    @test S.router_draft_max(Dict{String, Any}(), "qwen35moe") == 1
 end
 
 @testitem "an engine reserves the expert layer of a nemochonk head loaded from its own file" begin

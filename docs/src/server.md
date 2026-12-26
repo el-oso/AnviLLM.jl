@@ -382,7 +382,8 @@ architecture, number of main layers, embedding width and vocabulary, and either 
 `general.name` or the model's name with `mtp-` in front, quantization tags aside
 (`mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf` for `Qwen3.8-27B-pi-Q4_K_M.gguf`). When two draft files
 match, neither is used. Proposals per step: 3 for qwen35, 1 for qwen35moe (the fastest
-measured, see [speculative decoding](#speculative-decoding)).
+measured, see [speculative decoding](#speculative-decoding)). The router skips nemochonk models (Mistral 5 Nano): their state has no
+memory layout. Their default in router mode is no drafting; `draft_max = 1` in the override file turns their own head on, as `serve` does by default.
 
 **Context.** Each model gets the largest context, a multiple of 4096 up to its trained
 `context_length`, that fits in the free device memory once its weights and draft head are

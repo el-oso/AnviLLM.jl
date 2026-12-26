@@ -406,14 +406,22 @@ ModelEntry(args::Vararg{Any, 27}) = ModelEntry(args..., AnviLLM.DEFAULT_DISK_CAC
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
-const DEFAULT_DRAFT_MAX = Dict("qwen35" => 3, "qwen35moe" => 1, "qwen4exp" => 2, "nemochonk" => 1)
+const DEFAULT_DRAFT_MAX = Dict("qwen35" => 3, "qwen35moe" => 1, "qwen4exp" => 2)
 
-# The proposals per step of `serve` when `draft_max` is not given: `DEFAULT_DRAFT_MAX` (1) for a nemochonk model's own head,
+# The proposals per step of a model with a draft in router mode: the override file's `draft_max`, else the architecture's
+# `DEFAULT_DRAFT_MAX`, else the CLI's 2 for a `draft` the override file names and 0 (no drafting) for one found by discovery.
+router_draft_max(o::AbstractDict, arch::AbstractString) = get(o, "draft_max", get(DEFAULT_DRAFT_MAX, arch, haskey(o, "draft") ? 2 : 0))
+
+# The proposals per step of `serve` and `Engine` when `draft_max` is not given: 1 for a nemochonk model's own head,
 # which decodes slower than plain decoding at 2 (bench/nano/speed_mtp.jl), else 2.
 function cli_draft_max(model_path, draft)
     (isnothing(draft) || !isfile(draft) || !samefile(draft, model_path)) && return 2
-    arch = get(AnviLLM.read_split_gguf(model_path).metadata, "general.architecture", "")
-    return arch == "nemochonk" ? DEFAULT_DRAFT_MAX[arch] : 2
+    f = AnviLLM.read_split_gguf(model_path)
+    try
+        return get(f.metadata, "general.architecture", "") == "nemochonk" ? 1 : 2
+    finally
+        unmap!(f)
+    end
 end
 
 archs_of(f) = [m.sig.parameters[2].parameters[1] for m in methods(f) if m.sig isa DataType]
@@ -735,8 +743,7 @@ function discover_models!(
         own = Symbol(arch) in draftable && has_draft_block(f)
         draft = get(o, "draft", own ? p : Symbol(arch) in draftable ? sidecar_draft(p => f, drafts) : nothing)
         draft === false && (draft = nothing)
-        # A `draft` the override file names runs with the CLI's default of 2 proposals when the architecture has no default.
-        draft_max = isnothing(draft) ? 0 : get(o, "draft_max", get(DEFAULT_DRAFT_MAX, arch, haskey(o, "draft") ? 2 : 0))
+        draft_max = isnothing(draft) ? 0 : router_draft_max(o, arch)
         iszero(draft_max) && (draft = nothing)
         # `spec_type` picks the sources of drafts as `--spec-type` does: the head only with `draft-mtp`.
         spec_type = get(o, "spec_type", nothing)
