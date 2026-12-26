@@ -736,9 +736,11 @@ end
                     copyto!(bytes, reinterpret(UInt8, 1 .+ 0.3f0 .* randn(rng, Float32, n)))
                 elseif endswith(info.name, "bias")
                     copyto!(bytes, reinterpret(UInt8, 0.3f0 .* randn(rng, Float32, n)))
-                elseif occursin("ffn_gate_inp", info.name) || endswith(info.name, "ssm_conv1d.weight")
-                    # The router, the shared experts' gate and the convolution: dot products over each row of
-                    # `info.dims[1]` values (inputs or taps), scaled so that the dot products are of order 1.
+                elseif occursin("ffn_gate_inp", info.name) || endswith(info.name, "ssm_conv1d.weight") ||
+                        endswith(info.name, "ssm_alpha.weight") || endswith(info.name, "ssm_beta.weight")
+                    # The router, the shared experts' gate, the convolution and the delta net's Float32 gate
+                    # projections (qwen35): dot products over each row of `info.dims[1]` values (inputs or taps),
+                    # scaled so that the dot products are of order 1.
                     copyto!(bytes, reinterpret(UInt8, randn(rng, Float32, n) ./ sqrt(Float32(info.dims[1]))))
                 else
                     error("randomize! has no rule for the F32 tensor $(info.name)")
