@@ -733,8 +733,7 @@ function block_attention!(
     ngx = cld(T, tg) * Int(nkv)
     gxs = padded_groups(ngx * nsplits, wg) == ngx * nsplits ? ngx : ngx + 1
     kern(Base.setindex(Base.setindex(Base.setindex(args, nsplits, 9), T, 10), Int(qstride), 11)...; ndrange = (wg * gxs, nsplits))
-    DP = combine_values(Int(hd))
-    attention_combine_kernel!(backend, wg)(out, scratch, nsplits, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * T * (Int(hd) ÷ DP))
+    combine_attention!(out, scratch, nsplits, hd, nh, T, wg, W, backend)
     return out
 end
 

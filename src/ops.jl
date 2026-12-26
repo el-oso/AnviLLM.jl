@@ -1219,8 +1219,7 @@ function attention_tokens!(out, q, kcache, vcache, scratch, last_from, last, hd,
         Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(W), Val(Int(hd) ÷ W), Val(TQ), backend;
         ndrange = (wg * nkv, nchunks, cld(tokens, TQ)),
     )
-    DP = combine_values(Int(hd))
-    attention_combine_kernel!(backend, wg)(out, scratch, nchunks, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * tokens * (Int(hd) ÷ DP))
+    combine_attention!(out, scratch, nchunks, hd, nh, tokens, wg, W, backend)
     return out
 end
 
@@ -2179,9 +2178,12 @@ end
 # `WG ÷ DP`-th chunk of its values, the groups' sums added through workgroup memory. Chunk
 # loops are `while` loops with lanes striding, so no lane waits on a long serial chain of
 # loads.
-@kernel function attention_combine_kernel!(out, part, nchunks, ::Val{HD}, ::Val{NH}, ::Val{WG}, ::Val{DP}, ::Val{W}, backend) where {HD, NH, WG, DP, W}
+@kernel function attention_combine_kernel!(out, part, nchunks, ntok, ::Val{HD}, ::Val{NH}, ::Val{WG}, ::Val{DP}, ::Val{W}, backend) where {HD, NH, WG, DP, W}
     li = @index(Local, Linear)
     tok, hb = divrem(@index(Group, Linear) - 1, NH * (HD ÷ DP))
+    # Workgroups past the last token pad the grid (`combine_attention!`): they read the last token's partials and write nothing.
+    live = tok < ntok
+    tok = min(tok, ntok - 1)
     h, blk = divrem(hb, HD ÷ DP)
     CG = WG ÷ DP
     cg, dl = divrem(li - 1, DP)
@@ -2212,7 +2214,7 @@ end
     end
     buf[li] = acc
     @synchronize
-    if iszero(cg)
+    if iszero(cg) && live
         s = 0.0f0
         for g in 0:(CG - 1)
             s += buf[g * DP + dl + 1]
@@ -2223,6 +2225,15 @@ end
 
 # Head values per workgroup of `attention_combine_kernel!`.
 combine_values(hd) = iszero(hd % 64) ? 64 : 32
+
+# `attention_combine_kernel!` of `tokens` tokens from `nsplits` partials each. The grid is padded off the dispatch
+# sizes `padded_groups` avoids: at 4, 8, 12 or 16 tokens of 32 heads of 128 it is a multiple of 65536 lanes.
+function combine_attention!(out, scratch, nsplits, hd, nh, tokens, wg, W, backend)
+    DP = combine_values(Int(hd))
+    gx = padded_groups(Int(nh) * Int(tokens) * (Int(hd) ÷ DP), wg)
+    attention_combine_kernel!(backend, wg)(out, scratch, nsplits, Int(tokens), Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * gx)
+    return out
+end
 
 # Positions per chunk of `attention!`: a workgroup of the chunk kernels, a step of the mma
 # kernel's splits.
@@ -2372,8 +2383,7 @@ function attention!(
         nsplits = clamp(total ÷ nkv, 1, cld(last - first + 1, wg))
         gxs = padded_groups(nkv * nsplits, wg) == nkv * nsplits ? Int(nkv) : nkv + 1
         kern(Base.setindex(args, nsplits, 9)...; ndrange = (wg * gxs, nsplits))
-        DP = combine_values(Int(hd))
-        attention_combine_kernel!(backend, wg)(out, scratch, nsplits, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * (Int(hd) ÷ DP))
+        combine_attention!(out, scratch, nsplits, hd, nh, 1, wg, W, backend)
     elseif mma_attention(backend, W, G, (q, kcache, vcache))
         tg = mma_tokens(Int(tokens), G)
         kern, args = attention_mma_setup(backend, scratch, q, kcache, vcache, lastp, win, hd, nh, nkv, ns, wg, tg)
@@ -2385,16 +2395,14 @@ function attention!(
         ngx = cld(Int(tokens), tg) * Int(nkv)
         gxs = padded_groups(ngx * nsplits, wg) == ngx * nsplits ? ngx : ngx + 1
         kern(Base.setindex(Base.setindex(Base.setindex(args, nsplits, 9), Int(tokens), 10), Int(qstride), 11)...; ndrange = (wg * gxs, nsplits))
-        DP = combine_values(Int(hd))
-        attention_combine_kernel!(backend, wg)(out, scratch, nsplits, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * tokens * (Int(hd) ÷ DP))
+        combine_attention!(out, scratch, nsplits, hd, nh, tokens, wg, W, backend)
     else
         attention_chunk_kernel!(backend, (wg, 1))(
             scratch, q, cache_data(kcache), cache_data(vcache), cache_block_format(kcache), cache_block_format(vcache), lastp, win, nchunks,
             Val(Int(hd)), Val(Int(nh)), Val(Int(nkv)), Val(Int(ns)), Val(ATTN_CHUNK), Val(wg), Val(W), Val(Int(hd) ÷ W), Val(G * Int(hd)), Val(G * ATTN_CHUNK), backend;
             ndrange = (wg * gx, nchunks)
         )
-        DP = combine_values(Int(hd))
-        attention_combine_kernel!(backend, wg)(out, scratch, nchunks, Val(Int(hd)), Val(Int(nh)), Val(wg), Val(DP), Val(W), backend; ndrange = wg * nh * (Int(hd) ÷ DP))
+        combine_attention!(out, scratch, nchunks, hd, nh, 1, wg, W, backend)
     end
     return out
 end
