@@ -8,7 +8,15 @@
 # bench/nano/speed_mtp.jl or miss_attrib.jl) and each depth of DEPTHS (default 1024 and 8192): a prefill of the first
 # `depth` tokens, then NTOKENS (default 512) greedy decode steps with the model's expert tallies on. Only the decode steps
 # are counted. The counts are written as a calibration file to OUT (default
-# bench/results/calibrate_depth/MODEL.experts.toml), without head rows.
+# bench/results/calibrate_depth/MODEL.experts.toml).
+#
+# With HEAD_NMAX > 0 the model is loaded with its draft head's experts in the store (`expert_mtp`, `draft_max = CAL_NMAX`,
+# default 2, the head_nmax of the calibration read for the tiers), and after each counted decode a speculator with
+# HEAD_NMAX drafts per cycle starts from the same prefill and decodes at least NTOKENS tokens with the head's tallies on.
+# The head's counts, scaled to the model's counted tokens (`per_model_tokens`), are the file's head rows, with
+# head_nmax = HEAD_NMAX. The prompts prefill in chunks of 512.
+#
+# CAL=1 reads the calibration beside the model for the tiers, CAL=0 none, any other value is a calibration file's path.
 #
 # With TRACE, a trace.csv of bench/nano/miss_attrib.jl (lookups per layer and expert of every pass), the lookups of the
 # trace's passes 2 and 3 are placed by `simulate_tiers` at STATIC_MIB and HOST_MIB under the calibration file beside the
@@ -31,7 +39,10 @@ function main(path)
     t0 = time()
     mib(k, d) = parse(Int, get(ENV, k, string(d)))
     static, host = mib("STATIC_MIB", 20480), mib("HOST_MIB", 11264)
-    cal = get(ENV, "CAL", "0") == "1" ? AnviLLM.calibration_path(path) : nothing
+    c = get(ENV, "CAL", "0")
+    cal = c == "1" ? AnviLLM.calibration_path(path) : c == "0" ? nothing : c
+    hnmax = parse(Int, get(ENV, "HEAD_NMAX", "0"))
+    calnmax = parse(Int, get(ENV, "CAL_NMAX", "2"))
     ntokens = parse(Int, get(ENV, "NTOKENS", "512"))
     depths = parse.(Int, split(get(ENV, "DEPTHS", "1024,8192"), ","))
     src = joinpath(@__DIR__, "..", "..", "src")
@@ -45,13 +56,18 @@ function main(path)
         length(v) >= maximum(depths) || error("$name has $(length(v)) tokens; $(maximum(depths)) are needed")
     end
     m = load_model(
-        f, ROCArray; nctx = maximum(depths) + ntokens + 16, expert_cache_mib = mib("CACHE_MIB", 4096),
-        expert_static_mib = static, expert_host_mib = host, expert_calibration = cal,
+        f, ROCArray; nctx = maximum(depths) + ntokens + 32, expert_cache_mib = mib("CACHE_MIB", 4096),
+        expert_static_mib = static, expert_host_mib = host, expert_calibration = cal, expert_mtp = hnmax > 0,
+        draft_max = calnmax, chunk = 512,
     )
+    head = hnmax > 0 ? AnviLLM.load_draft_head(f, ROCArray, m; shared = true) : nothing
     AMDGPU.synchronize()
     sayf("load %.1f s", time() - t0)
     blocks = AnviLLM.moe_blocks(m)
     counts = zeros(Int, length(blocks), blocks[1].router.M)
+    heads = isnothing(head) ? AnviLLM.LatentMoE[] : AnviLLM.moe_blocks(head.model)
+    hc = zeros(Int, length(heads), size(counts, 2))
+    generated = 0
     for name in texts, depth in depths
         t = time()
         st = ModelState(m, ROCArray; nctx = depth + ntokens + 16, chunk = 512, graphs = false)
@@ -71,8 +87,38 @@ function main(path)
             release!(st)
         end
         sayf("counted %s at %d: %d tokens in %.1f s (prefill included); total %d", name, depth, ntokens, time() - t, sum(counts))
+        isnothing(head) && continue
+        t = time()
+        nctx = depth + ntokens + 32
+        st = ModelState(m, ROCArray; nctx, chunk = 512, graphs = false)
+        ds = sp = nothing
+        g = 0
+        try
+            ds = AnviLLM.DraftState(head, ROCArray; nctx, chunk = 512)
+            sp = AnviLLM.Speculator(m, head, st, ds; nmax = hnmax)
+            AnviLLM.start!(sp, ids[name][1:depth])
+            foreach(b -> AnviLLM.count_experts!(b, true), heads)
+            while g < ntokens
+                g += length(AnviLLM.cycle!(sp))
+            end
+            for (l, b) in enumerate(heads)
+                hc[l, :] .+= AnviLLM.expert_counts(b)
+            end
+        finally
+            foreach(b -> AnviLLM.count_experts!(b, false), heads)
+            isnothing(sp) || release!(sp)
+            isnothing(ds) || release!(ds)
+            release!(st)
+        end
+        generated += g
+        sayf("counted the head on %s at %d: %d tokens in %d cycles, %.1f s (prefill included); head total %d", name, depth, g, sp.cycles, time() - t, sum(hc))
     end
-    AnviLLM.write_calibration(out, f, counts)
+    if isnothing(head)
+        AnviLLM.write_calibration(out, f, counts)
+    else
+        AnviLLM.write_calibration(out, f, vcat(counts, AnviLLM.per_model_tokens(hc, generated, ntokens * length(texts) * length(depths))); nmax = hnmax)
+        release!(head)
+    end
     say("wrote ", out)
     if haskey(ENV, "TRACE")
         _, tensors = AnviLLM.expert_layers(f)
