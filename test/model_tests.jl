@@ -1475,6 +1475,31 @@ end
     @test all(k -> Array(up[k]) == hosts[k], 1:20)
 end
 
+@testitem "sigmoid_gate! equals a Float64 transcription and writes only its values" setup = [Dev] begin
+    using AnviLLM, Random
+    using AnviLLM: sigmoid_gate!
+
+    rng = MersenneTwister(11)
+    # `a * 1 / (1 + exp(-g))` in Float32: exp within 2 ulp (4u, u = eps(Float32) / 2) enters 1 + exp(-g) scaled by
+    # exp(-g) / (1 + exp(-g)) <= 1, and the sum, the division and the product round once each, so the relative error
+    # is at most 7u plus terms of order u^2. 4096 rows of 16 columns is 65536 values, a padded grid.
+    for (n, R, off, T) in ((4096, 2 * 4096 + 1024, 4096, 16), (256, 640, 256, 3), (100, 300, 37, 5), (64, 64, 0, 1))
+        ah, yh = randn(rng, Float32, n * T), 4 .* randn(rng, Float32, R * T)
+        buf = DevArray(vcat(ah, fill(7.0f0, 33)))
+        y = DevArray(yh)
+        sigmoid_gate!(view(buf, 1:(n * T)), y, n, R, off, T)
+        got = Array(buf)
+        ref = [Float64(ah[t * n + r + 1]) / (1 + exp(-Float64(yh[t * R + off + r + 1]))) for t in 0:(T - 1) for r in 0:(n - 1)]
+        @test all(abs.(got[1:(n * T)] .- ref) .<= 7 * eps(Float32) / 2 .* abs.(ref) .+ floatmin(Float32))
+        @test all(==(7.0f0), got[(n * T + 1):end])
+        @test Array(y) == yh
+    end
+    a, y = devzeros(Float32, 8), devzeros(Float32, 8)
+    @test_throws "gate rows 3:6 are not within a column of 4" sigmoid_gate!(a, y, 4, 4, 2, 2)
+    @test_throws "a has 8 values, the gate covers 12" sigmoid_gate!(a, devzeros(Float32, 24), 4, 8, 0, 3)
+    @test_throws "y has 8 values, 3 columns of 4 need 12" sigmoid_gate!(devzeros(Float32, 12), y, 4, 4, 0, 3)
+end
+
 @testitem "chunk operations: residual_norm! over columns, attn_heads! over positions, chunk_attention!" setup = [Dev] begin
     using AnviLLM, Random
     using AnviLLM: chunk_attention!

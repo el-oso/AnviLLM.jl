@@ -2789,6 +2789,34 @@ end
 @inline sigmoid(x) = 1.0f0 / (1.0f0 + exp(-x))
 @inline silu(x) = x * sigmoid(x)
 @inline silu_glu(g, u) = silu(g) * u
+
+# `a[r + 1, t + 1] *= sigmoid(y[off + r + 1, t + 1])` over the `total = n * T` values of `a` (`n` rows), `y`'s columns
+# holding `R` values. Threads past `total` pad the grid and do nothing.
+@kernel function sigmoid_gate_kernel!(a, y, n, R, off, total)
+    i = @index(Global, Linear) - 1
+    if i < total
+        t, r = divrem(i, n)
+        a[i + 1] *= sigmoid(y[t * R + off + r + 1])
+    end
+end
+
+"""
+    sigmoid_gate!(a, y, n, R, off, T)
+
+Multiply the `n × T` values of `a` (column-major, the first `n * T` elements) by `sigmoid` of rows
+`off + 1:off + n` of the `T` columns of `R` values in `y`. A broadcast over the same values launches one lane per
+value, which at 4096 rows and 16 columns is a multiple of 65536 lanes; this grid goes through `padded_groups`.
+"""
+function sigmoid_gate!(a, y, n, R, off, T)
+    total = n * T
+    0 <= off && off + n <= R || throw(ArgumentError(lazy"gate rows $(off + 1):$(off + n) are not within a column of $R"))
+    length(a) >= total || throw(DimensionMismatch(lazy"a has $(length(a)) values, the gate covers $total"))
+    length(y) >= R * T || throw(DimensionMismatch(lazy"y has $(length(y)) values, $T columns of $R need $(R * T)"))
+    iszero(total) && return a
+    wg = 256
+    sigmoid_gate_kernel!(get_backend(a), wg)(a, y, n, R, off, total; ndrange = wg * padded_groups(cld(total, wg), wg))
+    return a
+end
 # As ggml's softplus: log(1 + exp(x)), x itself above 20.
 @inline softplus(x) = x > 20.0f0 ? x : log1p(exp(x))
 
