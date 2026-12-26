@@ -33,17 +33,47 @@ other weight is Q4_K. In Q8_0 every weight, including `token_embd` and `output`,
 
 ## Measured (galen, 2026-12-26)
 
-| Job | Run time | peak_mib |
-|---|---|---|
-| sha256 of the 8.2 GB BF16 file (matches the Hugging Face LFS oid) | 17 s | 2048 |
-| `build_llamacpp_galen.sh cpu` (208 steps, -j 6) | 140 s | 4090 |
-| `build_llamacpp_galen.sh hip` (380 steps, -j 6) | 367 s | 2016 |
-| `quantize.jl`: Q8_0 55 s, Q4_K_M 88 s (pinned to six cores) | 146 s | 6144 |
+Each job's written estimate and timeout (estimate + 25 %) next to the measured time. A dash means the job ran without a
+written estimate.
 
-Reference runs (`llama-completion -p "The capital of France is" -n 16 -c 2048 --temp 0 -no-cnv`, six threads on the CPU
-build; with the default context of 262 144 positions the k = 4 run was killed at a 10 GiB cap; with `-c 2048` both runs peak at 4.8 GiB):
+| Job | Estimate / timeout | Run time | peak_mib |
+|---|---|---|---|
+| sha256 of the 8.2 GB BF16 file (matches the Hugging Face LFS oid) | - / - | 17 s | 2048 |
+| `Pkg.resolve` + precompile of `bench` | 4 min / 5 min | 142 s | 3400 |
+| `build_llamacpp_galen.sh cpu` (208 steps, -j 6) | 15 min / 19 min | 140 s | 4090 |
+| `build_llamacpp_galen.sh hip` (380 steps, -j 6) | 3 x 140 s = 420 s / 525 s | 367 s | 2016 |
+| `quantize.jl`: Q8_0 55 s, Q4_K_M 88 s (pinned to six cores) | 240 s / 300 s | 146 s | 6144 |
+| CPU reference, k = 1 and k = 4, `-c 2048` | 25 s / 31 s per run | 12 s | 336 |
+| HIP reference, k = 1 and k = 4, `-ngl 99`, under `gpu_safe.sh` | 70 s / 40 s per run | 8 s | 20 |
+| `fetch.sh --probe`: 100 MiB range | - / - | 3 s | 12 |
 
-| Build | k (`--override-kv dory2.num_loops=int:k`) | Prompt tok/s | Decode tok/s |
+The quantize estimate is not derived from a disk measurement: its compute rate was unknown, and the estimate was a guess
+that the first run replaced. Disk throughput on the same disk (ext4, `anvillm-scratch`), measured afterwards: a 2 GiB
+write with `conv=fdatasync` ran at 153 MB/s (14.1 s), and a 2 GiB sequential read of a file that had not been read
+recently ran at 525 MB/s (4.1 s; `iflag=direct` fails with "Invalid input" on this disk). Hashing the BF16 file took
+17 s, about 485 MB/s.
+
+`fetch.sh` probes the first 100 MiB of the download URL before downloading. On galen the probe ran at 40.4 MB/s, which
+gives an estimate of 204 s and a timeout of 255 s for the full file. The BF16 file was already on disk, so the full
+download has no measured time. `fetch.sh` on the complete file runs only the size and sha256 check (rc 0); with a wrong
+`EXPECT_SHA` it fails (nonzero rc).
+
+## Reference runs
+
+`llama-completion -p "The capital of France is" -n 16 -c 2048 --temp 0 -t 6 -no-cnv --override-kv dory2.num_loops=int:k`.
+`-c 2048` is needed: with the default context of 262 144 positions the k = 4 run exceeds the 10 GiB memory cap of the
+job. `-v` prints the metadata; the override and the resulting layer count (28 + 24 k virtual layers) read:
+
+```
+cpu_k1: validate_override: Using metadata override (  int) 'dory2.num_loops' = 1
+cpu_k1: print_info: n_layer               = 52
+cpu_k4: validate_override: Using metadata override (  int) 'dory2.num_loops' = 4
+cpu_k4: print_info: n_layer               = 124
+```
+
+(The file's own value is `dory2.num_loops u32 = 4`; the dump notes that overrides do not apply to the dump itself.)
+
+| Build | k | Prompt tok/s | Decode tok/s |
 |---|---|---|---|
 | build-cpu | 1 | 23.3 | 4.78 |
 | build-cpu | 4 | 10.2 | 2.13 |

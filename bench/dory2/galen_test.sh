@@ -8,5 +8,6 @@ export ANVILLM_TEST_FILE=$1 ANVILLM_TEST_ONLY=$2
 export ANVILLM_TEST_BACKEND=${ANVILLM_TEST_BACKEND:-amdgpu}
 export PASSENV="ANVILLM_TEST_BACKEND ANVILLM_TEST_FILE ANVILLM_TEST_ONLY"
 cd "$(dirname "$0")/../.."
-exec "$HOME/Documents/claude/anvillm-scratch/gpu_safe.sh" "$4" timeout -k 30 "$3" \
+"$HOME/Documents/claude/anvillm-scratch/gpu_safe.sh" "$4" timeout -k 30 "$3" \
     julia +1.13 --project=. -e 'using Pkg; Pkg.test()'
+rc=$?; echo rc=$rc; exit $rc
