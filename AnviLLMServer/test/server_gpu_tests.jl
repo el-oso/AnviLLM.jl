@@ -1053,7 +1053,7 @@ end
     end
 end
 
-@testitem "draft head under a constraint: speculative sampling takes the tokens a constraint allows, with llama.cpp's rule" begin
+@testitem "draft head under a constraint: speculative sampling takes the tokens a constraint allows, with llama.cpp's rule" skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
     using AnviLLM, AMDGPU
     const A = AnviLLM
 
@@ -1153,7 +1153,7 @@ end
     end
 end
 
-@testitem "draft head under a constraint: filters, a trigger inside a cycle, an end token among the proposals, q = 0" begin
+@testitem "draft head under a constraint: filters, a trigger inside a cycle, an end token among the proposals, q = 0" skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
     using AnviLLM, AMDGPU
     const A = AnviLLM
 
