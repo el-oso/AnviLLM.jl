@@ -6,10 +6,13 @@
 # The protocol is that of bench/nano/speed_mtp.jl: the first 1K and 8K tokens of src/model.jl ("same-prompt") and of
 # src/offload.jl ("other-prompt"), then three passes of 64 decoded tokens, pass 1 discarded. The states launch directly
 # (`graphs = false`), so every break is a direct one and its wait is the host's (`wait_layer_ns`). `MTP=1` loads the model
-# with `expert_mtp = true` and adds one `cycleN` cell: a speculator with N = NMAX drafts per cycle (default 2, the server's)
+# with `expert_mtp = true` and adds one `cycleN` cell: a speculator with N = NMAX drafts per cycle (default 2)
 # on the same-prompt 1K text, three passes of 64 tokens, one row per cycle; the calibration must have counted the head's
-# experts with the same NMAX. The model is loaded with `trace_experts = true`, which also keeps the times
-# of each read from the disk tier.
+# experts with the same NMAX. CHAT_IDS, a file of whitespace-separated token ids (a rendered chat prompt), adds the plain
+# cell "chat" and, with MTP=1, the cell "cycleN chat". CAL=1 reads the calibration beside the model, CAL=0 (the default)
+# none, and any other value is the path of the calibration file. Each pass after the first prints, per emitted token, the
+# demanded disk reads, their `pread` and total times, and the wall time. The model is loaded with
+# `trace_experts = true`, which also keeps the times of each read from the disk tier.
 #
 # Written to OUT (default bench/results/miss_attrib/mtpMTP), one file each:
 #   steps.csv  one row per token (per cycle in `cycleN`) and routed layer, and a row with layer -1 holding the token's
@@ -93,7 +96,7 @@ function write_trace(io, cell, pass, trace, E)
 end
 
 # A pass's totals per token, printed.
-function summary(cell, pass, s, ntok)
+function summary(cell, pass, s, ntok, wall_ns)
     pt(x) = x / ntok
     causes = join((@sprintf("%s %.2f", n, pt(sum(s.miss_cause[:, i]))) for (i, n) in enumerate(CAUSES)), ", ")
     sayf(
@@ -104,6 +107,7 @@ function summary(cell, pass, s, ntok)
         m(f) = sum(f, s.reads) / length(s.reads) / 1.0e6
         sayf("%s pass %d disk reads %d: mean queue %.3f ms, pread %.3f ms, upload %.3f ms, total %.3f ms", cell, pass, length(s.reads), m(r -> r.queue_ns), m(r -> r.pread_ns), m(r -> r.upload_ns), m(r -> r.total_ns))
     end
+    sayf("%s pass %d demanded disk reads %.2f per token, their pread %.2f ms per token, their total %.2f ms per token; wall %.2f ms per token", cell, pass, count(r -> r.demand, s.reads) / ntok, sum(r -> r.demand ? r.pread_ns : 0, s.reads) / ntok / 1.0e6, sum(r -> r.demand ? r.total_ns : 0, s.reads) / ntok / 1.0e6, wall_ns / ntok / 1.0e6)
     nh = s.demand_host
     nh > 0 && sayf("%s pass %d host-memory demanded uploads: mean %.3f ms", cell, pass, s.lat_ns[AnviLLM.MISS_HOST, 2] / nh / 1.0e6)
     return nothing
@@ -115,12 +119,13 @@ function passes(io, cell, m, step)
     for pass in 1:PASSES
         reset_offload_stats!(m)
         empty!(off.trace)
-        emitted, i = 0, 0
+        emitted, i, wall_ns = 0, 0, 0
         a = offload_stats(m)
         while emitted < N
             t0 = time_ns()
             emitted += step()
             wall = time_ns() - t0
+            wall_ns += wall
             b = offload_stats(m)
             step_rows(io.steps, cell, pass, i, a, b, wall)
             a, i = b, i + 1
@@ -129,7 +134,7 @@ function passes(io, cell, m, step)
         write_reads(io.reads, cell, pass, s.reads, off.E)
         write_trace(io.trace, cell, pass, off.trace, off.E)
         foreach(flush, io)
-        pass > 1 && summary(cell, pass, s, emitted)
+        pass > 1 && summary(cell, pass, s, emitted, wall_ns)
     end
     return nothing
 end
@@ -137,7 +142,8 @@ end
 function main(path)
     mtp = get(ENV, "MTP", "0") == "1"
     nmax = parse(Int, get(ENV, "NMAX", "2"))
-    cal = get(ENV, "CAL", "0") == "1" ? string(first(splitext(path)), ".experts.toml") : nothing
+    calenv = get(ENV, "CAL", "0")
+    cal = calenv == "1" ? string(first(splitext(path)), ".experts.toml") : calenv == "0" ? nothing : calenv
     mib(k, d) = parse(Int, get(ENV, k, string(d)))
     out = get(ENV, "OUT", joinpath(@__DIR__, "..", "results", "miss_attrib", "mtp$(Int(mtp))"))
     mkpath(out)
@@ -163,6 +169,7 @@ function main(path)
         ("same-prompt", Int32.(tokenize(tok, read(joinpath(src, "model.jl"), String); add_special = false))),
         ("other-prompt", Int32.(tokenize(tok, read(joinpath(src, "offload.jl"), String); add_special = false))),
     )
+    chat = haskey(ENV, "CHAT_IDS") ? parse.(Int32, split(read(ENV["CHAT_IDS"], String))) : nothing
     io = (
         steps = open(joinpath(out, "steps.csv"), "w"), reads = open(joinpath(out, "reads.csv"), "w"),
         trace = open(joinpath(out, "trace.csv"), "w"),
@@ -172,12 +179,17 @@ function main(path)
     csv(io.trace, "cell", "pass", "layer", "expert", "count")
     try
         first_state = true
+        runs = Tuple{String, Vector{Int32}}[]
         for (label, ctx) in (("1K", 1024), ("8K", 8192)), (kind, text) in texts
             length(text) >= ctx + 1 || error("$kind has $(length(text)) tokens; $(ctx + 1) are needed")
-            cell = "$kind $label"
+            push!(runs, ("$kind $label", text[1:ctx]))
+        end
+        isnothing(chat) || push!(runs, ("chat", chat))
+        for (cell, prompt) in runs
+            ctx = length(prompt)
             st = ModelState(m, ROCArray; nctx = ctx + PASSES * N + 16, chunk = 512, graphs = false)
             t = time()
-            prefill!(st, m, text[1:ctx], 0)
+            prefill!(st, m, prompt, 0)
             greedy!(st)
             AMDGPU.synchronize()
             sayf("%s prefill %.1f s", cell, time() - t)
@@ -189,7 +201,7 @@ function main(path)
                 # One recorded step, for the device memory its graph takes.
                 g = ModelState(m, ROCArray; nctx = ctx + 16, chunk = 512, graphs = true)
                 try
-                    prefill!(g, m, text[1:ctx], 0)
+                    prefill!(g, m, prompt, 0)
                     greedy!(g)
                     forward!(g, m, ctx)
                     AMDGPU.synchronize()
@@ -204,28 +216,32 @@ function main(path)
             end
         end
         if mtp
-            text = last(texts[1])[1:1024]
-            nctx = 1024 + 2 * PASSES * N + 16
-            st = ModelState(m, ROCArray; nctx, chunk = 512, graphs = false)
-            ds = AnviLLM.DraftState(head, ROCArray; nctx, chunk = 512)
-            sp = try
-                AnviLLM.Speculator(m, head, st, ds; nmax)
-            catch e
-                refused(e, "the speculator")
-                free_gib("after the refused speculator")
-                nothing
+            cycles = [("cycle$nmax", last(texts[1])[1:1024])]
+            isnothing(chat) || push!(cycles, ("cycle$nmax chat", chat))
+            for (cell, text) in cycles
+                nctx = length(text) + 2 * PASSES * N + 16
+                st = ModelState(m, ROCArray; nctx, chunk = 512, graphs = false)
+                ds = AnviLLM.DraftState(head, ROCArray; nctx, chunk = 512)
+                sp = try
+                    AnviLLM.Speculator(m, head, st, ds; nmax)
+                catch e
+                    refused(e, "the speculator")
+                    free_gib("after the refused speculator")
+                    nothing
+                end
+                if !isnothing(sp)
+                    AnviLLM.start!(sp, text)
+                    AnviLLM.cycle!(sp; nmax)
+                    AMDGPU.synchronize()
+                    free_gib("after the speculator and its first cycle ($cell)")
+                    c0, a0, d0 = sp.cycles, sp.accepted, sp.drafted
+                    passes(io, cell, m, () -> length(AnviLLM.cycle!(sp; nmax)))
+                    sayf("%s: %d cycles, accepted %d of %d drafted", cell, sp.cycles - c0, sp.accepted - a0, sp.drafted - d0)
+                    release!(sp)
+                end
+                foreach(release!, (ds, st))
             end
-            if !isnothing(sp)
-                AnviLLM.start!(sp, text)
-                AnviLLM.cycle!(sp; nmax)
-                AMDGPU.synchronize()
-                free_gib("after the speculator and its first cycle")
-                c0 = sp.cycles
-                passes(io, "cycle$nmax", m, () -> length(AnviLLM.cycle!(sp; nmax)))
-                sayf("cycle$nmax: %d cycles, accepted %d of %d drafted", sp.cycles - c0, sp.accepted, sp.drafted)
-                release!(sp)
-            end
-            foreach(release!, (ds, st, head))
+            release!(head)
         end
     finally
         foreach(close, io)
