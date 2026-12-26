@@ -340,6 +340,29 @@ end
     @test walk_drafts(cand, score; n_min = 3) == Int[]
 end
 
+@testitem "walk_length: the p_min and p_cum stopping rules" begin
+    using AnviLLM: walk_length
+    # Products of the probabilities, exact in Float64: 0.75, 0.375, 0.1875, 0.1875, 0.046875.
+    p = [0.75, 0.5, 0.5, 1.0, 0.25]
+    @test walk_length(p) == 5
+    @test iszero(walk_length(Float64[]; p_min = 0.5, p_cum = 0.5))
+    # p_min: a row exactly at the threshold is kept.
+    @test walk_length(p; p_min = 0.5) == 4
+    @test walk_length(p; p_min = 0.6) == 1
+    @test iszero(walk_length(p; p_min = 0.8))
+    # p_cum: the walk stops before the row that takes the product below it; a product equal to it is kept, and a
+    # row of probability 1 does not lower it.
+    @test walk_length(p; p_cum = 0.375) == 2
+    @test walk_length(p; p_cum = 0.3) == 2
+    @test walk_length(p; p_cum = 0.1875) == 4
+    @test walk_length(p; p_cum = 0.1) == 4
+    @test walk_length(p; p_cum = 0.04) == 5
+    @test iszero(walk_length(p; p_cum = 0.8))
+    # Both: the first row that fails either test stops the walk.
+    @test walk_length(p; p_min = 0.3, p_cum = 0.2) == 2
+    @test walk_length(p; p_min = 0.6, p_cum = 0.1) == 1
+end
+
 @testitem "the Float64 inject and block references agree with a direct computation on a one-layer drafter" setup = [DFlashRef] begin
     using Random
     rng = Xoshiro(2)
@@ -1363,6 +1386,14 @@ end
         @test select_drafts!(drafts, c.ds, n; p_min) == s - 1
         @test drafts[1:(s - 1)] == walk_drafts(cand, score; p_min)
         @test walk_drafts(cand, score; p_min) == walk_drafts(cand, score)[1:(s - 1)]
+        # A `p_cum` between two consecutive products of the chain's probabilities stops after the first of them.
+        cp = cumprod(probs)
+        j = argmax(cp[1:(n - 1)] .- cp[2:n])
+        p_cum = (cp[j] + cp[j + 1]) / 2
+        @test cp[j] - cp[j + 1] > 1.0e-3
+        fill!(drafts, 0)
+        @test select_drafts!(drafts, c.ds, n; p_cum) == j == AnviLLM.walk_length(probs; p_cum)
+        @test drafts[1:j] == walk_drafts(cand, score)[1:j]
         @test select_drafts!(drafts, c.ds, n; p_min = 1.01) == 0
         @test_throws "drafts holds 3 values" select_drafts!(zeros(Int, 3), c.ds, n)
         release!(c.ds)

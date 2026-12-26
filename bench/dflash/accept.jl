@@ -15,7 +15,7 @@
 #            draft with the selector's margin at each of its tokens, prefill and decode times, and the drafting
 #            cycles and accepted drafts. With PREFILL=1, the prefill of the long prompt with injection into the
 #            drafter, twice (the second is reported). With START = s, each prompt is followed by the reference's
-#            first s tokens; P_MIN sets the speculators' `p_min` (0).
+#            first s tokens; P_MIN and P_CUM set the speculators' `p_min` and `p_cum` (0).
 #   compare  (no model) the first drafts and the accepted drafts per cycle against those bench/dflash/llamacpp.jl
 #            recorded for the same files, for information.
 #
@@ -163,8 +163,9 @@ end
 # probabilities (`walk_margins`), read back from the lattice of the block the cycle drafted. The read is a
 # device-to-host copy per cycle.
 const CYCLES = get(ENV, "CYCLES", "0") == "1"
-# The speculators' `p_min`.
+# The speculators' `p_min` and `p_cum`.
 const P_MIN = parse(Float64, get(ENV, "P_MIN", "0"))
+const P_CUM = parse(Float64, get(ENV, "P_CUM", "0"))
 
 function cycle_record(sp, prompt, pos0, k, a, new)
     ds = sp.ds
@@ -196,7 +197,7 @@ function mode_dflash(target, drafter)
     rows = []
     sp = nothing
     for d in DRAFT_MAX
-        sp = Speculator(m, head, st, ds; nmax = d, p_min = P_MIN)
+        sp = Speculator(m, head, st, ds; nmax = d, p_min = P_MIN, p_cum = P_CUM)
         cycles = []
         for p in PROMPTS
             # The decode follows the prompt and the reference's first START tokens.

@@ -58,6 +58,7 @@ mutable struct Speculator{M <: Model, H, S <: ModelState, D, V, I}
     lookup_accepted::Int
     n_min::Int       # a DFlash walk shorter than this (at most the block's drafts) is dropped
     p_min::Float64   # a DFlash walk stops before a token less likely than this
+    p_cum::Float64   # ... or before the token that takes the product of the walk's probabilities below this
     probabilistic::Bool   # a DFlash draft is sampled from the selector's scores, not walked greedily
     prefilled::Bool  # `st.logits` are those of the last position `prefill_prompt!` ran
 end
@@ -78,7 +79,7 @@ function Speculator(m::Model, head::Union{Nothing, DraftHead}, st::ModelState, d
     enable_trail!(st, nmax + 1)
     sp = Speculator(
         m, head, st, ds, Int(nmax), z(Float32, m.output.w.M * (nmax + 1)), z(Float32, hw * (nmax + 1)), z(Float32, hw),
-        z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(mtp_max), 0, 0, 0, 0, 0.0, false, false,
+        z(Int32, nmax + 1), z(Int32, max(nmax, 1)), Int[], 0, 0, 0, 0, nothing, Int[], nothing, lookup, Int(mtp_max), 0, 0, 0, 0, 0.0, 0.0, false, false,
     )
     try
         warm_chunks!(sp)

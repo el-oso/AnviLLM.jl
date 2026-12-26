@@ -48,10 +48,17 @@ end
         @test_throws "needs spec_type" S.read_override(file)
         put(Dict("spec_type" => "ngram-mod", "spec_ngram_mod_n_max" => "many"))
         @test_throws "must be an integer" S.read_override(file)
-        put(Dict("draft_min" => 1, "draft_p_min" => 0.5, "draft_sampling" => "probabilistic"))
-        @test S.read_override(file)["draft_sampling"] == "probabilistic"
+        put(Dict("draft_min" => 1, "draft_p_min" => 0.5, "draft_p_cum" => 0.2, "draft_sampling" => "probabilistic"))
+        o = S.read_override(file)
+        @test o["draft_sampling"] == "probabilistic" && o["draft_p_cum"] == 0.2
         put(Dict("draft_p_min" => 2))
         @test_throws "draft_p_min must be a number from 0 to 1" S.read_override(file)
+        for x in (1.5, -0.1, true, "0.2")
+            put(Dict("draft_p_cum" => x))
+            @test_throws "draft_p_cum must be a number from 0 to 1" S.read_override(file)
+        end
+        put(Dict("draft" => false, "draft_p_cum" => 0.2))
+        @test_throws "draft_p_cum needs a draft file" S.read_override(file)
         put(Dict("draft_sampling" => "beam"))
         @test_throws "draft_sampling must be" S.read_override(file)
         put(Dict("draft" => false, "draft_min" => 1))

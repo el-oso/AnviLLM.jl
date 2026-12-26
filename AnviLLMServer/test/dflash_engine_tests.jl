@@ -438,13 +438,13 @@ end
     @test e.draft_max == 3
 
     # The block options reach the speculator; a draft head or no draft refuses them.
-    over = Dict("draft" => fs.drafter, "draft_min" => 1, "draft_p_min" => 0.5, "draft_sampling" => "probabilistic")
+    over = Dict("draft" => fs.drafter, "draft_min" => 1, "draft_p_min" => 0.5, "draft_p_cum" => 0.25, "draft_sampling" => "probabilistic")
     e = entry(fs, over)
-    @test e.draft_options == (; draft_min = 1, draft_p_min = 0.5, draft_sampling = :probabilistic)
+    @test e.draft_options == (; draft_min = 1, draft_p_min = 0.5, draft_p_cum = 0.25, draft_sampling = :probabilistic)
     engine = S.load_engine(e; chunk = 8, free = () -> 1 << 40)
     try
         sp = engine.draft.speculator
-        @test (sp.n_min, sp.p_min, sp.probabilistic) == (1, 0.5, true)
+        @test (sp.n_min, sp.p_min, sp.p_cum, sp.probabilistic) == (1, 0.5, 0.25, true)
     finally
         close(engine)
     end
@@ -453,6 +453,7 @@ end
         engine = S.load_engine(entry(fs, over); chunk = 8, free = () -> 1 << 40)
         try
             @test engine.draft.speculator.p_min == want
+            @test engine.draft.speculator.p_cum == S.DFLASH_P_CUM
         finally
             close(engine)
         end
