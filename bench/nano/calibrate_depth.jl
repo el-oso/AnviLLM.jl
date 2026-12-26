@@ -1,0 +1,93 @@
+# Expert counts of Mistral 5 Nano decoding at depth into held-out source code, and how they would place a recorded run's
+# lookups against the model's calibration file.
+#
+#   STATIC_MIB=20480 CACHE_MIB=4096 HOST_MIB=11264 CAL=1 TRACE=steps/trace.csv julia -t 4 --project=bench \
+#       bench/nano/calibrate_depth.jl MODEL.gguf
+#
+# For each of TEXTS (default src/dflash.jl, src/tokenizer.jl, src/ops.jl; none of them is a text of
+# bench/nano/speed_mtp.jl or miss_attrib.jl) and each depth of DEPTHS (default 1024 and 8192): a prefill of the first
+# `depth` tokens, then NTOKENS (default 512) greedy decode steps with the model's expert tallies on. Only the decode steps
+# are counted. The counts are written as a calibration file to OUT (default
+# bench/results/calibrate_depth/MODEL.experts.toml), without head rows.
+#
+# With TRACE, a trace.csv of bench/nano/miss_attrib.jl (lookups per layer and expert of every pass), the lookups of the
+# trace's passes 2 and 3 are placed by `simulate_tiers` at STATIC_MIB and HOST_MIB under the calibration file beside the
+# model (old) and under the new counts (new), and the lookups per tier are printed for both.
+using AnviLLM, GGUFForge, AMDGPU, Printf
+
+say(args...) = (println(args...); flush(stdout))
+sayf(f, args...) = say(Printf.format(Printf.Format(f), args...))
+
+function read_trace(path, L, E)
+    t = zeros(Int, L, E)
+    for line in Iterators.drop(eachline(path), 1)
+        cell, pass, layer, expert, count = split(line, ",")
+        parse(Int, pass) > 1 && (t[parse(Int, layer) + 1, parse(Int, expert) + 1] += parse(Int, count))
+    end
+    return t
+end
+
+function main(path)
+    t0 = time()
+    mib(k, d) = parse(Int, get(ENV, k, string(d)))
+    static, host = mib("STATIC_MIB", 20480), mib("HOST_MIB", 11264)
+    cal = get(ENV, "CAL", "0") == "1" ? AnviLLM.calibration_path(path) : nothing
+    ntokens = parse(Int, get(ENV, "NTOKENS", "512"))
+    depths = parse.(Int, split(get(ENV, "DEPTHS", "1024,8192"), ","))
+    src = joinpath(@__DIR__, "..", "..", "src")
+    texts = split(get(ENV, "TEXTS", "dflash.jl,tokenizer.jl,ops.jl"), ",")
+    out = get(ENV, "OUT", joinpath(@__DIR__, "..", "results", "calibrate_depth", basename(AnviLLM.calibration_path(path))))
+    mkpath(dirname(out))
+    f = read_gguf(path)
+    tok = GGUFTokenizer(f)
+    ids = Dict(name => Int32.(tokenize(tok, read(joinpath(src, name), String); add_special = false)) for name in texts)
+    for (name, v) in ids
+        length(v) >= maximum(depths) || error("$name has $(length(v)) tokens; $(maximum(depths)) are needed")
+    end
+    m = load_model(
+        f, ROCArray; nctx = maximum(depths) + ntokens + 16, expert_cache_mib = mib("CACHE_MIB", 4096),
+        expert_static_mib = static, expert_host_mib = host, expert_calibration = cal,
+    )
+    AMDGPU.synchronize()
+    sayf("load %.1f s", time() - t0)
+    blocks = AnviLLM.moe_blocks(m)
+    counts = zeros(Int, length(blocks), blocks[1].router.M)
+    for name in texts, depth in depths
+        t = time()
+        st = ModelState(m, ROCArray; nctx = depth + ntokens + 16, chunk = 512, graphs = false)
+        try
+            prefill!(st, m, ids[name][1:depth], 0)
+            greedy!(st)
+            foreach(b -> AnviLLM.count_experts!(b, true), blocks)
+            for i in 0:(ntokens - 1)
+                forward!(st, m, depth + i)
+                greedy!(st)
+            end
+            for (l, b) in enumerate(blocks)
+                counts[l, :] .+= AnviLLM.expert_counts(b)
+            end
+        finally
+            foreach(b -> AnviLLM.count_experts!(b, false), blocks)
+            release!(st)
+        end
+        sayf("counted %s at %d: %d tokens in %.1f s (prefill included); total %d", name, depth, ntokens, time() - t, sum(counts))
+    end
+    AnviLLM.write_calibration(out, f, counts)
+    say("wrote ", out)
+    if haskey(ENV, "TRACE")
+        _, tensors = AnviLLM.expert_layers(f)
+        E = size(counts, 2)
+        bytes = [(length(t[1][1]) + length(t[2][1]) + length(t[3][1])) ÷ E for t in tensors]
+        trace = read_trace(ENV["TRACE"], size(counts)...)
+        old = AnviLLM.read_calibration(AnviLLM.calibration_path(path), f; model_path = path)
+        for (label, c) in (("old", old), ("new", counts))
+            s = AnviLLM.simulate_tiers(trace, c, bytes, static << 20, host << 20)
+            n = s.static + s.host + s.disk
+            sayf("SIMULATE %s: static %d host %d disk %d of %d lookups (disk %.2f%%)", label, s.static, s.host, s.disk, n, 100 * s.disk / n)
+        end
+    end
+    sayf("total %.1f s", time() - t0)
+    return release!(m)
+end
+
+main(ARGS[1])
