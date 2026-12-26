@@ -33,4 +33,4 @@ main() {
     echo "$sha  $name" | (cd "$dir" && sha256sum --check -)
 }
 
-rc=0; main "$@" || rc=$?; echo rc=$rc; exit $rc
+set +e; (set -e; main "$@"); rc=$?; echo rc=$rc; exit $rc

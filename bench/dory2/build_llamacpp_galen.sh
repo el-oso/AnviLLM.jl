@@ -23,4 +23,4 @@ cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF
 cmake --build "$build" --target llama-completion llama-server llama-tokenize llama-quantize -j 6
 ls -l "$build"/bin/llama-{completion,server,tokenize,quantize}
 }
-rc=0; main "$@" || rc=$?; echo rc=$rc; exit $rc
+set +e; (set -e; main "$@"); rc=$?; echo rc=$rc; exit $rc
