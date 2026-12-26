@@ -2,13 +2,16 @@
 # updates of a `dk × dv` state per head (llama.cpp's `build_gdp` and its gated delta net op).
 
 """
-    HDNSpec(; heads = 24, dk = 128, dv = 64, r = 3, conv = 4, eps_l2 = 1f-6, eps_norm, decay_min = 0f0)
+    HDNSpec(; heads = 24, kheads = heads, dk = 128, dv = 64, r = 3, conv = 4, eps_l2 = 1f-6, eps_norm, decay_min = 0f0, norm_group = dv)
 
 The shape of a [`HouseholderDeltaNet`](@ref): `heads` heads of key size `dk` and value size
 `dv <= dk`, `r` updates per token, a convolution of `conv` taps over
 `heads * (dk + r * (dk + dv))` channels laid out as the queries `[head][dk]`, the keys
 `[update][head][dk]` and the values `[update][head][dv]`. `eps_l2` is added to the squared norm
 of a query or key (`x / sqrt(sum(x²) + eps_l2)`); `eps_norm` is the per-head RMS norm's epsilon.
+`kheads` (a divisor of `heads`) key heads serve the value heads in groups, and the output norm
+normalizes groups of `norm_group` values. The layer code supports `kheads = heads` and
+`norm_group = dv` only.
 
 `ssm_a` is stored negative in the GGUF (a layer's values lie in about `-2550 .. -7e-6`), so the
 decay of the first update is `exp(softplus(alpha + dt_bias) * a)` with no further sign change.
@@ -18,6 +21,7 @@ llama.cpp then reads `0` and does not clamp. A negative `decay_min` clamps the e
 """
 Base.@kwdef struct HDNSpec
     heads::Int = 24
+    kheads::Int = heads
     dk::Int = 128
     dv::Int = 64
     r::Int = 3
@@ -25,6 +29,7 @@ Base.@kwdef struct HDNSpec
     eps_l2::Float32 = 1.0f-6
     eps_norm::Float32
     decay_min::Float32 = 0.0f0
+    norm_group::Int = dv
 end
 
 hdn_channels(S::HDNSpec) = S.heads * (S.dk + S.r * (S.dk + S.dv))
@@ -65,6 +70,7 @@ struct HouseholderDeltaNet{Q <: QWeight, K <: QWeight, U <: QWeight, G <: QWeigh
         S = spec
         S.dv <= S.dk || throw(ArgumentError(lazy"the values (dv = $(S.dv)) are padded to the keys, so dv must not exceed dk = $(S.dk)"))
         S.conv >= 2 || throw(ArgumentError(lazy"convolution width $(S.conv) must be at least 2"))
+        (S.kheads == S.heads && S.norm_group == S.dv) || throw(ArgumentError(lazy"the layer supports kheads = heads and norm_group = dv only; the spec has kheads = $(S.kheads) of $(S.heads) heads and norm_group = $(S.norm_group)"))
         n = wq.K
         for (name, w, rows) in (
                 ("wq", wq, S.heads * S.dk), ("wk", wk, S.r * S.heads * S.dk), ("wv", wv, S.r * S.heads * S.dv),
