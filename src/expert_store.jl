@@ -327,6 +327,15 @@ function assign_tiers(counts::AbstractMatrix{<:Integer}, bytes::AbstractVector{<
     return tier
 end
 
+# The lookups `trace[l, e]` (calls of a run) that each tier would serve if the tiers were ranked by `counts`, as
+# `(; static, host, disk)`: how a calibration would place a run's experts, for comparing calibrations on the same run.
+function simulate_tiers(trace::AbstractMatrix{<:Integer}, counts::AbstractMatrix{<:Integer}, bytes::AbstractVector{<:Integer}, static_bytes::Integer, host_bytes::Integer)
+    axes(trace) == axes(counts) || throw(DimensionMismatch(lazy"the trace is $(size(trace)), the counts $(size(counts))"))
+    tier = assign_tiers(counts, bytes, static_bytes, host_bytes)
+    served(t) = sum(trace[i] for i in eachindex(trace, tier) if tier[i] == t; init = 0)
+    return (; static = served(TIER_STATIC), host = served(TIER_HOST), disk = served(TIER_DISK))
+end
+
 function ExpertStore(f::GGUFForge.GGUFFile, counts::AbstractMatrix{<:Integer}; backend, vram_static_bytes::Integer, host_bytes::Integer, staging::Integer = 8, mtp::Bool = false)
     vram_static_bytes >= 0 && host_bytes >= 0 || throw(ArgumentError("the static and host tiers cannot have negative sizes"))
     staging >= 1 || throw(ArgumentError(lazy"staging = $staging buffers; at least one is needed"))
