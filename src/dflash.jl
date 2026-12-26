@@ -242,7 +242,7 @@ function dflash_attention(f::GGUFForge.GGUFFile, p::AbstractString, loader)
     _, _, fmt, K, _ = first(layouts)
     if !all(l -> l[3] === fmt && l[4] == K, layouts)
         q, k, v = map(n -> QWeight(f, n, loader), names)
-        return (; q, k, v = k, qkv = nothing, kv = nothing)
+        return (; q, k, v, qkv = nothing, kv = nothing)
     end
     qkv = only(projections(f, names, loader))
     nq, nk, nv = map(l -> l[5], layouts)
