@@ -12,6 +12,10 @@
     @test [AnviLLM.dory2_cache_slot(p, 2, il, :last_loop) for il in 0:9] == [0, 1, 2, 3, 4, 5, 6, 4, 8, 9]
     @test [AnviLLM.dory2_cache_slot(p, 2, il, :per_loop) for il in 0:9] == 0:9
     @test [AnviLLM.dory2_cache_slot(p, 1, il, :last_loop) for il in 0:6] == 0:6
+    # k = 3: the recurrent attention (physical 4, virtual 4, 7 and 10) shares slot 4 under last_loop.
+    @test [AnviLLM.dory2_cache_slot(p, 3, il, :last_loop) for il in 0:12] == [0, 1, 2, 3, 4, 5, 6, 4, 8, 9, 4, 11, 12]
+    @test [AnviLLM.dory2_cache_slot(p, 3, il, :per_loop) for il in 0:12] == 0:12
+    @test_throws "expected :per_loop or :last_loop" AnviLLM.dory2_cache_slot(p, 2, 0, :lastloop)
 
     # The dory2.* keys of NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_0.gguf, read from its header; the contract adds the optional vocab_size.
     real = [
@@ -24,6 +28,11 @@
     @test sort(AnviLLM.DORY2_KEYS) == sort(["dory2." * k for k in real] ∪ ["dory2.vocab_size"])
     f = AnviLLM.dory2_synthetic_gguf()
     @test sort(filter(startswith("dory2."), collect(keys(f.metadata)))) == sort(AnviLLM.DORY2_KEYS)
+    # llama.cpp defaults head_count_kv to head_count and key_length, value_length to embedding_length / head_count.
+    md = copy(f.metadata)
+    foreach(k -> delete!(md, "dory2.attention." * k), ("head_count_kv", "key_length", "value_length"))
+    q = AnviLLM.dory2_params(md)
+    @test (q.nkv, q.hd) == (4, 64)
     # Without vocab_size the vocabulary is the tokenizer's.
     md = copy(f.metadata)
     delete!(md, "dory2.vocab_size")
@@ -75,6 +84,12 @@ end
     refused("one value for all layers", "dory2.attention.head_count" => UInt32[4, 4])
     refused("not \"dory2\"", "general.architecture" => "qwen35")
     refused("overflow", "dory2.ssm.inner_size" => UInt32(0x7fff_fff0), "dory2.ssm.time_step_rank" => UInt32(4))
+    # Products of 32-bit values that wrap in 64-bit signed arithmetic still overflow 32 bits.
+    refused(
+        "ssm.householder_count = 1, ssm.inner_size = 3221225472, ssm.group_count = 1073741824, ssm.state_size = 4294967295",
+        "dory2.ssm.group_count" => UInt32(2^30), "dory2.ssm.time_step_rank" => UInt32(3 * 2^30), "dory2.ssm.inner_size" => UInt32(3 * 2^30),
+        "dory2.ssm.state_size" => UInt32(2^32 - 1), "dory2.ssm.householder_count" => UInt32(1), "dory2.ssm.conv_kernel" => UInt32(2),
+    )
     @test_throws "dory2.loop_foo" AnviLLM.dory2_params(merge(base, Dict("dory2.loop_foo" => UInt32(1))))
     @test_throws "per_loop or last_loop" AnviLLM.dory2_params(merge(base, Dict("dory2.recurrent_kv_cache_mode" => "every_loop")))
     @test_throws "has 6 characters" AnviLLM.dory2_synthetic_gguf(pattern = "M*M-*-")
@@ -150,4 +165,15 @@ end
     @test bytes(r, "blk.2.attn_q.weight") == bytes(a, "blk.2.attn_q.weight")
     small = AnviLLM.dory2_synthetic_gguf(ninput = 1, nrec = 2, nout = 1, pattern = "M*-M", loops = 3, kv_mode = "last_loop")
     @test AnviLLM.dory2_params(small.metadata).physical == [0, 1, 2, 1, 2, 1, 2, 3]
+end
+
+@testitem "HouseholderDeltaNet refuses grouped key heads and grouped norms until the layer supports them" begin
+    using AnviLLM
+
+    fmt = AnviLLM.quant_format(:Float32)
+    w = AnviLLM.QWeight(zeros(Float32, 256), fmt, 16, 16)
+    v = zeros(Float32, 4)
+    layer(spec) = AnviLLM.HouseholderDeltaNet(spec, w, w, w, w, w, w, v, v, v, v, w)
+    @test_throws "kheads = heads and norm_group = dv only" layer(AnviLLM.HDNSpec(; heads = 4, kheads = 2, dk = 64, dv = 32, eps_norm = 1.0f-5))
+    @test_throws "kheads = heads and norm_group = dv only" layer(AnviLLM.HDNSpec(; heads = 4, dk = 64, dv = 32, eps_norm = 1.0f-5, norm_group = 64))
 end

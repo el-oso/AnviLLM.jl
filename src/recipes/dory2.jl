@@ -65,6 +65,7 @@ dory2_virtual(p::Dory2Params, k::Integer) = dory2_virtual(p.ninput, p.nrec, p.no
 # The cache slot of the 0-based virtual layer `il` at `k` loops (llama.cpp's `cache_layer`): the physical block for an
 # attention layer of the recurrent blocks under `:last_loop`, so every loop shares its KV, else `il` itself.
 function dory2_cache_slot(p::Dory2Params, k::Integer, il::Integer, kv_mode::Symbol)
+    kv_mode in (:per_loop, :last_loop) || throw(ArgumentError(lazy"kv_mode is $(repr(kv_mode)); expected :per_loop or :last_loop"))
     virt = dory2_virtual(p, k)
     phys = virt[firstindex(virt) + il]
     # The pattern holds ASCII only (checked when it is read), so a byte offset indexes a block.
@@ -87,8 +88,9 @@ function dory2_params(md::AbstractDict)
         positive && iszero(v) && dory2_fail("$key must not be zero")
         return Int(v)
     end
-    # The attention shape is one value for every layer.
-    function scalar(key)
+    # The attention shape is one value for every layer; `default` stands for a key the file lacks.
+    function scalar(key, default = nothing)
+        isnothing(default) || haskey(md, key) || return default
         v = value(key)
         v isa AbstractVector && dory2_fail("$key has $(length(v)) values; this recipe reads one value for all layers")
         return uint(key)
@@ -110,7 +112,7 @@ function dory2_params(md::AbstractDict)
     iszero(loops) && dory2_fail("dory2.num_loops must not be zero")
     iszero(max_loops) && dory2_fail("dory2.loop_conditioning.max_loops must not be zero")
     nphys = ninput + nrec + nout
-    nvirtual = ninput + nrec * loops + nout
+    nvirtual = Int128(ninput) + Int128(nrec) * loops + nout
     nvirtual <= DORY2_MAX_LAYERS || dory2_fail("dory2.num_loops = $loops gives $nvirtual virtual layers; at most $DORY2_MAX_LAYERS")
     nphys == nall || dory2_fail("dory2.input_layer_count + dory2.recurrent_layer_count + dory2.output_layer_count = $nphys, dory2.block_count = $nall")
     length(pattern) == nphys || dory2_fail("dory2.layer_pattern has $(length(pattern)) characters; the layer counts give $nphys")
@@ -120,12 +122,14 @@ function dory2_params(md::AbstractDict)
     ncond <= n || dory2_fail("dory2.loop_conditioning.hidden_size = $ncond exceeds dory2.embedding_length = $n")
     rank <= n || dory2_fail("dory2.loop_adapter_rank = $rank exceeds dory2.embedding_length = $n")
 
-    nh, nkv, ff = scalar("dory2.attention.head_count"), scalar("dory2.attention.head_count_kv"), scalar("dory2.feed_forward_length")
-    hd, hdv = scalar("dory2.attention.key_length"), scalar("dory2.attention.value_length")
+    # Like llama.cpp, head_count_kv defaults to head_count and key_length and value_length to embedding_length ÷ head_count.
+    nh, ff = scalar("dory2.attention.head_count"), scalar("dory2.feed_forward_length")
+    nkv = scalar("dory2.attention.head_count_kv", nh)
+    hd, hdv = scalar("dory2.attention.key_length", iszero(nh) ? 0 : n ÷ nh), scalar("dory2.attention.value_length", iszero(nh) ? 0 : n ÷ nh)
     hv, hk, sk = uint("dory2.ssm.time_step_rank"), uint("dory2.ssm.group_count"), uint("dory2.ssm.state_size")
     inner, m, conv = uint("dory2.ssm.inner_size"), uint("dory2.ssm.householder_count"), uint("dory2.ssm.conv_kernel")
     eps = value("dory2.attention.layer_norm_rms_epsilon")
-    (eps isa Real && eps > 0 && isfinite(eps)) || dory2_fail("dory2.attention.layer_norm_rms_epsilon = $(repr(eps)) must be positive and finite")
+    (eps isa AbstractFloat && eps > 0 && isfinite(eps)) || dory2_fail("dory2.attention.layer_norm_rms_epsilon = $(repr(eps)) must be positive and finite")
     (iszero(nh) || iszero(nkv)) && dory2_fail("dory2.attention.head_count and head_count_kv must not be zero")
     iszero(nh % nkv) || dory2_fail("dory2.attention.head_count = $nh is not a multiple of head_count_kv = $nkv")
     iszero(ff) && dory2_fail("dory2.feed_forward_length must not be zero")
@@ -136,8 +140,10 @@ function dory2_params(md::AbstractDict)
     iszero(sk) && dory2_fail("dory2.ssm.state_size must not be zero")
     (iszero(m) || m > 16) && dory2_fail("dory2.ssm.householder_count = $m must be in 1:16")
     conv >= 2 || dory2_fail("dory2.ssm.conv_kernel = $conv must be at least 2")
-    conv_dim = m * inner + (m + 1) * hk * sk
-    (conv_dim <= typemax(UInt32) ÷ (conv - 1) && sk * inner <= typemax(UInt32)) || dory2_fail("the recurrent state dimensions overflow 32 bits")
+    # Wide arithmetic: the products of 32-bit values must not wrap before they are compared.
+    conv_dim = Int128(m) * inner + Int128(m + 1) * hk * sk
+    conv_dim <= typemax(UInt32) ÷ (conv - 1) || dory2_fail("the convolution state overflows 32 bits: ssm.householder_count = $m, ssm.inner_size = $inner, ssm.group_count = $hk, ssm.state_size = $sk, ssm.conv_kernel = $conv")
+    Int128(sk) * inner <= typemax(UInt32) || dory2_fail("the recurrent state overflows 32 bits: ssm.state_size = $sk, ssm.inner_size = $inner")
 
     nvocab = if haskey(md, "dory2.vocab_size")
         uint("dory2.vocab_size"; positive = true)
