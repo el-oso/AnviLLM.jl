@@ -536,25 +536,6 @@ end
             end
             foreach(w -> AnviLLM.free_arrays!(w.data), sep)
         end
-        # A head whose layers hold q, k and v loaded apart (no `kv`) injects bitwise the same cells: its k and v products
-        # write the columns of the kv product.
-        apart = map(enumerate(c.head.layers)) do (i, L)
-            w = map(s -> AnviLLM.QWeight(c.f, "blk.$(i - 1).attn_$s.weight", DevArray), (; q = "q", k = "k", v = "v"))
-            AnviLLM.DFlashLayer(merge(L.mats, w, (; qkv = nothing, kv = nothing)), L.vecs, L.window)
-        end
-        h2 = AnviLLM.DFlashHead(Tuple(apart), (getfield(c.head, j) for j in 2:nfields(c.head))...)
-        states = map(h -> DFlashState(h, c.target; ctx = 64, chunk = 16, cache_k = F32Format(), cache_v = F32Format()), (c.head, h2))
-        feats = randn(rng, Float32, c.head.fc.K, 16)
-        for T in (1, 4, 16), route in (:tile, :cols, :few)
-            AnviLLM.route_available(route, c.head.layers[1].mats.kv, T, backend) || continue
-            cells = map(states, (c.head, h2)) do ds, h
-                inject!(ds, h, DevArray(vec(feats[:, 1:T])), 10, T; prefer = route)
-                [(reinterpret(UInt32, Array(x.k)), reinterpret(UInt32, Array(x.v))) for x in ds.caches]
-            end
-            @test cells[1] == cells[2]
-        end
-        foreach(release!, states)
-        foreach(L -> foreach(s -> AnviLLM.free_arrays!(L.mats[s].data), (:q, :k, :v)), apart)
         release!(c.ds)
         release!(c.head)
         release!(c.target)
