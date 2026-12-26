@@ -984,7 +984,7 @@ end
 
 # Whether a DFlash walk stops before a row of probability `p`, `c` being the product of the probabilities of the rows
 # kept and this one.
-walk_stops(p, c, p_min, p_cum) = p < p_min || c < p_cum
+walk_stops(p, cum, p_min, p_cum) = p < p_min || cum < p_cum
 
 """
     walk_length(probs; p_min = 0, p_cum = 0) -> Int
@@ -994,10 +994,10 @@ the stopping rule: the rows before the first whose probability is below `p_min` 
 probabilities so far below `p_cum`.
 """
 function walk_length(probs; p_min::Real = 0, p_cum::Real = 0)
-    count, c = 0, 1.0
+    count, cum = 0, 1.0
     for p in probs
-        c *= p
-        walk_stops(p, c, p_min, p_cum) && break
+        cum *= p
+        walk_stops(p, cum, p_min, p_cum) && break
         count += 1
     end
     return count
@@ -1023,13 +1023,13 @@ function select_drafts!(drafts::AbstractVector{<:Integer}, ds::DFlashState, n::I
     lat = Array(prefix(ds.blk.lat, n * row))
     pred = 0
     count = 0
-    c = 1.0
+    cum = 1.0
     for i in 0:(n - 1)
         s = view(lat, (i * row + k + pred * k + 1):(i * row + k + pred * k + k))
         best = argmax(s)
         p = 1 / sum(x -> exp(x - s[best]), s)
-        c *= p
-        walk_stops(p, c, p_min, p_cum) && break
+        cum *= p
+        walk_stops(p, cum, p_min, p_cum) && break
         count += 1
         drafts[count] = Int(lat[i * row + best])
         pred = best - 1
@@ -1045,7 +1045,8 @@ The walk of [`select_drafts!`](@ref) with each row's token drawn instead of take
 candidates taken in the order of their token ids and `uniform()` a number in `[0, 1)` for each draw.
 Writes the tokens to `drafts[1:count]` and each drawn row's probabilities, in the order of its
 candidates in `ds.blk.cand`, to `probs[:, i]` (`probs` is `k × n` or larger, on the host), returning
-`count`. The stopping rule is [`select_drafts!`](@ref)'s with each row's largest probability.
+`count`. The stopping rule is [`select_drafts!`](@ref)'s with each row's largest probability at `temperature`, not the
+probability of the token drawn, so the product `p_cum` tests is an upper bound on the drawn chain's probability.
 """
 function sample_drafts!(drafts::AbstractVector{<:Integer}, probs::AbstractMatrix{<:Real}, ds::DFlashState, n::Integer, temperature::Real, uniform; p_min::Real = 0, p_cum::Real = 0)
     Base.require_one_based_indexing(drafts, probs)
@@ -1058,13 +1059,13 @@ function sample_drafts!(drafts::AbstractVector{<:Integer}, probs::AbstractMatrix
     lat = Array(prefix(ds.blk.lat, n * row))
     pred = 0
     count = 0
-    c = 1.0
+    cum = 1.0
     for i in 0:(n - 1)
         s = view(lat, (i * row + k + pred * k + 1):(i * row + k + pred * k + k))
         w = exp.((Float64.(s) .- maximum(s)) ./ temperature)
         total = sum(w)
-        c /= total
-        walk_stops(1 / total, c, p_min, p_cum) && break
+        cum /= total
+        walk_stops(1 / total, cum, p_min, p_cum) && break
         ids = view(lat, (i * row + 1):(i * row + k))
         target = uniform() * total
         # The best candidate, whose probability is not zero, when rounding leaves the target past the running sum.

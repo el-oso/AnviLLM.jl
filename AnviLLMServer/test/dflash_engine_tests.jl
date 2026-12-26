@@ -415,10 +415,10 @@ end
     @test isnothing(e.error) && isnothing(e.draft)
     # `draft_max = 0` turns speculation off: no drafter and no lookup.
     log = IOBuffer()
-    over = Dict("draft" => fs.drafter, "draft_max" => 0, "spec_type" => "draft-dflash,ngram-simple", "spec_ngram_simple_size_n" => 3, "draft_min" => 1)
+    over = Dict("draft" => fs.drafter, "draft_max" => 0, "spec_type" => "draft-dflash,ngram-simple", "spec_ngram_simple_size_n" => 3, "draft_min" => 1, "draft_p_cum" => 0.2)
     e = entry(fs, over; log)
     @test isnothing(e.error) && isnothing(e.draft) && isnothing(e.spec_type) && isempty(e.draft_options)
-    @test occursin(r"model m: draft_max = 0 turns speculation off; ignoring spec_type, spec_ngram_simple_size_n, draft_min in .*m\.anvillm\.toml", String(take!(log)))
+    @test occursin(r"model m: draft_max = 0 turns speculation off; ignoring spec_type, spec_ngram_simple_size_n, draft_min, draft_p_cum in .*m\.anvillm\.toml", String(take!(log)))
     entry(fs, Dict("draft" => fs.drafter, "draft_max" => 0); log)
     @test !occursin("turns speculation off", String(take!(log)))
     @test occursin("draft_max must be a non-negative integer", entry(fs, Dict("draft_max" => -1)).error)
@@ -445,11 +445,15 @@ end
     try
         sp = engine.draft.speculator
         @test (sp.n_min, sp.p_min, sp.p_cum, sp.probabilistic) == (1, 0.5, 0.25, true)
+        args = S.router_models_json(S.Router([e], identity; log = devnull))["data"][1]["status"]["args"]
+        i = findfirst(==("--spec-draft-p-cum"), args)
+        @test !isnothing(i) && args[i + 1] == "0.25"
     finally
         close(engine)
     end
-    # Without draft_p_min and draft_p_cum a block stops at DFLASH_P_MIN and DFLASH_P_CUM; each is set on its own.
-    for (over, want) in ((Dict("draft" => fs.drafter), (S.DFLASH_P_MIN, S.DFLASH_P_CUM)), (Dict("draft" => fs.drafter, "draft_p_min" => 0.5), (0.5, S.DFLASH_P_CUM)), (Dict("draft" => fs.drafter, "draft_p_cum" => 0), (S.DFLASH_P_MIN, 0.0)))
+    # Without draft_p_min and draft_p_cum a block stops at DFLASH_P_MIN and DFLASH_P_CUM; a draft_p_min alone (0.5 or 0)
+    # keeps p_cum at 0, so it stops by p_min alone.
+    for (over, want) in ((Dict("draft" => fs.drafter), (S.DFLASH_P_MIN, S.DFLASH_P_CUM)), (Dict("draft" => fs.drafter, "draft_p_min" => 0.5), (0.5, 0.0)), (Dict("draft" => fs.drafter, "draft_p_min" => 0), (0.0, 0.0)), (Dict("draft" => fs.drafter, "draft_p_cum" => 0.3), (S.DFLASH_P_MIN, 0.3)))
         engine = S.load_engine(entry(fs, over); chunk = 8, free = () -> 1 << 40)
         try
             @test (engine.draft.speculator.p_min, engine.draft.speculator.p_cum) == want

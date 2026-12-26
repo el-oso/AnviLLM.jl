@@ -129,9 +129,8 @@ function shift_unsupported(md, ctx, chunk)
     return nothing
 end
 
-# A DFlash block's `p_min` and `p_cum` when none is given: on Muse Glimmer 1.5 with its drafter, stopping the walk where
-# the product of its probabilities would fall below 0.2 decodes six prompts 4.7%, 5.7% and 7.7% faster at 3, 7 and 15 drafts than
-# stopping before a token less likely than 0.5 (bench/dflash/stop_rule_sim.jl, accept.jl).
+# A DFlash block's `p_min` and `p_cum` when neither is given. Measured only on Muse Glimmer 1.5 with its drafter, greedy,
+# six prompts, at 3 / 7 / 15 drafts: 71.38 / 84.44 / 91.59 tok/s (bench/dflash/stop_rule_sim.jl, accept.jl).
 const DFLASH_P_MIN = 0.0
 const DFLASH_P_CUM = 0.2
 
@@ -152,7 +151,8 @@ otherwise; without `draft` the lookup is the only source. A `draft` file of arch
 (`AnviLLM.load_dflash`): it drafts a block of `draft_max` tokens from the layer inputs the model captures as it runs, and
 the snapshots, checkpoints and cached prompts below hold its state with the model's. `draft_min`, `draft_p_min`, `draft_p_cum` and `draft_sampling`
 (`:greedy` or `:probabilistic`) are the block's `n_min`, `p_min`, `p_cum` and `draft_sampling` (see `AnviLLM.Speculator`), `p_min`
-`DFLASH_P_MIN` (0) when `draft_p_min` is `nothing` and `p_cum` `DFLASH_P_CUM` (0.2) when `draft_p_cum` is `nothing`; a draft head
+`DFLASH_P_MIN` (0) when `draft_p_min` is `nothing`, and `p_cum` `DFLASH_P_CUM` (0.2) when both `draft_p_cum` and `draft_p_min`
+are `nothing` (0 when only `draft_p_min` is given, so a block configured by `p_min` alone stops by `p_min` alone); a draft head
 has none of them and `ArgumentError` refuses a value other than the default (`nothing` or 0).
 With `draft_vocab`, the path of a
 token id list (`AnviLLM.read_draft_vocab`), the block scores and proposes only those tokens
@@ -379,7 +379,7 @@ function Engine(
             # The drafter's caches stay Float16 whatever the target's types, as llama.cpp's draft
             # cache types default to f16: the draft pass reads plain floats.
             ds = AnviLLM.DFlashState(head, model; ctx, chunk)
-            drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, block_max = draft_max, n_min = draft_min, p_min = something(draft_p_min, DFLASH_P_MIN), p_cum = something(draft_p_cum, DFLASH_P_CUM), draft_sampling, lookup), nspec)
+            drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, block_max = draft_max, n_min = draft_min, p_min = something(draft_p_min, DFLASH_P_MIN), p_cum = something(draft_p_cum, isnothing(draft_p_min) ? DFLASH_P_CUM : 0.0), draft_sampling, lookup), nspec)
         elseif !isnothing(head)
             ds = AnviLLM.DraftState(head, DEVICE[]; nctx = ctx, chunk, cache_k, cache_v)
             drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, mtp_max = draft_max, lookup), nspec)

@@ -627,7 +627,7 @@ options:
   --spec-draft-n-min N      a DFlash block's drafts are dropped below N (default 0)
   --spec-draft-p-min P      a DFlash block's drafts stop before a token less likely than P (default 0; also --draft-p-min)
   --spec-draft-p-cum P      a DFlash block's drafts stop before the token that takes the product of their
-                            probabilities below P (default 0.2)
+                            probabilities below P (default 0.2 without --spec-draft-p-min, 0 with it)
   --spec-draft-sampling S   greedy or probabilistic: how a DFlash block is proposed under sampling (default greedy)
   --spec-type T    comma-separated speculative types as llama.cpp: draft-mtp (the --draft head), draft-dflash or
                    draft-dflash2 (the --draft DFlash drafter; only the DFLASH2 variant is supported), ngram-simple,
