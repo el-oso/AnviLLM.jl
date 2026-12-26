@@ -371,10 +371,7 @@ function chunk_middle!(a::Attention, c::KVCache, st, m, p, T)
     )
     att = view(pre.att, 1:(nq * T))
     chunk_dense_attention!(att, a, c, st, m, p, T, y, R)
-    if s.gated
-        ar = reshape(att, nq, T)
-        ar .*= sigmoid.(view(reshape(y, R, T), (nq + 1):(2nq), :))
-    end
+    s.gated && sigmoid_gate!(att, y, nq, R, nq, T)
     return att
 end
 
