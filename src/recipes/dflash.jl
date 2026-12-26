@@ -8,7 +8,8 @@
 # (`nothing` for a file without one), `selector = false` leaves out the selector tensors (a DFLASH
 # file), and `extra` adds tensors `(name, dtype, dims)`. `types`, a `NamedTuple` with a dtype for each of `attn`, `ffn`, `fc`,
 # `conv` (the convolution projections), `hidden` (the selector's) and `tables` (its predecessor and successor tables), replaces the
-# default formats: Q4_K and Q6_K weights by layer, BF16 selector and convolution projections.
+# default formats: Q4_K and Q6_K weights by layer, BF16 selector and convolution projections. An `attn_v` entry, if present,
+# gives `attn_v` its own dtype in place of `attn`'s.
 function dflash_synthetic(;
         vocab = 512, target_layers = Int32[0, 2, 3], fc_layers = length(target_layers), mask_token = 511, selector = true, sliding = (true, true), extra = (), nheads = 2, nkv = 1,
         rank = 16, types = nothing,
@@ -43,7 +44,7 @@ function dflash_synthetic(;
         t(p * "attn_norm.weight", :Float32, n)
         t(p * "attn_q.weight", ty(:attn, w), n, nh * hd)
         t(p * "attn_k.weight", ty(:attn, w), n, nkv * hd)
-        t(p * "attn_v.weight", ty(:attn, w), n, nkv * hd)
+        t(p * "attn_v.weight", isnothing(types) ? w : get(types, :attn_v, types.attn), n, nkv * hd)
         t(p * "attn_output.weight", ty(:attn, w), nh * hd, n)
         t(p * "attn_q_norm.weight", :Float32, hd)
         t(p * "attn_k_norm.weight", :Float32, hd)

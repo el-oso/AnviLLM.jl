@@ -546,6 +546,44 @@ end
     @test AnviLLM.weight_rows(w, 0, 2).M == 2
 end
 
+@testitem "a drafter whose q, k, v differ in format loads them apart and drafts as the stacked drafter does" setup = [Dev, DFlashRef, DFlashDraftFixture] begin
+    using AnviLLM, GGUFForge
+    bf16 = Symbol("Core.BFloat16")
+    # Q8_0 values with Q4_K queries and keys: the three cannot share one buffer.
+    types = (; attn = :Q4_K, attn_v = :Q8_0, ffn = :Q4_K, fc = :Q4_K, conv = bf16, hidden = bf16, tables = bf16)
+    m = draft_case(DevArray; types)
+    for (i, L) in enumerate(m.head.layers)
+        @test isnothing(L.mats.qkv) && isnothing(L.mats.kv)
+        @test L.mats.v.fmt isa Q8_0Format && L.mats.k.fmt isa Q4KFormat
+        for s in (:q, :k, :v)
+            @test reinterpret(UInt8, Array(L.mats[s].data)) == GGUFForge.raw_tensor_bytes(m.f, "blk.$(i - 1).attn_$s.weight")
+        end
+    end
+    anchor, n, E, eps = 300, 7, m.head.nembd, Float64(m.head.eps)
+    X = embedding_rows(m.tf, "token_embd.weight", [anchor; fill(m.head.mask_token, n)])
+    expected = draft_block(X, m.pos0, inject_kv(Float64.(m.feats), 0:(m.pos0 - 1), m.ref, eps), m.ref, eps)
+    draft_block!(m.ds, m.head, anchor, m.pos0, n)
+    # The limit of "block hidden rows equal the reference at pos0 >= window".
+    @test reshape(Array(m.ds.blk.h)[1:(E * (n + 1))], E, n + 1) ≈ expected rtol = 5.0e-6 atol = 1.0e-6 * maximum(abs, expected)
+    foreach(release!, (m.ds, m.head, m.target))
+    # The stacked drafter, and the same drafter with q, k, v loaded apart: bitwise the same caches and block rows.
+    c = draft_case(DevArray)
+    sep = [map(s -> AnviLLM.QWeight(c.f, "blk.$(i - 1).attn_$s.weight", DevArray), (; q = "q", k = "k", v = "v")) for i in eachindex(c.head.layers)]
+    layers = map((L, w) -> AnviLLM.DFlashLayer(merge(L.mats, w, (; qkv = nothing, kv = nothing)), L.vecs, L.window), c.head.layers, Tuple(sep))
+    apart = DFlashHead(layers, (getfield(c.head, k) for k in fieldnames(DFlashHead)[2:end])...)
+    ds = DFlashState(apart, c.target; ctx = 64, chunk = 10, cache_k = F32Format(), cache_v = F32Format())
+    for c0 in 0:10:(c.pos0 - 10)
+        inject!(ds, apart, DevArray(vec(c.feats[:, (c0 + 1):(c0 + 10)])), c0, 10)
+    end
+    @test all(((a, b),) -> Array(a.k) == Array(b.k) && Array(a.v) == Array(b.v), zip(ds.caches, c.ds.caches))
+    draft_block!(c.ds, c.head, anchor, c.pos0, n)
+    draft_block!(ds, apart, anchor, c.pos0, n)
+    @test reinterpret(UInt32, Array(ds.blk.h)) == reinterpret(UInt32, Array(c.ds.blk.h))
+    release!(ds)
+    foreach(w -> foreach(x -> AnviLLM.free_arrays!(x.data), w), sep)
+    foreach(release!, (c.ds, c.head, c.target))
+end
+
 @testitem "BF16 rows and matvecs, bf16_rows! at any rank, and matmul! at the width of fc" setup = [Dev, ProductBound] begin
     using AnviLLM, Random
     rng = Xoshiro(5)
