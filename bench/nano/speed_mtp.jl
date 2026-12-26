@@ -3,10 +3,10 @@
 #   MTP=1 NMAX=2 STATIC_MIB=22528 CACHE_MIB=4096 HOST_MIB=11264 CAL=1 julia -t 4 --project=bench bench/nano/speed_mtp.jl MODEL.gguf
 #
 # The protocol is `speed` mode of accept.jl: the first 1K and 8K tokens of src/model.jl ("same-prompt", the text the
-# decode passes then continue on) and of src/offload.jl ("other-prompt"), then three passes of 64 tokens, pass 1
-# discarded. Every cell runs plain decoding and the speculator at 1 to NMAX (default 2, the server's) drafts per cycle
-# from the same prefill. Greedy speculative output must equal plain output token for token over the 192 tokens of the
-# three passes. The model is loaded with `expert_mtp = true` and `draft_max = NMAX`, so the calibration must have counted
+# decode passes then continue on) and of src/offload.jl ("other-prompt"), then PASSES (default 3) passes of 64 tokens,
+# pass 1 discarded. Every cell runs plain decoding and the speculator at 1 to NMAX (default 2, the server's) drafts per
+# cycle from the same prefill. Greedy speculative output must equal plain output token for token over the tokens of all
+# passes. The model is loaded with `expert_mtp = true` and `draft_max = NMAX`, so the calibration must have counted
 # the head's experts with the same NMAX, and STATIC_MIB is the device budget of the static experts and the head together.
 # MTP=0 loads the model without the head (`expert_mtp = false`) and runs the plain cells only: plain decoding with the
 # whole static budget for the model's own experts. CELLS limits the run to the cells whose names ("same-prompt 1K", ...)
@@ -45,10 +45,10 @@ function load(path, mtp, nmax)
 end
 
 const N = 64
-const PASSES = 3
+const PASSES = parse(Int, get(ENV, "PASSES", "3"))
 
 function plain_cell(m, prompt, ctx)
-    st = ModelState(m, ROCArray; nctx = ctx + 4N + 16, chunk = 512)
+    st = ModelState(m, ROCArray; nctx = ctx + (PASSES + 1) * N + 16, chunk = 512)
     prefill!(st, m, prompt, 0)
     AMDGPU.synchronize()
     greedy!(st)
@@ -118,8 +118,8 @@ function main(path)
         @printf("MTP RESULT %s %s plain: passes %s tok/s; tokens hash %s\n", kind, label, join((@sprintf("%.2f", r) for r in prates), ", "), repr(hash(plain))); flush(stdout)
         stamp("$kind $label plain")
         mtp || continue
-        st = ModelState(m, ROCArray; nctx = ctx + 4N + 16, chunk = 512)
-        ds = AnviLLM.DraftState(head, ROCArray; nctx = ctx + 4N + 16, chunk = 512)
+        st = ModelState(m, ROCArray; nctx = ctx + (PASSES + 1) * N + 16, chunk = 512)
+        ds = AnviLLM.DraftState(head, ROCArray; nctx = ctx + (PASSES + 1) * N + 16, chunk = 512)
         sp = AnviLLM.Speculator(m, head, st, ds; nmax)
         free_gib("after building the Speculator ($kind $label)")
         for d in 1:nmax
