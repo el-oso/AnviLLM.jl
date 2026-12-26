@@ -1851,6 +1851,14 @@ the cycle: with the mma-path drafter, the verify sweep (`cycle_breakdown.jl`, tw
 against 44.00 ms replayed at T = 16); T = 1 is unchanged. The cause (cache contents or clock state)
 is not measured. The cycle figures above include it: the mean `cycle!` is 2.47 ms shorter.
 
+The drafter's `attn_conv_base` and `ffn_conv_base` have ggml dimensions `[E, kernel, 2]` (channel
+fastest, then tap, then side), the order `block_conv_kernel!` indexes; `load_dflash` reads every
+per-layer vector through `ggml_order`, since `GGUFForge.tensor_data` returns the dimensions
+reversed. With the bases in that order, `accept.jl dflash` (six prompts, `P_MIN=0.5`) accepts 1.967 /
+2.757 / 3.097 drafts per cycle at `DRAFT_MAX` 3 / 7 / 15 (from 1.886 / 2.587 / 2.935 with the
+reversed order) and runs at 67.51 / 79.25 / 84.46 tok/s, against llama.cpp's 1.906 / 2.729 / 3.159
+and 62.78 / 78.72 / 81.61 tok/s on the same pinned prompts.
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,
