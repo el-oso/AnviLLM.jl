@@ -318,12 +318,14 @@ function Engine(
     f = AnviLLM.read_split_gguf(path)
     md = f.metadata
     ctx = slot_ctx(md, ctx, rope)
+    # The state's chunk, which sizes its sliding-window rings and buffers: the requested one, capped on a backend without chunk matmul.
+    held_chunk = AnviLLM.state_chunk(AnviLLM.weight_backend(device()), chunk, !isnothing(expert_cache_mib))
     sampling_defaults = merge(gguf_sampling(md), defaults)
     msg = penalty_error(get(sampling_defaults, "repeat_penalty", 1), get(sampling_defaults, "frequency_penalty", 0), get(sampling_defaults, "presence_penalty", 0))
     isnothing(msg) || throw(ArgumentError("the sampling defaults are invalid: $msg"))
     if context_shift
         isnothing(draft) && isnothing(lookup) || throw(ArgumentError("context shift cannot be used with speculative decoding"))
-        reason = shift_unsupported(md, isnothing(fit_ctx) ? ctx : nothing, chunk)
+        reason = shift_unsupported(md, isnothing(fit_ctx) ? ctx : nothing, held_chunk)
         isnothing(reason) || throw(ArgumentError(reason))
     end
     haskey(md, "tokenizer.chat_template") || throw(ArgumentError("$path has no tokenizer.chat_template"))
@@ -363,11 +365,11 @@ function Engine(
             progress!(false)
         end
         if isnothing(fit_ctx)
-            layout = memory_layout(f; chunk, snapshots, draft = own ? nothing : dfile, draft_max = isnothing(draft) && isnothing(lookup) ? 0 : nspec, head = !isnothing(draft), cache_k, cache_v)
+            layout = memory_layout(f; chunk = held_chunk, snapshots, draft = own ? nothing : dfile, draft_max = isnothing(draft) && isnothing(lookup) ? 0 : nspec, head = !isnothing(draft), cache_k, cache_v)
             check_state_fits(layout, ctx, device_free(); margin = MARGIN)
         else
             ctx = slot_ctx(md, Int(fit_ctx()), rope)
-            reason = context_shift ? shift_unsupported(md, ctx, chunk) : nothing
+            reason = context_shift ? shift_unsupported(md, ctx, held_chunk) : nothing
             isnothing(reason) || throw(ArgumentError(reason))
         end
         state = ModelState(model, device(); nctx = ctx, chunk, cache_k, cache_v, capture = dflash ? head.target_layers : Int[])

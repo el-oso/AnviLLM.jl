@@ -4,7 +4,7 @@
 # The other backend hooks keep their generic fallbacks, so the generic KernelAbstractions
 # kernels run as they are. `mma_tile` is not provided: no mapping of its 16 × 16 tile onto
 # NVIDIA's matrix instructions is written here, so the kernels take their paths without matrix
-# instructions and prompt chunks are at most `COLS_MAX` columns wide. `has_graphs` stays false:
+# instructions and prompt chunks are at most `SHORT_MAX` positions wide (`COLS_MAX` with offloaded experts). `has_graphs` stays false:
 # no recording of a step into a CUDA graph is written here, so steps launch one kernel at a
 # time. `has_grid_sync` stays false likewise.
 #

@@ -325,19 +325,19 @@ end
     const S = AnviLLMServer
     D = DFlashEngine
     # A lookup's drafts may be longer than the drafter's block: the block drafts at most `draft_max` tokens, the lookup
-    # up to its own limit. The CPU's chunks hold at most 8 positions, so there a block of 4 stands in for the drafter's
+    # up to its own limit. Without a chunk matmul a state's chunk holds at most 16 positions, so there the engine asks for 8 and a block of 4 stands in for the drafter's
     # 16 against the default lookup's 48.
-    cpu = D.BACKEND == "cpu"
-    fs = D.files(mktempdir(); block = cpu ? 4 : nothing)
-    lookup = cpu ? AnviLLM.Lookup(["ngram-simple"]; spec_ngram_simple_size_n = 4, spec_ngram_simple_size_m = 6) : AnviLLM.Lookup(["ngram-simple"])
-    e = D.engine(fs; ctx = 256, chunk = cpu ? 8 : 64, lookup)
+    small = !AnviLLM.has_chunk_matmul(AnviLLM.weight_backend(S.device()))
+    fs = D.files(mktempdir(); block = small ? 4 : nothing)
+    lookup = small ? AnviLLM.Lookup(["ngram-simple"]; spec_ngram_simple_size_n = 4, spec_ngram_simple_size_m = 6) : AnviLLM.Lookup(["ngram-simple"])
+    e = D.engine(fs; ctx = 256, chunk = small ? 8 : 64, lookup)
     sp = e.draft.speculator
     @test (sp.nmax, sp.mtp_max) == (AnviLLM.lookup_limit(lookup), 3)
     @test sp.nmax >= sp.head.block_size
     word(n) = String(Char.(fs.cyc[mod1.(1:n, 15)]))
     # The prompt repeats nothing until its cycle comes round again: the drafter drafts first, then the lookup. ngram-simple
-    # drafts only from a history longer than n + m + 1 tokens: 11 on the CPU, 61 for the default lookup.
-    ntok = cpu ? 30 : 80
+    # drafts only from a history longer than n + m + 1 tokens: 11 with the small lookup, 61 for the default lookup.
+    ntok = small ? 30 : 80
     c, drafted = D.run!(e, D.request(word(10); max_tokens = ntok))
     @test c.reply.content == word(10 + ntok)[11:end]
     @test sp.lookup_drafted > 0 && drafted - sp.lookup_drafted > 0
@@ -477,4 +477,16 @@ end
     @test_throws "the drafter is the DFLASH variant" S.serve(fs.target; draft = plain.drafter, ctx = 256, chunk = 8, port = 1)
     @test_throws "need a draft file" S.Engine(fs.target; ctx = 256, chunk = 8, draft_p_min = 0.1, fit_ctx = () -> 256)
     @test_throws "apply to a DFlash drafter" S.Engine(fs.target; ctx = 256, chunk = 8, draft = fs.target, draft_min = 1, fit_ctx = () -> 256)
+end
+
+@testitem "context shift is judged by the chunk the state holds, not the chunk requested" setup = [DFlashEngine] begin
+    using AnviLLM, AnviLLMServer
+    const S = AnviLLMServer
+    D = DFlashEngine
+    # The synthetic target's sliding layers have a window of 64. A request for a chunk of 512 is capped without a chunk
+    # matmul, and the state's ring is `window + held - 1` positions; a context just above it cannot shift.
+    held = AnviLLM.state_chunk(AnviLLM.weight_backend(S.device()), 512, false)
+    fs = D.files(mktempdir())
+    @test_throws "keep a ring of $(64 + held - 1) positions" S.Engine(fs.target; ctx = 64 + held, chunk = 512, context_shift = true, fit_ctx = () -> 64 + held)
+    @test_throws "keep a ring of $(64 + held - 1) positions" S.Engine(fs.target; ctx = 64 + held, chunk = 512, context_shift = true)
 end

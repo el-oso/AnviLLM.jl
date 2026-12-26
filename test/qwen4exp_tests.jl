@@ -447,7 +447,7 @@ end
         @test ds.chunk == S
         sp = Speculator(m, head, st, ds; nmax = S - 2)
         release!(sp)
-        @test_throws "nmax = $(S - 1) drafts need $(S + 1) rows of the draft state, which holds a chunk of $S" Speculator(m, head, st, ds; nmax = S - 1)
+        @test_throws "nmax = $(S - 1) drafts need $(S + 1) rows of the draft state, which holds a chunk of $S; without has_chunk_matmul a chunk is capped at SHORT_MAX = $S, or COLS_MAX = $(AnviLLM.COLS_MAX) with offloaded experts, so nmax is at most $(S - 2) for this state" Speculator(m, head, st, ds; nmax = S - 1)
     finally
         foreach(release!, (st, ds, head, m))
     end

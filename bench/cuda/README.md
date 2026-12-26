@@ -56,14 +56,14 @@ backend but the one named:
 | kvcache_tests: Metal's attention kernels read block caches as Float16 | 1 | Metal only |
 | qwen4exp_tests: expert offload, bit for bit | 1 | the item's `skip` admits AMDGPU only |
 | nemochonk_tests: decode steps allocate nothing (2 items), tiered store, predicted uploads, host tier allocation failure, short disk read, cache smaller than a class's share, cache-size error, `record_expert_counts` offloaded, hidden state on another device, tiered speculation, head without its layer | 12 | the item's `skip` admits AMDGPU only |
-| nemochonk_tests: prompt chunks run every block kind (chunks 16 and 70, two parts each), greedy decoding across chunk sizes (chunk 64) | 5 | chunks above `COLS_MAX` need `has_chunk_matmul`, which CUDA does not provide; chunks of 8 run |
+| nemochonk_tests: prompt chunks run every block kind (chunks 16 and 70, two parts each), greedy decoding across chunk sizes (chunk 64) | 5 | with offloaded experts a chunk above `COLS_MAX` needs `has_chunk_matmul`, which CUDA does not provide; chunks of 8 run |
 | nemochonk_tests: indexer selection and attention, a layer crossing 2048 cells inside a chunk, the lower cell among equal scores | 3 | `qsa_attn_part_kernel!` for 16 heads of 256 and 2048 selected cells needs 50304 bytes of workgroup memory, over CUDA's 49152; the launch throws `ArgumentError` |
 | Total | 27 | |
 
 Against the CPU (POCL) backend on galen the pass/skip set differs in six items: CUDA runs
 model_tests "fits_with_reserve" and "check_fits" (they skip on cpu) and the quant_tests "matvec launches
 trap" item, and it skips the three QSA items above, which run on POCL. Both backends cap a state's chunk
-at `COLS_MAX` (`st.pre.chunk`), and the qwen4exp and nemochonk chunk items run chunks of 8 on both.
+at `SHORT_MAX` (`COLS_MAX` with offloaded experts; `st.pre.chunk`), and the qwen4exp and nemochonk chunk items run chunks of 8 on both.
 
 ## llama.cpp and greedy agreement (2026-12-23)
 

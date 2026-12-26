@@ -476,6 +476,10 @@ function freeing_on_error(f, to_device)
     end
 end
 
+# The chunk a state built for `chunk` holds on `backend`: capped at `SHORT_MAX` positions, or `COLS_MAX` with offloaded
+# experts, where the backend has no `has_chunk_matmul`.
+state_chunk(backend, chunk::Integer, offloaded::Bool) = has_chunk_matmul(backend) ? chunk : min(chunk, offloaded ? COLS_MAX : SHORT_MAX)
+
 ModelState(m::Model, to_device; kwargs...) = freeing_on_error(td -> build_state(m, td; kwargs...), to_device)
 
 function build_state(
@@ -494,7 +498,7 @@ function build_state(
             throw(ArgumentError(lazy"capture = $(repr(capture)) names layers outside 0:$(nlayers(m) - 1)"))
     end
     prefill_parts in (1, 2) || throw(ArgumentError(lazy"prefill_parts must be 1 or 2, got $prefill_parts"))
-    has_chunk_matmul(get_backend(m.ids0)) || (chunk = min(chunk, isnothing(m.offload) ? SHORT_MAX : COLS_MAX))
+    chunk = state_chunk(get_backend(m.ids0), chunk, !isnothing(m.offload))
     chunk <= COLS_MAX || isnothing(m.offload) || mma_products(get_backend(m.ids0)) ||
         throw(ArgumentError(lazy"chunk = $chunk with offloaded experts needs the tile multiplies (mma_tile), which $(get_backend(m.ids0)) does not provide; without them a chunk holds at most $COLS_MAX positions"))
     persistent && !has_grid_sync(get_backend(m.ids0)) &&

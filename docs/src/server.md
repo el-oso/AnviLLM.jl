@@ -510,6 +510,11 @@ completion then decodes with it: both APIs, streaming or not, tool calls, stop s
 `max_tokens` and end-of-generation tokens behave as without it. The head and its cache take
 device memory, part of it a trail of `--draft-max` + 1 copies of the recurrent state.
 
+On a device without chunk matmul (`has_chunk_matmul` false: every CPU and CUDA device, and AMD GPUs other than gfx12) the state's
+chunk is `min(--chunk, 16)`, or `min(--chunk, 8)` when the experts are offloaded (`--expert-cache-mib`), whatever `--chunk` asks for.
+A speculator's longest draft must be below that chunk, so the default `ngram-simple` lookup (up to 48 drafts) is refused there with
+an error naming the chunk; a smaller lookup (`--spec-ngram-simple-size-n`, `--spec-ngram-simple-size-m`) fits.
+
 A `--draft` file of architecture `dflash` is a DFlash drafter (Muse Glimmer; see [speculative decoding](speculative.md)); it
 needs no `--spec-type`. `--spec-type draft-dflash` or `draft-dflash2` names it as llama.cpp does, both refusing a
 file that is not the DFLASH2 variant, naming the variant. `--draft-max 0` (`--spec-draft-n-max 0`, `draft_max = 0` in an override file) turns speculation off, lookups included. `--draft-max` above the drafter's `block_size - 1` is clamped with a
