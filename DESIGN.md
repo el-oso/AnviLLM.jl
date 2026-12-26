@@ -1851,6 +1851,19 @@ the cycle: with the mma-path drafter, the verify sweep (`cycle_breakdown.jl`, tw
 against 44.00 ms replayed at T = 16); T = 1 is unchanged. The cause (cache contents or clock state)
 is not measured. The cycle figures above include it: the mean `cycle!` is 2.47 ms shorter.
 
+The drafter loads each layer's `attn_q`, `attn_k` and `attn_v` into one buffer (`mats.qkv`), and `q`, `k`, `v` and
+`kv` (the key rows, then the value rows) are views of it, each starting on a 16-byte boundary; their products equal
+those of separately loaded weights bit for bit. Two uses of that layout were measured and are not used. Injecting
+through one `kv` product per layer (Q4_K, 6656 × 2048: `:cols` at T = 1 to 6, 51 to 65 µs; `:few` at T = 7 to 16,
+56 to 66 µs, 56.4 µs at T = 16) took the inject stage of `draft_stages.jl` from 0.505 to 0.470 ms (median over all
+T) and from 0.824 to 0.705 ms at T = 16. The `kv` product at T = 16 takes as long as the two products it replaces
+(27.4 µs each): 7.7 MB in 56.4 µs is 0.136 TB/s, not the 0.33 TB/s of the `o` product, so only the saved launches
+count. Choosing the k + 1 verify tokens with one batched argmax (two launches in place of two per row) took the
+accept stage from 0.155 to 0.132 ms (all T) and from 0.321 to 0.165 ms at T = 16. With both, the mean
+unsynchronized `cycle!` was 41.07 ms against 41.13 ms, within the 0.14 ms spread; `accept.jl dflash` gave 65.60 /
+75.78 / 80.07 tok/s at `DRAFT_MAX` 3 / 7 / 15 (from 65.38 / 75.50 / 79.95) with the same accepted drafts per cycle.
+The targets were inject 0.40 / 0.62 ms and accept 0.05 / 0.06 ms (all T / T = 16).
+
 ## 4. Two wavefront facts that are both true
 
 - RADV reports **warp size 64** for this card to ggml (device banner in every Vulkan log,
