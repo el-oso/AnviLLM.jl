@@ -217,7 +217,7 @@ table), one GPU job per configuration; the saved divergences were judged on gale
 | Q4_K_M | 4 | last_loop | div 9 | all 185 | div 9 | all 81 | all 256 | all 102 |
 
 Q8_0: all 29 verdicts pass with AnviLLM's token the Float64 argmax (Float64 lead 0); B is 0.0022 to 0.0114. The Q8_0 k = 4
-last_loop row has the same first divergences as galen's. Q4_K_M: the verdicts run on galen (see below when done).
+last_loop row has the same first divergences as galen's. Q4_K_M: all 20 verdicts pass, AnviLLM's token the Float64 argmax every time (lead 0); B is 0.0034 to 0.243.
 
 Generation jobs (estimate / timeout per configuration; GPU time in s, Q8_0 then Q4_K_M, per_loop then last_loop):
 
@@ -254,9 +254,17 @@ at 16 on CUDA, which has no `has_chunk_matmul`; no recorded step graphs on CUDA,
 | 4 | last_loop | 5.75 | 2134 | 0.0027 | 10.26 | 55.90 | 0.18 | 10.33 | 55.41 | 0.19 |
 
 All rates are tokens per second; ratio is AnviLLM / llama.cpp. AnviLLM is 5.4 to 5.9 times slower in decode and 350 to 370
-times slower on the prompt. No profile has been taken, so the gap has no measured cause. To profile: kernel launches per
-decode step and per prompt chunk (CUDA has neither recorded step graphs nor whole-chunk products here), and the time per
-launch over USB4. In every AnviLLM run the prompt rate is below the decode rate.
+times slower on the prompt. In every AnviLLM run the prompt rate is below the decode rate.
+
+CUPTI profile (`CUDA.@profile`, k = 1 and 4, per_loop): both paths keep the GPU busy 95 to 99.8 % of the time, so the
+gap is kernel time, not launches (an empty kernel costs 2.6 µs to launch; a decode step launches 729 kernels at k = 1
+and 1848 at k = 4, against llama.cpp's 1614 and 4396 in CUDA graphs). A k = 1 decode step spends 44.5 ms in kernels
+against llama.cpp's 7.5 ms. The prompt runs every product through `matvec_cols!` (src/quant/cols.jl) 8 columns at a
+time, and on the 4070 that kernel at 8 columns is 15 to 60 times as slow as at 4 (3072 × 3072 Q4_K: 103, 195, 376 and
+1909 µs at 1, 2, 4 and 8 columns; 3072 × 12288: 112, 195, 363 and 6117 µs), so a 16-token chunk costs 1175 ms against
+16 decode steps' 719 ms. Its 1 to 4 column launches take time in proportion to the columns. The cause of the step at 8
+columns is not measured: CUPTI reports no local memory, and the hardware counters (ncu) need admin rights on
+wintermute.
 
 | job | estimate / timeout | actual |
 |---|---|---|

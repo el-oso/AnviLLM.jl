@@ -10,6 +10,8 @@
 # an end-of-generation token). llama-completion's warm-up run precedes each timed run. LLAMA_COMPLETION defaults to
 # ~/Documents/claude/ext-build/llama.cpp-dory2/build/bin/llama-completion.
 set -euo pipefail
+# The perf lines are parsed with a decimal point.
+export LC_ALL=C
 [[ $# -ge 2 ]] || { echo "usage: speed_llamacpp.sh MODEL.gguf PROMPT_DIR [LLAMA_COMPLETION]" >&2; exit 2; }
 model=$1 dir=$2
 bin=${3:-$HOME/Documents/claude/ext-build/llama.cpp-dory2/build/bin/llama-completion}
