@@ -1710,6 +1710,9 @@ end
         @test isnothing(entries["Q"].loops)
         @test entries["L"].error == "speculative decoding needs --loop-kv per_loop for dory2"
         @test isnothing(entries["P"].error)
+        # The host budget does not count --cache-ram for a last_loop model (E), which keeps no prompt cache.
+        small = Dict(e.id => e.error for e in S.discover_models(dir; log = devnull, host_budget_mib = 4096))
+        @test isnothing(small["E"]) && occursin("over host_budget_mib = 4096", small["D"])
         # /models lists a dory2 model's loop settings with its args.
         listed = Dict(m["id"] => m["status"]["args"] for m in S.router_models_json(S.Router(collect(values(entries)), identity; log = devnull))["data"])
         @test ["--loops", "2", "--loops-max", "4", "--loop-kv", "per_loop"] ⊆ listed["D"]
@@ -1903,8 +1906,15 @@ end
         fresh = D.engine(path)
         want = D.run!(fresh, D.request(pq))
         close(fresh)
-        e = D.engine(path)
+        e, startup = mktemp() do p, io
+            engine = redirect_stderr(() -> D.engine(path), io)
+            close(io)
+            engine, read(p, String)
+        end
         last_loop = mode == "last_loop"
+        # The startup line says what last_loop keeps, not a cache-ram budget it never uses.
+        @test occursin("loop_kv last_loop: no snapshots, ctx checkpoints or prompt cache", startup) == last_loop
+        @test occursin("within cache-ram", startup) != last_loop
         @test S.is_last_loop(e) == last_loop
         # P, then P + Q: the state holds P, and under per_loop a snapshot one token before its end.
         D.run!(e, D.request(p))
@@ -1940,6 +1950,10 @@ end
     path = D.file(mktempdir())
     lookup_options = (; spec_ngram_simple_size_n = 2, spec_ngram_simple_size_m = 4)
     @test_throws "speculative decoding needs --loop-kv per_loop for dory2" S.serve(path; ctx = 256, chunk = 8, port = 0, spec_type = "ngram-simple", lookup_options, loop_kv = :last_loop)
+    # A last_loop model keeps no prompt cache or checkpoints, so --cache-ram counts against no host budget: the
+    # last_loop serve fails on the speculation, after the budget check, and the per_loop one on the budget.
+    @test_throws "speculative decoding needs --loop-kv per_loop for dory2" S.serve(path; ctx = 256, chunk = 8, port = 0, spec_type = "ngram-simple", lookup_options, loop_kv = :last_loop, host_budget_mib = 4096)
+    @test_throws "over host_budget_mib = 4096" S.serve(path; ctx = 256, chunk = 8, port = 0, loop_kv = :per_loop, host_budget_mib = 4096)
     @test_throws "dory2 has no draft head; n-gram lookup is supported with --loop-kv per_loop" D.engine(path; draft = path)
     shift = "context shift is not supported for dory2: its recurrent (delta product) layers' state summarizes the discarded tokens"
     @test_throws shift D.engine(path; context_shift = true)

@@ -894,7 +894,6 @@ function discover_models!(
         expert_static_mib, expert_host_mib = Int(get(o, "expert_static_mib", 0)), Int(get(o, "expert_host_mib", 0))
         expert_calibration = get(o, "expert_calibration", nothing)
         entry_cache_ram = Int(get(o, "cache_ram_mib", cache_ram_mib))
-        isnothing(err) && (err = host_budget_error(expert_host_mib, entry_cache_ram, host_budget_mib))
         loops, loops_max, loop_kv = try
             loop_settings(md, get(o, "loops", nothing), get(o, "loops_max", nothing), haskey(o, "loop_kv") ? Symbol(o["loop_kv"]) : nothing)
         catch e
@@ -902,6 +901,8 @@ function discover_models!(
             err = something(err, e.msg)
             nothing, nothing, nothing
         end
+        # A last_loop dory2 model keeps no checkpoints or prompt cache, so its cache_ram_mib takes no host memory.
+        isnothing(err) && (err = host_budget_error(expert_host_mib, loop_kv === :last_loop ? 0 : entry_cache_ram, host_budget_mib))
         loop_kv === :last_loop && (lookup_max > 0 || !isnothing(draft)) && (err = something(err, "speculative decoding needs --loop-kv per_loop for dory2"))
         expert_options = !isnothing(expert_cache_mib) || expert_static_mib > 0 || expert_host_mib > 0 || !isnothing(expert_calibration)
         if expert_options && isnothing(err) && iszero(expert_bytes(f))

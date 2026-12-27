@@ -529,14 +529,16 @@ function serve(
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
-    msg = host_budget_error(expert_host_mib, cache_ram_mib, host_budget_mib)
-    isnothing(msg) || throw(ArgumentError(msg))
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
     defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
     prefill_assistant || (defaults["prefill_assistant"] = false)
     reasoning_budget_defaults!(defaults, reasoning_budget, reasoning_budget_message)
     isnothing(draft) && (draft_min != 0 || something(draft_p_min, 0) != 0 || something(draft_p_cum, 0) != 0 || draft_sampling !== :greedy) &&
         throw(ArgumentError("draft_min, draft_p_min, draft_p_cum and draft_sampling need a draft file"))
+    # A last_loop dory2 model keeps no checkpoints or prompt cache, so its cache_ram_mib takes no host memory.
+    _, _, kv = loop_settings(AnviLLM.read_split_gguf(model_path).metadata, loops, loops_max, loop_kv)
+    msg = host_budget_error(expert_host_mib, kv === :last_loop ? 0 : cache_ram_mib, host_budget_mib)
+    isnothing(msg) || throw(ArgumentError(msg))
     draft, draft_max, spec_type, lookup_options = speculation_options(draft, draft_max, spec_type, lookup_options)
     lookup = spec_lookup(spec_type, draft, lookup_options)
     draft_max = clamp_draft_max(draft, draft_max, "--draft-max (model $(basename(model_path)))")

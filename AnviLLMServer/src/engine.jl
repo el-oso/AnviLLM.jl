@@ -460,11 +460,15 @@ function Engine(
         snapshot_bytes = AnviLLM.snapshot_nbytes(state, dflash ? ds : nothing)
         max_checkpoints = checkpoint_count(snapshot_bytes, ctx, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
         cache_bytes_limit = cache_limit(snapshot_bytes, max_checkpoints, cache_ram_mib)
-        iszero(snapshot_bytes) || log_request(
-            "ctx checkpoints: ", max_checkpoints, " of ", ctx_checkpoints, ", ", round(snapshot_bytes / 2^20; digits = 1), " MiB each, ",
-            cache_ram_mib < 0 ? "no cache-ram limit" : "within cache-ram $cache_ram_mib MiB", "; prompt cache: ",
-            cache_bytes_limit < 0 ? "none" : iszero(cache_bytes_limit) ? "unlimited" : "$(cache_bytes_limit >> 20) MiB",
-        )
+        if loop_kv === :last_loop
+            log_request("loop_kv last_loop: no snapshots, ctx checkpoints or prompt cache (a request reuses no earlier prefix)")
+        elseif !iszero(snapshot_bytes)
+            log_request(
+                "ctx checkpoints: ", max_checkpoints, " of ", ctx_checkpoints, ", ", round(snapshot_bytes / 2^20; digits = 1), " MiB each, ",
+                cache_ram_mib < 0 ? "no cache-ram limit" : "within cache-ram $cache_ram_mib MiB", "; prompt cache: ",
+                cache_bytes_limit < 0 ? "none" : iszero(cache_bytes_limit) ? "unlimited" : "$(cache_bytes_limit >> 20) MiB",
+            )
+        end
         return Engine(
             models[current], states[current], GGUFTokenizer(f), template, reply_format(template_source, template), ctx,
             something(alias, first(splitext(basename(path)))), String(path), (cache_name(cache_k), cache_name(cache_v)),
