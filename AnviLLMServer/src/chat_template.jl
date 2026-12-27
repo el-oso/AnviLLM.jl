@@ -2206,6 +2206,7 @@ function template_context(
     # read it under these names, and an explicit kwarg of the same name replaces the variable.
     preserve = get(kwargs, "preserve_reasoning", preserve_reasoning)
     if preserve isa Bool && (preserve_reasoning || haskey(kwargs, "preserve_reasoning"))
+        ctx["preserve_reasoning"] = preserve
         ctx["preserve_thinking"] = preserve
         ctx["clear_thinking"] = ctx["truncate_history_thinking"] = ctx["drop_thinking"] = !preserve
     end

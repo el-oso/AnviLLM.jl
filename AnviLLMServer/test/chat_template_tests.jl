@@ -31,7 +31,7 @@
         for req in (name == "qwen4" ? [requests; qwen4_requests] : requests)
             request = JSON.parsefile(joinpath(dir, req in requests ? "requests" : "qwen4_requests", req * ".json"))
             expected = read(joinpath(dir, "expected", name, req * ".txt"), String)
-            context() = template_context(request; bos_token = bos, eos_token = eos, content_format = AnviLLMServer.content_format(template))
+            context() = template_context(request; bos_token = bos, eos_token = eos, content_format = AnviLLMServer.content_format(template), preserve_reasoning = true)
             # llama.cpp refuses the request (an unsupported effort level, a template exception).
             if startswith(expected, "ERROR: ")
                 @test_throws Exception render(template, context())
@@ -496,9 +496,9 @@ end
         request = JSON.parsefile(joinpath(dir, requests, file))
         expected = read(joinpath(dir, "expected", "dory2", replace(file, ".json" => ".txt")), String)
         context() = template_context(request; content_format = AnviLLMServer.content_format(template), preserve_reasoning = true)
-        # llama.cpp refuses the request (an unsupported effort level).
+        # llama.cpp refuses the request (image input without a projector); the renderer refuses its image part.
         if startswith(expected, "ERROR: ")
-            @test_throws Exception render(template, context())
+            @test_throws "unsupported content part" render(template, context())
         else
             @test (file, render(template, context())) == (file, expected)
         end
@@ -528,7 +528,25 @@ end
     @test read_flags("""{"preserve_reasoning": true}""") == [true, false, false, false]
     # A kwarg of the variable's own name wins.
     @test read_flags("""{"truncate_history_thinking": true}""") == [true, false, true, false]
+    # The variable `preserve_reasoning` itself is set too.
+    @test template_context(request("{}"); preserve_reasoning = true)["preserve_reasoning"] === true
+    @test template_context(request("""{"preserve_reasoning": false}"""); preserve_reasoning = true)["preserve_reasoning"] === false
     # A non-boolean `preserve_reasoning` kwarg leaves the variables to the template.
-    # Without the keyword, a boolean kwarg still applies.
     @test !haskey(template_context(request("""{"preserve_reasoning": "yes"}"""); preserve_reasoning = true), "preserve_thinking")
+    # Without the keyword, a boolean kwarg still applies and no kwarg sets nothing.
+    @test template_context(request("""{"preserve_reasoning": false}"""))["truncate_history_thinking"] === true
+    @test !haskey(template_context(request("{}")), "preserve_reasoning")
+end
+
+@testitem "the engine's prompt context preserves earlier reasoning" begin
+    using AnviLLMServer, JSON
+    # prompt_context reads the template, the special tokens and the server defaults of an engine.
+    engine = (; template = ChatTemplate("x"), bos = "", eos = "", defaults = Dict{String, Any}())
+    names = ("preserve_thinking", "clear_thinking", "truncate_history_thinking", "drop_thinking")
+    body = JSON.parse("""{"messages": [{"role": "user", "content": "Hi"}]}""")
+    ctx = AnviLLMServer.prompt_context(engine, body)
+    @test [ctx[n] for n in names] == [true, false, false, false]
+    off = JSON.parse("""{"chat_template_kwargs": {"preserve_reasoning": false}, "messages": [{"role": "user", "content": "Hi"}]}""")
+    ctx = AnviLLMServer.prompt_context(engine, off)
+    @test [ctx[n] for n in names] == [false, true, true, true]
 end
