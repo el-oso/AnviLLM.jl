@@ -539,6 +539,7 @@ end
     using AnviLLM, LinearAlgebra, Random
     include(joinpath(pkgdir(AnviLLM), "test", "path_bound.jl"))
     include(joinpath(pkgdir(AnviLLM), "test", "product_bound.jl"))
+    include(joinpath(pkgdir(AnviLLM), "bench", "remeasure", "dory2_f64_math.jl"))
 
     # The most roundings one term of `matvec!`'s product of `K` inputs passes through (`mv_id!` with `row_dot`'s chunk
     # arithmetic): its product with the raw value and the sum over its sub-group (`g`), the sub-group's scale and the sum
@@ -572,19 +573,12 @@ end
         return iszero(offset) ? y : [a + val(offset) for a in y]
     end
 
-    # `build_condition(i / k, min(k, max_loops) / max_loops)` up to `cond_up`'s input, in ggml's order: `freq` the
-    # exponentials of `arange(half)` scaled by `-log(100) / half`, and each value's embedding `[cos(a); sin(a)]` of
-    # `a = freq * (100 value)`. `log` and `exp` are within 3 ulp (6 u) and `cos` and `sin` 4 ulp (8 u), each 1-Lipschitz.
-    function embedding_v(ncond, k, i, max_loops)
-        half = ncond ÷ 2
-        c0 = -map_v(log, val(100), 6) / val(half)
-        freq = [exp(val(j) * c0) for j in 0:(half - 1)]
-        function embed(v)
-            a = [fr * (val(100) * v) for fr in freq]
-            return vcat([map_lip(cos, x, 1, 8) for x in a], [map_lip(sin, x, 1, 8) for x in a])
-        end
-        return vcat(embed(val(i) / val(k)), embed(val(min(k, max_loops)) / val(max_loops)))
-    end
+    # `condition_embedding` (bench/remeasure/dory2_f64_math.jl) in `V`s: `log` and `exp` are within 3 ulp (6 u) and
+    # `cos` and `sin` 4 ulp (8 u), each 1-Lipschitz.
+    Base.log(a::V) = map_v(log, a, 6)
+    Base.cos(a::V) = map_lip(cos, a, 1, 8)
+    Base.sin(a::V) = map_lip(sin, a, 1, 8)
+    embedding_v(ncond, k, i, max_loops) = condition_embedding(ncond, k, i, max_loops, val)
 
     """
         loop_constants_v(f, p, loops_max, to_device, c) -> NamedTuple
@@ -708,4 +702,54 @@ end
     p = A.dory2_params(f.metadata)
     @test_throws "loops_max = 5 exceeds dory2.loop_conditioning.max_loops = 4" A.loop_constants(f, p, 5, DevArray)
     @test_throws "loops_max = 0 must be at least 1" A.loop_constants(f, p, 0, DevArray)
+end
+
+# The Float64 dory2 forward pass of bench/remeasure (llama.cpp's graph on the CPU).
+@testmodule Dory2F64 begin
+    using AnviLLM, GGUFForge
+    include(joinpath(pkgdir(AnviLLM), "bench", "remeasure", "dory2_f64_math.jl"))
+end
+
+@testitem "the Float64 dory2 pass: per_loop does not depend on chunk; last_loop at chunk 1 equals per-token decoding of llama.cpp's graph" setup = [Dory2F64] begin
+    using AnviLLM, GGUFForge, LinearAlgebra
+
+    # 12 tokens: chunk = 8 runs them as 8 + 4 positions, chunk = 1 one at a time (llama.cpp's decoding). At k = 4 on
+    # this file the pass takes about 20 ms per token at chunk = 1 and 4.4 ms at chunk = 8 (galen, 24 threads, warm).
+    f = read_gguf(AnviLLM.dory2_synthetic(seed = 5))
+    ids = mod.(7 .* (1:12) .+ 3, 512)
+    run(k, kv_mode, chunk; T = Float64) = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode, chunk, T, verbose = false)
+    rel(a, b) = norm(a .- b) / norm(b)
+    for k in 1:4
+        p1 = run(k, :per_loop, 1)
+        @test size(p1) == (256, 12) && all(isfinite, p1) && maximum(abs, p1) > 0.1
+        # Under per_loop every virtual layer keeps its own cache and state, so chunk = 8 computes the same values as
+        # chunk = 1. The two differ only in the order the products sum their terms in Float64 (a matrix of 8 columns
+        # against one column), each product within γ(K) ≈ K 2^-53 ≤ 6e-14 (K ≤ 512) of its terms' magnitudes:
+        # 1e-12 leaves room for that through the 16 virtual layers of k = 4, and a real difference in the graph is
+        # orders of magnitude larger.
+        @test isapprox(run(k, :per_loop, 8), p1; rtol = 1.0e-12)
+        l1, l8 = run(k, :last_loop, 1), run(k, :last_loop, 8)
+        if k == 1
+            # One loop shares no cache, so last_loop is per_loop.
+            @test l1 == p1
+            @test l8 == run(k, :per_loop, 8)
+        else
+            # A chunk's later loops overwrite its positions' keys of the shared cache, so the result depends on the
+            # chunk (chunk = 1 is llama.cpp's token-by-token decoding).
+            @test rel(l8, l1) > 1.0e-6
+            @test rel(l1, p1) > 1.0e-6
+        end
+    end
+    @test eltype(run(2, :last_loop, 8; T = Float32)) == Float32
+
+    # The head's top two and log-probabilities equal those of the logits `head_logits` computes from the hidden states.
+    targets = circshift(ids, -1)
+    best, lp = Dory2F64.reference_forward(f, ids; loops = 2, kv_mode = :last_loop, chunk = 8, targets)
+    H = run(2, :last_loop, 8)
+    for t in eachindex(ids)
+        lg = Dory2F64.head_logits(f, H[:, t])
+        order = sortperm(lg; rev = true)
+        @test [b[1] for b in best[t]] == order[1:2] .- 1 && [b[2] for b in best[t]] ≈ lg[order[1:2]]
+        @test lp[t] ≈ lg[targets[t] + 1] - (maximum(lg) + log(sum(exp.(lg .- maximum(lg)))))
+    end
 end
