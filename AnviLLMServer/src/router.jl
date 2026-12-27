@@ -1189,10 +1189,12 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
         types, _, _ = AnviLLM.spec_types_from_names(e.spec_type)
         isempty(types) || (lookup = AnviLLM.Lookup(types; e.lookup_options...))
     end
-    return Engine(
-        e.path; ctx, chunk, alias = e.id, lookup, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
-        e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.expert_static_mib, e.expert_host_mib, e.expert_calibration, e.rope,
-        e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib, e.loops, e.loops_max, e.loop_kv, e.draft_options...,
+    return warm!(
+        Engine(
+            e.path; ctx, chunk, alias = e.id, lookup, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
+            e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.expert_static_mib, e.expert_host_mib, e.expert_calibration, e.rope,
+            e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib, e.loops, e.loops_max, e.loop_kv, e.draft_options...,
+        )
     )
 end
 

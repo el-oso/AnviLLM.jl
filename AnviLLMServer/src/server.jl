@@ -71,6 +71,33 @@ default_constraint(e) = nothing
 vocabulary(e::Engine) = (; tokenizer = e.tokenizer, suppress = e.suppress, breakers = e.breakers)
 vocabulary(e) = (;)
 
+"""
+    warm!(e::Engine) -> e
+
+Runs a short chat request through `e` at every loop count a request can name (once for a model
+without loops), so that the first real request does not compile the prompt, decode and sampling
+paths. Then puts the engine back to the default loop count and forgets the request's state.
+Every loop count runs: the model of one loop, and the state views below `loops_max`, differ in
+type from the others, so they compile separately. A warm-up that fails closes `e` and rethrows.
+"""
+function warm!(e::Engine)
+    t = @elapsed try
+        for k in (iszero(loop_limit(e)) ? (nothing,) : 1:loop_limit(e))
+            body = Dict{String, Any}("messages" => [Dict("role" => "user", "content" => "Hi")], "max_tokens" => 2)
+            isnothing(k) || (body["num_loops"] = k)
+            complete(e, body, gen_spec(with_defaults(e, body); default_constraint = default_constraint(e), reasoning_budget = server_reasoning_budget(e), vocabulary(e)...))
+        end
+        iszero(e.loops) || use_loops!(e, e.default_loops)
+        invalidate!(e)
+        reset!(e.state)
+    catch
+        close(e)
+        rethrow()
+    end
+    log_request("warm-up: ", seconds(t), " s")
+    return e
+end
+
 # `e` is an `Engine`, or anything with its `alias` and `defaults` and a `complete` method;
 # `r` is the request's `Responder`, or the `Relay` of the worker job that answers it.
 function chat_completions(e, r, body)
@@ -542,7 +569,7 @@ function serve(
     draft, draft_max, spec_type, lookup_options = speculation_options(draft, draft_max, spec_type, lookup_options)
     lookup = spec_lookup(spec_type, draft, lookup_options)
     draft_max = clamp_draft_max(draft, draft_max, "--draft-max (model $(basename(model_path)))")
-    engine = Engine(model_path; ctx, chunk, alias, draft, draft_max, draft_min, draft_p_min, draft_p_cum, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib, loops, loops_max, loop_kv)
+    engine = warm!(Engine(model_path; ctx, chunk, alias, draft, draft_max, draft_min, draft_p_min, draft_p_cum, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib, loops, loops_max, loop_kv))
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 

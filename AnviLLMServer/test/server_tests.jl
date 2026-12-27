@@ -1943,6 +1943,31 @@ end
     end
 end
 
+@testitem "a warmed-up engine replies as a fresh one, at every loop count" setup = [Dory2Engine] begin
+    using AnviLLM, AnviLLMServer
+    const S = AnviLLMServer
+    D = Dory2Engine
+    dir = mktempdir()
+    q = D.byte_tokenizer!(first(AnviLLM.synthetic_ggufs(Val(:qwen35))))
+    paths = [AnviLLM.write_synthetic_gguf(joinpath(dir, "qwen35.gguf"), q); [D.file(dir; kv_mode) for kv_mode in ("per_loop", "last_loop")]]
+    # Starts with the warm-up's prompt, "Hi".
+    text = "Hi there, quick brown fox"
+    for path in paths
+        fresh = D.engine(path)
+        counts = iszero(S.loop_limit(fresh)) ? [nothing] : [nothing; 1:S.loop_limit(fresh)]
+        request(k) = isnothing(k) ? D.request(text) : D.request(text; num_loops = k)
+        want = Dict(k => (S.invalidate!(fresh); D.run!(fresh, request(k))) for k in counts)
+        close(fresh)
+        for k in counts
+            e = D.engine(path)
+            @test S.warm!(e) === e
+            @test isempty(e.held) && isempty(e.saved) && isempty(e.checkpoints) && e.loops == e.default_loops
+            @test D.run!(e, request(k)) == want[k]
+            close(e)
+        end
+    end
+end
+
 @testitem "under last_loop lookup drafting is refused" setup = [Dory2Engine] begin
     using AnviLLM, AnviLLMServer
     const S = AnviLLMServer
