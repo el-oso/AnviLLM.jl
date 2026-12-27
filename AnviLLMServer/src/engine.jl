@@ -202,7 +202,8 @@ come from the file ([`loop_settings`](@ref)). They are an `ArgumentError` for an
 One state, built for `loops_max`, serves every count through views (`AnviLLM.loop_state`). A request with another count than
 the tokens the state holds runs its prompt from the start, and cached prompts serve only requests of their own count. Under
 `last_loop` a request's result depends only on its own tokens and the chunk size: the engine runs every prompt from its start
-and reuses no prefix (no held tokens, snapshots, checkpoints or cached prompts), and it refuses lookup drafting. dory2 has no
+and reuses no prefix (no held tokens, snapshots, checkpoints or cached prompts), keeps no snapshots, checkpoints or prompt
+cache (`snapshots`, `ctx_checkpoints` and `cache_ram_mib` are taken as 0), and refuses lookup drafting. dory2 has no
 draft head; `draft` is an `ArgumentError`.
 
 With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.cpp's `--rope-scaling` and `--yarn-*`
@@ -308,6 +309,8 @@ function use_loops!(e::Engine, k::Integer)
     k == e.loops && return nothing
     invalidate!(e)
     foreach(release!, e.spare)
+    # Freed device memory can make the next uploads arrive zeroed until the frees settle.
+    isempty(e.spare) || AnviLLM.settle_frees!(AnviLLM.KernelAbstractions.get_backend(e.state.x))
     empty!(e.spare)
     empty!(e.checkpoint_spare)
     e.loops, e.model, e.state, e.draft = k, e.models[k], e.states[k], e.drafts[k]
@@ -361,6 +364,8 @@ function Engine(
     if !isnothing(loops)
         loop_kv === :last_loop && !(isnothing(draft) && isnothing(lookup)) && throw(ArgumentError("speculative decoding needs --loop-kv per_loop for dory2"))
         isnothing(draft) || throw(ArgumentError("dory2 has no draft head; n-gram lookup is supported with --loop-kv per_loop"))
+        # Under last_loop no prefix is reused, so snapshots, checkpoints and the prompt cache would only take memory.
+        loop_kv === :last_loop && ((snapshots, ctx_checkpoints, cache_ram_mib) = (0, 0, 0))
     end
     ctx = slot_ctx(md, ctx, rope)
     # The state's chunk, which sizes its sliding-window rings and buffers: the requested one, capped on a backend without chunk matmul.
@@ -392,7 +397,7 @@ function Engine(
         rethrow()
     end
     progress!(false)
-    head = state = ds = nothing
+    head = state = ds = drafting = nothing
     # The views of loop counts below `loops_max` and their speculators, released before the state they view.
     views, view_drafts = ModelState[], Drafting[]
     # A file that holds its own block shares its embedding and output with the model.
@@ -425,7 +430,6 @@ function Engine(
         progress!(false)
         reason = context_shift ? AnviLLM.shift_refusal(state, model) : nothing
         isnothing(reason) || throw(ArgumentError("context shift is not supported: " * reason))
-        drafting = nothing
         if dflash
             # The drafter's caches stay Float16 whatever the target's types, as llama.cpp's draft
             # cache types default to f16: the draft pass reads plain floats.
@@ -475,6 +479,7 @@ function Engine(
         # Freed now: the next model loaded does not fit beside them.
         foreach(d -> release!(d.speculator), view_drafts)
         foreach(release!, views)
+        isnothing(drafting) || release!(drafting.speculator)
         foreach(x -> isnothing(x) || release!(x), (ds, state, head))
         release!(model)
         foreach(unmap!, offloaded)

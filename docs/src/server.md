@@ -128,9 +128,10 @@ model's override file under `--models-dir`; they are refused for other architect
   every pass overwrites (`last_loop`). The default is the file's `dory2.recurrent_kv_cache_mode`.
 
 A request sets its count with `num_loops`, or with `vllm_xargs.num_loops` as the model card's clients send it. A count
-outside `1:loops-max`, one that is not an integer, two fields that differ, or either field for a model of another
-architecture is refused with HTTP 400 naming the range. Replies report the count as `usage.num_loops`, in both APIs and
-in a stream's usage.
+outside `1:loops-max`, one that is not an integer (`true` and `2.0` included), or two fields that differ is refused with
+HTTP 400 naming the range. Either field for a model of another architecture is refused with HTTP 400 saying that it
+applies to dory2 models, and a `vllm_xargs` that is not an object with HTTP 400. Replies report the count as
+`usage.num_loops`, in both APIs and in a stream's usage.
 
 The state holds the tokens of one count. A request with another count runs its whole prompt; snapshots, checkpoints and
 cached prompts serve only requests of the count they were made with.
@@ -139,10 +140,12 @@ Under `last_loop` a request's result depends only on its own tokens and `--chunk
 one pass and overwrites them in the next, so a query of an earlier pass sees later-pass keys of earlier chunks: the
 result depends on where chunks start, as llama.cpp's depends on its micro-batch. The server therefore runs every prompt
 from its start, in chunks of the state's chunk size (`--chunk`, capped on a backend without chunk matrix products),
-and reuses no earlier prefix (held tokens, snapshots, checkpoints or
-cached prompts). For the same reason it refuses speculative decoding at startup: `--spec-type` or `--draft` with
-`--loop-kv last_loop` stops with "speculative decoding needs --loop-kv per_loop for dory2". `per_loop` does not depend on
-the chunks beyond rounding and keeps both. A dory2 file has no draft head, so `--draft` is refused in either mode; n-gram lookup
+and reuses no earlier prefix (held tokens, snapshots, checkpoints or cached prompts). It keeps no snapshots, context
+checkpoints or prompt cache, whatever `--ctx-checkpoints` and `--cache-ram` say. For the same reason it
+refuses speculative decoding: `--spec-type` or `--draft` with `--loop-kv last_loop` stops `serve` at startup with
+"speculative decoding needs --loop-kv per_loop for dory2". Under `--models-dir`, a model whose override file combines
+them is logged at startup as not usable, with that message, and every request for it fails with it. `per_loop` does not
+depend on the chunks beyond rounding and keeps snapshots, checkpoints and cached prompts. A dory2 file has no draft head, so `--draft` is refused in either mode; n-gram lookup
 (`--spec-type ngram-*`) works with `per_loop`, with one speculator for each count up to `--loops-max`. A dory2 model
 cannot use `--context-shift`: its delta product layers' state summarizes the discarded tokens.
 
@@ -157,7 +160,7 @@ output block, and `i`, `r` and `o` their delta product layers:
 An attention cache takes `2 · head_count_kv · key_length` values per position in the `--cache-type-k`/`-v` formats. A
 delta product state is `(conv_kernel − 1) · channels + state_size · inner_size` `Float32`
 values (the `ssm.*` keys), with `channels = (householder_count + 1) · group_count · state_size + householder_count ·
-inner_size`, kept in the state, in each snapshot and, when drafting, in each of the `--draft-max` + 1 slots of its
+inner_size`, kept in the state, in each snapshot and checkpoint (`per_loop` only) and, when drafting, in each of the `--draft-max` + 1 slots of its
 trail. For Dory2.0-4B (`I, R, O` = 2, 3, 1; `i, r, o` = 6, 11, 6) an `f16` cache takes 4096 bytes per position and a delta product state 921600 bytes, so `per_loop` at `K` = 4 has 15 caches
 (60 KiB per position) and `last_loop` 6 (24 KiB per position), with 56 delta product states either way. The device also
 holds the loop constants of every count up to `K`, computed at load from the conditioning weights, which stay in host

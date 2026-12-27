@@ -1724,6 +1724,37 @@ end
     end
 end
 
+@testitem "a dory2 snapshot transfers only to and from a state of its own loop count" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    f = read_gguf(A.dory2_synthetic(seed = 5))
+    m4 = load_model(f, DevArray; warm = false, loop_kv = :per_loop)
+    base = ModelState(m4, DevArray; nctx = 16, chunk = 8)
+    v2, v3 = (loop_state(base, m4, with_loops(m4, k)) for k in (2, 3))
+    # The arrays a snapshot of `st` copies, as they are now.
+    contents(st) = (out = []; A.saved_state((st.states, st.aux), st.nctx, a -> (push!(out, Array(a)); a)); out)
+    reset!(base)
+    s4 = snapshot(base)
+    prefill!(v2, with_loops(m4, 2), [3, 1, 4, 1, 5])
+    s2 = snapshot(v2)
+    before = contents(base)
+    for (dst, src) in ((v2, s4), (base, s2), (v3, s2))
+        @test_throws "a snapshot holds the state of one model and loop count" restore!(dst, src)
+    end
+    @test_throws DimensionMismatch snapshot!(s4, v2)
+    @test_throws DimensionMismatch snapshot!(s2, v3)
+    # A mismatch is found before anything is copied.
+    @test contents(base) == before
+    @test restore!(v2, s2) === v2 && snapshot!(s4, base) === s4
+    foreach(release!, (s4, s2, v2, v3, base, m4))
+    # Nothing is copied when a later part of the layout differs, though an earlier part matches.
+    r(x) = A.RecurrentState(fill(Float32(x), 2), fill(Float32(x), 2))
+    dst, src = ([r(0)], [r(0), r(0)]), ([r(1)], [r(1)])
+    @test_throws DimensionMismatch A.transfer_state!(dst, src)
+    @test dst[1][1].conv == zeros(Float32, 2)
+end
+
 @testitem "dory2 greedy decoding is deterministic and agrees across chunk sizes 1, 8 and 64 with two-part chunk products" setup = [Dev, Dory2F64, DoryRun] begin
     using AnviLLM, GGUFForge, LinearAlgebra
     A = AnviLLM

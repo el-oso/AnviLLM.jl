@@ -2,7 +2,7 @@
     using AnviLLMServer
     const S = AnviLLMServer
 
-    cp(pos, task = 1) = S.Checkpoint(nothing, pos, task, Float32[])
+    cp(pos, task = 1) = S.Checkpoint(nothing, pos, task, Float32[], 0)
 
     # The first checkpoint is more than `min_step` tokens past where the prompt's run began, the next more than that past it.
     @test !S.checkpoint_due(S.Checkpoint[], 8192, 0, 8192)
@@ -65,7 +65,7 @@ end
     const S = AnviLLMServer
 
     draft = (; speculator = (; pending = zeros(Float32, 3)))
-    point = S.Checkpoint(nothing, 8704, 1, Float32[1, 2, 3])
+    point = S.Checkpoint(nothing, 8704, 1, Float32[1, 2, 3], 0)
     S.restore_pending!(draft, point)
     @test draft.speculator.pending == Float32[1, 2, 3]
     other = S.SavedState(S.Snapshot(nothing), 100, 0, Float32[4, 5, 6])
@@ -78,7 +78,7 @@ end
     using AnviLLMServer
     const S = AnviLLMServer
 
-    entry(tokens, bytes = 100) = S.CachedPrompt(Int32.(tokens), nothing, nothing, S.Checkpoint[], Float32[], bytes)
+    entry(tokens, bytes = 100) = S.CachedPrompt(Int32.(tokens), nothing, nothing, S.Checkpoint[], Float32[], bytes, 0)
 
     # The held prompt stays for a request that shares more than a tenth of the request and half of itself.
     @test S.keeps_held(900, 1000, 1000)

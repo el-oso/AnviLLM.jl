@@ -83,19 +83,22 @@ end
     loops_field(body, default, loops_max) -> Int
 
 The loop count a request asks a dory2 model for: `num_loops`, or `vllm_xargs.num_loops` (the form the model card's clients
-send), and `default` when it gives neither. A count that is not an integer in `1:loops_max`, two that differ, or either
-field for a model without loops (`loops_max` 0) is a 400.
+send), and `default` when it gives neither. A `vllm_xargs` that is not an object, a count that is not an integer in
+`1:loops_max`, two that differ, or either field for a model without loops (`loops_max` 0) is a 400.
 """
 function loops_field(body, default, loops_max)
     xargs = get(body, "vllm_xargs", nothing)
-    direct, nested = get(body, "num_loops", nothing), xargs isa AbstractDict ? get(xargs, "num_loops", nothing) : nothing
+    isnothing(xargs) || xargs isa AbstractDict || throw(bad_request("'vllm_xargs' must be an object, not $(JSON.json(xargs))"))
+    direct, nested = get(body, "num_loops", nothing), isnothing(xargs) ? nothing : get(xargs, "num_loops", nothing)
     isnothing(direct) && isnothing(nested) && return default
     iszero(loops_max) && throw(bad_request("'num_loops' applies to dory2 models only"))
+    for (key, k) in (("num_loops", direct), ("vllm_xargs.num_loops", nested))
+        isnothing(k) || k isa Integer && !(k isa Bool) && 1 <= k <= loops_max ||
+            throw(bad_request("'$key' must be an integer in 1:$loops_max, not $(JSON.json(k))"))
+    end
     isnothing(direct) || isnothing(nested) || direct == nested ||
         throw(bad_request("'num_loops' ($(JSON.json(direct))) and 'vllm_xargs.num_loops' ($(JSON.json(nested))) differ; give one loop count in 1:$loops_max"))
-    k = something(direct, nested)
-    k isa Integer && !(k isa Bool) && 1 <= k <= loops_max || throw(bad_request("'num_loops' must be an integer in 1:$loops_max, not $(JSON.json(k))"))
-    return Int(k)
+    return Int(something(direct, nested))
 end
 
 """
@@ -388,7 +391,7 @@ The OpenAI chat-completions request equivalent to an Anthropic Messages request,
 llama.cpp maps it: `system` becomes a system message; `text` blocks become content;
 `thinking` blocks `reasoning_content`; `tool_use` blocks `tool_calls`; `tool_result` blocks
 `tool` messages after the message that held them; `tools[].input_schema` becomes
-`function.parameters`; `stop_sequences` becomes `stop`; `n_keep` and `n_discard` are copied; `thinking` of type `enabled` becomes
+`function.parameters`; `stop_sequences` becomes `stop`; `n_keep`, `n_discard` and a dory2 model's `num_loops` and `vllm_xargs` are copied; `thinking` of type `enabled` becomes
 `thinking_budget_tokens` (its `budget_tokens`, 10000 when absent), and other types set nothing.
 """
 function anthropic_to_openai(body::AbstractDict)
@@ -452,7 +455,7 @@ function anthropic_to_openai(body::AbstractDict)
         type in ("any", "tool") && (out["tool_choice"] = "required")
     end
     haskey(body, "stop_sequences") && (out["stop"] = body["stop_sequences"])
-    for key in ("temperature", "top_p", "top_k", "stream", "chat_template_kwargs")
+    for key in ("temperature", "top_p", "top_k", "stream", "chat_template_kwargs", "num_loops", "vllm_xargs")
         haskey(body, key) && (out[key] = body[key])
     end
     thinking = get(body, "thinking", nothing)

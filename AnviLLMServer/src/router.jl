@@ -310,7 +310,8 @@ the cache's `expert_cache_mib` MiB of device slots in place of them.
 A dory2 model is sized for `loops_max` loops with its recurrent attention's caches kept as `loop_kv` says ([`layer_shapes`](@ref));
 its weights count the loop constants of every count up to `loops_max` ([`loop_constant_bytes`](@ref)) in place of the tensors
 they are computed from ([`dory2_host_bytes`](@ref)), and with `draft_max > 0` its state adds the buffers of a speculator for each
-loop count below `loops_max`.
+loop count below `loops_max`. Under `last_loop` the engine keeps no snapshots or checkpoints, so none are counted
+whatever `snapshots` says.
 """
 function memory_layout(
         f; chunk::Integer = 512, snapshots::Integer = 4, draft = nothing, draft_max::Integer = 0, head::Bool = draft_max > 0,
@@ -321,6 +322,9 @@ function memory_layout(
     )
     md = f.metadata
     attention, recurrent = layer_shapes(md; loops_max, loop_kv)
+    # Under `last_loop` the engine keeps no snapshots or checkpoints.
+    last_loop = md["general.architecture"] == "dory2" && something(loop_kv, AnviLLM.dory2_params(md).kv_mode) === :last_loop
+    last_loop && (snapshots = 0)
     drafting = draft_max > 0
     per_position, fixed = state_layout(attention, recurrent, chunk, 1 + snapshots + (drafting ? draft_max + 1 : 0); cache_k, cache_v, reach = dense_reach(md))
     per_position += indexer_bytes(md, chunk; cache_k)
@@ -336,7 +340,7 @@ function memory_layout(
         # Each loop count below `loops_max` drafts with a speculator of its own, beside the one `scratch_bytes` counts.
         drafting && (fixed += (counts - 1) * AnviLLM.speculator_buffer_bytes(length(md["tokenizer.ggml.tokens"]), 0, draft_max))
     end
-    snapshot = snapshot_bytes(attention, recurrent, chunk; cache_k, cache_v)
+    snapshot = last_loop ? 0 : snapshot_bytes(attention, recurrent, chunk; cache_k, cache_v)
     if head && !isnothing(draft) && get(draft.metadata, "general.architecture", nothing) == "dflash"
         dp, df, ds = dflash_layout(draft, f, chunk, snapshots)
         per_position += dp
@@ -898,6 +902,7 @@ function discover_models!(
             err = something(err, e.msg)
             nothing, nothing, nothing
         end
+        loop_kv === :last_loop && (lookup_max > 0 || !isnothing(draft)) && (err = something(err, "speculative decoding needs --loop-kv per_loop for dory2"))
         expert_options = !isnothing(expert_cache_mib) || expert_static_mib > 0 || expert_host_mib > 0 || !isnothing(expert_calibration)
         if expert_options && isnothing(err) && iszero(expert_bytes(f))
             err = "the expert options need a model with expert tensors; $p has none"

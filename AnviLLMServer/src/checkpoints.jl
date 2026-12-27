@@ -45,7 +45,7 @@ mutable struct Checkpoint
     parked::Bool # the prompt cache holds it too, so its memory is never reused
     loops::Int
 end
-Checkpoint(snap, pos, task, pending, loops = 0) = Checkpoint(snap, pos, task, pending, false, loops)
+Checkpoint(snap, pos, task, pending, loops) = Checkpoint(snap, pos, task, pending, false, loops)
 
 """
     checkpoint_due(checkpoints, reached, floor, min_step) -> Bool
@@ -125,7 +125,6 @@ struct CachedPrompt
     bytes::Int
     loops::Int
 end
-CachedPrompt(tokens, sequence, draft, checkpoints, pending, bytes) = CachedPrompt(tokens, sequence, draft, checkpoints, pending, bytes, 0)
 
 """
     PromptCache(limit, limit_tokens)

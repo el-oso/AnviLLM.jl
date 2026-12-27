@@ -1680,13 +1680,16 @@ end
         # Override files: the keys of a dory2 model reach its entry and its layout; on another model they are an error.
         g.metadata["tokenizer.ggml.tokens"] = fill("t", 512)
         g.metadata["tokenizer.chat_template"] = "{{ messages }}"
-        for name in ("D", "E", "F", "G")
+        for name in ("D", "E", "F", "G", "L", "P")
             AnviLLM.write_synthetic_gguf(joinpath(dir, "$name.gguf"), g)
         end
         write_toml(joinpath(dir, "D.anvillm.toml"), Dict("loops" => 2, "loops_max" => 4, "loop_kv" => "per_loop"))
         write_toml(joinpath(dir, "F.anvillm.toml"), Dict("loops" => 0))
         write_toml(joinpath(dir, "G.anvillm.toml"), Dict("loop_kv" => "every_loop"))
         write_toml(joinpath(dir, "Q.anvillm.toml"), Dict("loops_max" => 2))
+        # Speculation under last_loop is refused at discovery, as `serve` refuses it.
+        write_toml(joinpath(dir, "L.anvillm.toml"), Dict("loop_kv" => "last_loop", "spec_type" => "ngram-simple"))
+        write_toml(joinpath(dir, "P.anvillm.toml"), Dict("loop_kv" => "per_loop", "spec_type" => "ngram-simple"))
         # A file whose metadata asks for input mixing but which lacks its tensors is skipped, naming the tensor.
         h = AnviLLM.dory2_synthetic_gguf(; input_mixing = false)
         h.metadata["dory2.loop_input_mixing"] = true
@@ -1705,6 +1708,8 @@ end
         @test occursin("loop_kv must be \"per_loop\" or \"last_loop\"", entries["G"].error)
         @test occursin("apply to dory2 models; the architecture is qwen35", entries["Q"].error)
         @test isnothing(entries["Q"].loops)
+        @test entries["L"].error == "speculative decoding needs --loop-kv per_loop for dory2"
+        @test isnothing(entries["P"].error)
         # /models lists a dory2 model's loop settings with its args.
         listed = Dict(m["id"] => m["status"]["args"] for m in S.router_models_json(S.Router(collect(values(entries)), identity; log = devnull))["data"])
         @test ["--loops", "2", "--loops-max", "4", "--loop-kv", "per_loop"] ⊆ listed["D"]
@@ -1715,7 +1720,7 @@ end
 
 # Engines on the synthetic dory2 model, on the device ANVILLM_TEST_BACKEND names ("cpu" runs them on the host).
 @testmodule Dory2Engine begin
-    using AnviLLM, AnviLLMServer
+    using AnviLLM, AnviLLMServer, JSON
     const S = AnviLLMServer
 
     const BACKEND = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu")
@@ -1753,6 +1758,14 @@ end
         return [(p.id, p.prob, [(t.id, t.prob) for t in p.top]) for p in c.probs]
     end
 
+    # Collects what an endpoint sends in place of an HTTP stream: JSON bodies, parsed, and event-stream text.
+    struct Sent
+        out::Vector{Any}
+    end
+    S.send_json!(r::Sent, status, data) = (push!(r.out, JSON.parse(JSON.json(data))); nothing)
+    S.start_sse!(::Sent) = nothing
+    S.sse!(r::Sent, text::AbstractString) = (push!(r.out, text); nothing)
+
     # The status and message of the `ApiError` that `f()` throws.
     function api_error(f)
         try
@@ -1772,28 +1785,53 @@ end
     for (body, loops_max) in (
             """{"num_loops":0}""" => 4, """{"num_loops":5}""" => 4, """{"num_loops":3}""" => 2, """{"num_loops":2.5}""" => 4,
             """{"num_loops":"2"}""" => 4, """{"num_loops":2,"vllm_xargs":{"num_loops":3}}""" => 4,
+            """{"num_loops":true}""" => 4, """{"num_loops":2.0}""" => 4, """{"vllm_xargs":{"num_loops":true}}""" => 4,
+            # Each field is checked, not only the one that is used: `1 == true` and `2 == 2.0`.
+            """{"num_loops":1,"vllm_xargs":{"num_loops":true}}""" => 4, """{"num_loops":2,"vllm_xargs":{"num_loops":2.0}}""" => 4,
         )
         status, message = D.api_error(() -> S.loops_field(JSON.parse(body), 1, loops_max))
         @test status == 400 && occursin("1:$loops_max", message)
     end
+    for body in ("""{"vllm_xargs":"num_loops=3"}""", """{"vllm_xargs":[3]}""")
+        @test D.api_error(() -> S.loops_field(JSON.parse(body), 1, 4)) == (400, "'vllm_xargs' must be an object, not $(JSON.json(JSON.parse(body)["vllm_xargs"]))")
+    end
+    @test D.api_error(() -> S.loops_field(JSON.parse("""{"num_loops":2}"""), 0, 0)) == (400, "'num_loops' applies to dory2 models only")
     @test S.loops_field(JSON.parse("{}"), 2, 4) == 2
     @test S.loops_field(JSON.parse("""{"num_loops":3}"""), 2, 4) == 3
     @test S.loops_field(JSON.parse("""{"vllm_xargs":{"num_loops":4}}"""), 2, 4) == 4
+    @test S.loops_field(JSON.parse("""{"vllm_xargs":{"seed":4}}"""), 2, 4) == 2
     @test S.loops_field(JSON.parse("""{"num_loops":1,"vllm_xargs":{"num_loops":1}}"""), 2, 4) == 1
     @test S.loops_field(JSON.parse("{}"), 0, 0) == 0
 
-    # An engine refuses them before it runs anything; a reply reports the loops it ran with.
+    # An engine refuses them before it runs anything: what the state holds stays.
     dir = mktempdir()
     path = D.file(dir)
     e = D.engine(path; loops = 2, loops_max = 2)
+    D.run!(e, D.request("abc"; num_loops = 1))
+    held = copy(e.held)
+    @test !isempty(held) && e.loops == 1
     status, message = D.api_error(() -> D.run!(e, D.request("abc"; num_loops = 3)))
-    @test status == 400 && occursin("1:2", message) && isempty(e.held)
-    c = S.complete(e, D.request("abc"), S.gen_spec(D.request("abc")))
-    @test c.loops == 2
-    @test S.chat_response("id", "m", c.reply, String[], c.finish, c.prompt_tokens, c.completion_tokens; c.loops)["usage"]["num_loops"] == 2
-    @test S.usage_chunk_json("id", "m", 3, 4, 2)["usage"]["num_loops"] == 2
-    @test S.message_response("id", "m", c.reply, String[], c.finish, nothing, 3, 4; loops = 2)["usage"]["num_loops"] == 2
-    @test !haskey(S.chat_response("id", "m", c.reply, String[], c.finish, 3, 4)["usage"], "num_loops")
+    @test status == 400 && occursin("1:2", message) && e.held == held && e.loops == 1
+    @test !haskey(S.chat_response("id", "m", S.ParsedReply("", "x", S.ToolCall[]), String[], :stop, 3, 4)["usage"], "num_loops")
+    # Every reply path reports the count, the Anthropic API's included: chat and messages, whole and streamed. The count
+    # asked for differs from the engine's default.
+    function sent(endpoint, body)
+        r = D.Sent(Any[])
+        endpoint(e, r, body)
+        return r.out
+    end
+    chat = D.request("abc"; probs = false, num_loops = 1)
+    @test only(sent(S.chat_completions, chat))["usage"]["num_loops"] == 1
+    stream = join(sent(S.chat_completions, merge(chat, Dict("stream" => true, "stream_options" => Dict("include_usage" => true)))))
+    chunks = [JSON.parse(m[1]) for m in eachmatch(r"^data: (\{.*\})$"m, stream)]
+    @test only(c["usage"]["num_loops"] for c in chunks if haskey(c, "usage")) == 1
+    anthropic = Dict{String, Any}("messages" => [Dict("role" => "user", "content" => "abc")], "max_tokens" => 4, "temperature" => 0, "num_loops" => 1)
+    @test only(sent(S.messages, anthropic))["usage"]["num_loops"] == 1
+    events = join(sent(S.messages, merge(anthropic, Dict("stream" => true))))
+    @test JSON.parse(only(eachmatch(r"event: message_delta\ndata: (.*)\n", events))[1])["usage"]["num_loops"] == 1
+    xargs = merge(anthropic, Dict("vllm_xargs" => Dict("num_loops" => 1)))
+    delete!(xargs, "num_loops")
+    @test only(sent(S.messages, xargs))["usage"]["num_loops"] == 1
     close(e)
     e = D.engine(path)
     status, message = D.api_error(() -> D.run!(e, D.request("abc"; num_loops = 5)))
@@ -1801,9 +1839,12 @@ end
     close(e)
     q = D.byte_tokenizer!(first(AnviLLM.synthetic_ggufs(Val(:qwen35))))
     e = D.engine(AnviLLM.write_synthetic_gguf(joinpath(dir, "qwen35.gguf"), q))
-    status, message = D.api_error(() -> D.run!(e, D.request("abc"; vllm_xargs = Dict("num_loops" => 2))))
-    @test status == 400 && occursin("dory2", message)
+    for body in (D.request("abc"; num_loops = 2), D.request("abc"; vllm_xargs = Dict("num_loops" => 2)))
+        status, message = D.api_error(() -> D.run!(e, body))
+        @test status == 400 && occursin("dory2", message)
+    end
     @test iszero(S.complete(e, D.request("abc"), S.gen_spec(D.request("abc"))).loops)
+    @test !haskey(only(sent(S.chat_completions, D.request("abc"; probs = false)))["usage"], "num_loops")
     close(e)
 end
 
@@ -1836,6 +1877,13 @@ end
     @test e.state.aux isa AnviLLM.LoopView
     @test D.run!(e, D.request(text; num_loops = 2)) == a
     close(e)
+    # A view's prompt is parked in the prompt cache and restored from it.
+    e = D.engine(path)
+    for t in (text, "zzzz yyyy", text * " over")
+        D.run!(e, D.request(t; num_loops = 2, probs = false))
+    end
+    @test e.state.aux isa AnviLLM.LoopView && e.resumed != (:none, 0)
+    close(e)
     # Checkpoints keep their loop count too.
     points = [S.Checkpoint(nothing, 16, 1, Float32[], 3)]
     @test isnothing(S.best_checkpoint(points, 0, 20, 2))
@@ -1858,18 +1906,26 @@ end
         e = D.engine(path)
         last_loop = mode == "last_loop"
         @test S.is_last_loop(e) == last_loop
-        # P, then P + Q: the state holds P and a snapshot one token before its end.
+        # P, then P + Q: the state holds P, and under per_loop a snapshot one token before its end.
         D.run!(e, D.request(p))
         got = D.run!(e, D.request(pq))
         @test (e.resumed == (:none, 0)) == last_loop
         last_loop && @test got == want
-        # P, another prompt, then P + Q: the prompt cache holds P.
+        # P, another prompt, then P + Q.
         S.invalidate!(e)
         D.run!(e, D.request(p))
         D.run!(e, D.request(other))
-        ids = first(S.prompt_ids(e, D.request(pq)))
-        best = S.best_cached(e.prompt_cache, ids, S.shared_prefix(e.held, ids), length(e.held); e.loops, last_loop = S.is_last_loop(e))
-        @test isnothing(best) == last_loop
+        if last_loop
+            # Nothing a later request could reuse is kept: no snapshots, checkpoints or prompt cache.
+            @test iszero(e.max_snapshots) && isempty(e.saved) && iszero(e.max_checkpoints) && isnothing(e.prompt_cache)
+        else
+            # The prompt cache holds P, and `best_cached` offers it, but never under last_loop.
+            @test !isempty(e.saved)
+            ids = first(S.prompt_ids(e, D.request(pq)))
+            args = (e.prompt_cache, ids, S.shared_prefix(e.held, ids), length(e.held))
+            @test !isnothing(S.best_cached(args...; e.loops))
+            @test isnothing(S.best_cached(args...; e.loops, last_loop = true))
+        end
         got = D.run!(e, D.request(pq))
         @test (e.resumed == (:none, 0)) == last_loop
         last_loop && @test got == want
@@ -1878,18 +1934,32 @@ end
 end
 
 @testitem "under last_loop lookup drafting is refused" setup = [Dory2Engine] begin
-    using AnviLLMServer
+    using AnviLLM, AnviLLMServer
     const S = AnviLLMServer
     D = Dory2Engine
     path = D.file(mktempdir())
     lookup_options = (; spec_ngram_simple_size_n = 2, spec_ngram_simple_size_m = 4)
     @test_throws "speculative decoding needs --loop-kv per_loop for dory2" S.serve(path; ctx = 256, chunk = 8, port = 0, spec_type = "ngram-simple", lookup_options, loop_kv = :last_loop)
     @test_throws "dory2 has no draft head; n-gram lookup is supported with --loop-kv per_loop" D.engine(path; draft = path)
-    @test_throws "context shift is not supported for dory2" D.engine(path; context_shift = true)
-    # The lookup `serve` makes of the same options. (`serve` itself checks the device's free memory, which the CPU
-    # backend does not report.)
+    shift = "context shift is not supported for dory2: its recurrent (delta product) layers' state summarizes the discarded tokens"
+    @test_throws shift D.engine(path; context_shift = true)
+    # Before the context is known (a router model without a ctx), the architecture alone is refused.
+    @test S.shift_unsupported(AnviLLM.read_split_gguf(path).metadata, nothing, 8) == shift
+    # `serve` builds its engine only after checking the device's free memory, which the CPU backend does not report, so
+    # the per_loop half builds the Engine directly, with the lookup `serve` makes of the same options.
     e = D.engine(path; lookup = S.spec_lookup("ngram-simple", nothing, lookup_options), loop_kv = :per_loop)
     @test !isnothing(e.draft) && all(!isnothing, e.drafts)
+    # `memory_layout` counts the buffers of each count's speculator below loops_max as the speculator allocates them.
+    f = AnviLLM.read_split_gguf(path)
+    md, n, chunk = f.metadata, e.draft.speculator.nmax, e.state.pre.chunk
+    layout = S.memory_layout(f; chunk, snapshots = 4, draft_max = n, head = false, loops_max = 4, loop_kv = :per_loop)
+    attention, recurrent = S.layer_shapes(md; loops_max = 4, loop_kv = :per_loop)
+    others = S.state_layout(attention, recurrent, chunk, 1 + 4 + n + 1; reach = S.dense_reach(md))[2] + S.scratch_bytes(md, chunk, n)
+    buffers(sp) = sum(sizeof, (sp.logits, sp.hidden, sp.pending, sp.next, sp.drafts))
+    @test layout.fixed - others == sum(k -> buffers(e.drafts[k].speculator), 1:3)
+    # Under last_loop it counts no snapshots or checkpoints.
+    last_loop = S.memory_layout(f; chunk, snapshots = 4, loops_max = 4, loop_kv = :last_loop)
+    @test last_loop == S.memory_layout(f; chunk, snapshots = 0, loops_max = 4, loop_kv = :last_loop) && iszero(last_loop.snapshot)
     # Each loop count decodes with its own speculator.
     D.run!(e, D.request("abcabcabcabc"; num_loops = 2, probs = false))
     @test e.loops == 2 && e.draft === e.drafts[2]

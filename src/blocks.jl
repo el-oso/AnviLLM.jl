@@ -620,6 +620,8 @@ Puts the non-rollbackable parts of `st` back as `snap` holds them. The state is 
 after the tokens that were run when `snap` was taken, provided the caches that hold every
 position still hold those tokens' keys and values at their positions: run the next token
 at the snapshot's position, which overwrites the later positions before anything reads them.
+A snapshot of a state of another layout (another model, or a dory2 state of another loop count) is a
+`DimensionMismatch`, as is refilling one from such a state with [`snapshot!`](@ref).
 """
 restore!(st::ModelState, snap::Snapshot) = (transfer_state!((st.states, st.aux), snap.saved); st)
 
@@ -703,8 +705,22 @@ saved_state(c::KVCache, nctx, dup) = c.nslots < nctx ? KVCache(dup(c.k), dup(c.v
 saved_state(::Nothing, nctx, dup) = nothing
 saved_state(s, nctx, dup) = throw(ArgumentError(lazy"no snapshot rule for a block state of type $(typeof(s))"))
 
-transfer_state!(dst::AbstractArray, src::AbstractArray) = (foreach(transfer_state!, dst, src); nothing)
-transfer_state!(dst::Union{Tuple, NamedTuple}, src::Union{Tuple, NamedTuple}) = (foreach(transfer_state!, dst, src); nothing)
+# A state of another layout, such as a dory2 state of another loop count, has other numbers of layer states. The whole
+# layout is checked before anything is copied, so a mismatch leaves the destination as it was.
+const STATE_LAYOUT = "a snapshot holds the state of one model and loop count; it transfers only to and from a state of the same"
+same_layout(a::AbstractArray, b::AbstractArray) = axes(a) == axes(b) && all(((x, y),) -> same_layout(x, y), zip(a, b))
+same_layout(a::Union{Tuple, NamedTuple}, b::Union{Tuple, NamedTuple}) = length(a) == length(b) && all(((x, y),) -> same_layout(x, y), zip(a, b))
+same_layout(a, b) = !(a isa Union{AbstractArray, Tuple, NamedTuple} || b isa Union{AbstractArray, Tuple, NamedTuple})
+function transfer_state!(dst::AbstractArray, src::AbstractArray)
+    same_layout(dst, src) || throw(DimensionMismatch(STATE_LAYOUT))
+    foreach(transfer_state!, dst, src)
+    return nothing
+end
+function transfer_state!(dst::Union{Tuple, NamedTuple}, src::Union{Tuple, NamedTuple})
+    same_layout(dst, src) || throw(DimensionMismatch(STATE_LAYOUT))
+    foreach(transfer_state!, dst, src)
+    return nothing
+end
 transfer_state!(dst::RecurrentState, src::RecurrentState) = (copyto!(dst.conv, src.conv); copyto!(dst.s, src.s); nothing)
 transfer_state!(dst::KVCache, src::KVCache) = (copyto!(dst.k, src.k); copyto!(dst.v, src.v); nothing)
 # A cache that holds every position is not part of a snapshot.
