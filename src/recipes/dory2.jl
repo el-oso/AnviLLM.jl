@@ -308,6 +308,7 @@ end
 
 check_state!(::DoryLoops, nctx) = nothing
 before_step!(::DoryLoops, st, m, pos, token) = nothing
+before_chunk!(::DoryLoops, st, m, tokens, p) = nothing
 make_aux(::DoryLoops, m, to_device, nctx) = nothing
 
 check_release(h::DoryLoops) =

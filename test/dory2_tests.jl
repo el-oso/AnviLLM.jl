@@ -867,6 +867,23 @@ end
     dory_states(st, m) = [s for (b, s) in zip(blocks(m), layer_states(st, m)) if b isa AnviLLM.DoryLayer]
     # The state of each key of a state's `DoryLayer`s.
     keyed_states(st, m) = Dict(l.key => s for (l, s) in zip(dory_layers(m), dory_states(st, m)))
+    # The recurrent states and the KV caches of a state, each once, in layer order.
+    recurrent_states(st, m) = unique(objectid, filter(s -> s isa AnviLLM.RecurrentState, dory_states(st, m)))
+    kv_caches(st, m) = unique(objectid, filter(s -> s isa AnviLLM.KVCache, dory_states(st, m)))
+    # `prefill!` of `ids` (positions 0, 1, ...) one state chunk at a time: the final norm's output at every position
+    # (`pre.h` after each chunk) and, with `logits`, every position's logits.
+    function chunked_run(st, m, ids; logits = false)
+        n, V, c = m.nembd, m.output.w.M, st.pre.chunk
+        H, L = zeros(Float32, n, length(ids)), zeros(Float32, V, length(ids))
+        lbuf = logits ? DevArray(zeros(Float32, V * c)) : nothing
+        for r in Iterators.partition(eachindex(ids), c)
+            T = length(r)
+            prefill!(st, m, ids[r], first(r) - firstindex(ids); logits = lbuf)
+            H[:, r] = reshape(Array(view(st.pre.h, 1:(n * T))), n, T)
+            logits && (L[:, r] = reshape(Array(view(lbuf, 1:(V * T))), V, T))
+        end
+        return H, L
+    end
 end
 
 @testitem "a DoryLayer middle without a condition equals Float64: x + op(rmsnorm(x) .* attn_norm)" setup = [Dev, HDNRef, GDPBound, PlainBound, Dory2Ref, DoryRun] begin
@@ -1371,6 +1388,245 @@ end
         release!(sd)
     else
         @test_throws "persistent = true needs device-scope atomics" ModelState(m, DevArray; nctx = 16, persistent = true)
+    end
+    release!(m)
+end
+
+@testitem "per_loop prompt chunks of 1, 3 and 8 leave the state forward! would, within the chunk products' bound" setup = [Dev, Dory2F64, DoryRun] begin
+    using AnviLLM, GGUFForge, LinearAlgebra
+    A = AnviLLM
+
+    # 12 tokens through `prefill!` in chunks of c = 1, 3 and 8 (F32 caches) against `forward!` one position at a time.
+    # Under per_loop every virtual layer keeps its own cache and state, so the two compute the same values and differ
+    # only in rounding. Each is within the bound of the "dory2 decode steps" item of its own Float64 pass:
+    # ‖h − h64‖ / ‖h64‖ ≤ 2 b(p), b(p) the running maximum over q ≤ p of ‖h32 − h64‖ / ‖h64‖, h32 the Float32 pass with
+    # the same chunk schedule (`forward!`: chunk = 1; `prefill!`: chunk = c). The per_loop Float64 pass does not depend
+    # on the chunk (to 1e-12, the "Float64 dory2 pass" item), so both bounds are taken against h64 at chunk = 1, and the
+    # triangle inequality gives ‖h_c − h_f‖ / ‖h64‖ ≤ 2 (b_1(p) + b_c(p)). The premise holds for the chunk path because
+    # its products of at most COLS_MAX = 8 columns are Float32 column products (`cols_project!`, the `:cols` route of
+    # every unmeasured shape, which this checks) on every backend, as `forward!`'s are.
+    # The recurrent states (each GDP layer's S and conv) after the 12 positions are what the last position's mixer
+    # output is a linear read of; their relative difference, ‖S_c − S_f‖ / ‖S_f‖, is held to the same 2 (b_1 + b_c) at
+    # the last position. Under last_loop a chunk of one position is per-token decoding, so c = 1 is checked there too.
+    f = read_gguf(A.dory2_synthetic(seed = 5))
+    ids = mod.(7 .* (1:12) .+ 3, 512)
+    verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
+    rel(X, h64) = [norm(X[:, t] .- h64[:, t]) / norm(h64[:, t]) for t in axes(h64, 2)]
+    run64(k, mode, c; T = Float64) = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = mode, chunk = c, T, verbose = false)
+    for mode in (:per_loop, :last_loop)
+        m = load_model(f, DevArray; warm = false, loop_kv = mode)
+        n = m.nembd
+        for k in 1:4
+            mk = with_loops(m, k)
+            ws = [w for b in blocks(mk) for w in A.few_weights(b)]
+            @test !isempty(ws) && all(((w, T),) -> A.product_route(w, T, DEV_BACKEND) === :cols, Iterators.product(ws, 1:(A.COLS_MAX)))
+            ref = ModelState(mk, DevArray; nctx = 16, cache_k = F32Format(), cache_v = F32Format())
+            Hf = zeros(Float32, n, length(ids))
+            for (t, id) in enumerate(ids)
+                forward!(ref, mk, id, t - 1)
+                Hf[:, t] = Array(A.step_hidden(ref, mk))
+            end
+            h64 = run64(k, mode, 1)
+            b1 = accumulate(max, rel(run64(k, mode, 1; T = Float32), h64))
+            for c in (mode === :per_loop ? (1, 3, 8) : (1,))
+                st = ModelState(mk, DevArray; nctx = 16, chunk = c, cache_k = F32Format(), cache_v = F32Format())
+                @test st.pre.chunk == c
+                Hc, _ = chunked_run(st, mk, ids)
+                bound = 2 .* (b1 .+ accumulate(max, rel(run64(k, mode, c; T = Float32), h64)))
+                ratio = [norm(Hc[:, t] .- Hf[:, t]) / norm(h64[:, t]) for t in eachindex(ids)] ./ bound
+                @test all(<=(1), ratio)
+                sratio = map(zip(recurrent_states(st, mk), recurrent_states(ref, mk))) do (a, b)
+                    max(norm(Array(a.s) .- Array(b.s)) / norm(Array(b.s)), norm(Array(a.conv) .- Array(b.conv)) / norm(Array(b.conv)))
+                end ./ last(bound)
+                @test all(<=(1), sratio)
+                verbose && println("dory2 chunks $mode k = $k c = $c: hidden / bound up to $(maximum(ratio)), states up to $(maximum(sratio))")
+                release!(st)
+            end
+            release!(ref)
+        end
+        release!(m)
+    end
+end
+
+@testitem "last_loop prompt chunks equal the Float64 pass run with the same chunk schedule" setup = [Dev, Dory2F64, DoryRun] begin
+    using AnviLLM, GGUFForge, LinearAlgebra
+    A = AnviLLM
+
+    # 12 tokens through `prefill!` in chunks of c = 1, 3 and 8 (F32 caches) against the Float64 pass with chunk = c,
+    # which under last_loop is llama.cpp's graph at a ubatch of c: a chunk's loop-i keys replace the cache's before its
+    # loop-(i + 1) attention. The bound is the "dory2 decode steps" item's, with the chunk schedule of the run:
+    # - hidden state: ‖h − h64‖ / ‖h64‖ ≤ 2 b(p), b(p) the running maximum over q ≤ p of ‖h32 − h64‖ / ‖h64‖, h32 the
+    #   Float32 pass with chunk = c. Its products of at most COLS_MAX = 8 columns are Float32 column products on every
+    #   backend (the premise of the per_loop chunk item, checked there), as h32's are.
+    # - logits (every position's, from `prefill!`'s `logits`): |logit_v − W_v ⋅ h64| ≤ Σ_k |W_vk| |h_k − h64_k| +
+    #   γ Σ_k |W_vk h_k|, γ = γ(n + 8).
+    # - `reference_forward`'s top token (`head_top2` of the same h64): the argmax of the run's logits wherever its margin over the second exceeds
+    #   twice the logits bound.
+    # per_loop, whose Float64 pass does not depend on the chunk, is checked the same way.
+    f = read_gguf(A.dory2_synthetic(seed = 5))
+    ids = mod.(7 .* (1:12) .+ 3, 512)
+    u = 2.0^-24
+    verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
+    rel(X, h64) = [norm(X[:, t] .- h64[:, t]) / norm(h64[:, t]) for t in axes(h64, 2)]
+    for mode in (:last_loop, :per_loop)
+        m = load_model(f, DevArray; warm = false, loop_kv = mode)
+        n, nv = m.nembd, m.output.w.M
+        W = Dory2F64.weight_rows(f, "output.weight", 0:(nv - 1))
+        gamma = (n + 8) * u / (1 - (n + 8) * u)
+        for k in 1:4
+            mk = with_loops(m, k)
+            for c in (1, 3, 8)
+                st = ModelState(mk, DevArray; nctx = 16, chunk = c, cache_k = F32Format(), cache_v = F32Format())
+                H, L = chunked_run(st, mk, ids; logits = true)
+                release!(st)
+                h64 = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = mode, chunk = c, verbose = false)
+                h32 = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = mode, chunk = c, T = Float32, verbose = false)
+                ratio = rel(H, h64) ./ (2 .* accumulate(max, rel(h32, h64)))
+                @test all(<=(1), ratio)
+                want = W' * h64
+                @test maximum(abs, want) > 0.1
+                lb = abs.(W)' * abs.(H .- h64) .+ gamma .* (abs.(W)' * abs.(H))
+                @test all(abs.(L .- want) .<= lb)
+                best, _ = Dory2F64.head_top2(f, h64; targets = nothing)
+                for t in eachindex(ids)
+                    (i1, l1), (_, l2) = best[t]
+                    l1 - l2 > 2 * maximum(view(lb, :, t)) && @test argmax(view(L, :, t)) - 1 == i1
+                end
+                verbose && println("dory2 chunks vs Float64 $mode k = $k c = $c: hidden / bound up to $(maximum(ratio))")
+            end
+        end
+        release!(m)
+    end
+end
+
+@testitem "a trail rolls back dory2's states to a fresh chunked run's, bit for bit" setup = [Dev, DoryRun] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    # A view of a base state with a trail of 3 positions: 8 positions, then a chunk of 3 rolled back to its first j
+    # (0 ≤ j ≤ 2), against a fresh state given the 8 positions and the first j of the chunk. Up to position 8 + j the two
+    # run the same kernels on the same data: under last_loop a chunk's position attends only to the positions before
+    # it, whose keys in the shared cache are the same in both. The next decode step then matches bit for bit.
+    # The views made after `enable_trail!(base, 3)` serve a lookup `Speculator` with nmax = 2.
+    f = read_gguf(A.dory2_synthetic(seed = 6))
+    ids = mod.(13 .* (1:12) .+ 1, 512)
+    mk_state(m) = ModelState(m, DevArray; nctx = 32, chunk = 8, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
+    drafted = Ref(0)
+    for mode in (:per_loop, :last_loop)
+        m4 = load_model(f, DevArray; warm = false, loop_kv = mode)
+        base = mk_state(m4)
+        A.enable_trail!(base, 3)
+        for k in 1:4
+            mk = with_loops(m4, k)
+            v = loop_state(base, m4, mk)
+            for j in 0:2
+                reset!(v)
+                prefill!(v, mk, ids[1:8])
+                prefill!(v, mk, ids[9:11], 8)
+                A.rollback!(v, j)
+                ref = mk_state(mk)
+                prefill!(ref, mk, ids[1:8])
+                j > 0 && prefill!(ref, mk, ids[9:(8 + j)], 8)
+                for (a, b) in zip(recurrent_states(v, mk), recurrent_states(ref, mk))
+                    @test Array(a.s) == Array(b.s)
+                    @test Array(a.conv) == Array(b.conv)
+                end
+                for (a, b) in zip(kv_caches(v, mk), kv_caches(ref, mk))
+                    w = length(b.k) ÷ b.nslots
+                    @test Array(a.k)[1:((8 + j) * w)] == Array(b.k)[1:((8 + j) * w)]
+                    @test Array(a.v)[1:((8 + j) * w)] == Array(b.v)[1:((8 + j) * w)]
+                end
+                forward!(ref, mk, ids[12], 8 + j)
+                forward!(v, mk, ids[12], 8 + j)
+                @test Array(v.logits) == Array(ref.logits)
+                release!(ref)
+            end
+            @test_throws "no trail slot 3" A.rollback!(v, 3)
+            lookup = A.Lookup(["ngram-simple"]; spec_ngram_simple_size_n = 2, spec_ngram_simple_size_m = 7)
+            sp = Speculator(mk, v; nmax = 2, lookup)
+            out = [A.start!(sp, repeat([3, 14, 15, 92], 3))]
+            for _ in 1:12
+                append!(out, A.cycle!(sp))
+            end
+            @test length(out) >= 13 && all(t -> 0 <= t < mk.output.w.M, out)
+            drafted[] += sp.drafted
+            release!(sp)
+            release!(v)
+        end
+        release!(base)
+        release!(m4)
+    end
+    # Some cycles verify drafts: chunks of up to nmax + 1 = 3 positions from the trail.
+    @test drafted[] > 0
+end
+
+@testitem "dory2 snapshot and restore! continue as an uninterrupted run, bit for bit" setup = [Dev, DoryRun] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    # A view of a base state: 5 positions, a snapshot, 7 other tokens (they move the recurrent states and overwrite the
+    # caches past the snapshot), `restore!`, then 6 positions and a decode step, against the same without the detour.
+    f = read_gguf(A.dory2_synthetic(seed = 5))
+    ids = mod.(13 .* (1:12) .+ 1, 512)
+    other = mod.(5 .* (1:7) .+ 2, 512)
+    for mode in (:per_loop, :last_loop), c in (1, 3, 8)
+        m4 = load_model(f, DevArray; warm = false, loop_kv = mode)
+        base = ModelState(m4, DevArray; nctx = 16, chunk = c, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
+        for k in 1:4
+            mk = with_loops(m4, k)
+            v = loop_state(base, m4, mk)
+            reset!(v)
+            prefill!(v, mk, ids[1:5])
+            fresh = Array(prefill!(v, mk, ids[6:11], 5))
+            @test maximum(abs, fresh) > 0.1
+            forward!(v, mk, ids[12], 11)
+            fresh_next = Array(v.logits)
+            reset!(v)
+            prefill!(v, mk, ids[1:5])
+            snap = snapshot(v)
+            prefill!(v, mk, other, 5)
+            restore!(v, snap)
+            @test Array(prefill!(v, mk, ids[6:11], 5)) == fresh
+            forward!(v, mk, ids[12], 11)
+            @test Array(v.logits) == fresh_next
+            release!(v)
+        end
+        release!(base)
+        release!(m4)
+    end
+end
+
+@testitem "dory2 greedy decoding is deterministic across chunk sizes 1, 8 and 64 with two-part chunk products" setup = [Dev, DoryRun] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    # A 20-token prompt prefilled in chunks of c on a fresh state (two-part chunk products), then 8 greedy decode steps,
+    # twice for each c: the tokens and the last logits repeat bit for bit. A chunk of 64 runs the prompt as one chunk of
+    # 20 positions where the backend has `has_chunk_matmul` (the tile products and `chunk_attention!` past
+    # SHORT_MAX = 16); without it the state's chunk is capped at 16, which runs it as 16 + 4.
+    f = read_gguf(A.dory2_synthetic(seed = 7))
+    prompt = mod.(11 .* (1:20) .+ 5, 512)
+    m = load_model(f, DevArray; warm = false, loop_kv = :per_loop)
+    function generate(mk, c)
+        st = ModelState(mk, DevArray; nctx = 32, chunk = c, prefill_parts = 2)
+        prefill!(st, mk, prompt)
+        out = Int[]
+        for p in length(prompt):(length(prompt) + 7)
+            greedy!(st)
+            push!(out, only(Array(st.row)))
+            forward!(st, mk, p)
+        end
+        logits = Array(st.logits)
+        release!(st)
+        return out, logits
+    end
+    for k in 1:4
+        mk = with_loops(m, k)
+        for c in (1, 8, 64)
+            out, logits = generate(mk, c)
+            @test generate(mk, c) == (out, logits)
+            @test all(t -> 0 <= t < mk.output.w.M, out)
+        end
     end
     release!(m)
 end

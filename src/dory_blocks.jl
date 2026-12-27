@@ -215,3 +215,113 @@ function residual!(st::ModelState, m::Model, ::Sublayer{<:DoryBlock}, nxt::Outpu
     rmsnorm!(view(st.h, 1:(m.nembd)), view(st.x, 1:(m.nembd)), nxt.pre, m.eps, m.nembd)
     return nothing
 end
+
+# --- A chunk ---------------------------------------------------------------------------------
+# The blocks run on the chunk's `T` positions at once, as `middle!` does on one: `pre.x` holds every position's hidden
+# vector (`n` values each), and the prefill scratch holds `T` columns of each buffer `middle!` names. The FFN's
+# products go through `chunk_matmul!`; the adapter's and the exit's are Float32 column products (`cols_project!`), as
+# the mixers' projections are.
+
+chunk_rows(::DoryBlock) = 0
+dory_ffn(f::ReluSqFFN) = f
+dory_ffn(_) = nothing
+chunk_packed(l::DoryLayer, chunk, parts) =
+    maximum(((w, cols, p),) -> matmul_scratch_length(w.fmt, w.K, cols; parts = p), nc_products(dory_ffn(l.op), chunk, parts); init = 0)
+chunk_packed(::Union{LoopBegin, LoopEntry, LoopExit}, chunk, parts) = 0
+few_weights(l::DoryLayer) = nc_few_weights(dory_ffn(l.op))
+few_weights(::Union{LoopBegin, LoopEntry, LoopExit}) = ()
+
+function chunk_buffers(l::DoryLayer, chunk, nctx)
+    n = length(l.pre)
+    r = adapter_rank(l.cond)
+    own = iszero(r) ? (dory_h = n * chunk, dory_u = n * chunk) : (dory_h = n * chunk, dory_u = n * chunk, dory_a = r * chunk)
+    return merge_buffers(own, nc_chunk_buffers(l.op, chunk, nctx))
+end
+chunk_seam_buffers(n, chunk) = (dory_hin = n * chunk, dory_state = n * chunk, dory_loopin = n * chunk)
+chunk_buffers(b::LoopBegin, chunk, nctx) = chunk_seam_buffers(b.n, chunk)
+chunk_buffers(e::LoopEntry, chunk, nctx) = isnothing(e.eshift) ? (;) : chunk_seam_buffers(length(e.eshift), chunk)
+chunk_buffers(e::LoopExit, chunk, nctx) = chunk_seam_buffers(length(e.bias), chunk)
+
+chunk_head!(::PrefillBuffers, ::DoryBlock, T) = nothing
+chunk_first_input!(st, m, ::Sublayer{<:DoryBlock}, T) = nothing
+
+dory_chunk_op!(u, op::ReluSqFFN, state, h, st, m, p, T) = nc_chunk_ffn!(u, op, h, nothing, st, m, T)
+dory_chunk_op!(u, op, state, h, st, m, p, T) = nc_chunk_mixer!(u, op, state, h, st, m, p, T)
+
+chunk_condition!(h, u, ::Nothing, st, n, T) = nothing
+function chunk_condition!(h, u, c::LoopFiLM, st, n, T)
+    reshape(h, n, T) .+= c.shift
+    a = c.adapter
+    isnothing(a) && return nothing
+    R = a.down.M
+    r = view(st.pre.buf.dory_a, 1:(R * T))
+    cols_project!(r, a.down, h, T)
+    reshape(r, R, T) .*= a.agate
+    cols_project!(u, a.up, r, T)
+    h .+= u
+    return nothing
+end
+
+function chunk_middle!(l::DoryLayer, state, st, m, p, T)
+    pre = st.pre
+    n = m.nembd
+    length(l.pre) == n || throw(DimensionMismatch(lazy"the layer's norm has $(length(l.pre)) values; the model has $n"))
+    x, h, u = view(pre.x, 1:(n * T)), view(pre.buf.dory_h, 1:(n * T)), view(pre.buf.dory_u, 1:(n * T))
+    rmsnorm!(h, x, l.pre, m.eps, n)
+    chunk_condition!(h, u, l.cond, st, n, T)
+    dory_chunk_op!(u, l.op, state, h, st, m, p, T)
+    if isnothing(l.cond)
+        x .+= u
+    else
+        reshape(x, n, T) .+= l.cond.gate .* reshape(u, n, T)
+    end
+    return nothing
+end
+
+chunk_seam(st, name, n, T) = view(getfield(st.pre.buf, name), 1:(n * T))
+
+function chunk_middle!(::LoopBegin, state, st, m, p, T)
+    n = m.nembd
+    x = view(st.pre.x, 1:(n * T))
+    chunk_seam(st, :dory_hin, n, T) .= x
+    chunk_seam(st, :dory_state, n, T) .= x
+    return nothing
+end
+
+function chunk_middle!(e::LoopEntry, state, st, m, p, T)
+    n = m.nembd
+    x, hin, loopin = view(st.pre.x, 1:(n * T)), chunk_seam(st, :dory_hin, n, T), chunk_seam(st, :dory_loopin, n, T)
+    loopin .= chunk_seam(st, :dory_state, n, T) .+ hin
+    if isone(e.i)
+        x .= loopin
+    else
+        rmsnorm!(x, loopin, e.escale, m.eps, n)
+        X = reshape(x, n, T)
+        if isnothing(e.mix)
+            X .+= e.eshift
+        else
+            X .= (X .+ e.eshift) .+ reshape(hin, n, T) .* e.mix
+        end
+    end
+    return nothing
+end
+
+function chunk_middle!(e::LoopExit, state, st, m, p, T)
+    n = m.nembd
+    x, s, q = view(st.pre.x, 1:(n * T)), chunk_seam(st, :dory_state, n, T), view(st.pre.o, 1:(n * T))
+    cols_project!(q, e.update, chunk_seam(st, :dory_loopin, n, T), T)
+    S, X, Q = reshape(s, n, T), reshape(x, n, T), reshape(q, n, T)
+    S .= S .+ ((S .+ (sigmoid.(Q .+ e.bias) .* e.alpha) .* (X .- S)) .- S) .* e.gate
+    e.last && (x .= s)
+    return nothing
+end
+
+# The output head reads every position's final norm (`all_logits!` and `on_chunk` read them all).
+chunk_head_read!(st, m, nxt::OutputHead{<:QWeight, <:AbstractVector}, T) =
+    (rmsnorm!(view(st.pre.h, 1:(m.nembd * T)), view(st.pre.x, 1:(m.nembd * T)), nxt.pre, m.eps, m.nembd); nothing)
+
+function chunk_junction!(st, m, ::Sublayer{<:DoryBlock}, a, nxt, T, head)
+    chunk_head_read!(st, m, nxt, T)
+    chunk_next!(st, m, nxt, T, head)
+    return nothing
+end
