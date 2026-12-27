@@ -146,7 +146,7 @@ function dory2_layer!(c, X, q, il, cond, pos0)
 end
 
 """
-    reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, verbose = true) -> Matrix{T}
+    reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, verbose = true, taps = nothing, states = nothing) -> Matrix{T}
 
 The output of the final norm, one column per token of `ids` (positions 0, 1, ...), of llama.cpp's dory2 graph with
 `loops` passes of the recurrent block, every operation in `T` on the CPU. Positions run `chunk` at a time through the
@@ -158,10 +158,14 @@ layer has its own cache. The GDP layers keep their state per virtual layer under
 With `taps`, a dictionary whose keys are virtual layer indices (0-based, as llama.cpp's `l_out-<il>`), each key's
 value is replaced by that layer's output after its residual, `n × length(ids)`.
 
+With `states`, a dictionary, each GDP virtual layer `il` (0-based) gets the entry `il => (conv, S)`: its state after
+the last position, the last kw - 1 convolution inputs (`cd × (kw - 1)`, channels [v | k | q]) and each value head's
+`sk × sv` matrix.
+
 `loops` and `kv_mode` override the file's `dory2.num_loops` and `dory2.recurrent_kv_cache_mode`; with `verbose`, a
 line names any that differ.
 """
-function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, verbose = true, taps = nothing)
+function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, verbose = true, taps = nothing, states = nothing)
     Base.require_one_based_indexing(ids)
     kv_mode in (:per_loop, :last_loop) || throw(ArgumentError("kv_mode = :$kv_mode: expected :per_loop or :last_loop"))
     loops >= 1 || throw(ArgumentError("loops = $loops must be at least 1"))
@@ -221,6 +225,11 @@ function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T
         end
         out[:, r] = normed(c, X, "output_norm.weight")
         verbose && (println("  positions ", first(r) - 1, ":", last(r) - 1, " done"); flush(stdout))
+    end
+    if !isnothing(states)
+        for (il, q) in zip(0:(nvirtual - 1), physical)
+            d.pattern[q + 1] == 'M' && (states[il] = (conv = copy(gdp[il + 1].conv), S = copy.(gdp[il + 1].S)))
+        end
     end
     return out
 end
