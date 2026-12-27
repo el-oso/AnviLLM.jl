@@ -1439,30 +1439,30 @@ end
     # every unmeasured shape, which this checks) on every backend, as `forward!`'s are.
     # The recurrent states after the 12 positions (each GDP layer's S and conv) of both runs are checked against the
     # Float64 pass's (`reference_hidden`'s `states`) by the same argument applied to the states: the Float32 pass with
-    # the run's chunk schedule rounds the same operations, so its relative state error ‖S32 − S64‖ / ‖S64‖ is the scale
-    # Float32 arithmetic reaches in that layer's state, and the run is held to 2 times it (the run's error and the
-    # Float32 pass's may add up). As b(p) takes the running maximum along positions, the scale of virtual layer il is
-    # the largest Float32 state error of the GDP layers up to il: errors carried into a layer's inputs build up along
-    # the layers. Under last_loop a chunk of one position is per-token decoding, so c = 1 is checked there too.
+    # the run's chunk schedule rounds the same operations, so its relative state error ‖S32 − S64‖ / ‖S64‖ (S per value
+    # head, conv per layer) is the scale Float32 arithmetic reaches in that part of the state, and the run is held to
+    # 2 times it (the run's error and the Float32 pass's may add up). As b(p) takes the running maximum along
+    # positions, the scale of virtual layer il is the largest Float32 state error of the GDP layers up to il (for S, of
+    # the same value head): errors carried into a layer's inputs build up along the layers. Under last_loop a chunk of
+    # one position is per-token decoding, so c = 1 is checked there too.
     f = read_gguf(A.dory2_synthetic(seed = 5))
     p = A.dory2_params(f.metadata)
     order = A.dory2_conv_order(p)
     ids = mod.(7 .* (1:12) .+ 3, 512)
     verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
     rel(X, h64) = [norm(X[:, t] .- h64[:, t]) / norm(h64[:, t]) for t in axes(h64, 2)]
-    flatS(s) = reduce(vcat, vec.(s.S))
-    # The relative S and conv errors of the GDP layers' states `got` (device layout, or the reference's with `perm`)
-    # against `want`, in virtual layer order.
+    # The relative errors of the GDP layers' states `got` (device layout, or the reference's with `perm`) against `want`:
+    # S per value head (a layer × head matrix, layers in virtual order) and conv per layer.
     function state_errors(got, want; perm = order)
         ils = sort!(collect(keys(want)))
-        es = [norm(flatS(got[il]) .- flatS(want[il])) / norm(flatS(want[il])) for il in ils]
+        es = [norm(got[il].S[h] .- want[il].S[h]) / norm(want[il].S[h]) for il in ils, h in eachindex(want[first(ils)].S)]
         ec = [norm(got[il].conv .- want[il].conv[perm, :]) / norm(want[il].conv) for il in ils]
         return es, ec
     end
     function state_ratio(got, s64, s32)
         es, ec = state_errors(got, s64)
         bs, bc = state_errors(s32, s64; perm = Colon())
-        return max(maximum(es ./ (2 .* accumulate(max, bs))), maximum(ec ./ (2 .* accumulate(max, bc))))
+        return max(maximum(es ./ (2 .* accumulate(max, bs; dims = 1))), maximum(ec ./ (2 .* accumulate(max, bc))))
     end
     function run64(k, mode, c; T = Float64)
         states = Dict{Int, Any}()
@@ -1588,8 +1588,11 @@ end
     f = read_gguf(A.dory2_synthetic(seed = 6))
     ids = mod.(13 .* (1:12) .+ 1, 512)
     mk_state(m; nctx = 32) = ModelState(m, DevArray; nctx, chunk = 8, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
-    # The speculator's prompt holds every token of the vocabulary once, so a one-token lookup drafts at every cycle.
-    prompt = vcat([3, 14, 15, 92], mod.(37 .* (0:511) .+ 5, 512))
+    # The speculator drafts from a static lookup cache (`ngram-cache`) made of the plain greedy run's tokens, each
+    # two-token n-gram counted twice (the static table's threshold): where a pair of tokens has one follower in that run,
+    # the draft is greedy's next token, so verification accepts drafts and later rows of a verification chunk decide
+    # tokens.
+    prompt = mod.(37 .* (0:31) .+ 5, 512)
     ngen = 16
     u = 2.0^-24
     verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
@@ -1627,7 +1630,7 @@ end
                 release!(ref)
             end
             @test_throws "no trail slot 3" A.rollback!(v, 3)
-            # Plain greedy decoding of the prompt on the view, then speculative decoding of it with a one-token lookup.
+            # Plain greedy decoding of the prompt on the view, then speculative decoding of it.
             reset!(v)
             prefill!(v, mk, prompt)
             plain = Int[]
@@ -1636,13 +1639,19 @@ end
                 push!(plain, only(Array(v.row)))
                 forward!(v, mk, pos)
             end
-            lookup = A.Lookup(["ngram-simple"]; spec_ngram_simple_size_n = 1, spec_ngram_simple_size_m = 2)
+            table = A.NgramTable()
+            seq = vcat(prompt, plain)
+            foreach(_ -> A.ngram_cache_update!(table, seq, length(seq)), 1:2)
+            path = joinpath(mktempdir(), "greedy.lcs")
+            A.ngram_cache_save(path, table)
+            lookup = A.Lookup(["ngram-cache"]; lookup_cache_static = path)
             sp = Speculator(mk, v; nmax = 2, lookup)
             out = [A.start!(sp, prompt)]
             while length(out) < ngen
                 append!(out, A.cycle!(sp))
             end
             @test sp.drafted > 0
+            mode === :per_loop && @test sp.accepted > 0
             if mode === :per_loop
                 # Under per_loop a verification chunk computes what per-token decoding does, so the speculative tokens
                 # are plain greedy's up to rounding: both runs' hidden states at the generated positions are within
