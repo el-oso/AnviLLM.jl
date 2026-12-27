@@ -489,9 +489,12 @@ end
 # when this system has a usable AMD GPU: what compiles here is what does not depend on a
 # model's sizes (they are the synthetic ones), and is then cached with the extension.
 # Positions 0–65 include the step that records each graph and, at 64, attention's second
-# chunk.
+# chunk. A short prompt and a sampled token then compile the server's prompt and sampling
+# calls. A dory2 model also runs them through the state views of 1 and 2 loops: the model of
+# one loop and the views below the file's loop count differ in type from the base.
 @setup_workload begin
     files = [f for arch in AnviLLM.recipe_archs() for f in AnviLLM.synthetic_ggufs(Val(arch))]
+    prompt = Int32.(1:9)
     @compile_workload begin
         if AMDGPU.functional()
             for f in files
@@ -500,6 +503,23 @@ end
                 for p in 0:65
                     AnviLLM.forward!(st, m, Int32(1), p)
                     AnviLLM.greedy!(st)
+                end
+                AMDGPU.synchronize()
+                # A state with prompt chunks, as the server's.
+                st = AnviLLM.ModelState(m, AMDGPU.ROCArray; nctx = 128, chunk = 64)
+                runs = Any[(m, st)]
+                if f.metadata["general.architecture"] == "dory2"
+                    for k in 1:min(2, AnviLLM.loop_count(m) - 1)
+                        mk = AnviLLM.with_loops(m, k)
+                        push!(runs, (mk, AnviLLM.loop_state(st, m, mk)))
+                    end
+                end
+                for (mk, sk) in runs
+                    AnviLLM.reset!(sk)
+                    AnviLLM.prefill!(sk, mk, prompt)
+                    sampler = AnviLLM.Sampler(AnviLLM.SamplingParams(), sk.logits; seed = 1)
+                    AnviLLM.sample!(sk, sampler, view(prompt, 1:lastindex(prompt)))
+                    AnviLLM.forward!(sk, mk, only(Array(sk.row)), length(prompt))
                 end
                 AMDGPU.synchronize()
             end
