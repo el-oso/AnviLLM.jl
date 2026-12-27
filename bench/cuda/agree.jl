@@ -35,10 +35,10 @@
 # AGREE_DEVICE (cuda, amdgpu, or cpu), AGREE_PROMPTS (a directory; default bench/nano/prompts), AGREE_OUT (a
 # directory: when set, NAME.llama.txt gets llama.cpp's generated text and NAME.ids three lines of comma-separated
 # ids: the prompt, AnviLLM's generated tokens and llama.cpp's), ANVILLM_LIBGGML_BASE (the libggml-base the
-# Float64 passes dequantize with; see `AnviLLM.libggml_base`), AGREE_UBATCH (when set, llama.cpp's `-ub` and AnviLLM's
-# chunk; required for dory2), AGREE_SAVE (a directory: when set, each first divergence is written to NAME.divergence
-# there and the script stops before the Float64 passes; `agree.jl --judge DIR` then judges them on the CPU alone, with
-# the same verdict).
+# Float64 passes dequantize with; see `AnviLLM.libggml_base`), AGREE_UBATCH (llama.cpp's `-ub` and AnviLLM's chunk;
+# dory2 only, and required there), AGREE_SAVE (an empty or new directory: when set, each first divergence is written to
+# NAME.divergence there, their names to `saved`, and the script stops before the Float64 passes; `agree.jl --judge DIR`
+# then judges them on the CPU alone, with the same verdict).
 #
 # dory2: AGREE_LOOPS (default 2) and AGREE_LOOP_KV (per_loop or last_loop; default per_loop) are given to llama.cpp as
 # `--override-kv dory2.num_loops=int:K,dory2.recurrent_kv_cache_mode=str:MODE` with `-lv 4` (the library's log, which
@@ -245,8 +245,9 @@ function main(model, n)
         kv_mode in (:per_loop, :last_loop) || error("AGREE_LOOP_KV is $(repr(String(kv_mode))), not per_loop or last_loop")
         extra = `$extra -lv 4 --override-kv dory2.num_loops=int:$loops,dory2.recurrent_kv_cache_mode=str:$kv_mode`
         loading = (; loops, loop_kv = kv_mode)
-    elseif haskey(ENV, "AGREE_LOOPS") || haskey(ENV, "AGREE_LOOP_KV")
-        error("AGREE_LOOPS and AGREE_LOOP_KV apply to dory2 only, not $(repr(arch))")
+    elseif haskey(ENV, "AGREE_LOOPS") || haskey(ENV, "AGREE_LOOP_KV") || !isnothing(ubatch)
+        # AGREE_UBATCH too: only a dory2 run checks in llama.cpp's log that the ubatch took effect.
+        error("AGREE_LOOPS, AGREE_LOOP_KV and AGREE_UBATCH apply to dory2 only, not $(repr(arch))")
     end
     @printf("model %s (%s); chunk and ubatch %s; loops %s, kv mode %s\n", model, arch, isnothing(ubatch) ? "8 (llama.cpp: its default ubatch)" : ubatch, something(loops, "-"), something(kv_mode, "-"))
 
@@ -331,26 +332,35 @@ function main(model, n)
     divergences = map(pending) do (name, ids, gen, la)
         seq = vcat(ids, Int.(gen[1:(end - 1)]))
         chunks = arch == "dory2" ? dory2_chunks(length(ids), length(seq), chunk, kv_mode) : [length(seq)]
-        (; name, model = abspath(model), loops = something(loops, 0), kv_mode = something(kv_mode, :none), seq, a = Int(gen[end]), la, chunks)
+        (; name, model = abspath(model), model_bytes = filesize(model), loops = something(loops, 0), kv_mode = something(kv_mode, :none), seq, a = Int(gen[end]), la, chunks)
     end
     if haskey(ENV, "AGREE_SAVE")
-        mkpath(ENV["AGREE_SAVE"])
-        for d in divergences
-            path = joinpath(ENV["AGREE_SAVE"], d.name * ".divergence")
-            save_divergence(path, d)
-            @printf("SAVED %s: %d positions, %d Float64 chunks, in %s\n", d.name, length(d.seq), length(d.chunks), path)
-        end
+        save_all(ENV["AGREE_SAVE"], divergences)
         return nothing
     end
     judge_all(f, divergences)
     return nothing
 end
 
-const DIVERGENCE_MAGIC = 0x61677264  # 'agrd'
+const DIVERGENCE_MAGIC = 0x61677265  # 'agre'
 
-# A divergence (see `main`) in a binary file: the magic, then the model path, the loop count (0 for a model without
-# loops), the KV mode, the token sequence, AnviLLM's token, its logits and the chunk lengths, each array after its
-# length and each string as its bytes after their count.
+# Writes each divergence to NAME.divergence in `dir` and their names, one per line, to `dir/saved`, which tells a run
+# without divergences from one that saved nothing. A `dir` that holds files is refused: a file of an earlier run would
+# be judged with this run's.
+function save_all(dir, divergences)
+    isdir(dir) && !isempty(readdir(dir)) && error("AGREE_SAVE directory $dir is not empty")
+    mkpath(dir)
+    for d in divergences
+        path = save_divergence(joinpath(dir, d.name * ".divergence"), d)
+        @printf("SAVED %s: %d positions, %d Float64 chunks, in %s\n", d.name, length(d.seq), length(d.chunks), path)
+    end
+    write(joinpath(dir, "saved"), join(d.name * "\n" for d in divergences))
+    return nothing
+end
+
+# A divergence (see `main`) in a binary file: the magic, then the model path and its size in bytes, the loop count (0
+# for a model without loops), the KV mode, the token sequence, AnviLLM's token, its logits and the chunk lengths, each
+# array after its length and each string as its bytes after their count.
 function save_divergence(path, d)
     open(path, "w") do io
         wstr(s) = (b = Vector{UInt8}(String(s)); write(io, Int64(length(b)), b))
@@ -358,6 +368,7 @@ function save_divergence(path, d)
         write(io, DIVERGENCE_MAGIC)
         wstr(d.name)
         wstr(d.model)
+        write(io, Int64(d.model_bytes))
         write(io, Int64(d.loops))
         wstr(d.kv_mode)
         warr(Int64.(d.seq))
@@ -370,13 +381,19 @@ end
 
 function load_divergence(path)
     return open(path) do io
-        read(io, UInt32) == DIVERGENCE_MAGIC || error("$path is not a divergence file written by agree.jl")
-        rstr() = String(read(io, read(io, Int64)))
-        rarr(T) = read!(io, Vector{T}(undef, read(io, Int64)))
-        name, model, loops, kv_mode = rstr(), rstr(), read(io, Int64), Symbol(rstr())
+        read(io, UInt32) == DIVERGENCE_MAGIC || error("$path is not a divergence file written by this agree.jl")
+        # A count read from a damaged file is checked against the bytes left before anything is allocated or read.
+        function rcount(size)
+            n = read(io, Int64)
+            0 <= n && n * size <= filesize(path) - position(io) || error("$path is damaged: a field of $n items runs past the end of the file")
+            return n
+        end
+        rstr() = String(read(io, rcount(1)))
+        rarr(T) = read!(io, Vector{T}(undef, rcount(sizeof(T))))
+        name, model, model_bytes, loops, kv_mode = rstr(), rstr(), read(io, Int64), read(io, Int64), Symbol(rstr())
         seq, a, la, chunks = rarr(Int64), read(io, Int64), rarr(Float32), rarr(Int64)
         eof(io) || error("$path has bytes after its last field")
-        (; name, model, loops = Int(loops), kv_mode, seq = Int.(seq), a = Int(a), la, chunks = Int.(chunks))
+        (; name, model, model_bytes = Int(model_bytes), loops = Int(loops), kv_mode, seq = Int.(seq), a = Int(a), la, chunks = Int.(chunks))
     end
 end
 
@@ -406,13 +423,18 @@ end
 
 # The verdicts of the divergence files in `dir` (written with AGREE_SAVE), on the CPU.
 function judge_saved(dir)
-    files = sort!(filter(endswith(".divergence"), readdir(dir; join = true)))
-    isempty(files) && (println("no divergence files in ", dir, ": nothing to judge"); return nothing)
-    ds = load_divergence.(files)
-    models = unique(d.model for d in ds)
-    length(models) == 1 || error("the divergence files in $dir come from more than one model: ", join(models, ", "))
+    list = joinpath(dir, "saved")
+    isfile(list) || error("$dir has no `saved` list: it was not written by an AGREE_SAVE run")
+    files = sort!(filter(endswith(".divergence"), readdir(dir)))
+    files == sort!(readlines(list) .* ".divergence") || error("the divergence files in $dir are not the ones its `saved` list names")
+    isempty(files) && (println("no divergences saved in ", dir, ": nothing to judge"); return nothing)
+    ds = load_divergence.(joinpath.(dir, files))
+    models = unique((d.model, d.model_bytes) for d in ds)
+    length(models) == 1 || error("the divergence files in $dir come from more than one model: ", join(first.(models), ", "))
+    model, bytes = only(models)
+    filesize(model) == bytes || error("$model has $(filesize(model)) bytes, not the $bytes it had when the divergences were saved")
     BLAS.set_num_threads(Threads.nthreads())
-    judge_all(read_gguf(only(models)), ds)
+    judge_all(read_gguf(model), ds)
     return nothing
 end
 

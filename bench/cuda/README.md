@@ -143,7 +143,8 @@ Rerun 2026-12-27 with AnviLLM's prompt in llama.cpp's two parts (`prefill!` of a
 generation 118 s, estimate 160 s; verdicts 193 s, estimate 305 s): the same first divergences and tokens; every
 divergence passes, AnviLLM's token the Float64 argmax, with measured bounds 0.0071, 0.0064, 0.0045, 0.0095 and 0.0051.
 
-gemma-4-12b-it-qat-q4_0 with the earlier byte comparison and no ceiling on the bound (510 s); not rerun:
+gemma-4-12b-it-qat-q4_0 with the earlier byte comparison and no ceiling on the bound (510 s). This run predates the
+two-part prompt and has not been rerun, so it is no evidence for agree.jl as it is now:
 
 | prompt | first divergence (= tokens matched) | AnviLLM | verdict | measured bound (logits) |
 |---|---|---|---|---|

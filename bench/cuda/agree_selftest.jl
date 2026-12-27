@@ -66,13 +66,34 @@ la(s) = lf .+ s .* sin.(1:100)
         one = Agree.judge(steps[4], Agree.reference_logits(f, seq; loops = 2, kv_mode = mode, chunk = 15), gen[4])
         @test mode === :per_loop ? one.bound < 1.0e-2 : one.bound > 0.1
 
-        d = (; name = "synthetic", model = path, loops = 2, kv_mode = mode, seq, a = Int(gen[4]), la = steps[4], chunks = Agree.dory2_chunks(12, 15, 4, mode))
+        d = (; name = "synthetic", model = path, model_bytes = filesize(path), loops = 2, kv_mode = mode, seq, a = Int(gen[4]), la = steps[4], chunks = Agree.dory2_chunks(12, 15, 4, mode))
         @test Agree.judge_divergence(f, d) == v
-        file = Agree.save_divergence(joinpath(mktempdir(), "synthetic.divergence"), d)
+        dir = joinpath(mktempdir(), "saved")
+        Agree.save_all(dir, [d])
+        file = joinpath(dir, "synthetic.divergence")
         @test Agree.load_divergence(file) == d
         @test Agree.judge_divergence(read_gguf(path), Agree.load_divergence(file)) == v
-        write(file, read(file)[1:(end - 1)])
-        @test_throws EOFError Agree.load_divergence(file)
+        @test isnothing(Agree.judge_saved(dir))
+        @test_throws "is not empty" Agree.save_all(dir, [d])
+        # A file the `saved` list does not name, as from an earlier run, is refused.
+        cp(file, joinpath(dir, "stale.divergence"))
+        @test_throws "not the ones its `saved` list names" Agree.judge_saved(dir)
+        rm(joinpath(dir, "stale.divergence"))
+        empty = joinpath(mktempdir(), "none")
+        Agree.save_all(empty, [])
+        @test isnothing(Agree.judge_saved(empty))
+        rm(joinpath(empty, "saved"))
+        @test_throws "no `saved` list" Agree.judge_saved(empty)
+        # A damaged count is refused before anything is allocated, and a cut file before a short read.
+        bytes = read(file)
+        write(file, bytes[1:(end - 1)])
+        @test_throws "runs past the end of the file" Agree.load_divergence(file)
+        damaged = copy(bytes)
+        damaged[5:12] .= 0xff
+        write(file, damaged)
+        @test_throws "runs past the end of the file" Agree.load_divergence(file)
+        write(file, bytes)
+        @test Agree.load_divergence(file) == d
     end
 
     @testset "session_ids" begin

@@ -11,7 +11,8 @@
 #   generates. The configurations run in turn inside one gpu_safe.sh call (MemoryMax=20G) under
 #   `timeout -k 30 TIMEOUT_S`; each writes OUTDIR/MODEL-kK-MODE.log, and OUTDIR/agree.log has the whole run.
 #   Submit it as an xcjob GPU job: xcjob submit -m 20 -t 12 --timing.
-# - judge: `agree.jl --judge` on every OUTDIR/*/ that holds divergence files, on the CPU only (no GPU, no gpu_safe.sh),
+# - judge: `agree.jl --judge` on every OUTDIR/*/ whose `saved` list names divergences (a directory without the list
+#   fails), on the CPU only (no GPU, no gpu_safe.sh),
 #   under `timeout -k 30 TIMEOUT_S`; OUTDIR/judge.log has the run. Submit it as xcjob submit -m 20 -t 12 --timing.
 #
 # Before either: MemAvailable at least 24 GiB, `some avg10` of /proc/pressure/memory below 5 and swap use at most
@@ -43,7 +44,8 @@ if [[ $phase == judge ]]; then
     timeout -k 30 "$timeout_s" bash -c '
         set -euo pipefail
         for d in "$1"/*/; do
-            ls "$d"*.divergence > /dev/null 2>&1 || { echo "== $d: no divergences"; continue; }
+            [[ -f "$d"saved ]] || { echo "== $d: no saved list (not an AGREE_SAVE directory)"; exit 1; }
+            [[ -s "$d"saved ]] || { echo "== $d: no divergences"; continue; }
             echo "== $d $(date +%T)"
             t0=$(date +%s)
             AGREE_DEVICE=cpu ANVILLM_LIBGGML_BASE=$2 julia +1.13 --startup-file=no --threads=12 --project=bench bench/cuda/agree.jl --judge "$d"
