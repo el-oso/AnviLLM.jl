@@ -524,7 +524,8 @@ end
                 end
                 AMDGPU.synchronize()
                 # Freed here rather than left to the process's exit: device memory still held at exit can abort the
-                # ROCm runtime. Views go before the state they view, the states before the model.
+                # ROCm runtime. Views go before the state they view, the states before the model. Each `release!`
+                # ends with `settle_frees!`, so the next file's uploads do not land in memory freed here.
                 foreach(((_, sk),) -> AnviLLM.release!(sk), Iterators.reverse(runs))
                 AnviLLM.release!(m)
             end

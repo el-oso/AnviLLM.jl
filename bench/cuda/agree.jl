@@ -385,7 +385,8 @@ function load_divergence(path)
         # A count read from a damaged file is checked against the bytes left before anything is allocated or read.
         function rcount(size)
             n = read(io, Int64)
-            0 <= n && n * size <= filesize(path) - position(io) || error("$path is damaged: a field of $n items runs past the end of the file")
+            # Divided rather than `n * size`, which wraps around for a huge count.
+            0 <= n <= (filesize(path) - position(io)) ÷ size || error("$path is damaged: a field of $n items runs past the end of the file")
             return n
         end
         rstr() = String(read(io, rcount(1)))

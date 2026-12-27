@@ -92,6 +92,13 @@ la(s) = lf .+ s .* sin.(1:100)
         damaged[5:12] .= 0xff
         write(file, damaged)
         @test_throws "runs past the end of the file" Agree.load_divergence(file)
+        # A count of 2^61 Int64s: its byte count, 2^64, wraps around to 0 in Int64.
+        at = 4 + sum(s -> 8 + ncodeunits(s), (d.name, d.model)) + 8 + 8 + 8 + ncodeunits(String(d.kv_mode)) + 1
+        @test only(reinterpret(Int64, bytes[at:(at + 7)])) == length(d.seq)
+        damaged = copy(bytes)
+        damaged[at:(at + 7)] = reinterpret(UInt8, [Int64(2)^61])
+        write(file, damaged)
+        @test_throws "runs past the end of the file" Agree.load_divergence(file)
         write(file, bytes)
         @test Agree.load_divergence(file) == d
     end

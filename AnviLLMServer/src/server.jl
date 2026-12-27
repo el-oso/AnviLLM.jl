@@ -76,7 +76,9 @@ vocabulary(e) = (;)
 
 Runs [`warm_request`](@ref) through `e` at every loop count a request can name (once for a model
 without loops), so that the first real request does not compile the prompt, decode and sampling
-paths. Then puts the engine back to the default loop count and forgets the request's state.
+paths. Then puts the engine back to the default loop count and forgets the request's state. The
+warm-up does not draft, so on an engine with a draft head, a DFlash drafter or a lookup, the first
+request that drafts still compiles the drafting path.
 Every loop count runs: the model of one loop, and the state views below `loops_max`, differ in
 type from the others, so they compile separately. Like the rest of a load, the warm-up cannot be
 cancelled by the client of the job it runs in. A warm-up that fails closes `e` and rethrows.

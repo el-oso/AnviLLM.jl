@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # accept_galen.sh gpu OUTDIR TIMEOUT_S [MODEL:K:MODE ...]
-# accept_galen.sh judge OUTDIR TIMEOUT_S
+# accept_galen.sh judge OUTDIR TIMEOUT_S [MODEL:K:MODE ...]
 # Greedy agreement of AnviLLM with llama.cpp PR 32766 (build-hip, -ngl 99) on galen's GPU, judged against the Float64
 # dory2 pass (bench/cuda/agree.jl), in two jobs:
 # - gpu: one agree.jl generation run per configuration (AGREE_DEVICE=amdgpu) with AGREE_SAVE=OUTDIR/MODEL-kK-MODE, which
@@ -12,7 +12,8 @@
 #   `timeout -k 30 TIMEOUT_S`; each writes OUTDIR/MODEL-kK-MODE.log, and OUTDIR/agree.log has the whole run.
 #   Submit it as an xcjob GPU job: xcjob submit -m 20 -t 12 --timing.
 # - judge: `agree.jl --judge` on every OUTDIR/*/ whose `saved` list names divergences (a directory without the list
-#   fails), on the CPU only (no GPU, no gpu_safe.sh),
+#   fails), on the CPU only (no GPU, no gpu_safe.sh). A configuration (the same list and default as gpu) whose run left
+#   no `saved` list is reported, and fails the phase before anything is judged. It runs
 #   under `timeout -k 30 TIMEOUT_S`; OUTDIR/judge.log has the run. Submit it as xcjob submit -m 20 -t 12 --timing.
 #
 # Before either: MemAvailable at least 24 GiB, `some avg10` of /proc/pressure/memory below 5 and swap use at most
@@ -35,7 +36,21 @@ echo "MemAvailable $avail GiB, memory pressure (some avg10) $pressure, swap used
 awk -v p="$pressure" 'BEGIN{exit !(p < 5)}' || { echo "memory pressure $pressure is not below 5"; exit 7; }
 [[ $swap -le 12 ]] || { echo "swap use above 12 GiB"; exit 7; }
 
+configs=("$@")
+if [[ ${#configs[@]} -eq 0 ]]; then
+    for k in 1 2 3 4; do configs+=("q8_0:$k:per_loop" "q8_0:$k:last_loop"); done
+    configs+=("bf16:2:per_loop" "bf16:2:last_loop")
+fi
+
 if [[ $phase == judge ]]; then
+    # A configuration whose GPU run saved nothing (it failed before writing its `saved` list) is reported, and fails
+    # the phase before anything is judged.
+    missing=0
+    for c in "${configs[@]}"; do
+        IFS=: read -r model k mode <<< "$c"
+        [[ -f "$out/$model-k$k-$mode/saved" ]] || { echo "== $model-k$k-$mode: its GPU run saved nothing"; missing=1; }
+    done
+    [[ $missing == 0 ]] || exit 1
     AGREE_DEVICE=cpu julia +1.13 --startup-file=no --project=bench -e '
         using AnviLLM
         Base.isprecompiled(Base.PkgId(AnviLLM)) || (println("AnviLLM is not precompiled"); exit(6))
@@ -56,11 +71,6 @@ if [[ $phase == judge ]]; then
     exit $rc
 fi
 
-configs=("$@")
-if [[ ${#configs[@]} -eq 0 ]]; then
-    for k in 1 2 3 4; do configs+=("q8_0:$k:per_loop" "q8_0:$k:last_loop"); done
-    configs+=("bf16:2:per_loop" "bf16:2:last_loop")
-fi
 # Loading compiles any stale cache; the AMDGPU extension's precompile workload runs on the GPU, so this runs under
 # gpu_safe.sh too, with a timeout of 215 s (estimate 170 s: a full precompile of this environment took 142 s).
 "$S/gpu_safe.sh" "$out/precompile.log" timeout -k 30 215 julia +1.13 --startup-file=no --project=bench -e '
