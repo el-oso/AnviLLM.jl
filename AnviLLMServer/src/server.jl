@@ -74,18 +74,20 @@ vocabulary(e) = (;)
 """
     warm!(e::Engine) -> e
 
-Runs a short chat request through `e` at every loop count a request can name (once for a model
+Runs [`warm_request`](@ref) through `e` at every loop count a request can name (once for a model
 without loops), so that the first real request does not compile the prompt, decode and sampling
 paths. Then puts the engine back to the default loop count and forgets the request's state.
 Every loop count runs: the model of one loop, and the state views below `loops_max`, differ in
-type from the others, so they compile separately. A warm-up that fails closes `e` and rethrows.
+type from the others, so they compile separately. Like the rest of a load, the warm-up cannot be
+cancelled by the client of the job it runs in. A warm-up that fails closes `e` and rethrows.
 """
 function warm!(e::Engine)
     t = @elapsed try
-        for k in (iszero(loop_limit(e)) ? (nothing,) : 1:loop_limit(e))
-            body = Dict{String, Any}("messages" => [Dict("role" => "user", "content" => "Hi")], "max_tokens" => 2)
-            isnothing(k) || (body["num_loops"] = k)
-            complete(e, body, gen_spec(with_defaults(e, body); default_constraint = default_constraint(e), reasoning_budget = server_reasoning_budget(e), vocabulary(e)...))
+        uncancellable() do
+            for k in (iszero(loop_limit(e)) ? (nothing,) : 1:loop_limit(e))
+                body = warm_request(k)
+                complete(e, body, gen_spec(with_defaults(e, body); default_constraint = default_constraint(e), reasoning_budget = server_reasoning_budget(e), vocabulary(e)...))
+            end
         end
         iszero(e.loops) || use_loops!(e, e.default_loops)
         invalidate!(e)
@@ -96,6 +98,22 @@ function warm!(e::Engine)
     end
     log_request("warm-up: ", seconds(t), " s")
     return e
+end
+
+"""
+    warm_request(k) -> Dict
+
+The request [`warm!`](@ref) runs at loop count `k` (`nothing` for a model without loops): a
+two-token reply to "Hi" with the server's sampling and a fixed seed. It asks for token
+probabilities, so it decodes without drafting: a drafter's n-gram tables would otherwise keep
+its tokens.
+"""
+function warm_request(k)
+    body = Dict{String, Any}(
+        "messages" => [Dict("role" => "user", "content" => "Hi")], "max_tokens" => 2, "seed" => 0, "logprobs" => true, "top_logprobs" => 1,
+    )
+    isnothing(k) || (body["num_loops"] = k)
+    return body
 end
 
 # `e` is an `Engine`, or anything with its `alias` and `defaults` and a `complete` method;

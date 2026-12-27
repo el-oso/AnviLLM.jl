@@ -120,6 +120,18 @@ function progress!(cancellable::Bool = true)
     return nothing
 end
 
+"""
+    uncancellable(f)
+
+Calls `f()` so that its [`progress!`](@ref) calls still reach the running job's watchdog but
+never throw [`Cancelled`](@ref): they run for a job of the same worker that no client can cancel.
+"""
+function uncancellable(f)
+    running = RUNNING[]
+    isnothing(running) && return f()
+    return Base.ScopedValues.with(f, RUNNING => (first(running), Job(nothing, "uncancellable part of " * last(running).what)))
+end
+
 # Queues `work(relay)` without waiting for it; for work that no client waits for.
 submit!(work, w::Worker, what) = (put!(w.jobs, Job(work, what)); nothing)
 

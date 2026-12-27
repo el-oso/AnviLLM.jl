@@ -1950,22 +1950,82 @@ end
     dir = mktempdir()
     q = D.byte_tokenizer!(first(AnviLLM.synthetic_ggufs(Val(:qwen35))))
     paths = [AnviLLM.write_synthetic_gguf(joinpath(dir, "qwen35.gguf"), q); [D.file(dir; kv_mode) for kv_mode in ("per_loop", "last_loop")]]
-    # Starts with the warm-up's prompt, "Hi".
-    text = "Hi there, quick brown fox"
-    for path in paths
-        fresh = D.engine(path)
-        counts = iszero(S.loop_limit(fresh)) ? [nothing] : [nothing; 1:S.loop_limit(fresh)]
-        request(k) = isnothing(k) ? D.request(text) : D.request(text; num_loops = k)
-        want = Dict(k => (S.invalidate!(fresh); D.run!(fresh, request(k))) for k in counts)
-        close(fresh)
-        for k in counts
+    counts(e) = iszero(S.loop_limit(e)) ? [nothing] : [nothing; 1:S.loop_limit(e)]
+    request(text, k) = isnothing(k) ? D.request(text) : D.request(text; num_loops = k)
+    # A request whose prompt extends what the warm-up's requests leave held, so that held tokens whose state is gone
+    # would be continued from.
+    function extending_text(path)
+        probe = D.engine(path)
+        for k in (iszero(S.loop_limit(probe)) ? (nothing,) : 1:S.loop_limit(probe))
+            S.complete(probe, S.warm_request(k), S.gen_spec(S.warm_request(k)))
+        end
+        held = copy(probe.held)
+        text = String(AnviLLM.detokenize(probe.tokenizer, held; special = true)) * " there"
+        @test first(S.prompt_ids(probe, D.request(text)))[eachindex(held)] == held
+        close(probe)
+        return text
+    end
+    for path in paths, text in ("Hi there, quick brown fox", extending_text(path))
+        ks = let e = D.engine(path)
+            c = counts(e)
+            close(e)
+            c
+        end
+        for k in ks
+            fresh = D.engine(path)
+            want = D.run!(fresh, request(text, k))
+            close(fresh)
             e = D.engine(path)
             @test S.warm!(e) === e
             @test isempty(e.held) && isempty(e.saved) && isempty(e.checkpoints) && e.loops == e.default_loops
-            @test D.run!(e, request(k)) == want[k]
+            @test D.run!(e, request(text, k)) == want
             close(e)
         end
     end
+    # The fields of a lookup's drafters, as values that compare with `==`.
+    plain(x::Union{Number, Symbol, AbstractString, Nothing}) = x
+    plain(x::Union{AbstractArray, Tuple}) = map(plain, x)
+    plain(x) = map(n -> plain(getfield(x, n)), fieldnames(typeof(x)))
+    lookup() = AnviLLM.Lookup(
+        ["ngram-map-k4v", "ngram-mod"]; spec_ngram_map_k4v_size_n = 1, spec_ngram_map_k4v_size_m = 2,
+        spec_ngram_mod_n_match = 1, spec_ngram_mod_n_min = 1, spec_ngram_mod_n_max = 2,
+    )
+    for path in paths[1:2]
+        fresh = D.engine(path; lookup = lookup())
+        e = S.warm!(D.engine(path; lookup = lookup()))
+        # The warm-up does not draft, so its prompts are in no n-gram table.
+        @test plain(e.draft.speculator.lookup) == plain(fresh.draft.speculator.lookup)
+        body = D.request("abcabcabcabcabcabc"; probs = false, max_tokens = 24)
+        said(e) = (r = S.complete(e, body, S.gen_spec(body)).reply; (r.content, r.reasoning))
+        @test said(e) == said(fresh)
+        @test e.draft.speculator.drafted == fresh.draft.speculator.drafted > 0
+        close(e)
+        close(fresh)
+    end
+end
+
+@testitem "a warm-up runs to its end in a job whose client has gone" setup = [Dory2Engine] begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+    D = Dory2Engine
+    # Stands in for the worker: `progress!` stamps it for the watchdog.
+    mutable struct Watched
+        @atomic stamp::UInt64
+    end
+    w = Watched(0)
+    job = S.Job(identity, "POST /v1/chat/completions")
+    S.cancel!(job)
+    e = D.engine(D.file(mktempdir()))
+    Base.ScopedValues.with(S.RUNNING => (w, job)) do
+        # A request in the job ends at its first step, ...
+        @test_throws S.Cancelled S.complete(e, D.request("abc"), S.gen_spec(D.request("abc")))
+        # ... but the warm-up, like the rest of a load, runs to its end and still reports progress.
+        @test S.warm!(e) === e
+    end
+    @test (@atomic w.stamp) > 0
+    @test isempty(e.held) && e.loops == e.default_loops
+    @test !isempty(D.run!(e, D.request("abc")))
+    close(e)
 end
 
 @testitem "under last_loop lookup drafting is refused" setup = [Dory2Engine] begin

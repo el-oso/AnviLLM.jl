@@ -352,6 +352,30 @@ end
     @test_throws "the lookup's longest draft, 2 tokens, must be less than chunk = 2" S.Engine(fs.target; ctx = 256, chunk = 2, lookup = small, fit_ctx = () -> 256)
 end
 
+@testitem "a warmed-up DFlash engine with a lookup drafts as a fresh one" setup = [DFlashEngine] begin
+    using AnviLLM, AnviLLMServer
+    const S = AnviLLMServer
+    D = DFlashEngine
+    fs = D.files(mktempdir())
+    lookup() = AnviLLM.Lookup(["ngram-mod"]; spec_ngram_mod_n_match = 1, spec_ngram_mod_n_min = 1, spec_ngram_mod_n_max = 2)
+    # The fields of a lookup's drafters, as values that compare with `==`.
+    plain(x::Union{Number, Symbol, AbstractString, Nothing}) = x
+    plain(x::Union{AbstractArray, Tuple}) = map(plain, x)
+    plain(x) = map(n -> plain(getfield(x, n)), fieldnames(typeof(x)))
+    fresh = D.engine(fs; ctx = 256, lookup = lookup())
+    e = S.warm!(D.engine(fs; ctx = 256, lookup = lookup()))
+    @test isempty(e.held) && isempty(e.saved) && isempty(e.checkpoints)
+    @test plain(e.draft.speculator.lookup) == plain(fresh.draft.speculator.lookup)
+    @test Array(e.draft.speculator.pending) == Array(fresh.draft.speculator.pending)
+    word = String(Char.(fs.cyc[mod1.(1:10, 15)]))
+    c, drafted = D.run!(e, D.request(word; max_tokens = 20))
+    want, want_drafted = D.run!(fresh, D.request(word; max_tokens = 20))
+    @test c.reply.content == want.reply.content
+    @test drafted == want_drafted > 0
+    close(e)
+    close(fresh)
+end
+
 @testitem "memory_layout counts a dflash drafter's ring and tables" setup = [DFlashEngine] begin
     using AnviLLM, AnviLLMServer
     const S = AnviLLMServer
