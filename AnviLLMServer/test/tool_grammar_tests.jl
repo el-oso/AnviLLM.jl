@@ -132,12 +132,12 @@ end
     if !isdir(dir)
         @info "skipping bundled templates: $dir not found"
     else
-        # Templates the Jinja subset cannot run the probe render of (an undefined value in `not in`, `tojson` with
+        # Templates the Jinja subset cannot run the probe render of (`tojson` with
         # arguments, an integer mapping key, ...): the probe finds no second call, where llama.cpp's engine completes it.
         unrunnable = [
             "ByteDance-Seed-OSS.jinja", "CohereForAI-c4ai-command-r-plus-tool_use.jinja", "GLM-4.6.jinja", "GLM-4.7-Flash.jinja", "Kimi-K2-Instruct.jinja",
-            "Kimi-K2-Thinking.jinja", "MiniMax-M2.jinja", "MiniMax-M3.jinja", "Mistral-Small-3.2-24B-Instruct-2506.jinja", "NVIDIA-Nemotron-3-Nano-30B-A3B-BF16.jinja",
-            "Qwen3-Coder.jinja", "StepFun3.5-Flash.jinja", "llama-cpp-deepseek-r1.jinja", "meetkai-functionary-medium-v3.1.jinja", "meetkai-functionary-medium-v3.2.jinja",
+            "Kimi-K2-Thinking.jinja", "MiniMax-M2.jinja", "MiniMax-M3.jinja", "Mistral-Small-3.2-24B-Instruct-2506.jinja",
+            "StepFun3.5-Flash.jinja", "llama-cpp-deepseek-r1.jinja", "meetkai-functionary-medium-v3.1.jinja", "meetkai-functionary-medium-v3.2.jinja",
             "mistralai-Mistral-Nemo-Instruct-2407.jinja", "muse-spark.jinja", "openbmb-MiniCPM5-1B.jinja", "tencent-Hy3.jinja", "unsloth-Apriel-1.5.jinja",
         ]
         n_checked = Ref(0)

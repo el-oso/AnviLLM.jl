@@ -1,0 +1,1 @@
+{"chat_template_kwargs": {"truncate_history_thinking": false}, "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "<think>\nplan</think>Hello"}, {"role": "user", "content": "Again"}]}

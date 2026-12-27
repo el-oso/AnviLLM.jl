@@ -609,7 +609,7 @@ function prompt_context(e, body::AbstractDict)
         levels, rejected = reasoning_effort_levels(e.template)
         effort in rejected && throw(ChatTemplateError("reasoning_effort \"$effort\" is not supported by the chat template, supported levels: " * join(levels, ", ")))
     end
-    ctx = template_context(with_template_kwargs(e, body); bos_token = e.bos, eos_token = e.eos, content_format = content_format(e.template))
+    ctx = template_context(with_template_kwargs(e, body); bos_token = e.bos, eos_token = e.eos, content_format = content_format(e.template), preserve_reasoning = true)
     # A template that lists "none" among its levels is told so when thinking is turned off.
     effort in ("none", "off") && effort in levels && (ctx["reasoning_effort"] = ctx["reasoning_strength"] = effort)
     return ctx

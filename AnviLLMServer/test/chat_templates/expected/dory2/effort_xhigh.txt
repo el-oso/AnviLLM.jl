@@ -1,0 +1,6 @@
+<|im_start|>system
+Be thorough.<|im_end|>
+<|im_start|>user
+Prove it.<|im_end|>
+<|im_start|>assistant
+<think>

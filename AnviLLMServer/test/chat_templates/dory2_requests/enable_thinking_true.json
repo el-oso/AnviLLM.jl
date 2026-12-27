@@ -1,0 +1,1 @@
+{"chat_template_kwargs": {"enable_thinking": true}, "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "Hi!"}, {"role": "assistant", "content": "Hello! How can I help?"}, {"role": "user", "content": "Tell me a joke."}]}

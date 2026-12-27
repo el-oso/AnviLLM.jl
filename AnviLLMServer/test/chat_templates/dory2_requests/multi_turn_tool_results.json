@@ -1,0 +1,12 @@
+{"tools": [{"type":"function","function":{"name":"get_weather","description":"  Get the current weather for a city. ","parameters":{"type":"object","properties":{"city":{"type":"string","description":"City name"},"unit":{"type":"string","enum":["celsius","fahrenheit"],"default":"celsius"},"days":{"type":"array","items":{"type":"integer"}}},"required":["city"],"additionalProperties":false}}},{"type":"function","function":{"name":"search","description":"Search the web.","parameters":{"type":"object","properties":{"q":{"type":"string"},"opts":{"type":"object","properties":{"n":{"type":"integer"}}}},"required":["q"]}}}], "messages": [
+ {"role": "system", "content": "You can call tools."},
+ {"role": "user", "content": "Weather in Paris and Rome?"},
+ {"role": "assistant", "content": "Checking both.", "tool_calls": [
+  {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\", \"days\": [1, 2, 3]}"}},
+  {"id": "c2", "type": "function", "function": {"name": "search", "arguments": "{\"q\": \"Rome weather\", \"opts\": {\"n\": 3}}"}}]},
+ {"role": "tool", "tool_call_id": "c1", "content": "{\"temperature\": 18}"},
+ {"role": "tool", "tool_call_id": "c2", "content": "Sunny, 25C"},
+ {"role": "assistant", "content": "Paris is 18, Rome is sunny."},
+ {"role": "user", "content": "And Oslo?"},
+ {"role": "assistant", "content": null, "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Oslo\", \"unit\": \"celsius\"}"}}]},
+ {"role": "tool", "tool_call_id": "c3", "content": "{\"temperature\": -2}"}]}

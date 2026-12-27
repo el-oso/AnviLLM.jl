@@ -101,7 +101,17 @@ const CONTENT_TEMPLATES = ["typed_only", "string_only", "string_or_parts", "stri
 # Templates kept as files next to this script and rendered without a server or a model: the
 # program built from render_oracle.cpp (path in RENDER_ORACLE) applies each request as
 # /apply-template does, with an empty BOS. template name => (template file, request directories)
-const FILE_TEMPLATES = ["glimmer15" => ("muse-glimmer-1.5.jinja", ["requests", "muse_requests", "glimmer15_requests"])]
+const FILE_TEMPLATES = [
+    "glimmer15" => ("muse-glimmer-1.5.jinja", ["requests", "muse_requests", "glimmer15_requests"]),
+    "dory2" => ("dory2.jinja", ["requests", "qwen4_requests", "dory2_requests"]),
+]
+
+# Writes the chat template carried by a GGUF file to test/chat_templates/<name>.jinja:
+#   julia --project=AnviLLMServer/test AnviLLMServer/test/chat_templates/generate.jl extract GGUF NAME
+function extract_template(gguf, name)
+    write(joinpath(HERE, name * ".jinja"), read_gguf(gguf).metadata["tokenizer.chat_template"])
+    return
+end
 
 function generate_offline(name, template_file, dirs)
     oracle = get(ENV, "RENDER_ORACLE", "")
@@ -123,6 +133,10 @@ function generate_offline(name, template_file, dirs)
 end
 
 function main(args)
+    if first(args, 1) == ["extract"]
+        length(args) == 3 || error("usage: extract GGUF NAME")
+        return extract_template(args[2], args[3])
+    end
     wanted = isempty(args) ? vcat(first.(TEMPLATES), CONTENT_TEMPLATES, first.(FILE_TEMPLATES)) : args
     for (name, (file, dirs)) in FILE_TEMPLATES
         name in wanted && generate_offline(name, file, dirs)

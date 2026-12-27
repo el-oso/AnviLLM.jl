@@ -399,6 +399,7 @@ struct ForStmt <: Stmt
     vars::Vector{String}
     tuple::Bool
     iter::Ex
+    cond::Union{Nothing, Ex}
     body::Vector{Stmt}
     alt::Vector{Stmt}
 end
@@ -584,7 +585,13 @@ function parse_for!(p::Parser)
         push!(vars, expect!(p, TK_IDENT, "a loop variable").text)
     end
     expect_ident!(p, "in")
-    iter = parse_expression!(p)
+    # `for x in xs if cond`: the condition filters the items, so the iterable is not a ternary.
+    iter = parse_or!(p)
+    cond = nothing
+    if is_ident(p, "if")
+        next!(p)
+        cond = parse_or!(p)
+    end
     expect!(p, TK_CLOSE_STMT, "%}")
     body = parse_body!(p, ("endfor", "else"))
     alt = Stmt[]
@@ -593,7 +600,7 @@ function parse_for!(p::Parser)
         expect!(p, TK_CLOSE_STMT, "%}")
         alt = parse_body!(p, ("endfor",))
     end
-    return ForStmt(vars, tuple, iter, body, alt)
+    return ForStmt(vars, tuple, iter, cond, body, alt)
 end
 
 function parse_macro!(p::Parser)
@@ -1780,6 +1787,21 @@ function exec(out::IO, s::IfStmt, sc::Scope)
     return
 end
 
+function bind_loop_vars!(scope::Scope, s::ForStmt, item)
+    if s.tuple
+        item isa AbstractVector || tplerror("cannot unpack a ", kind_of(item), " into ", length(s.vars), " loop variables")
+        length(item) == length(s.vars) || tplerror("expected ", length(s.vars), " values to unpack, got ", length(item))
+        for (name, v) in zip(s.vars, item)
+            scope[name] = v
+        end
+    else
+        scope[s.vars[1]] = item
+    end
+    return scope
+end
+
+loop_scope(s::ForStmt, sc::Scope, item) = bind_loop_vars!(copy(sc), s, item)
+
 function exec(out::IO, s::ForStmt, sc::Scope)
     iterable = evaluate(s.iter, sc)
     note_array_use!(iterable)
@@ -1793,6 +1815,7 @@ function exec(out::IO, s::ForStmt, sc::Scope)
     else
         tplerror("cannot iterate over a ", kind_of(iterable))
     end
+    isnothing(s.cond) || filter!(item -> truthy(evaluate(s.cond, loop_scope(s, sc, item))), items)
     if isempty(items)
         exec_block(out, s.alt, sc)
         return
@@ -1800,15 +1823,7 @@ function exec(out::IO, s::ForStmt, sc::Scope)
     scope = copy(sc)
     n = length(items)
     for (i, item) in enumerate(items)
-        if s.tuple
-            item isa AbstractVector || tplerror("cannot unpack a ", kind_of(item), " into ", length(s.vars), " loop variables")
-            length(item) == length(s.vars) || tplerror("expected ", length(s.vars), " values to unpack, got ", length(item))
-            for (name, v) in zip(s.vars, item)
-                scope[name] = v
-            end
-        else
-            scope[s.vars[1]] = item
-        end
+        bind_loop_vars!(scope, s, item)
         scope["loop"] = LoopInfo(i - 1, n, i > 1 ? items[i - 1] : UNDEFINED, i < n ? items[i + 1] : UNDEFINED)
         exec_block(out, s.body, scope)
     end
@@ -2140,6 +2155,10 @@ of `request["chat_template_kwargs"]`. A request's `reasoning_effort` replaces th
 name; a string value is set as both `reasoning_effort` and `reasoning_strength` (unless the
 kwargs set the latter), and `"none"` or `"off"` turns thinking off and leaves both unset.
 
+With `preserve_reasoning = true`, the variables `preserve_thinking` (true) and `clear_thinking`, `truncate_history_thinking` and
+`drop_thinking` (false) are set as llama-server sets them, unless `chat_template_kwargs` has a boolean `preserve_reasoning`,
+which decides instead; a kwarg of one of those names replaces the variable.
+
 Messages are normalized: the `developer` role becomes `system`; `content_format` (see
 [`content_format`](@ref), which derives it from a template) sets the content: `:joined` makes
 it a string with text parts joined by a newline, `:typed` an array of `{type, text}` parts
@@ -2155,6 +2174,7 @@ that already begins with it; callers whose tokenizer also adds BOS drop that pre
 function template_context(
         request::AbstractDict; bos_token::AbstractString = "", eos_token::AbstractString = "",
         enable_thinking::Bool = true, content_format::Symbol = :joined, object_arguments::Bool = true,
+        preserve_reasoning::Bool = false,
     )
     haskey(request, "messages") || tplerror("the request has no 'messages'")
     messages = request["messages"]
@@ -2181,6 +2201,13 @@ function template_context(
     level = get(kwargs, "reasoning_effort", nothing)
     if level isa AbstractString && !isempty(level)
         ctx["reasoning_effort"] = ctx["reasoning_strength"] = String(level)
+    end
+    # llama-server keeps earlier turns' reasoning unless `preserve_reasoning` is false; templates
+    # read it under these names, and an explicit kwarg of the same name replaces the variable.
+    preserve = get(kwargs, "preserve_reasoning", preserve_reasoning)
+    if preserve isa Bool && (preserve_reasoning || haskey(kwargs, "preserve_reasoning"))
+        ctx["preserve_thinking"] = preserve
+        ctx["clear_thinking"] = ctx["truncate_history_thinking"] = ctx["drop_thinking"] = !preserve
     end
     for (k, v) in kwargs
         ctx[String(k)] = v

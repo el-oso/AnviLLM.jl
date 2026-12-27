@@ -1,0 +1,100 @@
+<|im_start|>system
+# Tools
+
+You have access to the following functions:
+
+<tools>
+<function>
+<name>write_file</name>
+<description>Write a file.</description>
+<parameters>
+<parameter>
+<name>path</name>
+<type>string</type>
+</parameter>
+<parameter>
+<name>content</name>
+<type>string</type>
+</parameter>
+<parameter>
+<name>mode</name>
+<type>integer</type>
+</parameter>
+<parameter>
+<name>overwrite</name>
+<type>boolean</type>
+</parameter>
+<parameter>
+<name>tags</name>
+<type>array</type>
+<items>{"type": "string"}</items>
+</parameter>
+<parameter>
+<name>meta</name>
+<type>object</type>
+<properties>{"author": {"type": "string"}}</properties>
+</parameter>
+<required>["path", "content"]</required>
+</parameters>
+</function>
+</tools>
+
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+</tool_call>
+
+<IMPORTANT>
+Reminder:
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
+- Required parameters MUST be specified
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+</IMPORTANT><|im_end|>
+<|im_start|>user
+Write the file.<|im_end|>
+<|im_start|>assistant
+<think></think>Writing.
+<tool_call>
+<function=write_file>
+<parameter=path>
+a/b.txt
+</parameter>
+<parameter=content>
+line 1
+line 2 with "quotes" and café
+</parameter>
+<parameter=mode>
+420
+</parameter>
+<parameter=overwrite>
+True
+</parameter>
+<parameter=tags>
+["x", "y"]
+</parameter>
+<parameter=meta>
+{"author": "me", "n": null, "f": 1.5}
+</parameter>
+</function>
+</tool_call>
+<|im_end|>
+<|im_start|>user
+<tool_response>
+ok
+</tool_response>
+<|im_end|>
+<|im_start|>user
+Done?<|im_end|>
+<|im_start|>assistant
+<think>

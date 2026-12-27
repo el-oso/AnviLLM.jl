@@ -1,0 +1,37 @@
+<|im_start|>system
+<|im_end|>
+<|im_start|>user
+go<|im_end|>
+<|im_start|>assistant
+<think></think>
+<tool_call>
+<function=f>
+<parameter=a>
+1
+</parameter>
+</function>
+</tool_call>
+<tool_call>
+<function=g>
+<parameter=b>
+[1, 2]
+</parameter>
+<parameter=c>
+{"d": null}
+</parameter>
+</function>
+</tool_call>
+<|im_end|>
+<|im_start|>user
+<tool_response>
+second
+</tool_response>
+<tool_response>
+no id
+</tool_response>
+<tool_response>
+first
+</tool_response>
+<|im_end|>
+<|im_start|>assistant
+<think>

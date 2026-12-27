@@ -482,3 +482,53 @@ end
     @test r(glimmer, ctx(Any[JSON.Object{String, Any}("name" => "x")])) == "True|False"          # undefined is not false
     @test r(glimmer, ctx(Any[JSON.Object{String, Any}("function" => JSON.Object{String, Any}("defer_loading" => 0))])) == "True|False"    # 0 is not false
 end
+
+@testitem "the dory2 chat template renders as llama.cpp's renderer does" begin
+    using AnviLLMServer, JSON
+
+    # expected/dory2: llama.cpp's rendering of each request with an empty BOS
+    # (see chat_templates/generate.jl and render_oracle.cpp).
+    dir = joinpath(@__DIR__, "chat_templates")
+    template = ChatTemplate(read(joinpath(dir, "dory2.jinja"), String))
+    files = [(requests, file) for requests in ("requests", "qwen4_requests", "dory2_requests") for file in sort(readdir(joinpath(dir, requests))) if endswith(file, ".json")]
+    @test length(files) >= 35
+    for (requests, file) in files
+        request = JSON.parsefile(joinpath(dir, requests, file))
+        expected = read(joinpath(dir, "expected", "dory2", replace(file, ".json" => ".txt")), String)
+        context() = template_context(request; content_format = AnviLLMServer.content_format(template), preserve_reasoning = true)
+        # llama.cpp refuses the request (an unsupported effort level).
+        if startswith(expected, "ERROR: ")
+            @test_throws Exception render(template, context())
+        else
+            @test (file, render(template, context())) == (file, expected)
+        end
+    end
+end
+
+@testitem "for loops filter their items with a trailing if" begin
+    using AnviLLMServer
+    r(s, vars = Dict{String, Any}()) = render(ChatTemplate(s), vars)
+    @test r("{% for x in [1, 2, 3, 4] if x > 2 %}{{ x }};{% endfor %}") == "3;4;"
+    # The loop counters and `loop.last` see only the items that pass.
+    @test r("{% for x in [1, 2, 3, 4] if x in [1, 3] %}{{ loop.index }}/{{ loop.length }}{{ x }}{% if loop.last %}.{% endif %} {% endfor %}") == "1/21 2/23. "
+    # A filter can read variables of the enclosing scope, including macro arguments.
+    @test r("{% macro m(d, skip) %}{% for k in d if k not in skip %}{{ k }};{% endfor %}{% endmacro %}{{ m({'a': 1, 'b': 2, 'c': 3}, ['b']) }}") == "a;c;"
+    @test r("{% for k, v in {'a': 1, 'b': 2}|items if v > 1 %}{{ k }}{% endfor %}") == "b"
+    @test r("{% for x in [1, 2] if x > 5 %}{{ x }}{% else %}none{% endfor %}") == "none"
+end
+
+@testitem "template_context preserves earlier reasoning as llama-server does by default" begin
+    using AnviLLMServer, JSON
+    request(kwargs) = JSON.parse("""{"chat_template_kwargs": $kwargs, "messages": [{"role": "user", "content": "Hi"}]}""")
+    names = ("preserve_thinking", "clear_thinking", "truncate_history_thinking", "drop_thinking")
+    read_flags(kwargs) = [template_context(request(kwargs); preserve_reasoning = true)[n] for n in names]
+    @test !haskey(template_context(request("{}")), "preserve_thinking")
+    @test read_flags("{}") == [true, false, false, false]
+    @test read_flags("""{"preserve_reasoning": false}""") == [false, true, true, true]
+    @test read_flags("""{"preserve_reasoning": true}""") == [true, false, false, false]
+    # A kwarg of the variable's own name wins.
+    @test read_flags("""{"truncate_history_thinking": true}""") == [true, false, true, false]
+    # A non-boolean `preserve_reasoning` kwarg leaves the variables to the template.
+    # Without the keyword, a boolean kwarg still applies.
+    @test !haskey(template_context(request("""{"preserve_reasoning": "yes"}"""); preserve_reasoning = true), "preserve_thinking")
+end

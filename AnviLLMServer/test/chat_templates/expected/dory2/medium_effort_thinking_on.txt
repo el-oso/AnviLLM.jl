@@ -1,0 +1,8 @@
+<|im_start|>system
+<|im_end|>
+<|im_start|>user
+What is 17 * 23?
+
+{reasoning effort: efficient}<|im_end|>
+<|im_start|>assistant
+<think>
