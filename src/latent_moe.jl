@@ -1,5 +1,5 @@
-# The feed-forward blocks of nemochonk: a squared ReLU with a clamp (`ReluSqFFN`) and a mixture of
-# experts that works in a latent space beside a shared block of the same kind (`LatentMoE`).
+# The feed-forward blocks of nemochonk and Dory2: a squared ReLU, with a clamp or without (`ReluSqFFN`), and a
+# mixture of experts that works in a latent space beside a shared block of the same kind (`LatentMoE`).
 # Every expert is on the device.
 
 """
@@ -11,23 +11,31 @@ The activation of nemochonk's feed-forward blocks and experts: `relu(16 tanh(x /
 @inline relusq_clamp(x) = (y = max(16.0f0 * tanh(x / 16.0f0), 0.0f0); y * y)
 
 """
-    ReluSqFFN(up, down)
+    relu_sq(x)
 
-A feed-forward block without a gate: `down (relusq_clamp.(up h))`.
+The activation of Dory2's feed-forward blocks: `relu(x)²` (llama.cpp's `ggml_sqr(ggml_relu(x))`), without a clamp.
 """
-struct ReluSqFFN{U <: QWeight, D <: QWeight}
+@inline relu_sq(x) = (y = max(x, 0.0f0); y * y)
+
+"""
+    ReluSqFFN(up, down, act = relusq_clamp)
+
+A feed-forward block without a gate: `down (act.(up h))`, `act` [`relusq_clamp`](@ref) or [`relu_sq`](@ref).
+"""
+struct ReluSqFFN{U <: QWeight, D <: QWeight, A}
     up::U
     down::D
-    function ReluSqFFN(up::U, down::D) where {U <: QWeight, D <: QWeight}
+    act::A
+    function ReluSqFFN(up::U, down::D, act::A = relusq_clamp) where {U <: QWeight, D <: QWeight, A}
         down.K == up.M || throw(DimensionMismatch(lazy"down takes $(down.K) values, up gives $(up.M)"))
-        return new{U, D}(up, down)
+        return new{U, D, A}(up, down, act)
     end
 end
 
-# `out = down (relusq_clamp.(up h))`; `act` holds the activations and `mm!(y, w, x)` the products of the columns.
+# `out = down (f.act.(up h))`; `act` holds the activations and `mm!(y, w, x)` the products of the columns.
 function relusq_ffn!(out, f::ReluSqFFN, h, act, mm!)
     mm!(act, f.up, h)
-    act .= relusq_clamp.(act)
+    act .= f.act.(act)
     mm!(out, f.down, act)
     return out
 end

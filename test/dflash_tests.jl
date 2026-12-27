@@ -173,8 +173,6 @@ end
     include(joinpath(pkgdir(AnviLLM), "test", "product_bound.jl"))
     include(joinpath(pkgdir(AnviLLM), "test", "path_bound.jl"))
 
-    zs(x) = map(v -> v.z, x)
-    es(x) = map(v -> v.e, x)
     # `weight_tables` of the weights an item has bounded; `clear_tables!` at the item's end lets released weights go.
     const TABLES = IdDict{Any, Any}()
     tables(w) = get!(() -> weight_tables(w), TABLES, w)

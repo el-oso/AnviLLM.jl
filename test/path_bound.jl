@@ -45,6 +45,15 @@ function dot_v(as, bs)
     m = sum(((a, b),) -> abs(a.z * b.z), zip(as, bs))
     return V(sum(((a, b),) -> a.z * b.z, zip(as, bs)), p + γ(length(as)) * (m + p))
 end
+zs(x) = map(v -> v.z, x)
+es(x) = map(v -> v.e, x)
+# A product `W a` of an F32 weight by `cols_project!` or `matvec!`: each term rounds at most four times more than a
+# dot product's (γ(K + 4)), plus the bounds the inputs carry.
+function product_v(W, a)
+    az, ae = zs(a), es(a)
+    aW = abs.(W)
+    return V.(W * az, aW * ae .+ γ(size(W, 2) + 4) .* (aW * (abs.(az) .+ ae)))
+end
 # AnviLLM's `sigmoid`, `silu` and `softplus`, operation by operation.
 sigmoid_v(x::V) = val(1) / (val(1) + exp(-x))
 silu_v(x::V) = x * sigmoid_v(x)

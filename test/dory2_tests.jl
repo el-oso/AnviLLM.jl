@@ -175,15 +175,6 @@ end
     using AnviLLM
     include(joinpath(pkgdir(AnviLLM), "test", "path_bound.jl"))
 
-    zs(x) = map(v -> v.z, x)
-    es(x) = map(v -> v.e, x)
-    # A product `W a` by `cols_project!`: each term rounds at most four times more than a dot product's (the
-    # `cols_project!` items' γ(K + 4)), plus the bounds the inputs carry.
-    function product_v(W, a)
-        az, ae = zs(a), es(a)
-        aW = abs.(W)
-        return V.(W * az, aW * ae .+ γ(size(W, 2) + 4) .* (aW * (abs.(az) .+ ae)))
-    end
     # `x / sqrt(sum(x²) + eps)` (`hdn_l2norm!`).
     l2_v(xs, eps) = (s = val(1) / sqrt(dot_v(xs, xs) + val(eps)); [x * s for x in xs])
 
@@ -368,4 +359,174 @@ end
     KernelAbstractions.get_backend(::SmallVec) = SmallLocal()
     @test_throws "hdn_l2norm_kernel! needs 384 bytes of workgroup memory" AnviLLM.hdn_l2norm!(SmallVec(), SmallVec(), 1.0f-6, 64)
     @test_throws "rmsnorm_kernel! needs 384 bytes of workgroup memory" AnviLLM.rmsnorm!(SmallVec(), SmallVec(), nothing, 1.0f-6, 64)
+end
+
+@testitem "projected_attention! equals indexed_attention! below the indexer's top, bit for bit" setup = [Dev, TIRef] begin
+    using AnviLLM, Random
+    A = AnviLLM
+
+    # Below the indexer's top both run the same kernels in the same order on the same inputs: their outputs and caches
+    # agree bit for bit. 300 positions take several launches of `attention!` and several chunks of the cache.
+    n, top, eps = 64, 2048, 1.0f-5
+    for (cells, T) in ((100, 1), (100, 7), (300, 300))
+        rng = Xoshiro(cells + T)
+        w = ti_weights(rng; n)
+        ia = ti_layer(w, DevArray; top, eps)
+        p0 = cells - T
+        K, V, IK = randn(rng, HD, cells), randn(rng, HD, cells), randn(rng, DIM, cells)
+        foreach(M -> M[:, (p0 + 1):end] .= 0, (K, V, IK))
+        x = DevArray(randn(rng, Float32, n * T))
+        pos = DevArray(Int32.(p0:(cells - 1)))
+        si, sp = ti_state(DevArray, K, V, IK), ti_state(DevArray, K, V, IK)
+        yi, yp = DevArray(zeros(Float32, n * T)), DevArray(zeros(Float32, n * T))
+        A.indexed_attention!(yi, ia, si, x, pos, p0, T; work = A.indexed_work(ia, si, yi; tokens = T))
+        work = map(len -> DevArray(zeros(Float32, len)), A.projected_buffers(A.spec(ia), cells; tokens = T))
+        A.projected_attention!(yp, ia.attn, sp.kv, x, pos, p0, T; work)
+        @test Array(yp) == Array(yi)
+        @test Array(sp.kv.k) == Array(si.kv.k) && Array(sp.kv.v) == Array(si.kv.v)
+    end
+
+    # An attention with a window is refused before anything runs.
+    rng = Xoshiro(1)
+    w = ti_weights(rng; n)
+    ia = ti_layer(w, DevArray; top, eps)
+    win = A.AttentionSpec(HD, NHQ, 1, 4, false, 1.0f0; rot = 0, vnorm = false, scale = 1.0f0 / sqrt(Float32(HD)))
+    a = A.Attention{win}(ia.attn.proj, ia.attn.wo, nothing, nothing, nothing)
+    s = ti_state(DevArray, zeros(HD, 8), zeros(HD, 8), zeros(DIM, 8))
+    y = DevArray(zeros(Float32, n))
+    work = map(len -> DevArray(zeros(Float32, len)), A.projected_buffers(A.spec(a), 8))
+    @test_throws "projected attention reads every earlier position" A.projected_attention!(y, a, s.kv, DevArray(zeros(Float32, n)), DevArray(Int32[0]), 0, 1; work)
+end
+
+# Dense attention and products in the running bounds of test/path_bound.jl: each value a `V`, its Float64 counterpart
+# and a bound on the device's distance from it.
+@testmodule PlainBound begin
+    export product_v, attend_head_v, zs, es, within, V, val, map_lip
+    using AnviLLM
+    include(joinpath(pkgdir(AnviLLM), "test", "path_bound.jl"))
+
+    # `attention_head_kernel!` for one query head `q` over the key and value columns of `K` and `Vs` (all `V`s): each
+    # score a dot product; the computed largest score `m` within the largest score bound `E` of the exact largest `c`;
+    # each weight `exp(score - m)`, the subtraction's error at most `e + E` before its rounding (2u taken) and `exp`
+    # within 3 ulp; the weights' sum and the values' weighted sums in any order; then the quotient.
+    function attend_head_v(K, Vs, q)
+        s = [dot_v(k, q) for k in eachcol(K)]
+        c, E = maximum(x -> x.z, s), maximum(x -> x.e, s)
+        w = map(s) do x
+            e = x.e + E
+            return exp(V(x.z - c, e + 2U * (abs(x.z - c) + e)))
+        end
+        Z = sum_v(w)
+        return [dot_v(collect(v), w) / Z for v in eachrow(Vs)]
+    end
+end
+
+@testitem "rotation-free GQA attention of 4 heads over 2 KV heads equals a Float64 transcription for T = 1 and 8" setup = [Dev, PlainBound] begin
+    using AnviLLM, Random
+    A = AnviLLM
+
+    # The bound is derived operation by operation (`PlainBound`): the projections γ(n + 4) Σ |w x|; the query's scale,
+    # a Float32 within |Float32(1/√hd) - 1/√hd| of 1/√hd, and one rounding of the product; the keys and values stored
+    # as computed (a Float32 cache); the attention of `attention_head_kernel!`, which every backend but Metal runs for
+    # at most `ATTN_CHUNK` positions; then `wo`. Query head h reads key/value head h ÷ (nh ÷ nkv), as llama.cpp's
+    # `build_attn` broadcasts them: heads 0 and 1 read key/value head 0, heads 2 and 3 key/value head 1. The paths are
+    # `projected_attention!` and the `NCBlock` mixer's decode step (T = 1) and chunk (T = 8). For at most `SHORT_MAX`
+    # positions the chunk mixer launches the kernels of `projected_attention!` with the same arguments (its projections,
+    # `attention!` in groups of `COLS_MAX` with the same positions, `wo`), so the two paths agree bit for bit.
+    n, hd, nh, nkv, p0 = 64, 128, 4, 2, 20
+    nctx = p0 + 8
+    @test nctx <= A.ATTN_CHUNK
+    sp = A.AttentionSpec(hd, nh, nkv, 0, false, 1.0f0; rot = 0, vnorm = false, scale = 1.0f0 / sqrt(Float32(hd)))
+    qw(m) = A.QWeight(DevArray(vec(permutedims(m))), A.F32Format(), size(m, 2), size(m, 1))
+    f64(m) = Float64.(m)
+    alloc(lens) = map(len -> DevArray(zeros(Float32, len)), lens)
+    scale = V(1 / sqrt(hd), abs(Float64(sp.scale) - 1 / sqrt(hd)))
+    for T in (1, 8)
+        rng = Xoshiro(10T)
+        mat(rows, cols) = randn(rng, Float32, rows, cols) ./ sqrt(Float32(cols))
+        wq, wk, wv, wo = mat(nh * hd, n), mat(nkv * hd, n), mat(nkv * hd, n), mat(n, nh * hd)
+        a = A.Attention{sp}((qw(wq), qw(wk), qw(wv)), qw(wo), nothing, nothing, nothing)
+        # The earlier positions' keys and values (exact), the call's own positions empty.
+        K0, V0 = randn(rng, Float32, nkv * hd, nctx), randn(rng, Float32, nkv * hd, nctx)
+        K0[:, (p0 + 1):end] .= 0
+        V0[:, (p0 + 1):end] .= 0
+        X = randn(rng, Float32, n, T)
+        outs = Dict{Symbol, Any}()
+        for path in (:projected, :block)
+            c = A.KVCache(DevArray(vec(K0)), DevArray(vec(V0)), nctx)
+            x = DevArray(vec(X))
+            pos = DevArray(Int32.(p0:(p0 + T - 1)))
+            y = DevArray(zeros(Float32, n * T))
+            work = alloc(A.nc_buffers(a, c, T))
+            if path === :projected
+                A.projected_attention!(y, a, c, x, pos, p0, T; work)
+            elseif T == 1
+                A.nc_mixer!(y, a, c, x, (; buf = work, pos), nothing, p0)
+            else
+                pre = (; pos, buf = alloc(A.nc_chunk_buffers(a, T, nctx)))
+                A.nc_chunk_mixer!(y, a, c, x, (; pre, buf = work), nothing, p0, T)
+            end
+
+            Kv, Vv = val.(f64(K0[:, 1:(p0 + T)])), val.(f64(V0[:, 1:(p0 + T)]))
+            xs = [val.(f64(X[:, t])) for t in 1:T]
+            for t in 1:T
+                Kv[:, p0 + t] = product_v(f64(wk), xs[t])
+                Vv[:, p0 + t] = product_v(f64(wv), xs[t])
+            end
+            Kd, Vd = reshape(Array(c.k), nkv * hd, nctx), reshape(Array(c.v), nkv * hd, nctx)
+            @test Kd[:, 1:p0] == K0[:, 1:p0] && Vd[:, 1:p0] == V0[:, 1:p0]
+            @test within(Kd[:, (p0 + 1):(p0 + T)], Kv[:, (p0 + 1):(p0 + T)])[2]
+            @test within(Vd[:, (p0 + 1):(p0 + T)], Vv[:, (p0 + 1):(p0 + T)])[2]
+            got = reshape(Array(y), n, T)
+            for t in 1:T
+                q = [v * scale for v in product_v(f64(wq), xs[t])]
+                att = Vector{V}(undef, nh * hd)
+                for h in 0:(nh - 1)
+                    kv = (h ÷ (nh ÷ nkv)) * hd .+ (1:hd)
+                    att[h * hd .+ (1:hd)] = attend_head_v(Kv[kv, 1:(p0 + t)], Vv[kv, 1:(p0 + t)], q[h * hd .+ (1:hd)])
+                end
+                r, ok = within(got[:, t], product_v(f64(wo), att))
+                get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" && println("GQA T = $T $path token $t: error / bound $r")
+                @test ok
+            end
+            outs[path] = (Array(y), Kd, Vd)
+        end
+        @test outs[:block] == outs[:projected]
+    end
+end
+
+@testitem "a ReluSqFFN with relu_sq equals a Float64 relu(x)² FFN, and differs from relusq_clamp where |x| is large" setup = [Dev, PlainBound] begin
+    using AnviLLM, Random
+    A = AnviLLM
+
+    # The bound, operation by operation (`PlainBound`): `up h` within γ(n + 4) Σ |w h|; `max(·, 0)` is exact and
+    # 1-Lipschitz; the square adds its own rounding to the carried bound (2 |a| δ + δ²); `down` adds γ(F + 4) Σ |w a|
+    # over the computed activations and carries Σ |w| (their bound).
+    n, F = 64, 256
+    rng = Xoshiro(61)
+    up = 40.0f0 .* randn(rng, Float32, F, n) ./ sqrt(Float32(n))
+    down = randn(rng, Float32, n, F) ./ sqrt(Float32(F))
+    h = randn(rng, Float32, n)
+    qw(m) = A.QWeight(DevArray(vec(permutedims(m))), A.F32Format(), size(m, 2), size(m, 1))
+    ids0 = DevArray(Int32[0])
+    function run(f)
+        out = DevArray(zeros(Float32, n))
+        A.relusq_ffn!(out, f, DevArray(h), DevArray(zeros(Float32, F)), (y, w, x) -> A.matvec!(y, w, x, ids0))
+        return Array(out)
+    end
+    got = run(A.ReluSqFFN(qw(up), qw(down), A.relu_sq))
+    clamped = run(A.ReluSqFFN(qw(up), qw(down)))
+
+    a = product_v(Float64.(up), val.(Float64.(h)))
+    # Some activations are past the clamp's 16.
+    @test count(v -> v.z > 16, a) >= 8
+    act = [(r = map_lip(z -> max(z, 0.0), v, 1, 0); r * r) for v in a]
+    want = product_v(Float64.(down), act)
+    r, ok = within(got, want)
+    @test ok
+    # The clamped activation's output lies outside the same bound: the item tells the two activations apart.
+    rc = maximum(abs.(clamped .- zs(want)) ./ es(want))
+    get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" && println("relu_sq: error / bound $r; relusq_clamp: $rc")
+    @test rc > 1
+    @test A.ReluSqFFN(qw(up), qw(down)).act === A.relusq_clamp
 end

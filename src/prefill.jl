@@ -328,8 +328,9 @@ function chunk_moe!(out, moe::MoE, st, m, T, overlap = Returns(nothing))
     return out
 end
 
-# The chunk's dense causal attention over the cache: `att` from the queries in the columns of `y`.
-function chunk_dense_attention!(att, a::Attention, c::KVCache, st, m, p, T, y, R)
+# The chunk's dense causal attention over the cache: `att` from the queries in the columns of `y`, with `scores` the
+# scratch of `attention!`.
+function chunk_dense_attention!(att, a::Attention, c::KVCache, st, m, p, T, y, R; scores = st.buf.scores)
     pre = st.pre
     s = spec(a)
     nq = s.hd * s.nh
@@ -346,7 +347,7 @@ function chunk_dense_attention!(att, a::Attention, c::KVCache, st, m, p, T, y, R
             n = min(group, T - t0)
             last = p + t0 + n - 1
             attention!(
-                view(att, (t0 * nq + 1):((t0 + n) * nq)), view(y, (t0 * R + 1):(R * T)), c.k, c.v, st.buf.scores,
+                view(att, (t0 * nq + 1):((t0 + n) * nq)), view(y, (t0 * R + 1):(R * T)), c.k, c.v, scores,
                 iszero(s.window) ? 0 : max(0, last - s.window + 1), last, s.hd, s.nh, s.nkv, c.nslots;
                 last_from = view(pre.pos, (t0 + 1):(t0 + n)), s.window, tokens = n, qstride = R,
             )

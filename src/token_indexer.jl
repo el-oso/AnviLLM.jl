@@ -199,9 +199,8 @@ function indexed_buffers(sp::AttentionSpec, n::Integer, i, nctx::Integer; tokens
     G = ti_group(nctx, tokens, budget)
     M = min(G, QSA_MULTI_T)
     parts = qsa_parts(G)
-    return (
-        ia_y = projection_rows(sp) * tokens, ia_att = sp.hd * sp.nh * tokens, ia_kraw = i.dim * tokens,
-        ia_scores = attention_scratch_length(min(nctx, i.top), sp.nh, sp.hd; tokens = COLS_MAX),
+    return (;
+        projected_buffers(sp, min(nctx, i.top); tokens)..., ia_kraw = i.dim * tokens,
         ia_xn = n * G, ia_qi = i.heads * i.dim * G, ia_w = i.heads * G, ia_sc = (Int32, nctx * G), ia_sel = (Int32, i.top * G),
         ia_ph = (Int32, 4 * M * QSA_MULTI_G * 256), ia_st = (Int32, 8 * M), ia_cnt = (Int32, 2 * M * QSA_MULTI_G),
         ia_m = sp.nh * parts, ia_l = sp.nh * parts, ia_acc = sp.nh * parts * sp.hd,
@@ -257,9 +256,9 @@ Runs `ia` over `T` consecutive positions `p0:(p0 + T - 1)`, which are also `posi
 caches of `s` take the positions' keys and values. A decode step is `T = 1`. `work` is
 [`indexed_work`](@ref)`(ia, s, y; tokens, budget)` for at least `T` tokens, with the same `budget`: the most (token, cell) pairs whose scores are held at once.
 
-Positions that have at most `idx.top` cells attend to all of them with the dense kernels, and the indexer
-only stores their keys. A chunk with any position past that runs the sparse path for all of its positions; a
-position that has at most `top` cells attends to every one of them there too.
+Positions that have at most `idx.top` cells attend to all of them with the dense kernels of
+[`projected_attention!`](@ref), and the indexer only stores their keys. A chunk with any position past that runs
+the sparse path for all of its positions; a position that has at most `top` cells attends to every one of them there too.
 """
 function indexed_attention!(y, ia::IndexedAttention, s::IndexedState, x, positions, p0::Integer, T::Integer; work, budget::Int = TI_SCORE_BUDGET)
     a, idx = ia.attn, ia.idx
@@ -267,52 +266,102 @@ function indexed_attention!(y, ia::IndexedAttention, s::IndexedState, x, positio
     c = s.kv
     n = first(a.proj).K
     nq = sp.hd * sp.nh
-    nk = sp.hd * sp.nkv
-    R = nq + 2nk
-    T >= 1 || throw(ArgumentError(lazy"T = $T must be positive"))
-    length(x) == n * T || throw(DimensionMismatch(lazy"x has $(length(x)) values; $T columns of $n need $(n * T)"))
-    length(y) == a.wo.M * T || throw(DimensionMismatch(lazy"y has $(length(y)) values; $T columns of $(a.wo.M) need $(a.wo.M * T)"))
-    length(positions) == T || throw(DimensionMismatch(lazy"positions has $(length(positions)) values for $T tokens"))
-    p0 >= 0 && p0 + T <= c.nslots || throw(ArgumentError(lazy"positions $p0:$(p0 + T - 1) do not fit the $(c.nslots) cells of the cache"))
-    length(work.ia_y) >= R * T && length(work.ia_kraw) >= idx.dim * T || throw(ArgumentError(lazy"work holds fewer than $T tokens"))
-
-    yy = view(work.ia_y, 1:(R * T))
-    off = 0
-    for w in a.proj
-        cols_project!(yy, w, x, T; ldy = R, yoff = off)
-        off += w.M
+    R = projection_rows(sp)
+    length(work.ia_kraw) >= idx.dim * T || throw(ArgumentError(lazy"work holds fewer than $T tokens"))
+    if p0 + T - 1 < idx.top
+        projected_attention!(y, a, c, x, positions, p0, T; work)
+        ti_store_keys!(s, idx, work, x, positions, T)
+        return y
     end
-    attn_heads!(
-        yy, R, 0, nq, nq + nk, c.k, c.v, a.q_norm, a.k_norm, a.factors, positions, sp.rope_base, idx.eps, sp.hd, sp.nh, sp.nkv;
-        rot = sp.rot, vnorm = sp.vnorm, qscale = sp.scale, mscale = sp.rope_mscale,
-    )
+    yy = projected_heads!(work.ia_y, a, c, y, x, positions, p0, T)
+    ti_store_keys!(s, idx, work, x, positions, T)
+    att = view(work.ia_att, 1:(nq * T))
+    G = ti_group(c.nslots, T, budget)
+    for t0 in 0:G:(T - 1)
+        m = min(G, T - t0)
+        gpos = view(positions, (t0 + 1):(t0 + m))
+        ti_choose!(s, idx, work, view(x, (t0 * n + 1):((t0 + m) * n)), gpos, m, ti_njmax(p0 + t0 + m - 1))
+        qsa_attend!(
+            view(att, (t0 * nq + 1):((t0 + m) * nq)), view(yy, (t0 * R + 1):(R * T)), R, c, 1, idx.top, sp,
+            work.ia_sel, work.ia_m, work.ia_l, work.ia_acc, gpos, m,
+        )
+    end
+    cols_project!(y, a.wo, att, T; ldy = a.wo.M, yoff = 0)
+    return y
+end
+
+# The indexer keys of the `T` columns of `x` into `s.ik` at `positions`.
+function ti_store_keys!(s::IndexedState, idx::TokenIndexer, work, x, positions, T)
     kraw = view(work.ia_kraw, 1:(idx.dim * T))
     cols_project!(kraw, idx.wk, x, T; ldy = idx.dim, yoff = 0)
     ti_layernorm!(kraw, kraw, idx.k_norm_w, idx.k_norm_b, idx.eps, idx.dim)
     backend = get_backend(kraw)
     qsa_store_keys_kernel!(backend, 256)(cache_data(s.ik), cache_block_format(s.ik), kraw, positions, Val(idx.dim); ndrange = T * idx.dim ÷ store_unit(cache_block_format(s.ik)))
+    return nothing
+end
 
+# The scratch `projected_attention!` reads from its `work`, for up to `tokens` positions over at most `nctx` cells: a length
+# of `Float32`s by name.
+projected_buffers(sp::AttentionSpec, nctx::Integer; tokens::Integer = 1) = (
+    ia_y = projection_rows(sp) * tokens, ia_att = sp.hd * sp.nh * tokens,
+    ia_scores = attention_scratch_length(nctx, sp.nh, sp.hd; tokens = COLS_MAX),
+)
+
+# Checks a call of `a` on the `T` columns of `x` at positions `p0:(p0 + T - 1)` with outputs `y`, projects the columns
+# into `buf` (`projection_rows` values each: queries, keys, values), scales the queries in place and writes the keys
+# and values to `c`. Returns the projected columns, a view of `buf`.
+function projected_heads!(buf, a::Attention, c::KVCache, y, x, positions, p0::Integer, T::Integer)
+    sp = spec(a)
+    iszero(sp.window) && !sp.gated && !sp.values_are_keys && isnothing(a.q_norm) && isnothing(a.k_norm) && !sp.vnorm ||
+        throw(ArgumentError("projected attention reads every earlier position and has its own value projection, without a gate or a query, key or value norm"))
+    n = first(a.proj).K
+    nq = sp.hd * sp.nh
+    nk = sp.hd * sp.nkv
+    R = projection_rows(sp)
+    T >= 1 || throw(ArgumentError(lazy"T = $T must be positive"))
+    length(x) == n * T || throw(DimensionMismatch(lazy"x has $(length(x)) values; $T columns of $n need $(n * T)"))
+    length(y) == a.wo.M * T || throw(DimensionMismatch(lazy"y has $(length(y)) values; $T columns of $(a.wo.M) need $(a.wo.M * T)"))
+    length(positions) == T || throw(DimensionMismatch(lazy"positions has $(length(positions)) values for $T tokens"))
+    p0 >= 0 && p0 + T <= c.nslots || throw(ArgumentError(lazy"positions $p0:$(p0 + T - 1) do not fit the $(c.nslots) cells of the cache"))
+    length(buf) >= R * T || throw(ArgumentError(lazy"work holds fewer than $T tokens"))
+
+    yy = view(buf, 1:(R * T))
+    off = 0
+    for w in a.proj
+        cols_project!(yy, w, x, T; ldy = R, yoff = off)
+        off += w.M
+    end
+    # Without norms the epsilon is unused.
+    attn_heads!(
+        yy, R, 0, nq, nq + nk, c.k, c.v, nothing, nothing, a.factors, positions, sp.rope_base, 0, sp.hd, sp.nh, sp.nkv;
+        rot = sp.rot, vnorm = false, qscale = sp.scale, mscale = sp.rope_mscale,
+    )
+    return yy
+end
+
+"""
+    projected_attention!(y, a::Attention, c::KVCache, x, positions, p0, T; work) -> y
+
+Runs `a` over `T` consecutive positions `p0:(p0 + T - 1)`, which are also `positions` (a device vector of `T`
+positions), each attending to every position up to its own: `x` holds the `T` columns of inputs, `y` receives `T`
+columns of outputs, and `c` takes the positions' keys and values. A decode step is `T = 1`. `a` has no window, gate,
+shared values or query, key or value norm. `work` holds the buffers `ia_y`, `ia_att` and `ia_scores` for at least `T`
+tokens: an `NCBlock`'s buffers cover the cache's cells, and [`indexed_work`](@ref)'s at most the indexer's `top` cells.
+"""
+function projected_attention!(y, a::Attention, c::KVCache, x, positions, p0::Integer, T::Integer; work)
+    sp = spec(a)
+    nq = sp.hd * sp.nh
+    R = projection_rows(sp)
+    length(work.ia_att) >= nq * T || throw(ArgumentError(lazy"work holds fewer than $T tokens"))
+    yy = projected_heads!(work.ia_y, a, c, y, x, positions, p0, T)
     att = view(work.ia_att, 1:(nq * T))
-    if p0 + T - 1 < idx.top
-        for t0 in 0:COLS_MAX:(T - 1)
-            m = min(COLS_MAX, T - t0)
-            attention!(
-                view(att, (t0 * nq + 1):((t0 + m) * nq)), view(yy, (t0 * R + 1):(R * T)), c.k, c.v, work.ia_scores,
-                0, p0 + t0 + m - 1, sp.hd, sp.nh, sp.nkv, c.nslots;
-                last_from = view(positions, (t0 + 1):(t0 + m)), sp.window, tokens = m, qstride = R,
-            )
-        end
-    else
-        G = ti_group(c.nslots, T, budget)
-        for t0 in 0:G:(T - 1)
-            m = min(G, T - t0)
-            gpos = view(positions, (t0 + 1):(t0 + m))
-            ti_choose!(s, idx, work, view(x, (t0 * n + 1):((t0 + m) * n)), gpos, m, ti_njmax(p0 + t0 + m - 1))
-            qsa_attend!(
-                view(att, (t0 * nq + 1):((t0 + m) * nq)), view(yy, (t0 * R + 1):(R * T)), R, c, 1, idx.top, sp,
-                work.ia_sel, work.ia_m, work.ia_l, work.ia_acc, gpos, m,
-            )
-        end
+    for t0 in 0:COLS_MAX:(T - 1)
+        m = min(COLS_MAX, T - t0)
+        attention!(
+            view(att, (t0 * nq + 1):((t0 + m) * nq)), view(yy, (t0 * R + 1):(R * T)), c.k, c.v, work.ia_scores,
+            0, p0 + t0 + m - 1, sp.hd, sp.nh, sp.nkv, c.nslots;
+            last_from = view(positions, (t0 + 1):(t0 + m)), sp.window, tokens = m, qstride = R,
+        )
     end
     cols_project!(y, a.wo, att, T; ldy = a.wo.M, yoff = 0)
     return y
