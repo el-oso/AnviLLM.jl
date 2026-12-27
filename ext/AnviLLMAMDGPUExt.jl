@@ -505,6 +505,7 @@ end
                     AnviLLM.greedy!(st)
                 end
                 AMDGPU.synchronize()
+                AnviLLM.release!(st)
                 # A state with prompt chunks, as the server's.
                 st = AnviLLM.ModelState(m, AMDGPU.ROCArray; nctx = 128, chunk = 64)
                 runs = Any[(m, st)]
@@ -522,6 +523,10 @@ end
                     AnviLLM.forward!(sk, mk, only(Array(sk.row)), length(prompt))
                 end
                 AMDGPU.synchronize()
+                # Freed here rather than left to the process's exit: device memory still held at exit can abort the
+                # ROCm runtime. Views go before the state they view, the states before the model.
+                foreach(((_, sk),) -> AnviLLM.release!(sk), Iterators.reverse(runs))
+                AnviLLM.release!(m)
             end
         end
     end
