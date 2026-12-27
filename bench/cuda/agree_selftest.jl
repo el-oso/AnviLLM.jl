@@ -3,8 +3,8 @@
 #   julia --project=ENV bench/cuda/agree_selftest.jl
 #
 # Takes the same environment as agree.jl (AGREE_DEVICE, ANVILLM_LIBGGML_BASE), since including it loads the
-# device package and the Float64 modules.
-using Test
+# device package and the Float64 modules. The dory2 case runs a synthetic dory2 file on the device.
+using Test, AnviLLM, GGUFForge
 
 module Agree
     include(joinpath(@__DIR__, "agree.jl"))
@@ -36,6 +36,43 @@ la(s) = lf .+ s .* sin.(1:100)
         @test Agree.strip_trailer(Vector{UInt8}("text\n" * session * "\n\n")) == b"text\n"
         @test_throws "does not end with the session-file line" Agree.strip_trailer(Vector{UInt8}("text [end of text]\n\n\n"))
         @test_throws "does not end with the session-file line" Agree.strip_trailer(Vector{UInt8}("text" * session * "\n"))
+    end
+
+    @testset "dory2 chunk schedule" begin
+        @test Agree.dory2_chunks(5, 9, 2, :last_loop) == [2, 2, 1, 1, 1, 1, 1]
+        @test Agree.dory2_chunks(12, 12, 4, :last_loop) == [4, 4, 3, 1]
+        @test Agree.dory2_chunks(5, 9, 2, :per_loop) == [9]
+        @test_throws "must be at least 2" Agree.dory2_chunks(1, 3, 2, :last_loop)
+        @test_throws "expected :per_loop or :last_loop" Agree.dory2_chunks(5, 9, 2, :every_loop)
+    end
+
+    # The dory2 verdict path end to end on a synthetic file: AnviLLM's greedy run (prompt in chunks of 4, then one
+    # token at a time) against the Float64 pass with `dory2_chunks`' schedule. Under last_loop the same pass run as one
+    # chunk is another computation (the shared cache holds other keys), so its measured bound is far larger: this
+    # shows that the verdict uses the engine's schedule. The divergence saved to a file (AGREE_SAVE) and judged from it
+    # (`agree.jl --judge`) gives the in-process verdict exactly.
+    @testset "dory2 verdict ($mode)" for mode in (:per_loop, :last_loop)
+        path = AnviLLM.dory2_synthetic(seed = 5)
+        f = read_gguf(path)
+        ids = Int32.(mod.(7 .* (1:12) .+ 3, 512))
+        m = load_model(f, Agree.DevArray; loops = 2, loop_kv = mode)
+        gen, steps = Agree.greedy_run(m, Agree.DevArray, ids, 4, Set{Int}(); chunk = 4)
+        release!(m)
+        @test length(gen) == 4
+        seq = vcat(Int.(ids), Int.(gen[1:3]))
+        lf = Agree.reference_logits(f, seq; loops = 2, kv_mode = mode, chunk = Agree.dory2_chunks(12, 15, 4, mode))
+        v = Agree.judge(steps[4], lf, gen[4])
+        @test v.pass && v.bound < 1.0e-2
+        one = Agree.judge(steps[4], Agree.reference_logits(f, seq; loops = 2, kv_mode = mode, chunk = 15), gen[4])
+        @test mode === :per_loop ? one.bound < 1.0e-2 : one.bound > 0.1
+
+        d = (; name = "synthetic", model = path, loops = 2, kv_mode = mode, seq, a = Int(gen[4]), la = steps[4], chunks = Agree.dory2_chunks(12, 15, 4, mode))
+        @test Agree.judge_divergence(f, d) == v
+        file = Agree.save_divergence(joinpath(mktempdir(), "synthetic.divergence"), d)
+        @test Agree.load_divergence(file) == d
+        @test Agree.judge_divergence(read_gguf(path), Agree.load_divergence(file)) == v
+        write(file, read(file)[1:(end - 1)])
+        @test_throws EOFError Agree.load_divergence(file)
     end
 
     @testset "session_ids" begin

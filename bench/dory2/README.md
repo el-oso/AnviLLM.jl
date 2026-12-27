@@ -112,3 +112,51 @@ above 1, all where the argmax agrees). The relative error of the final norm is 9
 
 Q4_K_M fails 3 of 6 prompts on B alone: B = 1.01, 1.13, 1.19 at single positions whose Float64 gap is at most 0.09;
 its error at `h_in` is 4.8e-3 to 5.2e-3, about 2.4 times Q8_0's.
+
+## Agreement with llama.cpp on galen's GPU (2026-12-27)
+
+`accept_galen.sh gpu OUTDIR TIMEOUT_S [MODEL:K:MODE ...]` runs `bench/cuda/agree.jl` (AGREE_DEVICE=amdgpu) against
+`build-hip/bin/llama-completion` (`-ngl 99`): six prompts, 256 greedy tokens, ubatch = AnviLLM's chunk = 16 (shorter than
+every prompt, 68 to 192 tokens, so that last_loop chunks read the shared cache). Each first divergence is saved
+(`AGREE_SAVE`); `accept_galen.sh judge OUTDIR TIMEOUT_S` then runs the Float64 verdicts (`agree.jl --judge`) as a CPU job
+that holds no GPU lock. Under last_loop the Float64 pass runs the engines' chunk schedule (the prompt but its last token in
+chunks of 16, then one position at a time), so a verdict costs one pass over every weight per generated token.
+
+At every first divergence below, AnviLLM's token is the Float64 argmax (Float64 lead 0) and B is at most 0.0097: it is
+llama.cpp that leaves the Float64 path. "div j" is the first divergence after j matching tokens; "all n" means both engines
+gave the same n tokens (fewer than 256: both stopped at an end-of-generation token).
+
+| file | k | mode | dispatch_types_03 | performance_05 | metaprogramming_02 | strings_io_dates_04 | lessons_07 | linalg_sparse_02 |
+|---|---|---|---|---|---|---|---|---|
+| Q8_0 | 1 | per_loop | div 3, B 0.0090 | all 256 | div 20, B 0.0092 | all 49 | div 59, B 0.0075 | all 95 |
+| Q8_0 | 2 | per_loop | div 6, B 0.0081 | div 11, B 0.0059 | div 62, B 0.0053 | div 15, B 0.0032 | div 21, B 0.0073 | all 95 |
+| Q8_0 | 3 | per_loop | all 57 | div 42, B 0.0085 | div 62, B 0.0077 | div 8, B 0.0044 | div 49, B 0.0034 | all 95 |
+| Q8_0 | 4 | per_loop | all 57 | div 21, B 0.0059 | div 108, B 0.0029 | div 16, B 0.0052 | div 152, B 0.0039 | all 95 |
+| Q8_0 | 1 | last_loop | div 3, B 0.0090 | all 256 | div 20, B 0.0092 | all 49 | div 59, B 0.0075 | all 95 |
+| Q8_0 | 2 | last_loop | all 63 | all 256 | div 84, B 0.0036 | all 256 | div 5, B 0.0097 | all 95 |
+| Q8_0 | 3 | last_loop | all 57 | div 35, B 0.0035 | div 28, B 0.0083 | div 20, B 0.0043 | all 256 | all 95 |
+| Q8_0 | 4 | last_loop | all 57 | div 18, B 0.0040 | div 5, B 0.0076 | all 256 | div 5, B 0.0053 | all 95 |
+| BF16 | 2 | per_loop | all 57 | all 256 | all 256 | all 256 | all 256 | all 95 |
+| BF16 | 2 | last_loop | all 69 | all 256 | all 256 | all 256 | all 176 | all 95 |
+
+Every verdict passes. k = 1 last_loop gives the tokens of k = 1 per_loop (one loop: the shared cache holds the same keys).
+The per_loop Q8_0 rows ran their verdicts inside the GPU job, before the save/judge split; the last_loop rows were judged
+from the saved files.
+
+Jobs (estimate / timeout from the measured figures of the earlier jobs; "per chunk" is one Float64 pass over every weight):
+
+| Job | Estimate / timeout | Run time |
+|---|---|---|
+| `agree_selftest.jl` (CPU) | 80 s / 100 s | 65 s |
+| Q8_0 k = 2 per_loop, 64 tokens, verdicts in the job | 387 s / 484 s | 381 s: overhead 15.5 s, llama.cpp 35.2 s, AnviLLM load 17.1 s + 58.6 s, Float64 254.6 s |
+| Q8_0 per_loop k = 1..4, verdicts in the job | 1856 s / 2320 s | 1244 s (204, 287, 335, 418 s) |
+| Q8_0 last_loop k = 1, verdicts in the job | 1011 s / 1264 s | timed out (see below) |
+| Q8_0 last_loop k = 1..4, generation | 641 s / 801 s | 604 s (114, 144, 164, 182 s) |
+| Q8_0 last_loop k = 1..4, Float64 verdicts (CPU, 364 chunks) | 6671 s / 8340 s | 4290 s (792, 1087, 1509, 901 s) |
+| BF16 k = 2 both modes, generation | 472 s / 590 s | 354 s (180, 174 s); no divergence to judge |
+
+The last_loop k = 1 job with in-job verdicts overran: its estimate took 8.3 s per Float64 chunk, measured with 6 threads
+outside the job's CPU set; inside the GPU job (12 threads on gpu_safe.sh's 12 logical CPUs) a chunk took 11.3 s. In the
+CPU judge job a verdict took 7.3 to 9.0 s per chunk at k = 1, 10.5 to 11.3 s at k = 2, 13.7 to 14.1 s at k = 3 and 17.5 to 18.5 s
+at k = 4. Dropping the second Float64 copy of each weight in `dory2_f64_math.jl` (`wt`) cut a chunk at k = 2 from about
+35 s to 11.6 s with bit-identical output.

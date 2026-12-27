@@ -138,6 +138,11 @@ can; AnviLLM's tokens are unchanged.
 | lessons_07 | none: all 256 tokens match | | | | |
 | linalg_sparse_02 | 50 | `"Return"` | `"Reply"` | PASS, Float64 argmax | 0.005 |
 
+Rerun 2026-12-27 with AnviLLM's prompt in llama.cpp's two parts (`prefill!` of all but the last token, then
+`forward!` of the last) and the verdicts from saved divergences (`AGREE_SAVE`, then `agree.jl --judge` on the CPU;
+generation 118 s, estimate 160 s; verdicts 193 s, estimate 305 s): the same first divergences and tokens; every
+divergence passes, AnviLLM's token the Float64 argmax, with measured bounds 0.0071, 0.0064, 0.0045, 0.0095 and 0.0051.
+
 gemma-4-12b-it-qat-q4_0 with the earlier byte comparison and no ceiling on the bound (510 s); not rerun:
 
 | prompt | first divergence (= tokens matched) | AnviLLM | verdict | measured bound (logits) |

@@ -50,7 +50,8 @@ function dory2_shape(md)
 end
 
 # Weights in the pass's number type `T`: `name` (inputs × outputs), a vector, and `W' x + b` of `name.weight` and `name.bias`.
-wt(c, name) = c.T.(weight(c.f, name))
+# `weight` gives Float64 already; skipping the copy then matters because every chunk dequantizes every weight again.
+wt(c, name) = (w = weight(c.f, name); eltype(w) === c.T ? w : c.T.(w))
 vt(c, name) = c.T.(reinterpret(Float32, GGUFForge.raw_tensor_bytes(c.f, name)))
 lin(c, name, x) = wt(c, name * ".weight")' * x .+ vt(c, name * ".bias")
 normed(c, x, name) = rmsnorm(x, c.T(c.d.eps)) .* vt(c, name)
@@ -145,6 +146,17 @@ function dory2_layer!(c, X, q, il, cond, pos0)
     return out
 end
 
+# The position ranges of `n` positions run `chunk` at a time (an integer), or in chunks of the lengths `chunk` lists in
+# order (a vector summing to `n`, as llama.cpp's ubatches when one decode call is followed by others).
+function chunk_ranges(chunk::Integer, n)
+    chunk >= 1 || throw(ArgumentError("chunk = $chunk must be at least 1"))
+    return collect(Iterators.partition(1:n, chunk))
+end
+function chunk_ranges(chunk::AbstractVector{<:Integer}, n)
+    all(>=(1), chunk) && sum(chunk) == n || throw(ArgumentError("chunk lengths $chunk must be positive and sum to the $n positions"))
+    return [(e - l + 1):e for (e, l) in zip(cumsum(chunk), chunk)]
+end
+
 """
     reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, verbose = true, taps = nothing, states = nothing) -> Matrix{T}
 
@@ -153,7 +165,8 @@ The output of the final norm, one column per token of `ids` (positions 0, 1, ...
 whole graph, as llama.cpp's ubatches: under `kv_mode = :last_loop` the recurrent block's attention layers share one
 cache per physical layer, so a chunk's loop-i keys and values replace that chunk's earlier ones before its loop-(i + 1)
 attention, and the result depends on `chunk` (`chunk = 1` is token-by-token decoding); under `:per_loop` each virtual
-layer has its own cache. The GDP layers keep their state per virtual layer under both.
+layer has its own cache. The GDP layers keep their state per virtual layer under both. A vector `chunk` gives the chunk
+lengths in order (see `chunk_ranges`).
 
 With `taps`, a dictionary whose keys are virtual layer indices (0-based, as llama.cpp's `l_out-<il>`), each key's
 value is replaced by that layer's output after its residual, `n × length(ids)`.
@@ -169,7 +182,7 @@ function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T
     Base.require_one_based_indexing(ids)
     kv_mode in (:per_loop, :last_loop) || throw(ArgumentError("kv_mode = :$kv_mode: expected :per_loop or :last_loop"))
     loops >= 1 || throw(ArgumentError("loops = $loops must be at least 1"))
-    chunk >= 1 || throw(ArgumentError("chunk = $chunk must be at least 1"))
+    chunks = chunk_ranges(chunk, length(ids))
     d = dory2_shape(f.metadata)
     N = length(ids)
     length(d.pattern) == d.ninput + d.nrec + d.nout || error("the layer pattern has $(length(d.pattern)) characters for $(d.ninput + d.nrec + d.nout) layers")
@@ -191,7 +204,7 @@ function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T
         lin(c, "loop_cond_down", silu.(lin(c, "loop_cond_up", e)))
     end
     out = Matrix{T}(undef, d.n, N)
-    for r in Iterators.partition(1:N, chunk)
+    for r in chunks
         pos0 = first(r) - 1
         X = T.(weight_rows(f, "token_embd.weight", Int.(ids[r])))
         il = 0
