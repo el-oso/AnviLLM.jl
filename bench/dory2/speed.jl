@@ -1,0 +1,102 @@
+# Speed of a dory2 model at 1 to 4 loops in one recurrent KV mode: greedy decode tokens per second after a 64-token
+# prompt (positions 64–127) and after a 1000-token prompt (positions 1000–1031), measured as
+# bench/remeasure/decode.jl measures (the next token chosen on the device and read back every step; each range
+# decoded twice from the same start and the second run timed), and prompt tokens per second for a 512-token prompt
+# (prefilled twice, the second run timed).
+#
+#   julia +1.13 --project=ENV bench/dory2/speed.jl MODEL.gguf per_loop|last_loop OUTDIR
+#
+# SPEED_DEVICE is cuda (the default) or amdgpu. The three prompts are the first 64, 512 and 1000 tokens of the six
+# bench/nano/prompts texts joined and repeated, cut where the text tokenizes back to the same ids; their texts are
+# written to OUTDIR/prompt64.txt, prompt512.txt and prompt1000.txt (no trailing newline) for
+# bench/dory2/speed_llamacpp.sh, which feeds llama.cpp the same prompts. The state's prompt chunk is 64 positions
+# (as the server's), capped by the backend (`st.pre.chunk`, printed).
+using AnviLLM, GGUFForge, Printf
+import KernelAbstractions as KA
+
+const DEVICE = get(ENV, "SPEED_DEVICE", "cuda")
+if DEVICE == "cuda"
+    using CUDA
+    const DevArray = CuArray
+elseif DEVICE == "amdgpu"
+    using AMDGPU
+    const DevArray = ROCArray
+else
+    error("SPEED_DEVICE is $(repr(DEVICE)), not \"cuda\" or \"amdgpu\"")
+end
+
+const PROMPTS = ["dispatch_types_03", "performance_05", "metaprogramming_02", "strings_io_dates_04", "lessons_07", "linalg_sparse_02"]
+const SHORT, LONG, PROMPT = 64, 1000, 512
+const NSHORT, NLONG = 64, 32
+
+length(ARGS) == 3 || error("usage: speed.jl MODEL.gguf per_loop|last_loop OUTDIR")
+model, mode, out = ARGS[1], Symbol(ARGS[2]), ARGS[3]
+mode in (:per_loop, :last_loop) || error("the KV mode is $(repr(ARGS[2])), not per_loop or last_loop")
+mkpath(out)
+
+f = read_gguf(model)
+tok = GGUFTokenizer(f)
+text = join((read(joinpath(@__DIR__, "..", "nano", "prompts", p * ".txt"), String) for p in PROMPTS), "\n")
+all_ids = Int32.(tokenize(tok, repeat(text, 4); parse_special = true, add_special = true))
+
+# The first `n` ids from an offset at which their text tokenizes back to the same ids and does not end in a newline
+# (llama-completion -f drops one).
+function prompt(n)
+    for s in 0:200
+        ids = all_ids[(s + 1):(s + n)]
+        t = String(detokenize!(UInt8[], tok, ids; special = false))
+        !endswith(t, "\n") && Int32.(tokenize(tok, t; parse_special = true, add_special = true)) == ids && return ids, t
+    end
+    error("no offset up to 200 gives $n tokens that tokenize back to themselves")
+end
+
+prompts = Dict(n => prompt(n) for n in (SHORT, PROMPT, LONG))
+for (n, (_, t)) in prompts
+    write(joinpath(out, "prompt$n.txt"), t)
+end
+
+t0 = time()
+m = load_model(f, DevArray; nctx = LONG + 2NLONG, loops = 4, loops_max = 4, loop_kv = mode)
+@printf("load %.1f s\n", time() - t0)
+flush(stdout)
+
+for k in 1:4
+    mk = with_loops(m, k)
+    st = ModelState(mk, DevArray; nctx = LONG + 2NLONG, chunk = 64)
+    backend = KA.get_backend(st.x)
+    function decode(start, n)
+        KA.synchronize(backend)
+        t = time_ns()
+        for i in 0:(n - 1)
+            Array(st.row)
+            forward!(st, mk, start + i)
+            greedy!(st)
+        end
+        KA.synchronize(backend)
+        return n / ((time_ns() - t) / 1.0e9)
+    end
+    function prefill_rate(ids)
+        reset!(st)
+        KA.synchronize(backend)
+        t = time_ns()
+        prefill!(st, mk, ids, 0)
+        KA.synchronize(backend)
+        return length(ids) / ((time_ns() - t) / 1.0e9)
+    end
+    t1 = time()
+    prefill_rate(first(prompts[PROMPT]))
+    pp = prefill_rate(first(prompts[PROMPT]))
+    reset!(st); prefill!(st, mk, first(prompts[SHORT]), 0)
+    greedy!(st); decode(SHORT, NSHORT)
+    greedy!(st); short = decode(SHORT, NSHORT)
+    reset!(st); prefill!(st, mk, first(prompts[LONG]), 0)
+    greedy!(st); decode(LONG, NLONG)
+    greedy!(st); long = decode(LONG, NLONG)
+    @printf(
+        "anvillm k=%d %s chunk=%d: prompt %d tokens %.2f tok/s; decode %.2f tok/s at %d–%d, %.2f at %d–%d (%.1f s)\n",
+        k, mode, st.pre.chunk, PROMPT, pp, short, SHORT, SHORT + NSHORT - 1, long, LONG, LONG + NLONG - 1, time() - t1
+    )
+    flush(stdout)
+    release!(st)
+end
+release!(m)

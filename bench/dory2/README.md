@@ -6,7 +6,9 @@ Master when the `dory2` branch was made: `1761faf`. Reference: llama.cpp PR #327
 | Script | Purpose |
 |---|---|
 | `build_llamacpp_galen.sh cpu\|hip` | clone and build the PR into `~/Documents/claude/llama.cpp-dory2/build-cpu` or `build-hip` (gfx1201); targets `llama-completion llama-server llama-tokenize llama-quantize`; an xcjob job without the GPU lock |
-| `../cuda/build_llamacpp_dory2.sh` | the same commit with CUDA on wintermute, into `~/Documents/claude/ext-build/llama.cpp-dory2/build` (not run yet) |
+| `../cuda/build_llamacpp_dory2.sh` | the same commit with CUDA on wintermute, into `~/Documents/claude/ext-build/llama.cpp-dory2/build` (378 steps at `-j 4`: 16 min 26 s, peak 3597 MiB) |
+| `speed.jl MODEL MODE OUTDIR` | AnviLLM decode tok/s after 64 and 1000 prompt tokens and prompt tok/s for 512, k = 1..4, one KV mode; writes the prompts for `speed_llamacpp.sh` |
+| `speed_llamacpp.sh MODEL PROMPT_DIR` | llama.cpp PR 32766 on the same prompts, k = 1..4 and both modes, from `llama_perf_context_print` |
 | `fetch.sh [DIR]` | curl download of the BF16 GGUF (resumable), size and sha256 check |
 | `quantize.jl BF16 OUT_DIR [LLAMA_QUANTIZE]` | Q8_0 and Q4_K_M through `GGUFForge.quantize`, `AnviLLM.check_formats`, per-type and per-tensor listing |
 | `galen_test.sh FILE_REGEX NAME_REGEX TIMEOUT_S LOG` | filtered `Pkg.test` through `gpu_safe.sh` |
@@ -160,3 +162,115 @@ outside the job's CPU set; inside the GPU job (12 threads on gpu_safe.sh's 12 lo
 CPU judge job a verdict took 7.3 to 9.0 s per chunk at k = 1, 10.5 to 11.3 s at k = 2, 13.7 to 14.1 s at k = 3 and 17.5 to 18.5 s
 at k = 4. Dropping the second Float64 copy of each weight in `dory2_f64_math.jl` (`wt`) cut a chunk at k = 2 from about
 35 s to 11.6 s with bit-identical output.
+
+## CUDA on wintermute (RTX 4070, 2026-12-27)
+
+llama.cpp PR 32766 built for sm_89 by `bench/cuda/build_llamacpp_dory2.sh`; Q8_0 and Q4_K_M copied from galen by rsync
+(7.08 GB in 196 s). Jobs ran through `bench/cuda/gpu_job.sh` inside `flock ~/.xcjob/gpu0.lock`, one at a time.
+
+### Test file
+
+`wm_test.sh dory2_tests ""` (`--check-bounds=yes`), run in two parts: 2736 passed, **5 failed** in three items; no skips. The `persistent = true` item runs only its refusal on CUDA (1 check against 13 on galen): CUDA has no device-scope atomics.
+Every failure is a Float64 accuracy check that passes on galen's GPU (AMDGPU) at a fraction of the bound:
+
+| item | check | CUDA | galen |
+|---|---|---|---|
+| dory2 decode steps equal the Float64 pass | (‖h − h64‖/‖h64‖) / b ≤ 2, file 1 | k = 4: 2.67 (per_loop), 3.01 (last_loop) | 0.76, 0.76 |
+| per_loop prompt chunks of 1, 3 and 8 | forward!'s state ratio ≤ 1, last_loop k = 4 c = 1 | 1.031 | 0.36 |
+| last_loop prompt chunks equal the Float64 pass | hidden / bound ≤ 1, k = 4 c = 1, both modes | 1.14, 1.25 | 0.34, 0.31 |
+
+On CUDA the ratios of file 1 are 1.2 to 1.5 at k = 1..3 against 0.67 to 0.91 on galen: the CUDA forward pass of this
+synthetic model is about twice as far from Float64 as the AMDGPU one at every k, and k = 4 crosses the bounds. The cause
+is not determined.
+
+| run | estimate / timeout | actual |
+|---|---|---|
+| whole file | 93 s / 116 s (galen's 256 s × 0.362, the CUDA/galen ratio of nemochonk_tests: 413 s / 1142 s) | timed out at 116 s |
+| two parts: the first 16 items, then 19 | 157 s / 196 s and 394 s / 492 s (galen item time × 2.47, the ratio the cut run reached) | 104 s and 275 s |
+
+galen (AMDGPU, `galen_test.sh`, ANVILLM_TEST_VERBOSE=1): dory2_tests 2753/2753 in 256 s (items 222.9 s), nemochonk_tests
+4093/4093 in 1142 s (estimate 1248 s).
+
+### Agreement with llama.cpp
+
+`wm_bench.sh agree-dory2 MODEL K MODE` (ubatch = chunk = 16, 256 greedy tokens; the six prompts in the order of the galen
+table), one GPU job per configuration; the saved divergences were judged on galen's CPU with `accept_galen.sh judge`.
+"div j" is the first divergence after j matching tokens; "all n" means the same n tokens up to an end-of-generation token.
+
+| file | k | mode | dispatch_types_03 | performance_05 | metaprogramming_02 | strings_io_dates_04 | lessons_07 | linalg_sparse_02 |
+|---|---|---|---|---|---|---|---|---|
+| Q8_0 | 1 | per_loop | div 36 | div 215 | div 20 | all 49 | div 25 | all 95 |
+| Q8_0 | 2 | per_loop | all 57 | div 14 | div 62 | div 15 | div 57 | div 5 |
+| Q8_0 | 3 | per_loop | all 57 | div 61 | div 62 | div 8 | div 58 | all 95 |
+| Q8_0 | 4 | per_loop | all 57 | div 20 | div 181 | div 16 | div 155 | all 95 |
+| Q8_0 | 1 | last_loop | div 36 | div 215 | div 20 | all 49 | div 25 | all 95 |
+| Q8_0 | 2 | last_loop | all 63 | all 256 | all 256 | all 256 | div 5 | all 95 |
+| Q8_0 | 3 | last_loop | all 57 | div 14 | div 28 | div 45 | div 164 | all 95 |
+| Q8_0 | 4 | last_loop | all 57 | div 18 | div 5 | all 256 | div 5 | all 95 |
+| Q4_K_M | 1 | per_loop | div 6 | div 103 | all 256 | div 36 | all 256 | all 95 |
+| Q4_K_M | 2 | per_loop | all 62 | div 12 | div 11 | all 44 | all 256 | div 5 |
+| Q4_K_M | 3 | per_loop | all 57 | div 5 | div 4 | all 78 | all 256 | all 102 |
+| Q4_K_M | 4 | per_loop | all 57 | all 97 | div 234 | all 75 | div 56 | all 102 |
+| Q4_K_M | 1 | last_loop | div 6 | div 103 | all 256 | div 36 | all 256 | all 95 |
+| Q4_K_M | 2 | last_loop | all 59 | all 256 | all 256 | div 29 | div 36 | all 98 |
+| Q4_K_M | 3 | last_loop | all 60 | div 11 | div 4 | all 167 | div 236 | all 102 |
+| Q4_K_M | 4 | last_loop | div 9 | all 185 | div 9 | all 81 | all 256 | all 102 |
+
+Q8_0: all 29 verdicts pass with AnviLLM's token the Float64 argmax (Float64 lead 0); B is 0.0022 to 0.0114. The Q8_0 k = 4
+last_loop row has the same first divergences as galen's. Q4_K_M: the verdicts run on galen (see below when done).
+
+Generation jobs (estimate / timeout per configuration; GPU time in s, Q8_0 then Q4_K_M, per_loop then last_loop):
+
+| k | estimate / timeout | Q8_0 per_loop | Q8_0 last_loop | Q4_K_M per_loop | Q4_K_M last_loop |
+|---|---|---|---|---|---|
+| 1 | 293 / 366 | 275 | 273 | 215 | 213 |
+| 2 | 320 / 400 | 324 | 351 | 252 | 261 |
+| 3 | 364 / 455 | 423 | 421 | 305 | 296 |
+| 4 | 404 / 505 | 498 | 485 | 337 | 362 |
+
+The estimates are the measured CUDA Q8_0 k = 1 per_loop run (293 s with its last prompt, which the first attempt did not
+reach) scaled by galen's generation times per k. They held for k = 1 and for Q4_K_M; Q8_0 at k = 2 last_loop, 3 and 4 ran 10 to
+23 % over the estimate, inside the timeout. The first attempt, all sixteen in one job with estimates of galen's time ×
+1.56 (the dory2_tests CUDA/galen ratio), timed out at 258 s in its first configuration. Each prompt costs AnviLLM
+15 to 78 s on CUDA, not in proportion to its tokens (load 31 to 37 s apart); llama.cpp takes 3 to 9 s per prompt.
+
+### Speed against llama.cpp (Q4_K_M)
+
+`wm_bench.sh speed-dory2 q4_k_m per_loop|last_loop|llama.cpp OUTDIR`: `speed.jl` (F16 caches, prompt chunk 64, capped
+at 16 on CUDA, which has no `has_chunk_matmul`; no recorded step graphs on CUDA, which has no `has_graphs`) and
+`speed_llamacpp.sh` (`-ngl 99 -c 2048`, its default ubatch of 512). AnviLLM's decode is timed at positions 64–127 and
+1000–1031; llama.cpp's eval rate covers up to 255 tokens after the 64- or 1000-token prompt. Prompt rates are for the
+512-token prompt.
+
+| k | mode | AnviLLM prompt 512 | llama.cpp prompt 512 | ratio | AnviLLM decode @64 | llama.cpp eval after 64 | ratio | AnviLLM decode @1000 | llama.cpp eval after 1000 | ratio |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | per_loop | 13.61 | 4731 | 0.0029 | 22.28 | 129.89 | 0.17 | 21.97 | 128.82 | 0.17 |
+| 2 | per_loop | 9.34 | 3361 | 0.0028 | 16.12 | 89.98 | 0.18 | 15.72 | 89.36 | 0.18 |
+| 3 | per_loop | 7.10 | 2613 | 0.0027 | 12.61 | 69.01 | 0.18 | 12.59 | 68.41 | 0.18 |
+| 4 | per_loop | 5.72 | 2133 | 0.0027 | 10.37 | 55.94 | 0.19 | 10.35 | 55.43 | 0.19 |
+| 1 | last_loop | 13.62 | 4746 | 0.0029 | 22.28 | 129.93 | 0.17 | 22.14 | 128.92 | 0.17 |
+| 2 | last_loop | 9.34 | 3373 | 0.0028 | 15.96 | 90.14 | 0.18 | 16.10 | 89.53 | 0.18 |
+| 3 | last_loop | 7.08 | 2615 | 0.0027 | 12.52 | 69.01 | 0.18 | 12.23 | 68.41 | 0.18 |
+| 4 | last_loop | 5.75 | 2134 | 0.0027 | 10.26 | 55.90 | 0.18 | 10.33 | 55.41 | 0.19 |
+
+All rates are tokens per second; ratio is AnviLLM / llama.cpp. AnviLLM is 5.4 to 5.9 times slower in decode and 350 to 370
+times slower on the prompt. No profile has been taken, so the gap has no measured cause. To profile: kernel launches per
+decode step and per prompt chunk (CUDA has neither recorded step graphs nor whole-chunk products here), and the time per
+launch over USB4. In every AnviLLM run the prompt rate is below the decode rate.
+
+| job | estimate / timeout | actual |
+|---|---|---|
+| speed.jl per_loop | 1455 s / 1819 s | 1157 s (k = 1..4: 172.7, 240.5, 309.2, 384.0 s; load 36.1 s) |
+| speed.jl last_loop | 1378 s / 1723 s | 1157 s (172.6, 240.6, 310.2, 382.1 s; load 36.5 s) |
+| speed_llamacpp.sh | 560 s / 700 s | 129 s |
+
+The speed.jl estimates take 2 × (64 + 32 + 512) tokens plus the 64- and 1000-token prompts per k at the rates of the
+Q4_K_M agreement runs (prompt and generated tokens over their wall time: 10.7, 6.5, 5.5 and 5.4 tokens/s per_loop; 10.7, 8.1, 6.2 and 5.0 last_loop),
+plus the load and start measured there.
+
+
+### Fit at 12 GB
+
+Not measured. `anvillm serve MODEL.gguf` without `--ctx` serves 32768 positions (the option's default) and calls no
+`fit_context`; `fit_context` chooses the context only for the models of `--models-dir DIR`, whose loop options come from
+`NAME.anvillm.toml` (`loops`, `loops_max`, `loop_kv`).
