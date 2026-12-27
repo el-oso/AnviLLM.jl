@@ -28,15 +28,20 @@ silu(x) = x * sigmoid(x)
 softplus(x) = x > 20 ? x : log1p(exp(x))
 rmsnorm(x, eps) = x ./ sqrt.((sum(abs2, x; dims = 1) ./ size(x, 1)) .+ eps)
 
-# The file's dory2 shape; head_count_kv and key_length take llama.cpp's defaults.
+# The file's dory2 shape; head_count_kv and key_length take llama.cpp's defaults. The head counts divide one another
+# as llama.cpp's loader requires; the head mappings rely on it.
 function dory2_shape(md)
     key(k) = md["dory2." * k]
     nh = Int(key("attention.head_count"))
     n = Int(key("embedding_length"))
+    nkv, hv, hk, vd = Int(get(md, "dory2.attention.head_count_kv", nh)), Int(key("ssm.time_step_rank")), Int(key("ssm.group_count")), Int(key("ssm.inner_size"))
+    nkv > 0 && iszero(nh % nkv) || throw(ArgumentError("attention.head_count_kv = $nkv does not divide attention.head_count = $nh"))
+    hk > 0 && iszero(hv % hk) || throw(ArgumentError("ssm.group_count = $hk does not divide ssm.time_step_rank = $hv"))
+    hv > 0 && iszero(vd % hv) || throw(ArgumentError("ssm.time_step_rank = $hv does not divide ssm.inner_size = $vd"))
     return (;
-        n, nh, nkv = Int(get(md, "dory2.attention.head_count_kv", nh)), hd = Int(get(md, "dory2.attention.key_length", n ÷ nh)),
-        hv = Int(key("ssm.time_step_rank")), hk = Int(key("ssm.group_count")), sk = Int(key("ssm.state_size")),
-        vd = Int(key("ssm.inner_size")), m = Int(key("ssm.householder_count")), kw = Int(key("ssm.conv_kernel")),
+        n, nh, nkv, hd = Int(get(md, "dory2.attention.key_length", n ÷ nh)),
+        hv, hk, sk = Int(key("ssm.state_size")),
+        vd, m = Int(key("ssm.householder_count")), kw = Int(key("ssm.conv_kernel")),
         ninput = Int(key("input_layer_count")), nrec = Int(key("recurrent_layer_count")), nout = Int(key("output_layer_count")),
         pattern = String(key("layer_pattern")), ncond = Int(key("loop_conditioning.hidden_size")),
         max_loops = Int(key("loop_conditioning.max_loops")), rank = Int(key("loop_adapter_rank")),
@@ -135,7 +140,9 @@ function dory2_layer!(c, X, q, il, cond, pos0)
         error("layer pattern character '$kind' of layer $q is not M, * or -")
     end
     isnothing(gate) || (Y = Y .* gate)
-    return X .+ Y
+    out = X .+ Y
+    isnothing(c.taps) || !haskey(c.taps, il) || (c.taps[il][:, pos0 .+ axes(out, 2)] = out)
+    return out
 end
 
 """
@@ -147,8 +154,14 @@ whole graph, as llama.cpp's ubatches: under `kv_mode = :last_loop` the recurrent
 cache per physical layer, so a chunk's loop-i keys and values replace that chunk's earlier ones before its loop-(i + 1)
 attention, and the result depends on `chunk` (`chunk = 1` is token-by-token decoding); under `:per_loop` each virtual
 layer has its own cache. The GDP layers keep their state per virtual layer under both.
+
+With `taps`, a dictionary whose keys are virtual layer indices (0-based, as llama.cpp's `l_out-<il>`), each key's
+value is replaced by that layer's output after its residual, `n × length(ids)`.
+
+`loops` and `kv_mode` override the file's `dory2.num_loops` and `dory2.recurrent_kv_cache_mode`; with `verbose`, a
+line names any that differ.
 """
-function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, verbose = true)
+function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, verbose = true, taps = nothing)
     Base.require_one_based_indexing(ids)
     kv_mode in (:per_loop, :last_loop) || throw(ArgumentError("kv_mode = :$kv_mode: expected :per_loop or :last_loop"))
     loops >= 1 || throw(ArgumentError("loops = $loops must be at least 1"))
@@ -158,11 +171,16 @@ function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T
     length(d.pattern) == d.ninput + d.nrec + d.nout || error("the layer pattern has $(length(d.pattern)) characters for $(d.ninput + d.nrec + d.nout) layers")
     rec = d.ninput:(d.ninput + d.nrec - 1)
     physical = vcat(0:(d.ninput - 1), repeat(rec, loops), (d.ninput + d.nrec):(d.ninput + d.nrec + d.nout - 1))
-    slot = [kv_mode === :last_loop && d.pattern[q + 1] == '*' && q in rec ? q : il for (il, q) in zip(0:(length(physical) - 1), physical)]
+    nvirtual = length(physical)
+    isnothing(taps) || all(in(0:(nvirtual - 1)), keys(taps)) || throw(ArgumentError("taps: $(sort!(collect(keys(taps)))) are not all virtual layers 0:$(nvirtual - 1)"))
+    isnothing(taps) || foreach(il -> taps[il] = Matrix{T}(undef, d.n, N), collect(keys(taps)))
+    file_loops, file_mode = Int(f.metadata["dory2.num_loops"]), Symbol(f.metadata["dory2.recurrent_kv_cache_mode"])
+    verbose && (loops, kv_mode) != (file_loops, file_mode) && println("  loops = $loops, kv_mode = :$kv_mode override the file's num_loops = $file_loops, recurrent_kv_cache_mode = $file_mode")
+    slot = [kv_mode === :last_loop && d.pattern[q + 1] == '*' && q in rec ? q : il for (il, q) in zip(0:(nvirtual - 1), physical)]
     caches = Dict(s => (K = zeros(T, d.nkv * d.hd, N), V = zeros(T, d.nkv * d.hd, N)) for s in unique(slot))
     cd = d.m * d.vd + (d.m + 1) * d.hk * d.sk
     gdp = [(conv = zeros(T, cd, d.kw - 1), S = [zeros(T, d.sk, d.vd ÷ d.hv) for _ in 1:d.hv]) for _ in physical]
-    c = (; f, T, d, slot, caches, gdp)
+    c = (; f, T, d, slot, caches, gdp, taps)
 
     conds = map(1:loops) do i
         e = condition_embedding(d.ncond, loops, i, d.max_loops, T)

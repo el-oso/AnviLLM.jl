@@ -723,10 +723,12 @@ end
         p1 = run(k, :per_loop, 1)
         @test size(p1) == (256, 12) && all(isfinite, p1) && maximum(abs, p1) > 0.1
         # Under per_loop every virtual layer keeps its own cache and state, so chunk = 8 computes the same values as
-        # chunk = 1. The two differ only in the order the products sum their terms in Float64 (a matrix of 8 columns
-        # against one column), each product within γ(K) ≈ K 2^-53 ≤ 6e-14 (K ≤ 512) of its terms' magnitudes:
-        # 1e-12 leaves room for that through the 16 virtual layers of k = 4, and a real difference in the graph is
-        # orders of magnitude larger.
+        # chunk = 1: the two differ only in the order the products sum their terms in Float64 (a matrix of 8 columns
+        # against one column), each product within γ(K) ≈ K 2^-53 ≤ 6e-14 (K ≤ 512) of its terms' magnitudes Σ |w| |x|.
+        # Those differences carry to later positions through the GDP state and the cached keys and grow through the
+        # norms and the softmax, which this item does not bound: 1e-12 is an empirical bound. The measured difference
+        # is at most 4.3e-15 for k = 1..4 (about 230 times below it), and a real difference in the graph is orders of
+        # magnitude above it.
         @test isapprox(run(k, :per_loop, 8), p1; rtol = 1.0e-12)
         l1, l8 = run(k, :last_loop, 1), run(k, :last_loop, 8)
         if k == 1
@@ -752,4 +754,46 @@ end
         @test [b[1] for b in best[t]] == order[1:2] .- 1 && [b[2] for b in best[t]] ≈ lg[order[1:2]]
         @test lp[t] ≈ lg[targets[t] + 1] - (maximum(lg) + log(sum(exp.(lg .- maximum(lg)))))
     end
+end
+
+@testitem "the Float64 dory2 pass refuses bad arguments and shapes, names an override of the file's loops and KV mode, and taps each layer's output" setup = [Dory2F64] begin
+    using AnviLLM, GGUFForge, OffsetArrays
+
+    path = AnviLLM.dory2_synthetic(seed = 5)
+    f = read_gguf(path)
+    ids = [3, 10, 17, 24, 31]
+    run(g, xs = ids; kw...) = Dory2F64.reference_hidden(g, xs; loops = 2, kv_mode = :per_loop, verbose = false, kw...)
+    # The file with metadata `key` set to `value`.
+    edited(key, value) = (g = read_gguf(path); g.metadata["dory2." * key] = value; g)
+
+    @test_throws "kv_mode = :lastloop: expected :per_loop or :last_loop" run(f; kv_mode = :lastloop)
+    @test_throws "loops = 0 must be at least 1" run(f; loops = 0)
+    @test_throws "chunk = 0 must be at least 1" run(f; chunk = 0)
+    @test_throws "offset arrays are not supported" run(f, OffsetArray(ids, 0:4))
+    @test_throws "layer pattern character 'X' of layer 6 is not M, * or -" run(edited("layer_pattern", "M*M-*-X"))
+    @test_throws "the layer pattern has 6 characters for 7 layers" run(edited("layer_pattern", "M*M-*-"))
+    @test_throws "blk.0.ssm_conv1d.weight has 1792 channels; the projections give 896" run(edited("ssm.conv_kernel", UInt32(2)))
+    @test_throws "attention.head_count_kv = 3 does not divide attention.head_count = 4" run(edited("attention.head_count_kv", UInt32(3)))
+    @test_throws "ssm.group_count = 3 does not divide ssm.time_step_rank = 4" run(edited("ssm.group_count", UInt32(3)))
+    @test_throws "ssm.time_step_rank = 4 does not divide ssm.inner_size = 130" run(edited("ssm.inner_size", UInt32(130)))
+    @test_throws "taps: [0, 10] are not all virtual layers 0:9" run(f; taps = Dict{Int, Any}(0 => nothing, 10 => nothing))
+
+    # The file asks for 4 loops and per_loop; a verbose run with others names them, and one that matches does not.
+    says(; kw...) = mktemp() do file, io
+        redirect_stdout(() -> Dory2F64.reference_hidden(f, ids; verbose = true, kw...), io)
+        close(io)
+        read(file, String)
+    end
+    note = "loops = 2, kv_mode = :last_loop override the file's num_loops = 4, recurrent_kv_cache_mode = per_loop"
+    @test occursin(note, says(loops = 2, kv_mode = :last_loop))
+    @test !occursin("override", says(loops = 4, kv_mode = :per_loop))
+
+    # Virtual layers 0..9 at k = 2 (2 input, 2 × 3 recurrent, 2 output): each tap is its layer's output after the
+    # residual, so the output norm of the last one is the pass's result, and taps leave that result unchanged.
+    taps = Dict{Int, Any}(il => nothing for il in (1, 4, 7, 9))
+    h = run(f; kv_mode = :last_loop, chunk = 2, taps)
+    @test h == run(f; kv_mode = :last_loop, chunk = 2)
+    @test all(il -> size(taps[il]) == (256, 5) && all(isfinite, taps[il]), keys(taps))
+    @test Dory2F64.normed((; T = Float64, f, d = Dory2F64.dory2_shape(f.metadata)), taps[9], "output_norm.weight") == h
+    @test taps[4] != taps[7]
 end
