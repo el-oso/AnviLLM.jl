@@ -511,8 +511,14 @@ function build_state(
         throw(ArgumentError(lazy"graphs = true needs recorded launches, which $(get_backend(m.ids0)) does not provide"))
     check_state!(m.host, nctx)
     count_device_memory!(to_device)
+    shared = Dict{Any, Any}()
+    function block_state(b)
+        make() = state_for(b, Int(nctx), (k = cache_k, v = cache_v), to_device, max(Int(chunk), 1))
+        key = state_key(b)
+        return isnothing(key) ? make() : get!(make, shared, key)
+    end
     states = map(m.kinds) do layers
-        [map(s -> state_for(s.block, Int(nctx), (k = cache_k, v = cache_v), to_device, max(Int(chunk), 1)), layer) for layer in layers]
+        [map(s -> block_state(s.block), layer) for layer in layers]
     end
     # Each block names the buffers it needs, as a length (Float32) or `(eltype, length)`.
     lens = Dict{Symbol, Tuple{DataType, Int}}()
@@ -539,6 +545,14 @@ function build_state(
 end
 
 make_aux(::Nothing, m, to_device, nctx) = nothing
+
+"""
+    state_key(block) -> key or nothing
+
+The key under which `build_state` gives blocks one shared state: blocks with equal keys read the same state.
+`nothing`, the default, shares nothing.
+"""
+state_key(::Any) = nothing
 
 # Where the next step's first operation writes: `buf.y` for a block, the logits for the
 # output head.
@@ -740,7 +754,8 @@ predicts_experts(::Val) = true
                cache_v = F16Format(),
                expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing,
                trace_experts = false, expert_prefetch = 0, expert_predict = nothing, expert_mtp = false, draft_max = 1,
-               mtp_max = draft_max, chunk = 64, draft_vocab = nothing, rope = RopeScaling()) -> Model
+               mtp_max = draft_max, chunk = 64, draft_vocab = nothing, rope = RopeScaling(), loops = nothing,
+               loops_max = nothing, loop_kv = nothing) -> Model
 
 The model in GGUF file `f`, its weights moved to the device by `to_device` (e.g.
 `ROCArray`), built by the recipe registered for its `general.architecture`. Throws
@@ -788,6 +803,12 @@ runtime's own) is not known before it: the speculator checks the reserve after i
 
 With `rope`, a [`RopeScaling`](@ref), the rotary embedding of every attention layer is scaled as llama.cpp's
 `--rope-scaling` and `--yarn-*` options do, over the file's own `rope.scaling` keys; a draft head must be loaded with the same.
+
+A dory2 model (recipe `dory2`) runs its recurrent blocks `loops` times (default: the file's `num_loops`) and holds the
+loop constants of every count up to `loops_max` (default: the file's `loop_conditioning.max_loops`), for
+[`with_loops`](@ref); `loop_kv` (`:per_loop` or `:last_loop`, default the file's `recurrent_kv_cache_mode`) chooses
+whether the recurrent attention layers keep a cache per loop or one for all loops. These three are an `ArgumentError`
+for any other architecture.
 """
 function load_model(
         f::GGUFForge.GGUFFile, to_device; warm::Bool = true, nctx::Integer = 4096,
@@ -795,10 +816,16 @@ function load_model(
         expert_cache_mib::Union{Nothing, Integer} = nothing, expert_static_mib::Integer = 0, expert_host_mib::Integer = 0,
         expert_calibration::Union{Nothing, AbstractString} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0, expert_predict::Union{Nothing, Bool} = nothing,
         expert_mtp::Bool = false, draft_max::Integer = 1, mtp_max::Integer = draft_max, chunk::Integer = 64, draft_vocab = nothing,
-        rope::RopeScaling = NO_ROPE_SCALING,
+        rope::RopeScaling = NO_ROPE_SCALING, loops::Union{Nothing, Integer} = nothing, loops_max::Union{Nothing, Integer} = nothing,
+        loop_kv::Union{Nothing, Symbol} = nothing,
     )
     arch = get(f.metadata, "general.architecture", nothing)
     arch isa AbstractString || throw(ArgumentError(lazy"the GGUF has no general.architecture: $(repr(arch))"))
+    if arch != "dory2"
+        for (name, v) in pairs((; loops, loops_max, loop_kv))
+            isnothing(v) || throw(ArgumentError(lazy"$name applies to dory2 models; the file's architecture is $arch"))
+        end
+    end
     check_formats(f)
     settle_frees!(get_backend(to_device(UInt8[])))
     tiered = expert_host_mib > 0 || !isnothing(expert_calibration)
@@ -832,7 +859,7 @@ function load_model(
         store = ExpertStore(f, counts; backend, vram_static_bytes = static_bytes, host_bytes = Int(expert_host_mib) << 20, mtp = expert_mtp)
     end
     offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch, predict = something(expert_predict, predicts_experts(Val(Symbol(arch)))), store, mtp = expert_mtp)
-    loader = WeightLoader(to_device; deferred = warm, offload, rope)
+    loader = WeightLoader(to_device; deferred = warm, offload, rope, loops, loops_max, loop_kv)
     m = nothing
     try
         m = recipe(Val(Symbol(arch)), f, loader)
@@ -933,10 +960,14 @@ clear_recurrent!(::Any) = nothing
     release!(st::ModelState) -> nothing
 
 Frees the device memory of `st`'s caches and buffers now, instead of when the garbage
-collector finalizes them; `st` must not be used afterwards.
+collector finalizes them; `st` must not be used afterwards. A state that layers share (`state_key`) is freed once.
 """
 function release!(st::ModelState)
-    free_arrays!(st.states)
+    distinct = IdSet{Any}()
+    for layers in st.states, layer in layers, s in layer
+        push!(distinct, s)
+    end
+    foreach(free_arrays!, distinct)
     free_arrays!(st.aux)
     free_arrays!(st.buf)
     foreach(free_arrays!, (st.x, st.h, st.o, st.logits, st.pos, st.row, st.bestv, st.besti))

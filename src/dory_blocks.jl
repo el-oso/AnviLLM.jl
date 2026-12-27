@@ -21,3 +21,197 @@ function nc_chunk_mixer!(u, a::Attention, c::KVCache, h, st, m, p, T)
     att = chunk_dense_attention!(view(pre.buf.ia_att, 1:(nq * T)), a, c, st, m, p, T, y, projection_rows(sp); scores = st.buf.ia_scores)
     return cols_project!(u, a.wo, att, T; ldy = a.wo.M, yoff = 0)
 end
+
+# --- The looped layers and the seams of the loop ---------------------------------------------
+# A dory2 model is a list of one-`Sublayer` layers, `Sublayer(block, (), nothing, 1.0f0)`, as for `NCBlock`: each
+# block updates the hidden vector `st.x` itself in its middle, and the residual step forms only the output head's
+# input. The seams carry the loop's values between the layers in the buffers `dory_hin` (the input layers' output),
+# `dory_state` (the loop state) and `dory_loopin` (the current loop's input, `state + hin`), which every seam names.
+
+"""
+    LoopAdapter(down, up, agate)
+
+The low-rank adapter of a conditioned layer: `h .+= up ((down h) .* agate)`, `down` and `up` the physical block's
+`QWeight`s and `agate` the loop's `rank` gate values.
+"""
+struct LoopAdapter{D <: QWeight, U <: QWeight, G}
+    down::D
+    up::U
+    agate::G
+end
+
+"""
+    LoopFiLM(shift, gate, adapter)
+
+The loop conditioning of a `DoryLayer` beyond its scale (folded into its `pre`): `shift` is added to the normalized
+input, the `adapter` (a [`LoopAdapter`](@ref) or `nothing`) adds its term, and the op's output is multiplied by `gate`
+before the residual.
+"""
+struct LoopFiLM{S, G, A <: Union{Nothing, LoopAdapter}}
+    shift::S
+    gate::G
+    adapter::A
+end
+
+"""
+    DoryLayer(op, pre, cond, key)
+
+A virtual layer of a dory2 model (llama.cpp's `build_layer`): `x .+= gate .* op(h)`, `h = rmsnorm(x) .* pre .+ shift`
+plus the adapter's term, where `op` is a [`HouseholderDeltaNet`](@ref), an [`Attention`](@ref) or a
+[`ReluSqFFN`](@ref), and `cond` a [`LoopFiLM`](@ref) (`gate` and `shift`) or `nothing` (an input layer: `x .+= op(h)`).
+A conditioned layer's `pre` is `attn_norm .* scale`, folded on the host. `key = (p, i)`, the physical block `p` and
+the loop `i` (0 for the input and output layers, and for recurrent attention that keeps one cache for every loop),
+is its `state_key`: layers with the same key read the same state, and a state built for a model of more loops holds
+every key of a model of fewer.
+"""
+struct DoryLayer{O, P, C <: Union{Nothing, LoopFiLM}}
+    op::O
+    pre::P
+    cond::C
+    key::Tuple{Int, Int}
+end
+
+"""
+    LoopBegin(n)
+
+The start of the loop: `hin = x`, `state = x` (`n` values each).
+"""
+struct LoopBegin
+    n::Int
+end
+
+"""
+    LoopEntry(i, escale, eshift, mix)
+
+The entry of loop `i`: `loopin = state + hin`, and `x = loopin` for `i = 1`; for a later loop
+`x = rmsnorm(loopin) .* escale .+ eshift`, plus `hin .* mix` with input mixing (`mix` is `nothing` without). `escale`
+is `entry_norm .* entry_scale`, folded on the host; the first loop's three are `nothing`.
+"""
+struct LoopEntry{E, S, M}
+    i::Int
+    escale::E
+    eshift::S
+    mix::M
+end
+
+"""
+    LoopExit(update, bias, alpha, gate, last)
+
+The exit of a loop: `β = sigmoid.(update * loopin .+ bias) .* alpha`, `new = state + β .* (x - state)`,
+`state += gate .* (new - state)`, as llama.cpp orders them; the `last` loop's exit then sets `x = state`.
+"""
+struct LoopExit{W <: QWeight, B, A, G}
+    update::W
+    bias::B
+    alpha::A
+    gate::G
+    last::Bool
+end
+
+const DoryBlock = Union{DoryLayer, LoopBegin, LoopEntry, LoopExit}
+
+head(::DoryBlock) = nothing
+tail_weight(::DoryBlock) = nothing
+middle_name(::DoryLayer) = "dory_layer"
+middle_name(::LoopBegin) = "loop_begin"
+middle_name(::LoopEntry) = "loop_entry"
+middle_name(::LoopExit) = "loop_exit"
+residual_name(::DoryBlock) = "l_out"
+grid_keys(l::DoryLayer) = grid_keys(l.op)
+
+state_key(l::DoryLayer) = l.key
+
+state_for(l::DoryLayer, nctx::Int, cache, to_device, chunk::Int = 1) = nc_state(l.op, nctx, cache, to_device, chunk)
+state_for(::Union{LoopBegin, LoopEntry, LoopExit}, nctx::Int, cache, to_device, chunk::Int = 1) = nothing
+
+adapter_rank(::Nothing) = 0
+adapter_rank(c::LoopFiLM) = isnothing(c.adapter) ? 0 : c.adapter.down.M
+
+function buffers(l::DoryLayer, state)
+    n = length(l.pre)
+    r = adapter_rank(l.cond)
+    own = iszero(r) ? (y = 1, dory_h = n, dory_u = n) : (y = 1, dory_h = n, dory_u = n, dory_a = r)
+    return merge_buffers(own, nc_buffers(l.op, state, 1))
+end
+seam_buffers(n) = (y = 1, dory_hin = n, dory_state = n, dory_loopin = n)
+buffers(b::LoopBegin, state) = seam_buffers(b.n)
+buffers(e::LoopEntry, state) = isnothing(e.eshift) ? (y = 1,) : seam_buffers(length(e.eshift))
+buffers(e::LoopExit, state) = seam_buffers(length(e.bias))
+
+# The op's output `u` of the normalized input `h`: a mixer reads its state, the MLP has none.
+dory_op!(u, op::ReluSqFFN, state, h, st, m, pos) = nc_ffn!(u, op, h, nothing, st, m)
+dory_op!(u, op, state, h, st, m, pos) = nc_mixer!(u, op, state, h, st, m, pos)
+
+condition!(h, u, ::Nothing, st) = nothing
+function condition!(h, u, c::LoopFiLM, st)
+    h .+= c.shift
+    a = c.adapter
+    isnothing(a) && return nothing
+    r = view(st.buf.dory_a, 1:(a.down.M))
+    cols_project!(r, a.down, h, 1)
+    r .*= a.agate
+    cols_project!(u, a.up, r, 1)
+    h .+= u
+    return nothing
+end
+
+function middle!(l::DoryLayer, state, st, m, pos)
+    n = m.nembd
+    length(l.pre) == n || throw(DimensionMismatch(lazy"the layer's norm has $(length(l.pre)) values; the model has $n"))
+    x, h, u = view(st.x, 1:n), view(st.buf.dory_h, 1:n), view(st.buf.dory_u, 1:n)
+    rmsnorm!(h, x, l.pre, m.eps, n)
+    condition!(h, u, l.cond, st)
+    dory_op!(u, l.op, state, h, st, m, pos)
+    if isnothing(l.cond)
+        x .+= u
+    else
+        x .+= l.cond.gate .* u
+    end
+    return nothing
+end
+
+# The seams copy with broadcasts: `copyto!` between device views is a host-side memcpy, which invalidates the capture
+# of a step graph.
+seam(st, name, n) = view(getfield(st.buf, name), 1:n)
+
+function middle!(::LoopBegin, state, st, m, pos)
+    n = m.nembd
+    x = view(st.x, 1:n)
+    seam(st, :dory_hin, n) .= x
+    seam(st, :dory_state, n) .= x
+    return nothing
+end
+
+function middle!(e::LoopEntry, state, st, m, pos)
+    n = m.nembd
+    x, hin, loopin = view(st.x, 1:n), seam(st, :dory_hin, n), seam(st, :dory_loopin, n)
+    loopin .= seam(st, :dory_state, n) .+ hin
+    if isone(e.i)
+        x .= loopin
+    else
+        rmsnorm!(x, loopin, e.escale, m.eps, n)
+        if isnothing(e.mix)
+            x .+= e.eshift
+        else
+            x .= (x .+ e.eshift) .+ hin .* e.mix
+        end
+    end
+    return nothing
+end
+
+function middle!(e::LoopExit, state, st, m, pos)
+    n = m.nembd
+    x, s, p = view(st.x, 1:n), seam(st, :dory_state, n), view(st.o, 1:n)
+    # `st.o`, the block output scratch no dory block otherwise uses, takes the update's product.
+    matvec!(p, e.update, seam(st, :dory_loopin, n), m.ids0)
+    s .= s .+ ((s .+ (sigmoid.(p .+ e.bias) .* e.alpha) .* (x .- s)) .- s) .* e.gate
+    e.last && (x .= s)
+    return nothing
+end
+
+first_input!(::ModelState, ::Model, ::Sublayer{<:DoryBlock}) = nothing
+residual!(::ModelState, ::Model, ::Sublayer{<:DoryBlock}, ::Sublayer{<:DoryBlock}, a) = nothing
+function residual!(st::ModelState, m::Model, ::Sublayer{<:DoryBlock}, nxt::OutputHead, a)
+    rmsnorm!(view(st.h, 1:(m.nembd)), view(st.x, 1:(m.nembd)), nxt.pre, m.eps, m.nembd)
+    return nothing
+end

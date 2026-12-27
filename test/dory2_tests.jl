@@ -535,7 +535,7 @@ end
 # test/path_bound.jl: each value a `V`, its Float64 counterpart from the exactly dequantized weights and a bound on the
 # distance of the value `loop_constants` computes from it, operation by operation in its order.
 @testmodule Dory2Ref begin
-    export loop_constants_v, embedding_v, product_depth, within, V
+    export loop_constants_v, embedding_v, product_depth, within, V, rms_v, folded, film_v, entry_v, exit_v
     using AnviLLM, LinearAlgebra, Random
     include(joinpath(pkgdir(AnviLLM), "test", "path_bound.jl"))
     include(joinpath(pkgdir(AnviLLM), "test", "product_bound.jl"))
@@ -610,6 +610,50 @@ end
             exit_gate = per_loop("loop_exit_gate", (k, i) -> i == 1),
             alpha = softplus_v.(val.(A.float_tensor(f, "state_alpha.weight"))),
         )
+    end
+
+    # --- The blocks of a dory2 layer list (src/dory_blocks.jl), in the order their kernels compute them. Inputs that are
+    # plain numbers are exact; `V`s carry their own bounds.
+    exact(x) = x isa V ? x : val(Float64(x))
+
+    # `rmsnorm!`: the sum of squares (`dot_v`), its mean plus `eps`, the scale `1 / sqrt(...)`, then each value times
+    # the scale and then the weight `w`.
+    function rms_v(x, w, eps)
+        xs = exact.(x)
+        s = val(1) / sqrt(dot_v(xs, xs) / val(length(xs)) + val(eps))
+        return [a * s * exact(b) for (a, b) in zip(xs, w)]
+    end
+
+    # A vector the host folds into one Float32 product `Float32.(a .* b)`: the exact product, within the fold's rounding.
+    folded(a, b) = [V(Float64(x) * Float64(y), abs(Float64(Float32(x * y)) - Float64(x) * Float64(y))) for (x, y) in zip(a, b)]
+
+    # A conditioned `DoryLayer`'s input `h` of `x` (exact): `rmsnorm(x) .* pre .+ shift`, then with an adapter
+    # (`(; down, up, agate)`, Float32 matrices as the products' rows and columns) `h .+= up ((down h) .* agate)`.
+    function film_v(x, pre, eps, shift, adapter)
+        h = [a + exact(b) for (a, b) in zip(rms_v(x, pre, eps), shift)]
+        isnothing(adapter) && return h
+        r = [a * exact(g) for (a, g) in zip(product_v(Float64.(adapter.down), h), adapter.agate)]
+        return [a + b for (a, b) in zip(h, product_v(Float64.(adapter.up), r))]
+    end
+
+    # `LoopEntry` at a loop after the first: `rmsnorm(state + hin) .* escale .+ eshift`, then `.+ hin .* mix`.
+    function entry_v(state, hin, escale, eps, eshift, mix)
+        loopin = [val(a) + val(b) for (a, b) in zip(state, hin)]
+        x = [a + exact(b) for (a, b) in zip(rms_v(loopin, escale, eps), eshift)]
+        isnothing(mix) && return x
+        return [a + val(h) * val(c) for (a, h, c) in zip(x, hin, mix)]
+    end
+
+    # `LoopExit`'s new loop state: `β = sigmoid(W loopin + b) .* alpha`, `new = state + β (x - state)`, then
+    # `state + (new - state) g`, as llama.cpp's graph orders them. `W` is an F32 weight (`product_v`).
+    function exit_v(x, state, loopin, W, bias, alpha, g)
+        p = product_v(Float64.(W), val.(Float64.(loopin)))
+        return map(eachindex(x)) do j
+            s = val(state[j])
+            β = sigmoid_v(p[j] + val(bias[j])) * val(alpha[j])
+            new = s + β * (val(x[j]) - s)
+            return s + (new - s) * val(g[j])
+        end
     end
 end
 
@@ -796,4 +840,490 @@ end
     @test all(il -> size(taps[il]) == (256, 5) && all(isfinite, taps[il]), keys(taps))
     @test Dory2F64.normed((; T = Float64, f, d = Dory2F64.dory2_shape(f.metadata)), taps[9], "output_norm.weight") == h
     @test taps[4] != taps[7]
+end
+
+# --- The looped layers, seams and per-loop-count models -----------------------------------------
+
+@testsnippet DoryRun begin
+    using AnviLLM
+
+    # Runs `middle!` of the dory block `b` on the hidden vector `x` at position `pos`, with scratch of the buffers `b`
+    # names (or `buf`), and returns the state-like named tuple it ran on: `x` after the block, `buf`, `pos` and `o`.
+    alloc(spec) = spec isa Integer ? DevArray(zeros(Float32, spec)) : DevArray(zeros(spec[1], spec[2]))
+    alloc_buffers(specs) = map(alloc, specs)
+    function dory_run(b, state, x; pos = 0, eps = 1.0f-5, buf = alloc_buffers(AnviLLM.buffers(b, state)))
+        n = length(x)
+        st = (; x = DevArray(copy(x)), buf, pos = DevArray(Int32[pos]), o = DevArray(zeros(Float32, n)))
+        m = (; nembd = n, eps = Float32(eps), ids0 = DevArray(Int32[0]))
+        AnviLLM.middle!(b, state, st, m, pos)
+        return st
+    end
+    # An F32 `QWeight` of the matrix `w` (rows × inputs).
+    qw(w) = AnviLLM.QWeight(DevArray(vec(permutedims(w))), AnviLLM.F32Format(), size(w, 2), size(w, 1))
+    # The blocks of `m` in layer order, the state each reads in `st`, and the `DoryLayer`s among them (the virtual layers).
+    blocks(m) = [first(m.kinds[k][j]).block for (k, j) in m.order]
+    layer_states(st, m) = [first(st.states[k][j]) for (k, j) in m.order]
+    dory_layers(m) = filter(b -> b isa AnviLLM.DoryLayer, blocks(m))
+    dory_states(st, m) = [s for (b, s) in zip(blocks(m), layer_states(st, m)) if b isa AnviLLM.DoryLayer]
+    # The state of each key of a state's `DoryLayer`s.
+    keyed_states(st, m) = Dict(l.key => s for (l, s) in zip(dory_layers(m), dory_states(st, m)))
+end
+
+@testitem "a DoryLayer middle without a condition equals Float64: x + op(rmsnorm(x) .* attn_norm)" setup = [Dev, HDNRef, GDPBound, PlainBound, Dory2Ref, DoryRun] begin
+    using AnviLLM, Random
+    A = AnviLLM
+    R, G, P = Dory2Ref, GDPBound, PlainBound
+
+    # The block in three stages, each bounded from the values the device computed before it (test/path_bound.jl):
+    # - the input `h = rmsnorm(x) .* attn_norm` from the exact `x`: the sum of n squares within γ(n) of its terms, its
+    #   mean and `+ eps` one rounding each, `sqrt` 3 ulp and the quotient 2.5 ulp, then two products per value;
+    # - the op's output `u` from the `h` the device holds: the GDP step's bound (`gdp_step_v`, from the layer's own
+    #   state), attention's (`attend_head_v` over the earlier positions' exact keys and values and the new position's
+    #   computed ones, γ(K + 4) per product) or the MLP's (`relu(up h)²` then `down`);
+    # - the residual `x + u`: one rounding of the exact sum.
+    # The longest sum of the block is the op's (`n`, `heads * dv` or `ff` terms); its bound is the op's own.
+    n, eps = 64, 1.0f-5
+    rng = Xoshiro(81)
+    norm = 1 .+ 0.2f0 .* randn(rng, Float32, n)
+    check_input(st, x) = R.within(Array(view(st.buf.dory_h, 1:n)), R.rms_v(x, norm, eps))[2]
+    check_residual(st, x, u) = R.within(Array(st.x), [R.val(a) + R.val(b) for (a, b) in zip(x, u)])[2]
+    verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
+
+    # Gated delta product: four tokens, each from the state the earlier ones left.
+    w = hdn_weights(rng; heads = 4, kheads = 2, dk = 64, dv = 32, nembd = n, norm_group = 64)
+    layer = A.DoryLayer(hdn_layer(w, DevArray), DevArray(norm), nothing, (0, 0))
+    (; heads, dk, dv, ch, kw) = w.dims
+    state = A.state_for(layer, 16, nothing, DevArray)
+    @test state isa A.RecurrentState
+    for t in 1:4
+        x = randn(rng, Float32, n)
+        conv0 = Float64.(reshape(Array(state.conv), ch, kw - 1))
+        S0 = [Float64.(permutedims(M)) for M in eachslice(reshape(Array(state.s), dv, dk, heads); dims = 3)]
+        st = dory_run(layer, state, x; pos = t - 1, eps)
+        h = Array(view(st.buf.dory_h, 1:n))
+        u = Array(view(st.buf.dory_u, 1:n))
+        @test check_input(st, x)
+        r, ok = G.within(u, first(G.gdp_step_v(conv0, S0, w, h, 1.0e-6, 1.0e-6)))
+        verbose && println("DoryLayer GDP token $t: op error / bound $r")
+        @test ok
+        @test check_residual(st, x, u)
+    end
+
+    # Attention of 4 heads over 2 key/value heads, at position p0 after p0 exact cached positions.
+    hd, nh, nkv, p0, nctx = 64, 4, 2, 5, 8
+    sp = A.AttentionSpec(hd, nh, nkv, 0, false, 1.0f0; rot = 0, vnorm = false, scale = 1.0f0 / sqrt(Float32(hd)))
+    mat(rows, cols) = randn(rng, Float32, rows, cols) ./ sqrt(Float32(cols))
+    wq, wk, wv, wo = mat(nh * hd, n), mat(nkv * hd, n), mat(nkv * hd, n), mat(n, nh * hd)
+    layer = A.DoryLayer(A.Attention{sp}((qw(wq), qw(wk), qw(wv)), qw(wo), nothing, nothing, nothing), DevArray(norm), nothing, (1, 0))
+    K0, V0 = randn(rng, Float32, nkv * hd, nctx), randn(rng, Float32, nkv * hd, nctx)
+    K0[:, (p0 + 1):end] .= 0
+    V0[:, (p0 + 1):end] .= 0
+    c = A.KVCache(DevArray(vec(K0)), DevArray(vec(V0)), nctx)
+    x = randn(rng, Float32, n)
+    st = dory_run(layer, c, x; pos = p0, eps)
+    h = Float64.(Array(view(st.buf.dory_h, 1:n)))
+    u = Array(view(st.buf.dory_u, 1:n))
+    @test check_input(st, x)
+    hv = P.val.(h)
+    Kv, Vv = P.val.(Float64.(K0[:, 1:(p0 + 1)])), P.val.(Float64.(V0[:, 1:(p0 + 1)]))
+    Kv[:, p0 + 1] = P.product_v(Float64.(wk), hv)
+    Vv[:, p0 + 1] = P.product_v(Float64.(wv), hv)
+    q = [v * P.val(1 / sqrt(hd)) for v in P.product_v(Float64.(wq), hv)]
+    head(g) = (kv = (g ÷ (nh ÷ nkv)) * hd .+ (1:hd); P.attend_head_v(Kv[kv, :], Vv[kv, :], q[g * hd .+ (1:hd)]))
+    r, ok = P.within(u, P.product_v(Float64.(wo), reduce(vcat, map(head, 0:(nh - 1)))))
+    verbose && println("DoryLayer attention: op error / bound $r")
+    @test ok
+    @test check_residual(st, x, u)
+
+    # The relu(x)² MLP.
+    ff = 256
+    up, down = 4.0f0 .* mat(ff, n), mat(n, ff)
+    layer = A.DoryLayer(A.ReluSqFFN(qw(up), qw(down), A.relu_sq), DevArray(norm), nothing, (3, 0))
+    @test isnothing(A.state_for(layer, 16, nothing, DevArray))
+    x = randn(rng, Float32, n)
+    st = dory_run(layer, nothing, x; eps)
+    h = Float64.(Array(view(st.buf.dory_h, 1:n)))
+    u = Array(view(st.buf.dory_u, 1:n))
+    @test check_input(st, x)
+    act = [(z = P.map_lip(v -> max(v, 0.0), a, 1, 0); z * z) for a in P.product_v(Float64.(up), P.val.(h))]
+    r, ok = P.within(u, P.product_v(Float64.(down), act))
+    verbose && println("DoryLayer MLP: op error / bound $r")
+    @test ok
+    @test check_residual(st, x, u)
+end
+
+@testitem "a DoryLayer middle with FiLM and adapter equals Float64: x + (1 + gate) .* op(h), h = rmsnorm(x) .* attn_norm .* (1 + gamma) + beta + up((down h) .* agate)" setup = [Dev, Dory2Ref, LoopCheck, DoryRun] begin
+    using AnviLLM, GGUFForge, Random
+    A = AnviLLM
+    R = Dory2Ref
+
+    # The op is a fixed linear map `u = W h` (an F32 `matvec!`), so the bound isolates the conditioning. From the exact
+    # `x`, in the kernels' order: `rmsnorm(x) .* pre` with `pre = Float32.(attn_norm .* (1 + gamma))` folded on the host
+    # (its rounding carried as the weight's own bound, `folded`), `+ beta`, the adapter's products `down` (n terms)
+    # and `up` (rank terms) each within γ(K + 4) of Σ |w| |a| plus the bounds their inputs carry, its gate and sum one
+    # rounding each; then `W h` (n terms), `gate .* u` and `x + gate u` one rounding each. The longest sum is `n`
+    # terms, of `rmsnorm`'s squares and of the two n-input products.
+    n, rank, eps = 256, 32, 1.0f-5
+    rng = Xoshiro(82)
+    mat(rows, cols) = randn(rng, Float32, rows, cols) ./ sqrt(Float32(cols))
+    norm = 1 .+ 0.2f0 .* randn(rng, Float32, n)
+    scale = 1 .+ 0.3f0 .* randn(rng, Float32, n)
+    shift = 0.5f0 .* randn(rng, Float32, n)
+    gate = 1 .+ 0.3f0 .* randn(rng, Float32, n)
+    W, down, up = mat(n, n), mat(rank, n), mat(n, rank)
+    agate = randn(rng, Float32, rank)
+    Wq, ids0 = qw(W), DevArray(Int32[0])
+    linear = (u, h) -> A.matvec!(u, Wq, h, ids0)
+    pre = Float32.(norm .* scale)
+    for adapter in (nothing, (; down, up, agate))
+        ad = isnothing(adapter) ? nothing : A.LoopAdapter(qw(down), qw(up), DevArray(agate))
+        layer = A.DoryLayer(linear, DevArray(pre), A.LoopFiLM(DevArray(shift), DevArray(gate), ad), (2, 1))
+        x = randn(rng, Float32, n)
+        st = dory_run(layer, nothing, x; eps)
+        want_h = R.film_v(x, R.folded(norm, scale), eps, shift, adapter)
+        want_u = R.product_v(Float64.(W), want_h)
+        r1, ok1 = R.within(Array(view(st.buf.dory_h, 1:n)), want_h)
+        r2, ok2 = R.within(Array(view(st.buf.dory_u, 1:n)), want_u)
+        r3, ok3 = R.within(Array(st.x), [R.val(a) + R.val(g) * b for (a, g, b) in zip(x, gate, want_u)])
+        get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" && println("FiLM, adapter = $(!isnothing(adapter)): error / bound h $r1, u $r2, x $r3")
+        @test ok1 && ok2 && ok3
+    end
+
+    # A file without an adapter or input mixing: its constants have no `agate` or `mix` (within the Float64
+    # transcription's bound, as the file with them), and its model no adapter and no mixing.
+    f = read_gguf(A.dory2_synthetic(seed = 9, adapter_rank = 0, input_mixing = false))
+    p = A.dory2_params(f.metadata)
+    @test iszero(p.adapter_rank) && !p.input_mixing
+    @test !any(name -> occursin("loop_adapter", name) || occursin("loop_input_mix", name), GGUFForge.tensor_names(f))
+    c = A.loop_constants(f, p, 4, DevArray)
+    @test isnothing(c.agate) && isnothing(c.mix)
+    loop_check(c, loop_constants_v(f, p, 4, DevArray, c), 4)
+    m = load_model(f, DevArray; warm = false)
+    conditioned = filter(l -> !isnothing(l.cond), dory_layers(m))
+    @test length(conditioned) == 3 * 4 + 2 && all(l -> isnothing(l.cond.adapter), conditioned)
+    @test all(e -> isnothing(e.mix), filter(b -> b isa A.LoopEntry, blocks(m)))
+    release!(m)
+end
+
+@testitem "LoopEntry at i = 1 sets x = loopin = state + hin (2 hin after LoopBegin)" setup = [Dev, Dory2Ref, DoryRun] begin
+    using AnviLLM, Random
+    A = AnviLLM
+    R = Dory2Ref
+
+    # `LoopBegin` copies `x` to `hin` and `state` (data movement: bit for bit); the first entry sets `loopin` and `x`
+    # to `state + hin`, one rounding of the exact sum.
+    n = 64
+    rng = Xoshiro(83)
+    x = randn(rng, Float32, n)
+    buf = alloc_buffers(A.buffers(A.LoopBegin(n), nothing))
+    st = dory_run(A.LoopBegin(n), nothing, x; buf)
+    @test Array(st.x) == x && Array(view(buf.dory_hin, 1:n)) == x && Array(view(buf.dory_state, 1:n)) == x
+    st = dory_run(A.LoopEntry(1, nothing, nothing, nothing), nothing, Array(st.x); buf)
+    want = [R.val(a) + R.val(a) for a in x]
+    @test R.within(Array(st.x), want)[2]
+    @test R.within(Array(view(buf.dory_loopin, 1:n)), want)[2]
+    @test Array(view(buf.dory_hin, 1:n)) == x && Array(view(buf.dory_state, 1:n)) == x
+end
+
+@testitem "LoopEntry at i > 1 equals Float64 rmsnorm(state + hin) .* entry_norm .* (1 + eg) + eb + hin .* mix" setup = [Dev, Dory2Ref, DoryRun] begin
+    using AnviLLM, Random
+    A = AnviLLM
+    R = Dory2Ref
+
+    # From the exact `state` and `hin`: `loopin = state + hin` one rounding, then `rmsnorm` (n squares within γ(n),
+    # the mean, `+ eps`, `sqrt` 3 ulp, the quotient 2.5 ulp, two products per value) with the weight
+    # `Float32.(entry_norm .* (1 + eg))` folded on the host (`folded`), `+ eb`, and with mixing `+ hin .* mix` (a
+    # product and a sum). `loopin` itself is kept for the exit.
+    n, eps = 256, 1.0f-5
+    rng = Xoshiro(84)
+    state, hin = randn(rng, Float32, n), randn(rng, Float32, n)
+    enorm, escale = 1 .+ 0.2f0 .* randn(rng, Float32, n), 1 .+ 0.3f0 .* randn(rng, Float32, n)
+    eshift, mix = 0.5f0 .* randn(rng, Float32, n), 0.5f0 .* randn(rng, Float32, n)
+    for mx in (mix, nothing)
+        buf = alloc_buffers(A.buffers(A.LoopBegin(n), nothing))
+        copyto!(buf.dory_state, state)
+        copyto!(buf.dory_hin, hin)
+        entry = A.LoopEntry(2, DevArray(Float32.(enorm .* escale)), DevArray(eshift), isnothing(mx) ? nothing : DevArray(mx))
+        st = dory_run(entry, nothing, zeros(Float32, n); eps, buf)
+        r, ok = R.within(Array(st.x), R.entry_v(state, hin, R.folded(enorm, escale), eps, eshift, mx))
+        get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" && println("LoopEntry, mixing = $(!isnothing(mx)): error / bound $r")
+        @test ok
+        @test R.within(Array(view(buf.dory_loopin, 1:n)), [R.val(a) + R.val(b) for (a, b) in zip(state, hin)])[2]
+        @test Array(view(buf.dory_state, 1:n)) == state && Array(view(buf.dory_hin, 1:n)) == hin
+    end
+end
+
+@testitem "LoopExit equals Float64 state + g .* (β .* (x − state)), β = sigmoid(W loopin + b) .* softplus(alpha), g = exit_gate + (i == 1); the last exit sets x = state" setup = [Dev, Dory2Ref, DoryRun] begin
+    using AnviLLM, Random
+    A = AnviLLM
+    R = Dory2Ref
+
+    # From the exact `x`, `state` and `loopin`: `W loopin` (n terms) within γ(n + 4) Σ |w| |loopin| (`product_v`), `+ b`,
+    # `sigmoid` (`exp` 3 ulp, a sum and a quotient), `.* alpha`, `x - state`, the product and the sum of `new`, then
+    # `new - state`, `.* g` and `+ state`, each one rounding, in llama.cpp's order (`exit_v`). `alpha` is the host's
+    # `softplus.(state_alpha)` (checked against Float64 with the other loop constants) and `g` the exit gate with its
+    # `+ (i == 1)`, both taken as the device holds them. The last exit then copies the state into `x` (bit for bit).
+    n = 256
+    rng = Xoshiro(85)
+    W = randn(rng, Float32, n, n) ./ sqrt(Float32(n))
+    bias, alpha = randn(rng, Float32, n), A.softplus.(randn(rng, Float32, n))
+    x, state, loopin = randn(rng, Float32, n), randn(rng, Float32, n), randn(rng, Float32, n)
+    for (g, last) in ((1 .+ 0.3f0 .* randn(rng, Float32, n), false), (0.3f0 .* randn(rng, Float32, n), true))
+        buf = alloc_buffers(A.buffers(A.LoopBegin(n), nothing))
+        copyto!(buf.dory_state, state)
+        copyto!(buf.dory_loopin, loopin)
+        ex = A.LoopExit(qw(W), DevArray(bias), DevArray(alpha), DevArray(g), last)
+        st = dory_run(ex, nothing, x; buf)
+        s = Array(view(buf.dory_state, 1:n))
+        r, ok = R.within(s, R.exit_v(x, state, loopin, W, bias, alpha, g))
+        get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" && println("LoopExit, last = $last: error / bound $r")
+        @test ok
+        @test Array(st.x) == (last ? s : x)
+        @test Array(view(buf.dory_loopin, 1:n)) == loopin
+    end
+end
+
+@testitem "dory2 decode steps equal the Float64 pass, k = 1..4, both KV modes" setup = [Dev, Dory2F64, DoryRun] begin
+    using AnviLLM, GGUFForge, LinearAlgebra
+    A = AnviLLM
+
+    # 12 tokens decoded one position at a time (`forward!`, F32 caches) against the Float64 pass at chunk = 1, which is
+    # llama.cpp's token-by-token graph in both KV modes.
+    # - The hidden state (the final norm's output, `step_hidden`): ‖h − h64‖ ≤ 2 ‖h32 − h64‖ per position, h32 the same
+    #   Float64 pass run in Float32 (`T = Float32`). Both runs then round the same operations at the same precision from
+    #   the same dequantized weights, so h32's error is the size Float32 arithmetic of this graph reaches at each k,
+    #   k = 1 included. The device differs from h32 only in the order of its sums and in where it rounds (constants
+    #   folded on the host, fused products): errors of the same kind and size as h32's own, and the factor 2 allows the
+    #   two to add up without cancelling. Each block's own arithmetic is bounded by the block items; this item checks
+    #   how the blocks are put together (order, keys, constants per (k, i), states and caches).
+    # - The logits: the output head's product from the hidden state the run produced (the "21-token prompt" item of
+    #   test/model_tests.jl): |logit_v − W_v ⋅ h64| ≤ Σ_k |W_vk| |h_k − h64_k| + γ Σ_k |W_vk h_k|, γ = γ(n + 8).
+    ids = mod.(7 .* (1:12) .+ 3, 512)
+    u = 2.0^-24
+    files = (
+        read_gguf(A.dory2_synthetic(seed = 5)),
+        read_gguf(A.dory2_synthetic(seed = 6, adapter_rank = 0, input_mixing = false)),
+    )
+    verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
+    for (fi, f) in enumerate(files), mode in (:per_loop, :last_loop)
+        m = load_model(f, DevArray; warm = false, loop_kv = mode)
+        n, nv = m.nembd, m.output.w.M
+        W = Dory2F64.weight_rows(f, "output.weight", 0:(nv - 1))
+        gamma = (n + 8) * u / (1 - (n + 8) * u)
+        for k in 1:4
+            mk = with_loops(m, k)
+            @test loop_count(mk) == k && loop_kv(mk) === mode
+            st = ModelState(mk, DevArray; nctx = 16, cache_k = F32Format(), cache_v = F32Format())
+            H, L = zeros(n, length(ids)), zeros(nv, length(ids))
+            for (t, id) in enumerate(ids)
+                forward!(st, mk, id, t - 1)
+                H[:, t] = Array(A.step_hidden(st, mk))
+                L[:, t] = Array(st.logits)
+            end
+            release!(st)
+            h64 = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = mode, chunk = 1, verbose = false)
+            h32 = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = mode, chunk = 1, T = Float32, verbose = false)
+            ratio = [norm(H[:, t] .- h64[:, t]) / norm(h32[:, t] .- h64[:, t]) for t in eachindex(ids)]
+            verbose && println("dory2 decode file $fi, k = $k, $mode: ‖h − h64‖ / ‖h32 − h64‖ up to $(maximum(ratio))")
+            @test all(<=(2), ratio)
+            want = W' * h64
+            @test maximum(abs, want) > 0.1
+            ok = [all(abs.(L[:, t] .- want[:, t]) .<= abs.(W)' * abs.(H[:, t] .- h64[:, t]) .+ gamma .* (abs.(W)' * abs.(H[:, t]))) for t in eachindex(ids)]
+            @test all(ok)
+        end
+        release!(m)
+    end
+end
+
+@testitem "a dory2 model's layers share weights across loops and with with_loops" setup = [Dev, DoryRun] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    f = read_gguf(A.dory2_synthetic(seed = 5))
+    m = load_model(f, DevArray; warm = false, loops = 2)
+    @test loop_count(m) == 2 && max_loops(m) == 4 && loop_kv(m) === :per_loop
+    ls = dory_layers(m)
+    # Virtual layers 0..9 at k = 2: 2 input, 2 × 3 recurrent, 2 output; 2 and 5 are physical block 2 in loops 1 and 2.
+    @test [l.key for l in ls] == [(0, 0), (1, 0), (2, 1), (3, 1), (4, 1), (2, 2), (3, 2), (4, 2), (5, 0), (6, 0)]
+    @test ls[3].op === ls[6].op
+    @test ls[3].cond.adapter.down === ls[6].cond.adapter.down && ls[3].cond.adapter.up === ls[6].cond.adapter.up
+    # The constants are per loop.
+    @test ls[3].pre !== ls[6].pre && ls[3].cond.shift !== ls[6].cond.shift
+    m3 = with_loops(m, 3)
+    @test loop_count(m3) == 3 && max_loops(m3) == 4 && loop_kv(m3) === :per_loop
+    l3 = dory_layers(m3)
+    @test length(l3) == 2 + 3 * 3 + 2
+    op(ls, p) = only(unique(objectid, [l.op for l in ls if first(l.key) == p]))
+    @test all(p -> op(ls, p) === op(l3, p), 0:6)
+    @test all(p -> ls[p + 1].pre === l3[p + 1].pre, 0:1)
+    @test m3.embed === m.embed && m3.output === m.output && m3.ids0 === m.ids0
+    @test all(((a, b),) -> a === b, zip(blocks(with_loops(m3, 2)), blocks(m)))
+    release!(m)
+end
+
+@testitem "last_loop shares one KV cache per recurrent attention layer" setup = [Dev, DoryRun] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    # Pattern "M*M-*-M": one input attention layer (block 1), one recurrent (block 4); GDP blocks 0, 2 and 6.
+    f = read_gguf(A.dory2_synthetic(seed = 5))
+    for mode in (:per_loop, :last_loop)
+        m = load_model(f, DevArray; warm = false, loop_kv = mode)
+        for k in 1:4
+            mk = with_loops(m, k)
+            st = ModelState(mk, DevArray; nctx = 8)
+            ls, ss = dory_layers(mk), dory_states(st, mk)
+            rec_attn = [s for (l, s) in zip(ls, ss) if first(l.key) == 4]
+            @test length(rec_attn) == k && all(s -> s isa A.KVCache, rec_attn)
+            @test all(s -> s === first(rec_attn), rec_attn) == (mode === :last_loop || k == 1)
+            @test length(unique(objectid, filter(s -> s isa A.KVCache, ss))) == (mode === :per_loop ? 1 + k : 2)
+            @test length(unique(objectid, filter(s -> s isa A.RecurrentState, ss))) == 2 + k
+            release!(st)
+        end
+        release!(m)
+    end
+end
+
+@testitem "a state for loops_max serves every k through loop_state, and its views equal states built for each k" setup = [Dev, DoryRun] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    # A view runs the same kernels on the same data as a state built for its model: logits equal bit for bit.
+    f = read_gguf(A.dory2_synthetic(seed = 5))
+    ids = [5, 77, 301, 12, 450, 9]
+    for mode in (:per_loop, :last_loop)
+        m4 = load_model(f, DevArray; warm = false, loop_kv = mode)
+        st4 = ModelState(m4, DevArray; nctx = 8)
+        for k in 1:4
+            mk = with_loops(m4, k)
+            v = loop_state(st4, m4, mk)
+            @test v.aux isa A.LoopView && v.buf === st4.buf && v.x === st4.x && v.logits === st4.logits && v.pos === st4.pos && v.pre === st4.pre
+            reset!(v)
+            fresh = ModelState(mk, DevArray; nctx = 8)
+            got = [Array(forward!(v, mk, id, p - 1)) for (p, id) in enumerate(ids)]
+            want = [Array(forward!(fresh, mk, id, p - 1)) for (p, id) in enumerate(ids)]
+            @test got == want
+            release!(fresh)
+            release!(v)
+        end
+        release!(st4)
+        release!(m4)
+    end
+end
+
+@testitem "state keys are (physical layer, loop): a loops_max = 4 state holds 2 + 4 recurrent states and the k = 2 model's output layers find their own" setup = [Dev, DoryRun] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    f = read_gguf(A.dory2_synthetic(seed = 5))
+    kind(op) = op isa A.HouseholderDeltaNet ? A.RecurrentState : op isa A.Attention ? A.KVCache : Nothing
+    for mode in (:per_loop, :last_loop)
+        m4 = load_model(f, DevArray; warm = false, loop_kv = mode)
+        st4 = ModelState(m4, DevArray; nctx = 8)
+        base = keyed_states(st4, m4)
+        @test count(s -> s isa A.RecurrentState, unique(objectid, collect(values(base)))) == 2 + 4
+        for k in 1:4
+            mk = with_loops(m4, k)
+            v = loop_state(st4, m4, mk)
+            ls, ss = dory_layers(mk), dory_states(v, mk)
+            @test all(((l, s),) -> s isa kind(l.op), zip(ls, ss))
+            @test all(((l, s),) -> s === base[l.key], zip(ls, ss))
+            # The last output layer (block 6, GDP) reads the base's output state, never a recurrent block's.
+            @test ss[end] === base[(6, 0)] && all(i -> ss[end] !== base[(2, i)], 1:4)
+            release!(v)
+        end
+        release!(st4)
+        release!(m4)
+    end
+end
+
+@testitem "views: trails grow on the base only, a view's speculator reuses them, and release! frees each array once" setup = [Dev, DoryRun] begin
+    using AnviLLM, GGUFForge, KernelAbstractions
+    A = AnviLLM
+
+    f = read_gguf(A.dory2_synthetic(seed = 5))
+    m4 = load_model(f, DevArray; warm = false, loop_kv = :per_loop)
+    st4 = ModelState(m4, DevArray; nctx = 16)
+    m2 = with_loops(m4, 2)
+    v = loop_state(st4, m4, m2)
+    # Growing a view's trail would free arrays the base and the other views hold.
+    @test_throws "grow trails on the state the views were made from, then remake the views" A.enable_trail!(v, 3)
+    A.enable_trail!(st4, 3)
+    v = loop_state(st4, m4, m2)
+    # The base holds 3 slots: the view's trails need not grow, and it keeps the base's states.
+    @test A.enable_trail!(v, 3) === v
+    @test A.enable_trail!(v, 2) === v
+    base = keyed_states(st4, m4)
+    @test all(((l, s),) -> s === base[l.key], zip(dory_layers(m2), dory_states(v, m2)))
+    @test_throws "grow trails on the state the views were made from" A.enable_trail!(v, 4)
+    # Releasing a view leaves the base usable.
+    release!(v)
+    forward!(st4, m4, 3, 0)
+    @test all(isfinite, Array(st4.logits))
+    release!(st4)
+    release!(m4)
+
+    # `release!` frees each distinct array of a last_loop state once, its shared KV cache too: `counted` places arrays
+    # on the host and counts each one's frees.
+    placed, freed = IdDict{Any, Int}(), IdDict{Any, Int}()
+    struct Counted{T} <: DenseVector{T}
+        a::Vector{T}
+    end
+    Base.size(c::Counted) = size(c.a)
+    Base.getindex(c::Counted, i::Int) = c.a[i]
+    Base.setindex!(c::Counted, x, i::Int) = (c.a[i] = x)
+    Base.similar(::Counted, ::Type{T}, dims::Dims{1}) where {T} = (c = Counted(Vector{T}(undef, dims)); placed[c] = 1; c)
+    KernelAbstractions.get_backend(::Counted) = KernelAbstractions.CPU()
+    KernelAbstractions.unsafe_free!(c::Counted) = (freed[c] = get(freed, c, 0) + 1; nothing)
+    # The empty arrays `build_state` asks the backend with are not part of the state.
+    counted(x) = (c = Counted(collect(x)); isempty(x) || (placed[c] = 1); c)
+    ml = load_model(f, DevArray; warm = false, loop_kv = :last_loop)
+    st = ModelState(ml, counted; nctx = 8, graphs = false)
+    @test length(unique(objectid, filter(s -> s isa A.KVCache, dory_states(st, ml)))) == 2
+    release!(st)
+    @test !isempty(placed) && freed == placed
+    release!(ml)
+end
+
+@testitem "loops and loop_kv are refused for other architectures and out of range" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    q = first(A.synthetic_ggufs(Val(:qwen35)))
+    @test_throws "loops applies to dory2" load_model(q, DevArray; warm = false, loops = 2)
+    @test_throws "loop_kv applies to dory2" load_model(q, DevArray; warm = false, loop_kv = :per_loop)
+    qm = load_model(q, DevArray; warm = false)
+    @test_throws "with_loops needs a dory2 model" with_loops(qm, 1)
+    release!(qm)
+
+    f = read_gguf(A.dory2_synthetic(seed = 5))
+    @test_throws "loops = 5 is outside 1:4" load_model(f, DevArray; warm = false, loops = 5)
+    @test_throws "loops = 3 is outside 1:2" load_model(f, DevArray; warm = false, loops = 3, loops_max = 2)
+    @test_throws "loop_kv must be :per_loop or :last_loop" load_model(f, DevArray; warm = false, loop_kv = :every_loop)
+    @test_throws "loops_max = 5 exceeds dory2.loop_conditioning.max_loops = 4" load_model(f, DevArray; warm = false, loops_max = 5)
+    m = load_model(f, DevArray; warm = false, loops = 2)
+    @test_throws "loops = 5 is outside 1:4" with_loops(m, 5)
+    @test_throws "loops = 0 is outside 1:4" with_loops(m, 0)
+    st = ModelState(m, DevArray; nctx = 8)
+    @test_throws "loop_count(mk) = 3 exceeds loop_count(m) = 2" loop_state(st, m, with_loops(m, 3))
+    @test_throws "was not built for" loop_state(st, with_loops(m, 3), with_loops(m, 1))
+    v = loop_state(st, m, with_loops(m, 1))
+    @test_throws "make views from the base state" loop_state(v, m, with_loops(m, 1))
+    other = load_model(f, DevArray; warm = false, loops = 2)
+    @test_throws "is not a with_loops model of m" loop_state(st, m, other)
+    release!(v)
+    release!(st)
+    release!(other)
+    release!(m)
+
+    # Every tensor is read or refused, naming it and the pinned revision.
+    g = A.dory2_synthetic_gguf(seed = 5)
+    g.metadata["dory2.loop_adapter_rank"] = UInt32(0)
+    @test_throws "does not read: blk.2.loop_adapter_down.weight" load_model(g, DevArray; warm = false)
+    @test_throws A.DORY2_REVISION load_model(g, DevArray; warm = false)
+    h = A.dory2_synthetic_gguf(seed = 5)
+    filter!(t -> t.name != "blk.3.ffn_up.weight", h.tensor_infos)
+    empty!(h.index)
+    foreach(((i, t),) -> h.index[t.name] = i, pairs(h.tensor_infos))
+    @test_throws "lacks the tensor blk.3.ffn_up.weight" load_model(h, DevArray; warm = false)
 end

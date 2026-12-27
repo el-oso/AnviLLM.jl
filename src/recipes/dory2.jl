@@ -289,6 +289,226 @@ function loop_constants(f::GGUFForge.GGUFFile, p::Dory2Params, loops_max::Intege
 end
 @strict_exempt :typestable :noalloc loop_constants reason = "runs once at load; the result's type follows the file's adapter rank and input mixing"
 
+# --- The recipe and the models of each loop count ----------------------------------------------
+
+"""
+    DoryLoops
+
+The host part of a dory2 [`Model`](@ref): `layers[k]`, the layer list of each loop count `k` up to `loops_max`, which
+share the physical blocks' ops and weights and hold the loop constants of `k`; the model's own count `loops`; and
+`kv_mode`. [`with_loops`](@ref) makes the model of another count from it.
+"""
+struct DoryLoops
+    layers::Vector{Vector{Any}}
+    loops::Int
+    kv_mode::Symbol
+end
+
+check_state!(::DoryLoops, nctx) = nothing
+before_step!(::DoryLoops, st, m, pos, token) = nothing
+make_aux(::DoryLoops, m, to_device, nctx) = nothing
+
+dory_loops(m::Model) = m.host isa DoryLoops ? m.host : throw(ArgumentError("with_loops needs a dory2 model; this model's host part is $(typeof(m.host))"))
+
+"""
+    loop_count(m::Model) -> Int
+    max_loops(m::Model) -> Int
+    loop_kv(m::Model) -> Symbol
+
+A dory2 model's loop count, the largest count [`with_loops`](@ref) gives (`loops_max`), and its recurrent attention's
+cache mode, `:per_loop` or `:last_loop`.
+"""
+loop_count(m::Model) = dory_loops(m).loops
+max_loops(m::Model) = length(dory_loops(m).layers)
+loop_kv(m::Model) = dory_loops(m).kv_mode
+
+"""
+    with_loops(m::Model, k::Integer) -> Model
+
+The dory2 model `m` with its recurrent blocks run `k` times: the same weights and loop constants (nothing is placed
+on the device), `k` from 1 to `max_loops(m)`, else an `ArgumentError`.
+"""
+function with_loops(m::Model, k::Integer)
+    h = dory_loops(m)
+    k in eachindex(h.layers) || throw(ArgumentError(lazy"loops = $k is outside 1:$(length(h.layers))"))  # noidiom
+    return Model(
+        h.layers[k]; embed = m.embed, embed_scale = m.embed_scale, embed_norm = m.embed_norm, output = m.output, eps = m.eps,
+        ids0 = m.ids0, host = DoryLoops(h.layers, Int(k), h.kv_mode),
+    )
+end
+
+"""
+    LoopView(base)
+
+The `aux` of a state made by [`loop_state`](@ref): it marks the state as a view of `base`.
+"""
+struct LoopView{S}
+    base::S
+end
+
+const LoopViewState = ModelState{<:Tuple, <:NamedTuple, <:Any, <:Any, <:Any, <:Any, <:Any, <:LoopView}
+
+saved_state(::LoopView, nctx, dup) = nothing
+transfer_state!(::LoopView, ::Nothing) = nothing
+
+"""
+    loop_state(st::ModelState, m::Model, mk::Model) -> ModelState
+
+A view of the state `st`, built for the dory2 model `m`, for `mk`, a [`with_loops`](@ref) model of `m` with no more
+loops: it shares `st`'s buffers, hidden vectors, logits, positions, prompt-chunk buffers and the states of every layer
+key (`state_key`), and records its own steps where `st` records them. Its `aux` is a [`LoopView`](@ref).
+
+Views follow the base: trails are grown on `st` only (`enable_trail!` on a view throws when its states would grow),
+and views made before are made again afterwards; `release!` on a view frees only its recorded steps, and releasing
+`st` invalidates its views. Anything but a base state of `m` and a model of `m` with as many loops or fewer is an
+`ArgumentError` naming the mismatch.
+"""
+function loop_state(st::ModelState, m::Model, mk::Model)
+    st.aux isa LoopView && throw(ArgumentError("st is a view: make views from the base state"))
+    h, hk = dory_loops(m), dory_loops(mk)
+    hk.layers === h.layers || throw(ArgumentError("mk is not a with_loops model of m"))
+    hk.loops <= h.loops || throw(ArgumentError(lazy"loop_count(mk) = $(hk.loops) exceeds loop_count(m) = $(h.loops)"))
+    built = length(st.states) == length(m.kinds) && all(((ss, ls),) -> length(ss) == length(ls), zip(st.states, m.kinds))
+    built || throw(ArgumentError("st was not built for m: its states do not match m's layers"))
+    keyed = Dict{Any, Any}()
+    for (layers, ss) in zip(m.kinds, st.states), (layer, ls) in zip(layers, ss), (s, x) in zip(layer, ls)
+        key = state_key(s.block)
+        isnothing(key) && continue
+        get!(keyed, key, x) === x || throw(ArgumentError(lazy"st was not built for m: layers of key $key hold different states"))
+    end
+    function lookup(b)
+        key = state_key(b)
+        isnothing(key) && return nothing
+        haskey(keyed, key) || throw(ArgumentError(lazy"st was not built for m: it holds no state of key $key"))
+        return keyed[key]
+    end
+    states = map(layers -> [map(s -> lookup(s.block), layer) for layer in layers], mk.kinds)
+    graphs = isnothing(st.graphs) ? nothing : StepGraphs(mk, get_backend(mk.ids0))
+    return ModelState(
+        states, st.buf, st.x, st.h, st.o, st.logits, st.pos, st.row, st.bestv, st.besti, st.nctx, st.sync, graphs, st.pre, LoopView(st),
+    )
+end
+
+const VIEW_TRAIL = "grow trails on the state the views were made from, then remake the views"
+
+function enable_trail!(st::LoopViewState, n::Integer)
+    n > 0 || throw(ArgumentError(lazy"n = $n must be positive"))
+    trail_bytes(st.states, n) > 0 && throw(ArgumentError(VIEW_TRAIL))
+    return st
+end
+
+function release!(st::LoopViewState)
+    g = st.graphs
+    isnothing(g) && return nothing
+    for r in (g, g.chunks...)
+        exec, r.exec = r.exec, nothing
+        isnothing(exec) || finalize(exec)
+    end
+    return nothing
+end
+
+"""
+    recipe(::Val{:dory2}, f, to_device) -> Model
+
+The dory2 model of `f` (see the top of this file) at `loops` loops, with the layer lists of every count up to
+`loops_max` in its [`DoryLoops`](@ref) (`loop_options(to_device)`; defaults the file's `num_loops`,
+`loop_conditioning.max_loops` and `recurrent_kv_cache_mode`). Each physical block's op and weights are loaded once and
+shared by every loop and count; the loop constants ([`loop_constants`](@ref)) are placed per `(k, i)`, the layer
+scales folded into the norm weights and the entry scales into the entry norm. A tensor the recipe does not read, or
+one it needs and the file lacks, is an `ArgumentError` naming it.
+"""
+function recipe(::Val{:dory2}, f::GGUFForge.GGUFFile, to_device)
+    p = dory2_params(f.metadata)
+    opts = loop_options(to_device)
+    loops_max = something(opts.loops_max, p.max_loops)
+    loops = something(opts.loops, p.loops_default)
+    kv_mode = something(opts.loop_kv, p.kv_mode)
+    kv_mode in (:per_loop, :last_loop) || throw(ArgumentError(lazy"loop_kv must be :per_loop or :last_loop, not $(repr(kv_mode))"))
+    c = loop_constants(f, p, loops_max, to_device)
+    1 <= loops <= loops_max || throw(ArgumentError(lazy"loops = $loops is outside 1:$loops_max"))
+
+    used = Set{String}()
+    tensor(name) = (haskey(f.index, name) || dory2_fail("the file lacks the tensor $name"); push!(used, name); name)
+    q(name) = QWeight(f, tensor(name), to_device; products = true)
+    host(name) = float_tensor(f, tensor(name))
+    dev(name) = to_device(host(name))
+    rec = p.ninput:(p.ninput + p.nrec - 1)
+    out = (p.ninput + p.nrec):(p.ninput + p.nrec + p.nout - 1)
+    conditioned = p.ninput:(p.ninput + p.nrec + p.nout - 1)
+    # The conditioning tensors `loop_constants` has read.
+    linear(name) = (tensor(name * ".weight"); tensor(name * ".bias"))
+    foreach(linear, ("loop_cond_up", "loop_cond_down", "loop_entry_gamma", "loop_entry_beta", "loop_exit_gate"))
+    p.input_mixing && linear("loop_input_mix")
+    tensor("state_alpha.weight")
+    for L in conditioned
+        foreach(h -> linear("blk.$L.$h"), ("loop_gamma", "loop_beta", "loop_gate"))
+        iszero(p.adapter_rank) || linear("blk.$L.loop_adapter_gate")
+    end
+
+    S = p.hdn
+    sp = AttentionSpec(p.hd, p.nh, p.nkv, 0, false, 1.0f0; rot = 0, vnorm = false, scale = 1.0f0 / sqrt(Float32(p.hd)))
+    order = dory2_conv_order(p)
+    function op(L)
+        b = "blk.$L."
+        kind = p.pattern[L + 1]
+        kind == '-' && return ReluSqFFN(q(b * "ffn_up.weight"), q(b * "ffn_down.weight"), relu_sq)
+        kind == '*' && return Attention{sp}(
+            projections(f, tensor.(b .* ["attn_q.weight", "attn_k.weight", "attn_v.weight"]), to_device), q(b * "attn_output.weight"),
+            nothing, nothing, nothing,
+        )
+        taps = host(b * "ssm_conv1d.weight")
+        length(taps) == S.conv * hdn_channels(S) || dory2_fail("$(b)ssm_conv1d.weight has $(length(taps)) values; $(hdn_channels(S)) channels of $(S.conv) taps need $(S.conv * hdn_channels(S))")
+        return HouseholderDeltaNet(
+            S, q(b * "attn_q.weight"), q(b * "attn_k.weight"), q(b * "attn_v.weight"), q(b * "attn_gate.weight"),
+            q(b * "ssm_alpha.weight"), q(b * "ssm_beta.weight"), to_device(vec(reshape(taps, S.conv, :)[:, order])),
+            dev(b * "ssm_dt.bias"), dev(b * "ssm_a"), dev(b * "ssm_norm.weight"), q(b * "ssm_out.weight"),
+        )
+    end
+    nphys = p.ninput + p.nrec + p.nout
+    ops = [op(L) for L in 0:(nphys - 1)]
+    norms = [host("blk.$L.attn_norm.weight") for L in 0:(nphys - 1)]
+    adapters = Dict(L => (q("blk.$L.loop_adapter_down.weight"), q("blk.$L.loop_adapter_up.weight")) for L in conditioned if !iszero(p.adapter_rank))
+    input_pre = [to_device(norms[L + 1]) for L in 0:(p.ninput - 1)]
+    entry_norm = host("loop_entry_norm.weight")
+    update, update_bias, alpha = q("state_update.weight"), dev("state_update.bias"), to_device(c.alpha)
+
+    # The recurrent attention of every loop shares the key of loop 0 under :last_loop, and with it one cache.
+    rec_key(L, i) = (L, kv_mode === :last_loop && p.pattern[L + 1] == '*' ? 0 : i)
+    function conditioned_layer(k, i, L, key)
+        ad = haskey(adapters, L) ? LoopAdapter(adapters[L]..., to_device(c.agate[k][i][L])) : nothing
+        film = LoopFiLM(to_device(c.shift[k][i][L]), to_device(c.gate[k][i][L]), ad)
+        return DoryLayer(ops[L + 1], to_device(norms[L + 1] .* c.scale[k][i][L]), film, key)
+    end
+    function entry(k, i)
+        isone(i) && return LoopEntry(1, nothing, nothing, nothing)
+        mix = isnothing(c.mix) ? nothing : to_device(c.mix[k][i])
+        return LoopEntry(i, to_device(entry_norm .* c.entry_scale[k][i]), to_device(c.entry_shift[k][i]), mix)
+    end
+    layers = map(1:loops_max) do k
+        blocks = Any[DoryLayer(ops[L + 1], input_pre[L + 1], nothing, (L, 0)) for L in 0:(p.ninput - 1)]
+        push!(blocks, LoopBegin(p.n))
+        for i in 1:k
+            push!(blocks, entry(k, i))
+            append!(blocks, [conditioned_layer(k, i, L, rec_key(L, i)) for L in rec])
+            push!(blocks, LoopExit(update, update_bias, alpha, to_device(c.exit_gate[k][i]), i == k))
+        end
+        append!(blocks, [conditioned_layer(k, k, L, (L, 0)) for L in out])
+        return Any[(Sublayer(b, (), nothing, 1.0f0),) for b in blocks]
+    end
+
+    # llama.cpp ties the output projection to the embedding when the file has no `output.weight`.
+    tied = !haskey(f.index, "output.weight")
+    embd = QWeight(f, tensor("token_embd.weight"), to_device; products = tied)
+    head = tied ? embd : q("output.weight")
+    output = OutputHead(head, dev("output_norm.weight"), 0.0f0)
+    unread = sort!(filter(name -> name ∉ used, GGUFForge.tensor_names(f)))
+    isempty(unread) || dory2_fail("the file has tensors that the dory2 recipe does not read: $(join(first(unread, 8), ", "))$(length(unread) > 8 ? ", ..." : "")")
+    return Model(
+        layers[loops]; embed = embd, embed_scale = 1, output, eps = p.eps, ids0 = to_device(Int32[0]),
+        host = DoryLoops(layers, loops, kv_mode),
+    )
+end
+
 # --- A synthetic model -----------------------------------------------------------------------
 
 # The first of `formats`, from position `i` on and wrapping, that holds rows of `K` values.
@@ -302,9 +522,11 @@ end
 
 """
     dory2_synthetic_gguf(; ninput = 2, nrec = 3, nout = 2, pattern = "M*M-*-M", loops = 4, max_loops = 4,
-        kv_mode = "per_loop", ncond = 32, formats = SYNTHETIC_FORMATS, cond_format = :Q8_0, seed = nothing) -> GGUFFile
+        kv_mode = "per_loop", ncond = 32, adapter_rank = 32, input_mixing = true, formats = SYNTHETIC_FORMATS,
+        cond_format = :Q8_0, seed = nothing) -> GGUFFile
 
-A small dory2 model with every tensor of the pinned layout: width 256, vocabulary 512, adapter rank 32, attention of 4 query
+A small dory2 model with every tensor of the pinned layout: width 256, vocabulary 512, adapter rank `adapter_rank` (no adapter
+tensors when it is 0), `loop_input_mix` only with `input_mixing`, attention of 4 query
 heads on 2 key/value heads of 64, MLP width 512, and delta product layers of 4 value heads on 2 key heads (key size 64, value
 size 32, 3 updates, convolution width 4). The weights take the `formats` in turn (a weight whose rows the next format cannot
 hold takes the next one that can); the conditioning weights (`loop_cond_*`, `loop_entry_*`, `loop_exit_gate`,
@@ -314,11 +536,11 @@ quantized ones are zeros and the `Float32` ones ones.
 """
 function dory2_synthetic_gguf(;
         ninput::Integer = 2, nrec::Integer = 3, nout::Integer = 2, pattern::AbstractString = "M*M-*-M", loops::Integer = 4,
-        max_loops::Integer = 4, kv_mode::AbstractString = "per_loop", ncond::Integer = 32, formats = SYNTHETIC_FORMATS,
-        cond_format::Symbol = :Q8_0, seed = nothing,
+        max_loops::Integer = 4, kv_mode::AbstractString = "per_loop", ncond::Integer = 32, adapter_rank::Integer = 32,
+        input_mixing::Bool = true, formats = SYNTHETIC_FORMATS, cond_format::Symbol = :Q8_0, seed = nothing,
     )
     arch = "dory2"
-    n, nvocab, rank, nh, nkv, hd, ff = 256, 512, 32, 4, 2, 64, 512
+    n, nvocab, rank, nh, nkv, hd, ff = 256, 512, Int(adapter_rank), 4, 2, 64, 512
     hv, hk, sk, dv, m, kw = 4, 2, 64, 32, 3, 4
     nall = ninput + nrec + nout
     length(pattern) == nall || throw(ArgumentError(lazy"the pattern has $(length(pattern)) characters; the layer counts give $nall"))
@@ -333,7 +555,7 @@ function dory2_synthetic_gguf(;
         "$arch.input_layer_count" => UInt32(ninput), "$arch.recurrent_layer_count" => UInt32(nrec), "$arch.output_layer_count" => UInt32(nout),
         "$arch.num_loops" => UInt32(loops), "$arch.layer_pattern" => String(pattern), "$arch.recurrent_kv_cache_mode" => String(kv_mode),
         "$arch.loop_conditioning.hidden_size" => UInt32(ncond), "$arch.loop_conditioning.max_loops" => UInt32(max_loops),
-        "$arch.loop_adapter_rank" => UInt32(rank), "$arch.loop_input_mixing" => true,
+        "$arch.loop_adapter_rank" => UInt32(rank), "$arch.loop_input_mixing" => input_mixing,
         "$arch.ssm.conv_kernel" => UInt32(kw), "$arch.ssm.inner_size" => UInt32(inner), "$arch.ssm.state_size" => UInt32(sk),
         "$arch.ssm.time_step_rank" => UInt32(hv), "$arch.ssm.group_count" => UInt32(hk), "$arch.ssm.householder_count" => UInt32(m),
     )
@@ -353,7 +575,7 @@ function dory2_synthetic_gguf(;
     lin(name, K, M) = (cw(name * ".weight", K, M); f32(name * ".bias", M))
     lin("loop_cond_up", 2ncond, ncond)
     lin("loop_cond_down", ncond, ncond)
-    for name in ("loop_entry_gamma", "loop_entry_beta", "loop_exit_gate", "loop_input_mix")
+    for name in ("loop_entry_gamma", "loop_entry_beta", "loop_exit_gate", (input_mixing ? ("loop_input_mix",) : ())...)
         lin(name, ncond, n)
     end
     w("state_update.weight", n, n)
@@ -368,9 +590,11 @@ function dory2_synthetic_gguf(;
             for name in ("loop_gamma", "loop_beta", "loop_gate")
                 lin(p * name, ncond, n)
             end
-            lin(p * "loop_adapter_gate", ncond, rank)
-            w(p * "loop_adapter_down.weight", n, rank)
-            w(p * "loop_adapter_up.weight", rank, n)
+            if rank > 0
+                lin(p * "loop_adapter_gate", ncond, rank)
+                w(p * "loop_adapter_down.weight", n, rank)
+                w(p * "loop_adapter_up.weight", rank, n)
+            end
         end
         if kind == '-'
             w(p * "ffn_up.weight", n, ff)

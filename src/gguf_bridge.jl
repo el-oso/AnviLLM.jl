@@ -97,7 +97,8 @@ function host_weights(::Type{T}, pieces) where {T}
 end
 
 """
-    WeightLoader(to_device; deferred = false, staging = STAGING_BYTES, offload = nothing, rope = NO_ROPE_SCALING, rope_md = nothing)
+    WeightLoader(to_device; deferred = false, staging = STAGING_BYTES, offload = nothing, rope = NO_ROPE_SCALING, rope_md = nothing,
+                 loops = nothing, loops_max = nothing, loop_kv = nothing)
 
 What a recipe moves weights to the device with: called as `to_device` for small arrays,
 and given to `upload` for the weights. `upload` allocates each weight on the device and
@@ -109,6 +110,7 @@ allocates (`allocated`), so that a failed load can free them. With `offload` (an
 [`ExpertOffload`](@ref) and its plan), a recipe that supports it keeps the experts in host memory.
 With `rope`, a [`RopeScaling`](@ref), recipes scale the rotary embedding as it says.
 With `rope_md`, the GGUF metadata a draft head takes its `rope.*` keys from (the main model's, as llama.cpp's next-token-prediction block uses the model's hparams) in place of its own file's.
+`loops`, `loops_max` and `loop_kv` are a looped model's options (`load_model`), read by its recipe with `loop_options`.
 """
 struct WeightLoader{D}
     to_device::D
@@ -119,13 +121,19 @@ struct WeightLoader{D}
     offload::Any
     rope::RopeScaling
     rope_md::Any
+    loops::Union{Nothing, Int}
+    loops_max::Union{Nothing, Int}
+    loop_kv::Union{Nothing, Symbol}
 end
 # A device array type is a value of `UnionAll`; the loader's parameter is `Type{T}` so that
 # `to_device(...)` infers to the array type.
 WeightLoader(to_device; kwargs...) = WeightLoader{typeof(to_device)}(to_device; kwargs...)
 WeightLoader(to_device::Type{T}; kwargs...) where {T} = WeightLoader{Type{T}}(to_device; kwargs...)
-WeightLoader{D}(to_device; deferred::Bool = false, staging::Integer = STAGING_BYTES, offload = nothing, rope::RopeScaling = NO_ROPE_SCALING, rope_md = nothing) where {D} =
-    WeightLoader{D}(to_device, (Vector{UInt8}(undef, staging), Vector{UInt8}(undef, staging)), Any[], Any[], deferred, offload, rope, rope_md)
+WeightLoader{D}(
+    to_device; deferred::Bool = false, staging::Integer = STAGING_BYTES, offload = nothing, rope::RopeScaling = NO_ROPE_SCALING, rope_md = nothing,
+    loops::Union{Nothing, Integer} = nothing, loops_max::Union{Nothing, Integer} = nothing, loop_kv::Union{Nothing, Symbol} = nothing,
+) where {D} =
+    WeightLoader{D}(to_device, (Vector{UInt8}(undef, staging), Vector{UInt8}(undef, staging)), Any[], Any[], deferred, offload, rope, rope_md, loops, loops_max, loop_kv)
 
 # The offload a loader (or other `to_device`) carries, as `(offload, plan)`, or `nothing`.
 offload_of(l::WeightLoader) = l.offload
@@ -133,6 +141,9 @@ offload_of(::Any) = nothing
 rope_of(l::WeightLoader) = l.rope
 rope_md_of(l::WeightLoader) = l.rope_md
 rope_md_of(::Any) = nothing
+# The loop options a loader carries for a looped model (`loops`, `loops_max`, `loop_kv`), each `nothing` when not given.
+loop_options(l::WeightLoader) = (; l.loops, l.loops_max, l.loop_kv)
+loop_options(::Any) = (loops = nothing, loops_max = nothing, loop_kv = nothing)
 
 function (l::WeightLoader)(x)
     a = l.to_device(x)
