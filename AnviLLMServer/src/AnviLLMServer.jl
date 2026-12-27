@@ -17,6 +17,7 @@ import HTTP
 import MbedTLS
 import JSON
 import Printf
+using PrecompileTools: @setup_workload, @compile_workload
 import TOML
 
 include("gbnf.jl")
@@ -82,6 +83,8 @@ function load_device_package()
     )
     return nothing
 end
+
+include("precompile.jl")
 
 # The `anvillm` command (the package's Pkg app). The command runs in the world where the
 # GPU package is loaded.
