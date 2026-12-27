@@ -169,6 +169,116 @@ function dory2_params(md::AbstractDict)
     )
 end
 
+# --- Loop conditioning -----------------------------------------------------------------------
+
+const LoopVectors = Vector{Vector{Vector{Float32}}}
+const BlockVectors = Vector{Vector{Dict{Int, Vector{Float32}}}}
+
+"""
+    LoopConstants
+
+The loop conditioning of a dory2 model (llama.cpp's `build_condition` and the heads that read its result) for every loop
+count `k` up to a `loops_max`, in host `Vector{Float32}`s indexed `[k][i]` for loop `i` of `k`, `c = cond[k][i]`:
+- `cond[k][i]`: the condition of loop `i`, `ncond` values;
+- `scale[k][i][p] = 1 .+ loop_gamma(c)`, `shift[k][i][p] = loop_beta(c)`, `gate[k][i][p] = 1 .+ loop_gate(c)` and
+  `agate[k][i][p] = loop_adapter_gate(c)` of the physical block `p` (0-based): every recurrent block at every loop, the
+  output blocks at `i = k` only, since they read the last loop's condition. `agate` is `nothing` when `adapter_rank` is 0;
+- `entry_scale[k][i] = 1 .+ loop_entry_gamma(c)`, `entry_shift[k][i] = loop_entry_beta(c)` and
+  `mix[k][i] = loop_input_mix(c)` (`nothing` without `input_mixing`), which loop 1 does not apply;
+  `exit_gate[k][i] = loop_exit_gate(c) .+ (i == 1)`;
+- `alpha = softplus.(state_alpha)`.
+
+Each head `h` is `W c + b` of the tensors `h.weight` and `h.bias`.
+"""
+struct LoopConstants{G <: Union{Nothing, BlockVectors}, M <: Union{Nothing, LoopVectors}}
+    cond::LoopVectors
+    scale::BlockVectors
+    shift::BlockVectors
+    gate::BlockVectors
+    agate::G
+    entry_scale::LoopVectors
+    entry_shift::LoopVectors
+    mix::M
+    exit_gate::LoopVectors
+    alpha::Vector{Float32}
+end
+
+# The input of `build_condition`'s `cond_up` for loop `i` of `k`, in `Float32` in ggml's order: the embeddings
+# `[cos(a); sin(a)]`, `a = freq * (100 value)` with `freq = exp.(arange(ncond ÷ 2) * (-log(100) / (ncond ÷ 2)))`, of the
+# progress `i / k` and of the budget `min(k, max_loops) / max_loops`.
+function dory2_embedding(ncond, k, i, max_loops)
+    half = ncond ÷ 2
+    c0 = -log(100.0f0) / Float32(half)
+    freq = [exp(Float32(j) * c0) for j in 0:(half - 1)]
+    embed(v) = (a = freq .* (100.0f0 * v); vcat(cos.(a), sin.(a)))
+    return vcat(embed(Float32(i) / Float32(k)), embed(Float32(min(k, max_loops)) / Float32(max_loops)))
+end
+@strict_exempt :noalloc dory2_embedding reason = "builds the conditioning input once at load"
+
+# `W x + b` of the tensors `name.weight` and `name.bias` of `f` for each `x` of `xs`, the products by `matvec!` on the
+# device; the weight is freed before it returns.
+function dory2_linear(f::GGUFForge.GGUFFile, name, xs, to_device, ids)
+    b = float_tensor(f, name * ".bias")
+    w = QWeight(f, name * ".weight", to_device)
+    x, y = to_device(zeros(Float32, w.K)), to_device(zeros(Float32, w.M))
+    try
+        (w.M == length(b) && all(v -> length(v) == w.K, xs)) ||
+            dory2_fail("$name.weight takes $(w.K) values to $(w.M), its bias has $(length(b)) and its input $(length(first(xs)))")
+        return [(copyto!(x, v); matvec!(y, w, x, ids); Array(y) .+ b) for v in xs]
+    finally
+        foreach(free_arrays!, (w.data, x, y))
+        settle_frees!(get_backend(x))
+    end
+end
+@strict_exempt dory2_linear reason = "runs once at load; the weight's format comes from the file"
+
+"""
+    loop_constants(f::GGUFForge.GGUFFile, p::Dory2Params, loops_max, to_device) -> LoopConstants
+
+The [`LoopConstants`](@ref) of the dory2 file `f` for `k` = 1 to `loops_max` loops. The conditions are computed in
+`Float32` as llama.cpp's `build_condition` computes them, the products by `matvec!` with each weight uploaded by
+`to_device` and freed after its use; only the host values are kept. A `loops_max` above the file's
+`dory2.loop_conditioning.max_loops` is an `ArgumentError`.
+"""
+function loop_constants(f::GGUFForge.GGUFFile, p::Dory2Params, loops_max::Integer, to_device)
+    loops_max >= 1 || throw(ArgumentError(lazy"loops_max = $loops_max must be at least 1"))
+    loops_max <= p.max_loops || throw(ArgumentError(lazy"loops_max = $loops_max exceeds dory2.loop_conditioning.max_loops = $(p.max_loops)"))
+    # Loop `i` of `k` is entry `k (k - 1) / 2 + i` of `loops`.
+    loops = [(k, i) for k in 1:loops_max for i in 1:k]
+    nest(v) = [v[(k * (k - 1)) ÷ 2 .+ (1:k)] for k in 1:loops_max]
+    E = [dory2_embedding(p.ncond, k, i, p.max_loops) for (k, i) in loops]
+    ids = to_device(Int32[0])
+    linear(name, xs) = dory2_linear(f, name, xs, to_device, ids)
+    cond = linear("loop_cond_down", [silu.(h) for h in linear("loop_cond_up", E)])
+
+    rec = p.ninput:(p.ninput + p.nrec - 1)
+    out = (p.ninput + p.nrec):(p.ninput + p.nrec + p.nout - 1)
+    lastloop = [j for (j, (k, i)) in pairs(loops) if i == k]
+    function per_block(head, offset)
+        d = [Dict{Int, Vector{Float32}}() for _ in loops]
+        for q in rec, (j, y) in zip(eachindex(loops), linear("blk.$q.$head", cond))
+            d[j][q] = y .+ offset
+        end
+        for q in out, (j, y) in zip(lastloop, linear("blk.$q.$head", cond[lastloop]))
+            d[j][q] = y .+ offset
+        end
+        return nest(d)
+    end
+    per_loop(name, offset = 0.0f0) = nest([y .+ offset for y in linear(name, cond)])
+    exit_gate = nest([y .+ Float32(i == 1) for (y, (k, i)) in zip(linear("loop_exit_gate", cond), loops)])
+    c = LoopConstants(
+        nest(cond), per_block("loop_gamma", 1.0f0), per_block("loop_beta", 0.0f0), per_block("loop_gate", 1.0f0),
+        iszero(p.adapter_rank) ? nothing : per_block("loop_adapter_gate", 0.0f0),
+        per_loop("loop_entry_gamma", 1.0f0), per_loop("loop_entry_beta"),
+        p.input_mixing ? per_loop("loop_input_mix") : nothing, exit_gate,
+        softplus.(float_tensor(f, "state_alpha.weight")),
+    )
+    free_arrays!(ids)
+    settle_frees!(get_backend(ids))
+    return c
+end
+@strict_exempt loop_constants reason = "runs once at load; the result's type follows the file's adapter rank and input mixing"
+
 # --- A synthetic model -----------------------------------------------------------------------
 
 # The first of `formats`, from position `i` on and wrapping, that holds rows of `K` values.

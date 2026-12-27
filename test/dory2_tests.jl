@@ -530,3 +530,178 @@ end
     @test rc > 1
     @test A.ReluSqFFN(qw(up), qw(down)).act === A.relusq_clamp
 end
+
+# llama.cpp's `build_condition` and the heads that read the condition (src/models/dory2.cpp) in the running bounds of
+# test/path_bound.jl: each value a `V`, its Float64 counterpart from the exactly dequantized weights and a bound on the
+# distance of the value `loop_constants` computes from it, operation by operation in its order.
+@testmodule Dory2Ref begin
+    export loop_constants_v, embedding_v, product_depth, within, V
+    using AnviLLM, LinearAlgebra, Random
+    include(joinpath(pkgdir(AnviLLM), "test", "path_bound.jl"))
+    include(joinpath(pkgdir(AnviLLM), "test", "product_bound.jl"))
+
+    # The most roundings one term of `matvec!`'s product of `K` inputs passes through (`mv_id!` with `row_dot`'s chunk
+    # arithmetic): its product with the raw value and the sum over its sub-group (`g`), the sub-group's scale and the sum
+    # over the chunk's sub-groups (`nsg`), the chunk's scale (1), for `AffineMin` the minimum's subtraction (1), and the
+    # sum of the row's `L` chunks in the lanes' order and reduction tree (`L - 1`).
+    function product_depth(fmt, K)
+        g = A.words_per_subgroup(fmt) * A.elems_per_word(fmt)
+        L = A.chunks_per_block(fmt) * (K ÷ A.block_elems(fmt))
+        return g + A.nsubgroups(fmt) + L + (A.value_rule(fmt) isa A.AffineMin)
+    end
+
+    # `name.weight` of `f` exactly dequantized (`weight_tables`), the magnitudes of its terms as `matvec!` sums them (for
+    # `AffineMin` the scaled value and the minimum apart), and `name.bias`. The product's rounding bound is γ(K + 2) of
+    # the terms' magnitudes, which holds while `product_depth` is at most K + 2.
+    function linear_ref(f, name, to_device)
+        w = A.QWeight(f, name * ".weight", to_device)
+        tb = weight_tables(w)
+        A.free_arrays!(w.data)
+        A.settle_frees!(A.get_backend(w.data))
+        product_depth(w.fmt, w.K) <= w.K + 2 || error("$name: a term of the product rounds $(product_depth(w.fmt, w.K)) times, more than K + 2 = $(w.K + 2)")
+        mag = tb.rule isa A.AffineMin ? abs.(tb.D .* tb.SC .* tb.Q) .+ abs.(tb.DM .* tb.MN) : abs.(tb.W)
+        return (; W = tb.W, mag, b = Float64.(A.float_tensor(f, name * ".bias")), K = w.K)
+    end
+
+    # `W x + b`, plus `offset` unless it is zero: the product within γ(K + 2) of its terms' magnitudes and the bound `x`
+    # carries through them, then each addition rounded in Float32.
+    function linear_v(l, x, offset = 0)
+        z, e = zs(x), es(x)
+        y = V.(l.W * z, l.mag * e .+ γ(l.K + 2) .* (l.mag * (abs.(z) .+ e)))
+        y = [a + val(b) for (a, b) in zip(y, l.b)]
+        return iszero(offset) ? y : [a + val(offset) for a in y]
+    end
+
+    # `build_condition(i / k, min(k, max_loops) / max_loops)` up to `cond_up`'s input, in ggml's order: `freq` the
+    # exponentials of `arange(half)` scaled by `-log(100) / half`, and each value's embedding `[cos(a); sin(a)]` of
+    # `a = freq * (100 value)`. `log` and `exp` are within 3 ulp (6 u) and `cos` and `sin` 4 ulp (8 u), each 1-Lipschitz.
+    function embedding_v(ncond, k, i, max_loops)
+        half = ncond ÷ 2
+        c0 = -map_v(log, val(100), 6) / val(half)
+        freq = [exp(val(j) * c0) for j in 0:(half - 1)]
+        function embed(v)
+            a = [fr * (val(100) * v) for fr in freq]
+            return vcat([map_lip(cos, x, 1, 8) for x in a], [map_lip(sin, x, 1, 8) for x in a])
+        end
+        return vcat(embed(val(i) / val(k)), embed(val(min(k, max_loops)) / val(max_loops)))
+    end
+
+    """
+        loop_constants_v(f, p, loops_max, to_device; from = nothing) -> NamedTuple
+
+    The fields of `loop_constants(f, p, loops_max, to_device)` as `V`s, with the same indexing: the whole computation
+    from the exact embedding (`embedding_v`). With `from`, a `LoopConstants`, each stage starts from the values the
+    device computed before it instead: the conditions from `dory2_embedding`'s values, the heads from `from.cond`.
+    """
+    function loop_constants_v(f, p, loops_max, to_device; from = nothing)
+        lin(name) = linear_ref(f, name, to_device)
+        up, down = lin("loop_cond_up"), lin("loop_cond_down")
+        loops = [(k, i) for k in 1:loops_max for i in 1:k]
+        embedding(k, i) = isnothing(from) ? embedding_v(p.ncond, k, i, p.max_loops) : val.(A.dory2_embedding(p.ncond, k, i, p.max_loops))
+        cond = Dict((k, i) => linear_v(down, silu_v.(linear_v(up, embedding(k, i)))) for (k, i) in loops)
+        input = isnothing(from) ? cond : Dict((k, i) => val.(from.cond[k][i]) for (k, i) in loops)
+        nest(g) = [[g(k, i) for i in 1:k] for k in 1:loops_max]
+        # Every recurrent block at every loop; the output blocks at the last loop only.
+        blocks(k, i) = i == k ? (p.ninput:(p.ninput + p.nrec + p.nout - 1)) : (p.ninput:(p.ninput + p.nrec - 1))
+        function per_block(head, offset = 0)
+            ls = Dict(q => lin("blk.$q.$head") for q in p.ninput:(p.ninput + p.nrec + p.nout - 1))
+            return nest((k, i) -> Dict(q => linear_v(ls[q], input[(k, i)], offset) for q in blocks(k, i)))
+        end
+        per_loop(name, offset = (k, i) -> 0) = (l = lin(name); nest((k, i) -> linear_v(l, input[(k, i)], offset(k, i))))
+        return (;
+            cond = nest((k, i) -> cond[(k, i)]),
+            scale = per_block("loop_gamma", 1), shift = per_block("loop_beta"), gate = per_block("loop_gate", 1),
+            agate = iszero(p.adapter_rank) ? nothing : per_block("loop_adapter_gate"),
+            entry_scale = per_loop("loop_entry_gamma", (k, i) -> 1), entry_shift = per_loop("loop_entry_beta"),
+            mix = p.input_mixing ? per_loop("loop_input_mix") : nothing,
+            exit_gate = per_loop("loop_exit_gate", (k, i) -> i == 1),
+            alpha = softplus_v.(val.(A.float_tensor(f, "state_alpha.weight"))),
+        )
+    end
+end
+
+@testsnippet LoopCheck begin
+    # `loop_constants`' fields against `loop_constants_v`'s, and the largest error / bound of each.
+    function loop_check(c, want, loops_max)
+        flat(x::AbstractVector{<:Union{Real, V}}) = [x]
+        flat(x::AbstractDict) = [x[q] for q in sort!(collect(keys(x)))]
+        flat(x::AbstractVector) = reduce(vcat, map(flat, x))
+        ratios = Dict{Symbol, Float64}()
+        for name in fieldnames(AnviLLM.LoopConstants)
+            g, w = getfield(c, name), getfield(want, name)
+            @test isnothing(g) == isnothing(w)
+            isnothing(g) && continue
+            @test length(g) == (name === :alpha ? length(w) : loops_max)
+            name === :alpha || @test all(k -> length(g[k]) == k, 1:loops_max)
+            name in (:scale, :shift, :gate, :agate) && @test all(k -> all(i -> keys(g[k][i]) == keys(w[k][i]), 1:k), 1:loops_max)
+            gs, ws = flat(g), flat(w)
+            @test map(length, gs) == map(length, ws)
+            rs = [within(a, b) for (a, b) in zip(gs, ws)]
+            @test all(last, rs)
+            ratios[name] = maximum(first, rs)
+        end
+        get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" && println("loop constants, largest error / bound: ", ratios)
+        return ratios
+    end
+
+    # The embedding `dory2_embedding` computes for every loop within `embedding_v`'s bound, and the largest error / bound.
+    function embedding_check(p, loops_max)
+        rs = [within(AnviLLM.dory2_embedding(p.ncond, k, i, p.max_loops), embedding_v(p.ncond, k, i, p.max_loops)) for k in 1:loops_max for i in 1:k]
+        @test all(last, rs)
+        return maximum(first, rs)
+    end
+end
+
+@testitem "loop constants equal a Float64 transcription of build_condition, k = 1..4" setup = [Dev, Dory2Ref, LoopCheck] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    # Each vector within the bound `loop_constants_v` derives from its own inputs operation by operation: every product
+    # within γ(K + 2) Σ |w| |x| (K + 2 at least the roundings a term of `matvec!` passes through, `product_depth`, and
+    # |w| the magnitudes of the parts the kernel sums), every Float32 operation within its unit roundoff and the library
+    # functions within the OpenCL limits. Stage by stage: the embedding from exact values, the conditions from the
+    # embedding as computed, the heads from the conditions as computed; then the whole computation from exact values.
+    f = read_gguf(A.dory2_synthetic(seed = 3))
+    p = A.dory2_params(f.metadata)
+    c = A.loop_constants(f, p, 4, DevArray)
+    @test c isa A.LoopConstants
+    @test all(x -> eltype(x) == Float32, (c.cond[4][2], c.scale[3][1][2], c.exit_gate[2][2], c.alpha))
+    # The recurrent blocks (2, 3, 4) at every loop, the output blocks (5, 6) at the last.
+    @test sort!(collect(keys(c.scale[4][2]))) == [2, 3, 4]
+    @test sort!(collect(keys(c.scale[4][4]))) == [2, 3, 4, 5, 6]
+    @test length(c.cond[3][1]) == p.ncond && length(c.agate[2][1][3]) == p.adapter_rank && length(c.mix[2][2]) == p.n
+    embedding_check(p, 4)
+    loop_check(c, loop_constants_v(f, p, 4, DevArray; from = c), 4)
+    loop_check(c, loop_constants_v(f, p, 4, DevArray), 4)
+    # A smaller loops_max gives the same values for its loop counts.
+    c2 = A.loop_constants(f, p, 2, DevArray)
+    @test length(c2.cond) == 2 && c2.cond[2] == c.cond[2] && c2.scale[2] == c.scale[2] && c2.exit_gate == c.exit_gate[1:2]
+end
+
+@testitem "loop constants from Q4_K, Q6_K and Q8_0 conditioning weights equal a Float64 transcription of build_condition" setup = [Dev, Dory2Ref, LoopCheck] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    # As the item above, stage by stage, with each format's own product depth; n = ncond = 256 so that the K-quants'
+    # 256-value blocks hold every conditioning weight's rows.
+    for fmt in (:Q4_K, :Q6_K, :Q8_0)
+        f = read_gguf(A.dory2_synthetic(; ncond = 256, cond_format = fmt, seed = 7))
+        @test GGUFForge.tensor_meta(f, "loop_cond_up.weight").dtype === fmt
+        @test GGUFForge.tensor_meta(f, "blk.5.loop_gate.weight").dtype === fmt
+        p = A.dory2_params(f.metadata)
+        @test p.ncond == 256 && p.n == 256
+        c = A.loop_constants(f, p, 4, DevArray)
+        embedding_check(p, 4)
+        loop_check(c, loop_constants_v(f, p, 4, DevArray; from = c), 4)
+    end
+end
+
+@testitem "loops_max above the file's max_loops is refused" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    f = read_gguf(A.dory2_synthetic())
+    p = A.dory2_params(f.metadata)
+    @test_throws "loops_max = 5 exceeds dory2.loop_conditioning.max_loops = 4" A.loop_constants(f, p, 5, DevArray)
+    @test_throws "loops_max = 0 must be at least 1" A.loop_constants(f, p, 0, DevArray)
+end
