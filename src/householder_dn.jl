@@ -232,12 +232,13 @@ end
 
 """
     hdn_buffers(d::HouseholderDeltaNet; tokens = 1) -> NamedTuple
+    hdn_buffers(S::HDNSpec; tokens = 1) -> NamedTuple
 
 The scratch `householder_mix!` needs for up to `tokens` positions per call, by name: lengths of
 `Float32`s, as every block's `buffers` gives them.
 """
-function hdn_buffers(d::HouseholderDeltaNet; tokens::Integer = 1)
-    S = spec(d)
+hdn_buffers(d::HouseholderDeltaNet; tokens::Integer = 1) = hdn_buffers(spec(d); tokens)
+function hdn_buffers(S::HDNSpec; tokens::Integer = 1)
     H = S.heads
     return (
         hdn_proj = hdn_offsets(S).rows * tokens, hdn_qk = S.kheads * S.dk * (1 + S.r) * tokens, hdn_v = S.r * H * S.dv * tokens,

@@ -53,14 +53,22 @@ cache_format(name::AbstractString) =
 const AttentionShape = @NamedTuple{hd::Int, nh::Int, nkv::Int, window::Int}
 
 """
-    layer_shapes(md) -> (attention::Vector{AttentionShape}, recurrent::Vector{Int})
+    layer_shapes(md; loops_max = nothing, loop_kv = nothing) -> (attention::Vector{AttentionShape}, recurrent::Vector{Int})
 
 The attention layers of the main model in GGUF metadata `md`, and the bytes of each
 recurrent layer's state (convolution inputs and delta-rule state, `Float32`). Throws
 `ArgumentError` for an architecture whose layers it does not know.
+
+A dory2 model is sized for the state of `loops_max` loops (default: the file's `loop_conditioning.max_loops`, as
+`load_model` loads it), which also holds the state of every smaller count: an attention cache per virtual layer, or with
+`loop_kv = :last_loop` (default: the file's `recurrent_kv_cache_mode`) one per physical attention block of the loop, and
+a recurrent state per virtual delta product layer. `loops_max` and `loop_kv` are an `ArgumentError` for any other
+architecture.
 """
-function layer_shapes(md::AbstractDict)
+function layer_shapes(md::AbstractDict; loops_max::Union{Nothing, Integer} = nothing, loop_kv::Union{Nothing, Symbol} = nothing)
     arch = String(md["general.architecture"])
+    arch == "dory2" || isnothing(loops_max) && isnothing(loop_kv) ||
+        throw(ArgumentError("loops_max and loop_kv apply to dory2 models; the architecture is $arch"))
     key(k) = md["$arch.$k"]
     key(k, default) = get(md, "$arch.$k", default)
     at(v, L) = Int(v isa AbstractVector ? v[L + 1] : v)
@@ -86,6 +94,24 @@ function layer_shapes(md::AbstractDict)
             sliding = Bool(swa[L + 1])
             hd = Int(sliding && arch == "gemma4" ? key("attention.key_length_swa") : key("attention.key_length"))
             push!(attention, (; hd, nh = at(nh, L), nkv = at(nkv, L), window = sliding ? window : 0))
+        end
+    elseif arch == "dory2"
+        p = AnviLLM.dory2_params(md)
+        k = something(loops_max, p.max_loops)
+        1 <= k <= p.max_loops || throw(ArgumentError("loops_max = $k is outside 1:$(p.max_loops) (dory2.loop_conditioning.max_loops)"))
+        kv_mode = something(loop_kv, p.kv_mode)
+        rbytes = 4 * sum(AnviLLM.hdn_state_lengths(p.hdn))
+        slots = Set{Int}()
+        virtual = AnviLLM.dory2_virtual(p, k)
+        for (i, phys) in pairs(virtual)
+            kind = p.pattern[phys + 1]
+            kind == 'M' && push!(recurrent, rbytes)
+            kind == '*' || continue
+            # Virtual layers that share a cache slot (llama.cpp's `cache_layer`) share one cache.
+            slot = AnviLLM.dory2_cache_slot(p, k, i - firstindex(virtual), kv_mode)
+            slot in slots && continue
+            push!(slots, slot)
+            push!(attention, (; p.hd, p.nh, p.nkv, window = 0))
         end
     else
         throw(ArgumentError("no memory layout for architecture $arch"))
@@ -178,7 +204,10 @@ function scratch_bytes(md::AbstractDict, chunk, draft_max)
     n = key("embedding_length") * max(key("hyper_connection.count"), 1)
     wide = max(2key("feed_forward_length"), key("expert_used_count") * 2key("expert_feed_forward_length"), 4n)
     vocab = length(md["tokenizer.ggml.tokens"])
-    return 4 * (chunk * (8n + 2wide) + vocab * (draft_max + 3))
+    row = 8n + 2wide
+    # dory2's delta product layers and the seams of its loop keep chunk buffers of their own beside those widths.
+    arch == "dory2" && (row += sum(AnviLLM.hdn_buffers(AnviLLM.dory2_params(md).hdn)) + sum(AnviLLM.chunk_seam_buffers(n, 1)))
+    return 4 * (chunk * row + vocab * (draft_max + 3))
 end
 
 # The bytes a file's tensors take on the device: the per-layer embedding table stays in host memory.
@@ -196,9 +225,78 @@ function expert_bytes(f)
 end
 
 """
+    dory2_host_bytes(f) -> Int
+
+The bytes of the tensors of the dory2 file `f` that the recipe reads on the host and does not place as they are: the
+loop conditioning's heads (`loop_*` and the conditioned blocks' `loop_gamma`, `loop_beta`, `loop_gate` and
+`loop_adapter_gate`, weights and biases), `state_alpha`, `loop_entry_norm` and the conditioned blocks' `attn_norm`. The
+device holds what is computed from them instead ([`loop_constant_bytes`](@ref)).
+"""
+function dory2_host_bytes(f)
+    p = AnviLLM.dory2_params(f.metadata)
+    heads = ["loop_cond_up", "loop_cond_down", "loop_entry_gamma", "loop_entry_beta", "loop_exit_gate"]
+    p.input_mixing && push!(heads, "loop_input_mix")
+    norms = ["state_alpha.weight", "loop_entry_norm.weight"]
+    for L in p.ninput:(p.ninput + p.nrec + p.nout - 1)
+        append!(heads, ["blk.$L.loop_gamma", "blk.$L.loop_beta", "blk.$L.loop_gate"])
+        iszero(p.adapter_rank) || push!(heads, "blk.$L.loop_adapter_gate")
+        push!(norms, "blk.$L.attn_norm.weight")
+    end
+    names = [[h * ".weight" for h in heads]; [h * ".bias" for h in heads]; norms]
+    for name in names
+        haskey(f.index, name) || AnviLLM.dory2_fail("the file lacks the tensor $name")
+    end
+    return sum(name -> length(GGUFForge.raw_tensor_bytes(f, name)), names)
+end
+
+"""
+    loop_constant_bytes(f, loops_max) -> Int
+
+The device bytes of the loop constants the dory2 recipe places for every loop count up to `loops_max` (`Float32`): per
+loop and conditioned layer (each recurrent block at every loop, each output block at the last), its scaled norm, shift,
+gate and adapter gate; per loop after the first, the entry's scaled norm, shift and input mix (with input mixing); per
+loop, the exit gate; and once, `softplus` of `state_alpha`.
+"""
+function loop_constant_bytes(f, loops_max::Integer)
+    p = AnviLLM.dory2_params(f.metadata)
+    layer = 3p.n + p.adapter_rank
+    entry = (2 + p.input_mixing) * p.n
+    per_count(k) = k * (p.nrec * layer + p.n) + (k - 1) * entry + p.nout * layer
+    return 4 * (p.n + sum(per_count, 1:loops_max; init = 0))
+end
+
+"""
+    loop_settings(md, loops, loops_max, loop_kv) -> (loops, loops_max, loop_kv)
+
+The loop options of the model with GGUF metadata `md`, as `--loops`, `--loops-max` and `--loop-kv` (or an override
+file's `loops`, `loops_max` and `loop_kv`) give them, each `nothing` when not given. For a dory2 model, the defaults are
+the file's `num_loops`, then `loops`, then the file's `recurrent_kv_cache_mode`, and `1 ≤ loops ≤ loops_max ≤
+dory2.loop_conditioning.max_loops`. For any other architecture all three are `nothing`. Anything else is an
+`ArgumentError`.
+"""
+function loop_settings(md::AbstractDict, loops, loops_max, loop_kv)
+    arch = String(md["general.architecture"])
+    if arch != "dory2"
+        isnothing(loops) && isnothing(loops_max) && isnothing(loop_kv) && return nothing, nothing, nothing
+        throw(ArgumentError("loops, loops_max and loop_kv (--loops, --loops-max, --loop-kv) apply to dory2 models; the architecture is $arch"))
+    end
+    p = AnviLLM.dory2_params(md)
+    range = "1:$(p.max_loops) (dory2.loop_conditioning.max_loops)"
+    from = isnothing(loops) ? " (the file's dory2.num_loops)" : ""
+    loops = Int(something(loops, p.loops_default))
+    1 <= loops <= p.max_loops || throw(ArgumentError("loops = $loops$from is outside $range"))
+    loops_max = Int(something(loops_max, loops))
+    1 <= loops_max <= p.max_loops || throw(ArgumentError("loops_max = $loops_max is outside $range"))
+    loops <= loops_max || throw(ArgumentError("loops = $loops$from exceeds loops_max = $loops_max"))
+    loop_kv = something(loop_kv, p.kv_mode)
+    loop_kv in (:per_loop, :last_loop) || throw(ArgumentError("loop_kv must be per_loop or last_loop, not $loop_kv"))
+    return loops, loops_max, loop_kv
+end
+
+"""
     memory_layout(f; chunk = 512, snapshots = 4, draft = nothing, draft_max = 0, head = draft_max > 0,
                   cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(), expert_cache_mib = nothing,
-                  expert_static_mib = 0) -> MemoryLayout
+                  expert_static_mib = 0, loops_max = nothing, loop_kv = nothing) -> MemoryLayout
 
 What serving the model in GGUF file `f` takes, with prompt chunks of `chunk` positions, the
 engine's `snapshots` and key and value caches stored in formats `cache_k` and `cache_v`.
@@ -209,15 +307,19 @@ adds its weights and what [`dflash_layout`](@ref) counts. Without a head the dra
 With `expert_cache_mib`, the experts of the model's own layers stay in host memory: the weights count
 the cache's `expert_cache_mib` MiB of device slots in place of them.
 `expert_static_mib` MiB of further device slots hold the experts that stay on the device (`AnviLLM.load_model`).
+A dory2 model is sized for `loops_max` loops with its recurrent attention's caches kept as `loop_kv` says ([`layer_shapes`](@ref));
+its weights count the loop constants of every count up to `loops_max` ([`loop_constant_bytes`](@ref)) in place of the tensors
+they are computed from ([`dory2_host_bytes`](@ref)).
 """
 function memory_layout(
         f; chunk::Integer = 512, snapshots::Integer = 4, draft = nothing, draft_max::Integer = 0, head::Bool = draft_max > 0,
         cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(),
         expert_cache_mib::Union{Nothing, Integer} = nothing,
         expert_static_mib::Integer = 0,
+        loops_max::Union{Nothing, Integer} = nothing, loop_kv::Union{Nothing, Symbol} = nothing,
     )
     md = f.metadata
-    attention, recurrent = layer_shapes(md)
+    attention, recurrent = layer_shapes(md; loops_max, loop_kv)
     drafting = draft_max > 0
     per_position, fixed = state_layout(attention, recurrent, chunk, 1 + snapshots + (drafting ? draft_max + 1 : 0); cache_k, cache_v, reach = dense_reach(md))
     per_position += indexer_bytes(md, chunk; cache_k)
@@ -227,6 +329,8 @@ function memory_layout(
     AnviLLM.keeps_embedding_on_host(f) && (weights -= length(GGUFForge.raw_tensor_bytes(f, "token_embd.weight")))
     isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f))
     weights += Int(expert_static_mib) << 20
+    md["general.architecture"] == "dory2" &&
+        (weights += loop_constant_bytes(f, something(loops_max, AnviLLM.dory2_params(md).max_loops)) - dory2_host_bytes(f))
     snapshot = snapshot_bytes(attention, recurrent, chunk; cache_k, cache_v)
     if head && !isnothing(draft) && get(draft.metadata, "general.architecture", nothing) == "dflash"
         dp, df, ds = dflash_layout(draft, f, chunk, snapshots)
@@ -365,7 +469,8 @@ of its override file, `error`, a problem with its override file reported when th
 is requested, the key and value cache formats, `draft_vocab`, the token id list the draft
 head is limited to (`nothing`: the whole vocabulary), the `context_shift`, `keep`, `expert_cache_mib`, `ctx_checkpoints`,
 `checkpoint_min_step` and `cache_ram_mib` settings, and the expert store options `expert_static_mib`, `expert_host_mib`
-and `expert_calibration`, of [`Engine`](@ref), and the `draft_options` that go with a DFlash `draft`.
+and `expert_calibration`, of [`Engine`](@ref), the `draft_options` that go with a DFlash `draft`, and a dory2 model's `loops`,
+`loops_max` and `loop_kv` ([`loop_settings`](@ref); `nothing` for other architectures).
 """
 struct ModelEntry
     id::String
@@ -395,12 +500,16 @@ struct ModelEntry
     expert_host_mib::Int
     expert_calibration::Union{Nothing, String}
     draft_options::NamedTuple           # `draft_min`, `draft_p_min`, `draft_p_cum` and `draft_sampling` of `Engine`, as the override file gives them
+    loops::Union{Nothing, Int}
+    loops_max::Union{Nothing, Int}
+    loop_kv::Union{Nothing, Symbol}
 end
 ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING, nothing, (;))
 ModelEntry(args::Vararg{Any, 18}) = ModelEntry(args..., nothing, (;))
 ModelEntry(args::Vararg{Any, 20}) = ModelEntry(args..., DEFAULT_CTX_CHECKPOINTS, DEFAULT_CHECKPOINT_MIN_STEP, DEFAULT_CACHE_RAM_MIB)
 ModelEntry(args::Vararg{Any, 23}) = ModelEntry(args..., 0, 0, nothing)
 ModelEntry(args::Vararg{Any, 26}) = ModelEntry(args..., (;))
+ModelEntry(args::Vararg{Any, 27}) = ModelEntry(args..., nothing, nothing, nothing)
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
@@ -490,7 +599,7 @@ end
 # The n-gram options of `AnviLLM.Lookup` by their llama.cpp flag names with underscores (`spec_ngram_mod_n_match`), and its cache files.
 const LOOKUP_INT_KEYS = Tuple(replace(n[3:end], '-' => '_') for n in LOOKUP_INT_FLAGS)
 const LOOKUP_FILE_KEYS = ("lookup_cache_static", "lookup_cache_dynamic")
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_min", "draft_p_min", "draft_p_cum", "draft_sampling", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", ROPE_OVERRIDE_KEYS...)
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_min", "draft_p_min", "draft_p_cum", "draft_sampling", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", "loops", "loops_max", "loop_kv", ROPE_OVERRIDE_KEYS...)
 # The request fields an override file's `sampling` table sets, and those of them that are counts.
 const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty_last_n", "min_keep")
 const SAMPLING_KEYS = (
@@ -519,7 +628,8 @@ draft head), the n-gram options named as the flags with underscores (`spec_ngram
 `lookup_cache_static` / `lookup_cache_dynamic` (files, relative to the override file's directory; the static one must exist), and
 `ctx_checkpoints`, `checkpoint_min_step` (integers of at least 0) and `cache_ram_mib` (an integer of at least -1), as `--ctx-checkpoints`,
 `--checkpoint-min-step` and `--cache-ram`, and `reasoning_budget` (an integer of at least -1) and `reasoning_budget_message` (a string), as
-`--reasoning-budget` and `--reasoning-budget-message`. Throws `ArgumentError` for other keys, values of the
+`--reasoning-budget` and `--reasoning-budget-message`, and a dory2 model's `loops`, `loops_max` (positive integers) and `loop_kv`
+(`"per_loop"` or `"last_loop"`), as `--loops`, `--loops-max` and `--loop-kv`. Throws `ArgumentError` for other keys, values of the
 wrong type, unknown cache types, and a `draft` or `draft_vocab` file that does not exist.
 """
 function read_override(path::AbstractString)
@@ -535,7 +645,7 @@ function read_override(path::AbstractString)
     end
     haskey(t, "alias") && !(t["alias"] isa String && !isempty(t["alias"])) && bad("alias must be a non-empty string")
     haskey(t, "draft_max") && !(t["draft_max"] isa Integer && t["draft_max"] >= 0) && bad("draft_max must be a non-negative integer (0: no speculation)")
-    for k in ("ctx", "expert_cache_mib")
+    for k in ("ctx", "expert_cache_mib", "loops", "loops_max")
         haskey(t, k) && !(t[k] isa Integer && t[k] >= 1) && bad("$k must be a positive integer")
     end
     if haskey(t, "draft")
@@ -585,6 +695,7 @@ function read_override(path::AbstractString)
     haskey(t, "cache_ram_mib") && !(t["cache_ram_mib"] isa Integer && t["cache_ram_mib"] >= -1) && bad("cache_ram_mib must be an integer of at least -1")
     haskey(t, "reasoning_budget") && !(t["reasoning_budget"] isa Integer && -1 <= t["reasoning_budget"] <= typemax(Int32)) && bad("reasoning_budget must be an integer of at least -1")
     haskey(t, "reasoning_budget_message") && !(t["reasoning_budget_message"] isa String) && bad("reasoning_budget_message must be a string")
+    haskey(t, "loop_kv") && !(t["loop_kv"] in ("per_loop", "last_loop")) && bad("loop_kv must be \"per_loop\" or \"last_loop\"")
     for k in ("cache_type_k", "cache_type_v")
         haskey(t, k) || continue
         t[k] isa String || bad("$k must be a string")
@@ -775,12 +886,19 @@ function discover_models!(
         expert_calibration = get(o, "expert_calibration", nothing)
         entry_cache_ram = Int(get(o, "cache_ram_mib", cache_ram_mib))
         isnothing(err) && (err = host_budget_error(expert_host_mib, entry_cache_ram, host_budget_mib))
+        loops, loops_max, loop_kv = try
+            loop_settings(md, get(o, "loops", nothing), get(o, "loops_max", nothing), haskey(o, "loop_kv") ? Symbol(o["loop_kv"]) : nothing)
+        catch e
+            e isa ArgumentError || rethrow()
+            err = something(err, e.msg)
+            nothing, nothing, nothing
+        end
         expert_options = !isnothing(expert_cache_mib) || expert_static_mib > 0 || expert_host_mib > 0 || !isnothing(expert_calibration)
         if expert_options && isnothing(err) && iszero(expert_bytes(f))
             err = "the expert options need a model with expert tensors; $p has none"
         end
         layout = try
-            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_mapped(draft), draft_max = max(draft_max, lookup_max), head = !isnothing(draft), cache_k, cache_v, expert_cache_mib, expert_static_mib)
+            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_mapped(draft), draft_max = max(draft_max, lookup_max), head = !isnothing(draft), cache_k, cache_v, expert_cache_mib, expert_static_mib, loops_max, loop_kv)
         catch e
             e isa ArgumentError || rethrow()
             println(log, "skipping $p: ", e.msg)
@@ -804,7 +922,7 @@ function discover_models!(
                 trained, layout, sampling, err,
                 cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib, entry_rp, spec_type, lookup_options,
                 Int(get(o, "ctx_checkpoints", ctx_checkpoints)), Int(get(o, "checkpoint_min_step", checkpoint_min_step)), entry_cache_ram,
-                expert_static_mib, expert_host_mib, expert_calibration, draft_options,
+                expert_static_mib, expert_host_mib, expert_calibration, draft_options, loops, loops_max, loop_kv,
             )
         )
         println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
@@ -995,6 +1113,7 @@ function router_models_json(r::Router)
             isnothing(e.expert_cache_mib) || append!(args, ["--expert-cache-mib", string(e.expert_cache_mib)])
             e.expert_static_mib > 0 && append!(args, ["--expert-static-mib", string(e.expert_static_mib)])
             e.expert_host_mib > 0 && append!(args, ["--expert-host-mib", string(e.expert_host_mib)])
+            isnothing(e.loops) || append!(args, ["--loops", string(e.loops), "--loops-max", string(e.loops_max), "--loop-kv", string(e.loop_kv)])
             isnothing(e.expert_calibration) || append!(args, ["--expert-calibration", e.expert_calibration])
             status = obj("value" => value, "args" => args)
             if haskey(r.failed, e.id)
@@ -1062,7 +1181,7 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
     return Engine(
         e.path; ctx, chunk, alias = e.id, lookup, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
         e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.expert_static_mib, e.expert_host_mib, e.expert_calibration, e.rope,
-        e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib, e.draft_options...,
+        e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib, e.loops, e.loops_max, e.loop_kv, e.draft_options...,
     )
 end
 

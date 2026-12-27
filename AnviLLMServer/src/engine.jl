@@ -138,7 +138,8 @@ const DFLASH_P_CUM = 0.2
     Engine(path; ctx = 32768, chunk = 512, alias = nothing, snapshots = 4, draft = nothing, draft_max = 2, draft_min = 0, draft_p_min = nothing, draft_p_cum = nothing, draft_sampling = :greedy, lookup = nothing,
            draft_vocab = nothing, defaults = Dict(), constraint = nothing, fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
            context_shift = false, keep = 0, expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0,
-           expert_calibration = nothing, rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192)
+           expert_calibration = nothing, rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192,
+           loops = nothing, loops_max = nothing, loop_kv = nothing)
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
@@ -193,6 +194,10 @@ reply after a shift is not the reply to the shortened conversation (the shift is
 one-layer models; `AnviLLM.shift_context!`). Models whose caches cannot shift, which llama.cpp
 also refuses (`shift_unsupported`), throw `ArgumentError` at construction; so does a draft head.
 Without `context_shift` a reply ends with `finish_reason` `length` when the state holds `ctx - 1` tokens.
+
+A dory2 model runs its loop `loops` times and holds the loop constants of every count up to `loops_max`, with its recurrent
+attention's caches kept per loop or once (`loop_kv`, `:per_loop` or `:last_loop`); the defaults come from the file
+([`loop_settings`](@ref)). They are an `ArgumentError` for any other architecture, before the model loads.
 
 With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.cpp's `--rope-scaling` and `--yarn-*`
 options scale it (the model and its draft head). As in llama-server, a `ctx` above the training context
@@ -295,6 +300,7 @@ function Engine(
         expert_cache_mib::Union{Nothing, Integer} = nothing, expert_static_mib::Integer = 0, expert_host_mib::Integer = 0,
         expert_calibration::Union{Nothing, AbstractString} = nothing, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
         ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
+        loops::Union{Nothing, Integer} = nothing, loops_max::Union{Nothing, Integer} = nothing, loop_kv::Union{Nothing, Symbol} = nothing,
     )
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
     ctx_checkpoints >= 0 || throw(ArgumentError(lazy"ctx_checkpoints = $ctx_checkpoints must not be negative"))
@@ -317,6 +323,7 @@ function Engine(
     device() # fails before the file is read when no device package is loaded
     f = AnviLLM.read_split_gguf(path)
     md = f.metadata
+    loops, loops_max, loop_kv = loop_settings(md, loops, loops_max, loop_kv)
     ctx = slot_ctx(md, ctx, rope)
     # The state's chunk, which sizes its sliding-window rings and buffers: the requested one, capped on a backend without chunk matmul.
     held_chunk = AnviLLM.state_chunk(AnviLLM.weight_backend(device()), chunk, !isnothing(expert_cache_mib))
@@ -339,7 +346,7 @@ function Engine(
         load_model(
             f, device(); nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration,
             expert_mtp = engine_expert_mtp(f, path, draft, expert_cache_mib), draft_max = max(nspec, 1), mtp_max = draft_max, chunk,
-            draft_vocab = vocab, rope,
+            draft_vocab = vocab, rope, loops, loops_max, loop_kv,
         )
     catch
         foreach(unmap!, offloaded)
@@ -365,7 +372,7 @@ function Engine(
             progress!(false)
         end
         if isnothing(fit_ctx)
-            layout = memory_layout(f; chunk = held_chunk, snapshots, draft = own ? nothing : dfile, draft_max = isnothing(draft) && isnothing(lookup) ? 0 : nspec, head = !isnothing(draft), cache_k, cache_v)
+            layout = memory_layout(f; chunk = held_chunk, snapshots, draft = own ? nothing : dfile, draft_max = isnothing(draft) && isnothing(lookup) ? 0 : nspec, head = !isnothing(draft), cache_k, cache_v, loops_max, loop_kv)
             check_state_fits(layout, ctx, device_free(); margin = MARGIN)
         else
             ctx = slot_ctx(md, Int(fit_ctx()), rope)

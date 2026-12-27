@@ -1544,3 +1544,171 @@ end
     @test AnviLLM.keeps_embedding_on_host(f)
     @test S.memory_layout(f; chunk = 512).weights == S.tensor_bytes(f) - length(GGUFForge.raw_tensor_bytes(f, "token_embd.weight"))
 end
+
+@testitem "memory layout of a dory2 model counts its loop states, KV caches and constants exactly" begin
+    using AnviLLMServer, AnviLLM, GGUFForge
+    const S = AnviLLMServer
+    const KA = AnviLLM.KernelAbstractions
+
+    # A stub device that records every array it places, by identity: the arrays given to it, and those `similar` makes
+    # from the empty array it returns for an empty one, through which the weight loader allocates.
+    struct Recorder{T} <: AbstractVector{T}
+        placed::IdDict{Any, Int}
+    end
+    Base.size(::Recorder) = (0,)
+    Base.similar(r::Recorder, ::Type{T}, dims::Dims) where {T} = (a = zeros(T, dims); r.placed[a] = sizeof(a); a)
+    KA.get_backend(::Recorder) = KA.get_backend(zeros(1))
+    recorder(placed) = x -> isempty(x) ? Recorder{eltype(x)}(placed) : (placed[x] = sizeof(x); x)
+
+    # The objects `x` reaches.
+    function reach!(seen, x)
+        (isbits(x) || x isa Union{Module, Type, Function, Symbol, String}) && return seen
+        haskey(seen, x) && return seen
+        seen[x] = nothing
+        if x isa Array
+            isbitstype(eltype(x)) || foreach(i -> isassigned(x, i) && reach!(seen, x[i]), eachindex(x))
+        else
+            foreach(i -> isdefined(x, i) && reach!(seen, getfield(x, i)), 1:nfields(x))
+        end
+        return seen
+    end
+    # The bytes of the recorded arrays that `root` keeps: those `load_model` frees before it returns are not counted.
+    kept(placed, root) = (seen = reach!(IdDict{Any, Nothing}(), root); sum(b for (a, b) in placed if haskey(seen, a); init = 0))
+
+    caches!(d, c::AnviLLM.KVCache) = (d[c] = nothing; d)
+    caches!(d, x::Union{Tuple, AbstractVector}) = (eltype(x) <: Number || foreach(y -> caches!(d, y), x); d)
+    caches!(d, _) = d
+
+    # The default synthetic model has a loop adapter of rank 32 and input mixing; the second has neither.
+    cases = [(AnviLLM.dory2_synthetic_gguf(), 1:4), (AnviLLM.dory2_synthetic_gguf(; adapter_rank = 0, input_mixing = false), 2:2)]
+    nctx, chunk = 64, 8
+    for (f, counts) in cases
+        md = f.metadata
+        md["tokenizer.ggml.tokens"] = fill("t", 512)
+        p = AnviLLM.dory2_params(md)
+        @test p.pattern == "M*M-*-M"
+        rbytes = 4 * sum(AnviLLM.hdn_state_lengths(p.hdn))
+        for loops_max in counts, loop_kv in (:per_loop, :last_loop)
+            attention, recurrent = S.layer_shapes(md; loops_max, loop_kv)
+            # Block 1 is an input attention layer, block 4 the recurrent one: one cache per loop, or one for every loop.
+            @test length(attention) == (loop_kv === :per_loop ? 1 + loops_max : 2)
+            @test all(==((; hd = p.hd, nh = p.nh, nkv = p.nkv, window = 0)), attention)
+            # Blocks 0 and 6 run once, block 2 once per loop.
+            @test recurrent == fill(rbytes, 2 + loops_max)
+
+            placed = IdDict{Any, Int}()
+            m = load_model(f, recorder(placed); warm = false, loops = 1, loops_max, loop_kv)
+            l = S.memory_layout(f; chunk, snapshots = 0, loops_max, loop_kv)
+            @test l.weights == S.tensor_bytes(f) - S.dory2_host_bytes(f) + S.loop_constant_bytes(f, loops_max)
+            # What the model keeps on the device, but for its step id `ids0`, which no architecture's layout counts.
+            @test kept(placed, m) - sizeof(m.ids0) == l.weights
+            @test kept(placed, m) - sizeof(m.ids0) - (S.tensor_bytes(f) - S.dory2_host_bytes(f)) == S.loop_constant_bytes(f, loops_max)
+
+            sp = IdDict{Any, Int}()
+            st = ModelState(with_loops(m, loops_max), recorder(sp); nctx, chunk)
+            @test sum(recurrent) == AnviLLM.trail_bytes((st.states, st.aux), 1)
+            kv = sum(c -> sizeof(c.k) + sizeof(c.v), keys(caches!(IdDict{Any, Nothing}(), st.states)))
+            pp, _ = S.state_layout(attention, recurrent, chunk, 1)
+            # `state_layout` counts the attention scores scratch as `slope` per position and `T` more.
+            a = attention[1]
+            T = S.scores_bytes(a, 2AnviLLM.ATTN_CHUNK) - S.scores_bytes(a, AnviLLM.ATTN_CHUNK)
+            slope = cld(T, AnviLLM.ATTN_CHUNK)
+            @test kv == nctx * (pp - slope)
+            scores = sizeof(st.buf.ia_scores)
+            @test scores <= nctx * slope + T
+            # Every other buffer the state places is within the scratch estimate.
+            @test S.scratch_bytes(md, chunk, 0) >= sum(values(sp)) - kv - sum(recurrent) - scores
+            release!(st)
+            release!(m)
+        end
+    end
+end
+
+@testitem "--loops, --loops-max and --loop-kv parse, default from the file, and are refused for other architectures" setup = [RouterFiles] begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+    using .RouterFiles: qwen_file, write_toml
+
+    _, o = S.parse_serve_args(["m.gguf", "--loops", "2", "--loops-max=3", "--loop-kv", "last_loop"])
+    @test (o[:loops], o[:loops_max], o[:loop_kv]) == (2, 3, :last_loop)
+    @test !any(k -> haskey(S.parse_serve_args(["m.gguf"])[2], k), (:loops, :loops_max, :loop_kv))
+    @test_throws "--loops needs a positive integer" S.parse_serve_args(["m.gguf", "--loops", "0"])
+    @test_throws "--loops-max needs a positive integer" S.parse_serve_args(["m.gguf", "--loops-max", "two"])
+    @test_throws "--loop-kv needs per_loop or last_loop" S.parse_serve_args(["m.gguf", "--loop-kv", "every_loop"])
+    for flag in ("--loops", "--loops-max", "--loop-kv")
+        @test_throws "$flag applies to one model" S.parse_serve_args(["--models-dir", "d", flag, flag == "--loop-kv" ? "per_loop" : "2"])
+    end
+
+    # The defaults: the file's num_loops, then --loops, then the file's recurrent_kv_cache_mode.
+    g = AnviLLM.dory2_synthetic_gguf(; loops = 3, kv_mode = "last_loop")
+    md = g.metadata
+    @test S.loop_settings(md, nothing, nothing, nothing) == (3, 3, :last_loop)
+    @test S.loop_settings(md, 2, nothing, nothing) == (2, 2, :last_loop)
+    @test S.loop_settings(md, nothing, 4, :per_loop) == (3, 4, :per_loop)
+    # A message names what was given, and where a defaulted value comes from.
+    @test_throws "loops = 3 (the file's dory2.num_loops) exceeds loops_max = 2" S.loop_settings(md, nothing, 2, nothing)
+    @test_throws "loops = 3 exceeds loops_max = 2" S.loop_settings(md, 3, 2, nothing)
+    @test_throws "loops = 5 is outside 1:4 (dory2.loop_conditioning.max_loops)" S.loop_settings(md, 5, nothing, nothing)
+    @test_throws "loops = 0 is outside 1:4" S.loop_settings(md, 0, 1, nothing)
+    @test_throws "loops_max = 0 is outside 1:4" S.loop_settings(md, 1, 0, nothing)
+    @test_throws "loops_max = 5 is outside 1:4 (dory2.loop_conditioning.max_loops)" S.loop_settings(md, 1, 5, nothing)
+    # Without the keywords, a layout is sized as `load_model` loads: for the file's max_loops and recurrent_kv_cache_mode.
+    g.metadata["tokenizer.ggml.tokens"] = fill("t", 512)
+    @test S.layer_shapes(md) == S.layer_shapes(md; loops_max = 4, loop_kv = :last_loop)
+    @test S.memory_layout(g) == S.memory_layout(g; loops_max = 4, loop_kv = :last_loop)
+    @test_throws "loop_kv must be per_loop or last_loop" S.loop_settings(md, nothing, nothing, :every_loop)
+    q = AnviLLM.qwen4exp_synthetic()
+    q.metadata["tokenizer.ggml.tokens"] = fill("t", 512)
+    @test S.loop_settings(q.metadata, nothing, nothing, nothing) === (nothing, nothing, nothing)
+    for (loops, loops_max, loop_kv) in ((2, nothing, nothing), (nothing, 2, nothing), (nothing, nothing, :per_loop))
+        @test_throws "apply to dory2 models; the architecture is qwen4exp" S.loop_settings(q.metadata, loops, loops_max, loop_kv)
+    end
+    @test_throws "apply to dory2 models" S.memory_layout(q; loops_max = 2)
+    @test_throws "apply to dory2 models" S.memory_layout(q; loop_kv = :per_loop)
+
+    mktempdir() do dir
+        # serve's engine refuses them before it loads the model.
+        qwen_file(joinpath(dir, "Q.gguf"))
+        saved = S.DEVICE[]
+        try
+            S.DEVICE[] = Array
+            @test_throws "apply to dory2 models; the architecture is qwen35" S.Engine(joinpath(dir, "Q.gguf"); loops = 2)
+        finally
+            S.DEVICE[] = saved
+        end
+
+        # Override files: the keys of a dory2 model reach its entry and its layout; on another model they are an error.
+        g.metadata["tokenizer.ggml.tokens"] = fill("t", 512)
+        g.metadata["tokenizer.chat_template"] = "{{ messages }}"
+        for name in ("D", "E", "F", "G")
+            AnviLLM.write_synthetic_gguf(joinpath(dir, "$name.gguf"), g)
+        end
+        write_toml(joinpath(dir, "D.anvillm.toml"), Dict("loops" => 2, "loops_max" => 4, "loop_kv" => "per_loop"))
+        write_toml(joinpath(dir, "F.anvillm.toml"), Dict("loops" => 0))
+        write_toml(joinpath(dir, "G.anvillm.toml"), Dict("loop_kv" => "every_loop"))
+        write_toml(joinpath(dir, "Q.anvillm.toml"), Dict("loops_max" => 2))
+        # A file whose metadata asks for input mixing but which lacks its tensors is skipped, naming the tensor.
+        h = AnviLLM.dory2_synthetic_gguf(; input_mixing = false)
+        h.metadata["dory2.loop_input_mixing"] = true
+        @test_throws "the file lacks the tensor loop_input_mix.weight" S.dory2_host_bytes(h)
+        merge!(h.metadata, Dict("tokenizer.ggml.tokens" => fill("t", 512), "tokenizer.chat_template" => "{{ messages }}"))
+        AnviLLM.write_synthetic_gguf(joinpath(dir, "H.gguf"), h)
+        log = IOBuffer()
+        entries = Dict(e.id => e for e in S.discover_models(dir; log))
+        @test !haskey(entries, "H") && occursin("the file lacks the tensor loop_input_mix.weight", String(take!(log)))
+        d, e = entries["D"], entries["E"]
+        @test (d.loops, d.loops_max, d.loop_kv) == (2, 4, :per_loop) && isnothing(d.error)
+        @test d.layout == S.memory_layout(g; loops_max = 4, loop_kv = :per_loop)
+        @test (e.loops, e.loops_max, e.loop_kv) == (3, 3, :last_loop) && isnothing(e.error)
+        @test e.layout == S.memory_layout(g; loops_max = 3, loop_kv = :last_loop)
+        @test occursin("loops must be a positive integer", entries["F"].error)
+        @test occursin("loop_kv must be \"per_loop\" or \"last_loop\"", entries["G"].error)
+        @test occursin("apply to dory2 models; the architecture is qwen35", entries["Q"].error)
+        @test isnothing(entries["Q"].loops)
+        # /models lists a dory2 model's loop settings with its args.
+        listed = Dict(m["id"] => m["status"]["args"] for m in S.router_models_json(S.Router(collect(values(entries)), identity; log = devnull))["data"])
+        @test ["--loops", "2", "--loops-max", "4", "--loop-kv", "per_loop"] ⊆ listed["D"]
+        @test ["--loops", "3", "--loops-max", "3", "--loop-kv", "last_loop"] ⊆ listed["E"]
+        @test !("--loops" in listed["Q"])
+    end
+end
