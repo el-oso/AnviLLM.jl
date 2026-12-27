@@ -554,6 +554,9 @@ The key under which `build_state` gives blocks one shared state: blocks with equ
 """
 state_key(::Any) = nothing
 
+# Throws when a model's host part does not own the weights `release!` would free.
+check_release(::Any) = nothing
+
 # Where the next step's first operation writes: `buf.y` for a block, the logits for the
 # output head.
 head_output(st::ModelState, s::Sublayer) = view(st.buf.y, 1:rows(head(s)))
@@ -982,9 +985,11 @@ end
 
 Frees the device memory of `m`'s weights now, instead of when the garbage collector
 finalizes them; `m`, and anything sharing its weights (a draft head loaded with `m` as its
-target), must not be used afterwards.
+target), must not be used afterwards. A model that shares another's weights and does not own them
+(`with_loops`) refuses with an `ArgumentError`.
 """
 function release!(m::Model)
+    check_release(m.host)
     backend = get_backend(m.ids0)
     free_reachable!(m, IdSet{Any}())
     settle_frees!(backend)

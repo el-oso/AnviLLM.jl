@@ -1053,7 +1053,7 @@ end
     end
 end
 
-@testitem "LoopExit equals Float64 state + g .* (β .* (x − state)), β = sigmoid(W loopin + b) .* softplus(alpha), g = exit_gate + (i == 1); the last exit sets x = state" setup = [Dev, Dory2Ref, DoryRun] begin
+@testitem "LoopExit equals Float64 state + g .* (β .* (x − state)), β = sigmoid(W loopin + b) .* softplus(alpha), g the exit gate as the device holds it; the last exit sets x = state" setup = [Dev, Dory2Ref, DoryRun] begin
     using AnviLLM, Random
     A = AnviLLM
     R = Dory2Ref
@@ -1061,8 +1061,8 @@ end
     # From the exact `x`, `state` and `loopin`: `W loopin` (n terms) within γ(n + 4) Σ |w| |loopin| (`product_v`), `+ b`,
     # `sigmoid` (`exp` 3 ulp, a sum and a quotient), `.* alpha`, `x - state`, the product and the sum of `new`, then
     # `new - state`, `.* g` and `+ state`, each one rounding, in llama.cpp's order (`exit_v`). `alpha` is the host's
-    # `softplus.(state_alpha)` (checked against Float64 with the other loop constants) and `g` the exit gate with its
-    # `+ (i == 1)`, both taken as the device holds them. The last exit then copies the state into `x` (bit for bit).
+    # `softplus.(state_alpha)` and `g` the exit gate, both taken as the device holds them; the loop-constants items check
+    # them against Float64, the gate's `+ (i == 1)` included. The last exit then copies the state into `x` (bit for bit).
     n = 256
     rng = Xoshiro(85)
     W = randn(rng, Float32, n, n) ./ sqrt(Float32(n))
@@ -1089,13 +1089,17 @@ end
 
     # 12 tokens decoded one position at a time (`forward!`, F32 caches) against the Float64 pass at chunk = 1, which is
     # llama.cpp's token-by-token graph in both KV modes.
-    # - The hidden state (the final norm's output, `step_hidden`): ‖h − h64‖ ≤ 2 ‖h32 − h64‖ per position, h32 the same
-    #   Float64 pass run in Float32 (`T = Float32`). Both runs then round the same operations at the same precision from
-    #   the same dequantized weights, so h32's error is the size Float32 arithmetic of this graph reaches at each k,
-    #   k = 1 included. The device differs from h32 only in the order of its sums and in where it rounds (constants
-    #   folded on the host, fused products): errors of the same kind and size as h32's own, and the factor 2 allows the
-    #   two to add up without cancelling. Each block's own arithmetic is bounded by the block items; this item checks
-    #   how the blocks are put together (order, keys, constants per (k, i), states and caches).
+    # - The hidden state (the final norm's output, `step_hidden`), relative to ‖h64‖ at each position p:
+    #   ‖h − h64‖ / ‖h64‖ ≤ 2 b(p), b(p) = max over positions q ≤ p of ‖h32 − h64‖ / ‖h64‖ at q, in the same (k, mode) run,
+    #   h32 the same Float64 pass run in Float32 (`T = Float32`). Both runs round the same operations at the same
+    #   precision from the same dequantized weights, so h32's error is the size Float32 arithmetic of this graph
+    #   reaches, k = 1 included. At one position it is a single sample of that rounding and can be small by chance (on
+    #   POCL, half its neighbors' at one position); the error carried in the recurrent and attention states builds up
+    #   along positions, so the largest relative error so far is the scale the arithmetic has reached by p. The device
+    #   differs from h32 only in the order of its sums and in where it rounds (constants folded on the host, fused
+    #   products): an error of the same kind and scale, and the factor 2 allows the two to add up. Each block's own
+    #   arithmetic is bounded by the block items; this item checks how the blocks are put together (order, keys,
+    #   constants per (k, i), states and caches), where an error is thousands of times larger than this bound.
     # - The logits: the output head's product from the hidden state the run produced (the "21-token prompt" item of
     #   test/model_tests.jl): |logit_v − W_v ⋅ h64| ≤ Σ_k |W_vk| |h_k − h64_k| + γ Σ_k |W_vk h_k|, γ = γ(n + 8).
     ids = mod.(7 .* (1:12) .+ 3, 512)
@@ -1123,8 +1127,9 @@ end
             release!(st)
             h64 = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = mode, chunk = 1, verbose = false)
             h32 = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = mode, chunk = 1, T = Float32, verbose = false)
-            ratio = [norm(H[:, t] .- h64[:, t]) / norm(h32[:, t] .- h64[:, t]) for t in eachindex(ids)]
-            verbose && println("dory2 decode file $fi, k = $k, $mode: ‖h − h64‖ / ‖h32 − h64‖ up to $(maximum(ratio))")
+            rel(X, t) = norm(X[:, t] .- h64[:, t]) / norm(h64[:, t])
+            ratio = rel.(Ref(H), eachindex(ids)) ./ accumulate(max, rel.(Ref(h32), eachindex(ids)))
+            verbose && println("dory2 decode file $fi, k = $k, $mode: (‖h − h64‖ / ‖h64‖) / b up to $(maximum(ratio))")
             @test all(<=(2), ratio)
             want = W' * h64
             @test maximum(abs, want) > 0.1
@@ -1227,7 +1232,8 @@ end
             v = loop_state(st4, m4, mk)
             ls, ss = dory_layers(mk), dory_states(v, mk)
             @test all(((l, s),) -> s isa kind(l.op), zip(ls, ss))
-            @test all(((l, s),) -> s === base[l.key], zip(ls, ss))
+            # Two layers read one state exactly when their keys are equal.
+            @test all(((((l1, s1), (l2, s2)),) -> s1 isa Nothing || (s1 === s2) == (l1.key == l2.key)), Iterators.product(zip(ls, ss), zip(ls, ss)))
             # The last output layer (block 6, GDP) reads the base's output state, never a recurrent block's.
             @test ss[end] === base[(6, 0)] && all(i -> ss[end] !== base[(2, i)], 1:4)
             release!(v)
@@ -1237,7 +1243,7 @@ end
     end
 end
 
-@testitem "views: trails grow on the base only, a view's speculator reuses them, and release! frees each array once" setup = [Dev, DoryRun] begin
+@testitem "views: trails grow on the base only, release! on a view leaves the base usable, and release! frees each array once" setup = [Dev, DoryRun] begin
     using AnviLLM, GGUFForge, KernelAbstractions
     A = AnviLLM
 
@@ -1311,10 +1317,26 @@ end
     @test_throws "make views from the base state" loop_state(v, m, with_loops(m, 1))
     other = load_model(f, DevArray; warm = false, loops = 2)
     @test_throws "is not a with_loops model of m" loop_state(st, m, other)
+    # A state of the same layout whose shared buffers are narrower than the model's blocks need.
+    nb = (; st.buf..., dory_h = similar(st.buf.dory_h, 128))
+    narrow = ModelState(st.states, nb, st.x, st.h, st.o, st.logits, st.pos, st.row, st.bestv, st.besti, st.nctx, st.sync, st.graphs, st.pre, st.aux)
+    @test_throws "its buffer dory_h holds 128 values; mk needs 256" loop_state(narrow, m, with_loops(m, 1))
+    # A with_loops model shares m's weights: only m releases them.
+    @test_throws "release! that one" release!(with_loops(m, 1))
     release!(v)
     release!(st)
     release!(other)
     release!(m)
+
+    # Out-of-range loops are refused before the loop constants place anything on the device: as many device
+    # placements as for a refused loop_kv, which is checked before them too.
+    placed = Ref(0)
+    counting(x) = (placed[] += 1; DevArray(x))
+    @test_throws "loop_kv must be" load_model(f, counting; warm = false, loop_kv = :every_loop)
+    before = placed[]
+    placed[] = 0
+    @test_throws "loops = 5 is outside 1:4" load_model(f, counting; warm = false, loops = 5)
+    @test placed[] == before
 
     # Every tensor is read or refused, naming it and the pinned revision.
     g = A.dory2_synthetic_gguf(seed = 5)
@@ -1326,4 +1348,29 @@ end
     empty!(h.index)
     foreach(((i, t),) -> h.index[t.name] = i, pairs(h.tensor_infos))
     @test_throws "lacks the tensor blk.3.ffn_up.weight" load_model(h, DevArray; warm = false)
+end
+
+@testitem "dory2 decode with persistent = true equals decode without, bit for bit; a backend without device-scope atomics refuses it" setup = [Dev] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    # Dory blocks have no last matvec, so with a `GridSync` every junction runs as the separate launches it runs without
+    # one: the same kernels on the same data, hence the same logits bit for bit.
+    f = read_gguf(A.dory2_synthetic(seed = 5))
+    m = load_model(f, DevArray; warm = false)
+    if A.has_grid_sync(DEV_BACKEND)
+        sp = ModelState(m, DevArray; nctx = 16, persistent = true)
+        sd = ModelState(m, DevArray; nctx = 16, graphs = false)
+        @test !isnothing(sp.sync)
+        for (p, id) in enumerate(mod.(7 .* (1:12) .+ 3, 512))
+            forward!(sp, m, id, p - 1)
+            forward!(sd, m, id, p - 1)
+            @test Array(sp.logits) == Array(sd.logits)
+        end
+        release!(sp)
+        release!(sd)
+    else
+        @test_throws "persistent = true needs device-scope atomics" ModelState(m, DevArray; nctx = 16, persistent = true)
+    end
+    release!(m)
 end

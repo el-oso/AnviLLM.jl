@@ -295,18 +295,23 @@ end
     DoryLoops
 
 The host part of a dory2 [`Model`](@ref): `layers[k]`, the layer list of each loop count `k` up to `loops_max`, which
-share the physical blocks' ops and weights and hold the loop constants of `k`; the model's own count `loops`; and
-`kv_mode`. [`with_loops`](@ref) makes the model of another count from it.
+share the physical blocks' ops and weights and hold the loop constants of `k`; the model's own count `loops`;
+`kv_mode`; and `base`, whether the model owns the weights (the recipe's model does, a [`with_loops`](@ref) model
+does not).
 """
 struct DoryLoops
     layers::Vector{Vector{Any}}
     loops::Int
     kv_mode::Symbol
+    base::Bool
 end
 
 check_state!(::DoryLoops, nctx) = nothing
 before_step!(::DoryLoops, st, m, pos, token) = nothing
 make_aux(::DoryLoops, m, to_device, nctx) = nothing
+
+check_release(h::DoryLoops) =
+    h.base || throw(ArgumentError("this model is a with_loops model and shares the weights of the model it was made from: release! that one"))
 
 dory_loops(m::Model) = m.host isa DoryLoops ? m.host : throw(ArgumentError("with_loops needs a dory2 model; this model's host part is $(typeof(m.host))"))
 
@@ -326,14 +331,15 @@ loop_kv(m::Model) = dory_loops(m).kv_mode
     with_loops(m::Model, k::Integer) -> Model
 
 The dory2 model `m` with its recurrent blocks run `k` times: the same weights and loop constants (nothing is placed
-on the device), `k` from 1 to `max_loops(m)`, else an `ArgumentError`.
+on the device), `k` from 1 to `max_loops(m)`, else an `ArgumentError`. The result shares `m`'s weights and does not
+own them: `release!` on it throws, and `release!(m)` frees them for both, after which neither may be used.
 """
 function with_loops(m::Model, k::Integer)
     h = dory_loops(m)
     k in eachindex(h.layers) || throw(ArgumentError(lazy"loops = $k is outside 1:$(length(h.layers))"))  # noidiom
     return Model(
         h.layers[k]; embed = m.embed, embed_scale = m.embed_scale, embed_norm = m.embed_norm, output = m.output, eps = m.eps,
-        ids0 = m.ids0, host = DoryLoops(h.layers, Int(k), h.kv_mode),
+        ids0 = m.ids0, host = DoryLoops(h.layers, Int(k), h.kv_mode, false),
     )
 end
 
@@ -383,6 +389,18 @@ function loop_state(st::ModelState, m::Model, mk::Model)
         return keyed[key]
     end
     states = map(layers -> [map(s -> lookup(s.block), layer) for layer in layers], mk.kinds)
+    # The shared buffers must be as wide as mk's blocks need: a state of another file with the same layout and another
+    # width passes the checks above.
+    width(name, have, need) = have >= need || throw(ArgumentError(lazy"st was not built for m: its $name holds $have values; mk needs $need"))
+    for (layers, ss) in zip(mk.kinds, states), (layer, ls) in zip(layers, ss), (s, x) in zip(layer, ls)
+        for (name, spec) in pairs(buffers(s.block, x))
+            need = spec isa Integer ? Int(spec) : Int(spec[2])
+            hasproperty(st.buf, name) || throw(ArgumentError(lazy"st was not built for m: it has no buffer $name"))
+            width("buffer $name", length(getproperty(st.buf, name)), need)
+        end
+    end
+    width("x", length(st.x), mk.streams * mk.nembd)
+    width("logits", length(st.logits), mk.output.w.M)
     graphs = isnothing(st.graphs) ? nothing : StepGraphs(mk, get_backend(mk.ids0))
     return ModelState(
         states, st.buf, st.x, st.h, st.o, st.logits, st.pos, st.row, st.bestv, st.besti, st.nctx, st.sync, graphs, st.pre, LoopView(st),
@@ -404,6 +422,8 @@ function release!(st::LoopViewState)
         exec, r.exec = r.exec, nothing
         isnothing(exec) || finalize(exec)
     end
+    # A destroyed graph may give device memory back to the backend, where a later upload can land.
+    settle_frees!(get_backend(st.x))
     return nothing
 end
 
@@ -424,8 +444,8 @@ function recipe(::Val{:dory2}, f::GGUFForge.GGUFFile, to_device)
     loops = something(opts.loops, p.loops_default)
     kv_mode = something(opts.loop_kv, p.kv_mode)
     kv_mode in (:per_loop, :last_loop) || throw(ArgumentError(lazy"loop_kv must be :per_loop or :last_loop, not $(repr(kv_mode))"))
-    c = loop_constants(f, p, loops_max, to_device)
     1 <= loops <= loops_max || throw(ArgumentError(lazy"loops = $loops is outside 1:$loops_max"))
+    c = loop_constants(f, p, loops_max, to_device)
 
     used = Set{String}()
     tensor(name) = (haskey(f.index, name) || dory2_fail("the file lacks the tensor $name"); push!(used, name); name)
@@ -505,7 +525,7 @@ function recipe(::Val{:dory2}, f::GGUFForge.GGUFFile, to_device)
     isempty(unread) || dory2_fail("the file has tensors that the dory2 recipe does not read: $(join(first(unread, 8), ", "))$(length(unread) > 8 ? ", ..." : "")")
     return Model(
         layers[loops]; embed = embd, embed_scale = 1, output, eps = p.eps, ids0 = to_device(Int32[0]),
-        host = DoryLoops(layers, loops, kv_mode),
+        host = DoryLoops(layers, loops, kv_mode, true),
     )
 end
 
