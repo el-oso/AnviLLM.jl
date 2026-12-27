@@ -10,6 +10,7 @@ Master when the `dory2` branch was made: `1761faf`. Reference: llama.cpp PR #327
 | `fetch.sh [DIR]` | curl download of the BF16 GGUF (resumable), size and sha256 check |
 | `quantize.jl BF16 OUT_DIR [LLAMA_QUANTIZE]` | Q8_0 and Q4_K_M through `GGUFForge.quantize`, `AnviLLM.check_formats`, per-type and per-tensor listing |
 | `galen_test.sh FILE_REGEX NAME_REGEX TIMEOUT_S LOG` | filtered `Pkg.test` through `gpu_safe.sh` |
+| `f64_vs_llamacpp.jl MODEL OUTDIR` | the Float64 pass against llama.cpp's graph (`dump_llamacpp.cpp`, built into OUTDIR) on the CPU, 64 tokens of each prompt, k = 1..4 and both KV modes |
 
 Files in `~/Documents/claude/models/dory2/` (`SHA256SUMS` in the parent holds the BF16 line):
 
@@ -92,3 +93,22 @@ gated delta net (the log level shows no per-op placement), so whether any op run
 combining marks). The BF16 file has `tokenizer.ggml.pre = pixtral` and no BOS (`add_bos = false`); all seven texts give equal ids.
 Estimate 100 s (60 s cold precompile of `AnviLLM` as in the Task 2 job, 40 s for loading and seven `llama-tokenize` runs;
 `bench/nano/tokenize_check.jl` has no recorded time), timeout 125 s; measured 53 s (xcjob 20261226-215434-1751396).
+
+## Float64 pass against llama.cpp
+
+`julia --threads=12 --project=bench bench/dory2/f64_vs_llamacpp.jl MODEL OUTDIR`, as an xcjob `--timing` job inside a
+`MemoryMax=20G` scope, with `ANVILLM_LIBGGML_BASE` set to `build-cpu/bin/libggml-base.so` and 12 llama.cpp threads.
+Q8_0, one ubatch of 64 (xcjob 20261227-050736-1983502): all 48 configurations pass; the largest B at a disagreeing
+position is 0.43, the largest Float64 gap 0.12; 20 positions disagree in all. B over all positions reaches 1.32 (6 positions
+above 1, all where the argmax agrees). The relative error of the final norm is 9.7e-3 to 1.7e-2, of `h_in`
+(layer 13) 2.0e-3 to 2.5e-3. With one ubatch, last_loop gives the same numbers as per_loop on both sides.
+
+| Run | Estimate / timeout | Timed part |
+|---|---|---|
+| Q8_0, k = 1, per_loop, one prompt | 94 s / 118 s | 51 s (44.6 s for the configuration) |
+| Q8_0, all 48 configurations | 2172 s / 2715 s | 2176 s |
+| Q8_0, `F64CPP_UBATCH=16`, k = 2 and 4, both modes, two prompts (all pass) | 1552 s / 1940 s | 1433 s |
+| Q4_K_M, k = 4, last_loop, six prompts | 379 s / 474 s | 400 s |
+
+Q4_K_M fails 3 of 6 prompts on B alone: B = 1.01, 1.13, 1.19 at single positions whose Float64 gap is at most 0.09;
+its error at `h_in` is 4.8e-3 to 5.2e-3, about 2.4 times Q8_0's.
