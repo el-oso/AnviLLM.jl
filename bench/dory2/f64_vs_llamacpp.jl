@@ -50,13 +50,15 @@ function read_dump(path, rows, cols)
     end
 end
 
-# All logits (row i is token i - 1) of the columns of `H`, `output.weight` 8192 rows at a time.
+# All logits (row i is token i - 1) of the columns of `H`: `output.weight`, or the tied `token_embd.weight`, 8192
+# rows at a time.
 function logits(f, H)
-    vocab = f.tensor_infos[f.index["output.weight"]].dims[2]
+    head = haskey(f.index, "output.weight") ? "output.weight" : "token_embd.weight"
+    vocab = f.tensor_infos[f.index[head]].dims[2]
     L = Matrix{Float64}(undef, vocab, size(H, 2))
     for r0 in 0:8192:(vocab - 1)
         rows = r0:min(r0 + 8191, vocab - 1)
-        L[rows .+ 1, :] = F64Dory2.weight_rows(f, "output.weight", rows)' * H
+        L[rows .+ 1, :] = F64Dory2.weight_rows(f, head, rows)' * H
     end
     return L
 end
@@ -87,15 +89,15 @@ function main(model, outdir)
         seams = vcat(d.ninput - 1, [d.ninput - 1 + d.nrec * i for i in 1:k], last)
         for p in prompts
             t0 = time()
-            dir = mktempdir(outdir)
+            dir = mktempdir(outdir; cleanup = false)
             idfile = joinpath(dir, "ids.txt")
             write(idfile, join(ids[p], '\n') * "\n")
             N = length(ids[p])
-            log = joinpath(dir, "llama.log")
+            log, out = joinpath(dir, "llama.log"), joinpath(dir, "llama.out")
             cmd = `$dumper $model $idfile $dir $(join(seams, ',')) $ubatch $threads --override-kv dory2.num_loops=int:$k --override-kv dory2.recurrent_kv_cache_mode=str:$mode`
-            ok = success(pipeline(cmd; stdout = log, stderr = log))
+            ok = success(pipeline(cmd; stdout = out, stderr = log))
             text = read(log, String)
-            ok || error("dump_llamacpp failed for $p, k = $k, $mode:\n$text")
+            ok || error("dump_llamacpp failed for $p, k = $k, $mode (files kept in $dir):\n", read(out, String), text)
             for key in ("dory2.num_loops", "dory2.recurrent_kv_cache_mode")
                 occursin(Regex("Using metadata override.*'$key'"), text) || error("llama.cpp's log does not show the override of $key:\n$text")
             end
@@ -131,7 +133,7 @@ function main(model, outdir)
                 join(["$il:" * @sprintf("%.3e", r) for (il, r) in zip(seams, rel)], " "), rel_norm, t_cpp, t_f64, time() - t0
             )
             flush(stdout)
-            rm(dir; recursive = true)
+            isempty(bad) ? rm(dir; recursive = true) : println("  dumps and llama.cpp's log kept in ", dir)
         end
     end
     isempty(fails) || error("positions where llama.cpp leaves the Float64 path beyond its bound: ", join(fails, "; "))
