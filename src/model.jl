@@ -429,6 +429,8 @@ function (t::Tracked)(x)
     return note!(t, t.to_device(x))
 end
 untracked(t::Tracked) = t.to_device
+# A loader keeps what it places (`allocated`) and, deferred, copies weights only later.
+untracked(l::WeightLoader) = untracked(l.to_device)
 weight_backend(t::Tracked) = weight_backend(t.to_device)
 untracked(to_device) = to_device
 note!(t::Tracked, a) = (push!(t.held, a); a)

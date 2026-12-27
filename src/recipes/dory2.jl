@@ -216,68 +216,78 @@ end
 @strict_exempt :noalloc dory2_embedding reason = "builds the conditioning input once at load"
 
 # `W x + b` of the tensors `name.weight` and `name.bias` of `f` for each `x` of `xs`, the products by `matvec!` on the
-# device; the weight is freed before it returns.
+# device; what it places on the device is freed before it returns or throws.
 function dory2_linear(f::GGUFForge.GGUFFile, name, xs, to_device, ids)
     b = float_tensor(f, name * ".bias")
+    K, M = tensor_layout(f, name * ".weight")[4:5]
+    (M == length(b) && all(v -> length(v) == K, xs)) ||
+        dory2_fail("$name.weight takes $K values to $M, its bias has $(length(b)) and its input $(length(first(xs)))")
     w = QWeight(f, name * ".weight", to_device)
-    x, y = to_device(zeros(Float32, w.K)), to_device(zeros(Float32, w.M))
+    held = Any[w.data]
     try
-        (w.M == length(b) && all(v -> length(v) == w.K, xs)) ||
-            dory2_fail("$name.weight takes $(w.K) values to $(w.M), its bias has $(length(b)) and its input $(length(first(xs)))")
+        x = to_device(zeros(Float32, K))
+        push!(held, x)
+        y = to_device(zeros(Float32, M))
+        push!(held, y)
         return [(copyto!(x, v); matvec!(y, w, x, ids); Array(y) .+ b) for v in xs]
     finally
-        foreach(free_arrays!, (w.data, x, y))
-        settle_frees!(get_backend(x))
+        foreach(free_arrays!, held)
+        settle_frees!(get_backend(w.data))
     end
 end
-@strict_exempt dory2_linear reason = "runs once at load; the weight's format comes from the file"
+@strict_exempt :typestable :noalloc dory2_linear reason = "runs once at load; the weight's format comes from the file"
 
 """
     loop_constants(f::GGUFForge.GGUFFile, p::Dory2Params, loops_max, to_device) -> LoopConstants
 
 The [`LoopConstants`](@ref) of the dory2 file `f` for `k` = 1 to `loops_max` loops. The conditions are computed in
-`Float32` as llama.cpp's `build_condition` computes them, the products by `matvec!` with each weight uploaded by
-`to_device` and freed after its use; only the host values are kept. A `loops_max` above the file's
-`dory2.loop_conditioning.max_loops` is an `ArgumentError`.
+`Float32` as llama.cpp's `build_condition` computes them, the products by `matvec!` with each weight placed on the device
+by `untracked(to_device)` and freed after its use, also when it throws; only the host values are kept. A `loops_max`
+above the file's `dory2.loop_conditioning.max_loops` is an `ArgumentError`.
 """
 function loop_constants(f::GGUFForge.GGUFFile, p::Dory2Params, loops_max::Integer, to_device)
     loops_max >= 1 || throw(ArgumentError(lazy"loops_max = $loops_max must be at least 1"))
     loops_max <= p.max_loops || throw(ArgumentError(lazy"loops_max = $loops_max exceeds dory2.loop_conditioning.max_loops = $(p.max_loops)"))
+    # Every array placed here is freed here, so none goes to a `Tracked` or `WeightLoader` to free again on a failed
+    # load, and a deferred loader's copy, made after the products, is never waited for.
+    dev = untracked(to_device)
     # Loop `i` of `k` is entry `k (k - 1) / 2 + i` of `loops`.
     loops = [(k, i) for k in 1:loops_max for i in 1:k]
     nest(v) = [v[(k * (k - 1)) ÷ 2 .+ (1:k)] for k in 1:loops_max]
     E = [dory2_embedding(p.ncond, k, i, p.max_loops) for (k, i) in loops]
-    ids = to_device(Int32[0])
-    linear(name, xs) = dory2_linear(f, name, xs, to_device, ids)
-    cond = linear("loop_cond_down", [silu.(h) for h in linear("loop_cond_up", E)])
+    ids = dev(Int32[0])
+    try
+        linear(name, xs) = dory2_linear(f, name, xs, dev, ids)
+        cond = linear("loop_cond_down", [silu.(h) for h in linear("loop_cond_up", E)])
 
-    rec = p.ninput:(p.ninput + p.nrec - 1)
-    out = (p.ninput + p.nrec):(p.ninput + p.nrec + p.nout - 1)
-    lastloop = [j for (j, (k, i)) in pairs(loops) if i == k]
-    function per_block(head, offset)
-        d = [Dict{Int, Vector{Float32}}() for _ in loops]
-        for q in rec, (j, y) in zip(eachindex(loops), linear("blk.$q.$head", cond))
-            d[j][q] = y .+ offset
+        rec = p.ninput:(p.ninput + p.nrec - 1)
+        out = (p.ninput + p.nrec):(p.ninput + p.nrec + p.nout - 1)
+        lastloop = [j for (j, (k, i)) in pairs(loops) if i == k]
+        function per_block(head, offset)
+            d = [Dict{Int, Vector{Float32}}() for _ in loops]
+            for q in rec, (j, y) in zip(eachindex(loops), linear("blk.$q.$head", cond))
+                d[j][q] = y .+ offset
+            end
+            for q in out, (j, y) in zip(lastloop, linear("blk.$q.$head", cond[lastloop]))
+                d[j][q] = y .+ offset
+            end
+            return nest(d)
         end
-        for q in out, (j, y) in zip(lastloop, linear("blk.$q.$head", cond[lastloop]))
-            d[j][q] = y .+ offset
-        end
-        return nest(d)
+        per_loop(name, offset = 0.0f0) = nest([y .+ offset for y in linear(name, cond)])
+        exit_gate = nest([y .+ Float32(i == 1) for (y, (k, i)) in zip(linear("loop_exit_gate", cond), loops)])
+        return LoopConstants(
+            nest(cond), per_block("loop_gamma", 1.0f0), per_block("loop_beta", 0.0f0), per_block("loop_gate", 1.0f0),
+            iszero(p.adapter_rank) ? nothing : per_block("loop_adapter_gate", 0.0f0),
+            per_loop("loop_entry_gamma", 1.0f0), per_loop("loop_entry_beta"),
+            p.input_mixing ? per_loop("loop_input_mix") : nothing, exit_gate,
+            softplus.(float_tensor(f, "state_alpha.weight")),
+        )
+    finally
+        free_arrays!(ids)
+        settle_frees!(get_backend(ids))
     end
-    per_loop(name, offset = 0.0f0) = nest([y .+ offset for y in linear(name, cond)])
-    exit_gate = nest([y .+ Float32(i == 1) for (y, (k, i)) in zip(linear("loop_exit_gate", cond), loops)])
-    c = LoopConstants(
-        nest(cond), per_block("loop_gamma", 1.0f0), per_block("loop_beta", 0.0f0), per_block("loop_gate", 1.0f0),
-        iszero(p.adapter_rank) ? nothing : per_block("loop_adapter_gate", 0.0f0),
-        per_loop("loop_entry_gamma", 1.0f0), per_loop("loop_entry_beta"),
-        p.input_mixing ? per_loop("loop_input_mix") : nothing, exit_gate,
-        softplus.(float_tensor(f, "state_alpha.weight")),
-    )
-    free_arrays!(ids)
-    settle_frees!(get_backend(ids))
-    return c
 end
-@strict_exempt loop_constants reason = "runs once at load; the result's type follows the file's adapter rank and input mixing"
+@strict_exempt :typestable :noalloc loop_constants reason = "runs once at load; the result's type follows the file's adapter rank and input mixing"
 
 # --- A synthetic model -----------------------------------------------------------------------
 

@@ -454,6 +454,12 @@ function randomize_nemochonk!(f::GGUFForge.GGUFFile, seed::Integer)
         bytes = GGUFForge.raw_tensor_bytes(f, info.name)
         if fmt isa F32Format
             copyto!(reinterpret(Float32, bytes), floats(info.name, prod(info.dims)))
+        elseif fmt isa BF16Format
+            # The `Float32` values rounded to the nearest BF16, ties to even.
+            bits = map(reinterpret(UInt32, floats(info.name, prod(info.dims)))) do b
+                return UInt16((b + 0x00007fff + ((b >> 16) & 0x00000001)) >> 16)
+            end
+            copyto!(reinterpret(UInt16, bytes), bits)
         elseif fmt isa F16Format
             S = isqrt(prod(info.dims))
             mix = [Float16((i == j ? 0.9 : 0.0) + 0.1 * normal!(rng)) for i in 1:S, j in 1:S]

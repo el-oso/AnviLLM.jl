@@ -587,19 +587,18 @@ end
     end
 
     """
-        loop_constants_v(f, p, loops_max, to_device; from = nothing) -> NamedTuple
+        loop_constants_v(f, p, loops_max, to_device, c) -> NamedTuple
 
-    The fields of `loop_constants(f, p, loops_max, to_device)` as `V`s, with the same indexing: the whole computation
-    from the exact embedding (`embedding_v`). With `from`, a `LoopConstants`, each stage starts from the values the
-    device computed before it instead: the conditions from `dory2_embedding`'s values, the heads from `from.cond`.
+    The fields of `c = loop_constants(f, p, loops_max, to_device)` as `V`s, with the same indexing, each stage from the
+    values the device computed before it: the conditions from `dory2_embedding`'s values, the heads from `c.cond`.
     """
-    function loop_constants_v(f, p, loops_max, to_device; from = nothing)
+    function loop_constants_v(f, p, loops_max, to_device, c)
         lin(name) = linear_ref(f, name, to_device)
         up, down = lin("loop_cond_up"), lin("loop_cond_down")
         loops = [(k, i) for k in 1:loops_max for i in 1:k]
-        embedding(k, i) = isnothing(from) ? embedding_v(p.ncond, k, i, p.max_loops) : val.(A.dory2_embedding(p.ncond, k, i, p.max_loops))
+        embedding(k, i) = val.(A.dory2_embedding(p.ncond, k, i, p.max_loops))
         cond = Dict((k, i) => linear_v(down, silu_v.(linear_v(up, embedding(k, i)))) for (k, i) in loops)
-        input = isnothing(from) ? cond : Dict((k, i) => val.(from.cond[k][i]) for (k, i) in loops)
+        input = Dict((k, i) => val.(c.cond[k][i]) for (k, i) in loops)
         nest(g) = [[g(k, i) for i in 1:k] for k in 1:loops_max]
         # Every recurrent block at every loop; the output blocks at the last loop only.
         blocks(k, i) = i == k ? (p.ninput:(p.ninput + p.nrec + p.nout - 1)) : (p.ninput:(p.ninput + p.nrec - 1))
@@ -660,7 +659,7 @@ end
     # within γ(K + 2) Σ |w| |x| (K + 2 at least the roundings a term of `matvec!` passes through, `product_depth`, and
     # |w| the magnitudes of the parts the kernel sums), every Float32 operation within its unit roundoff and the library
     # functions within the OpenCL limits. Stage by stage: the embedding from exact values, the conditions from the
-    # embedding as computed, the heads from the conditions as computed; then the whole computation from exact values.
+    # embedding as computed, the heads from the conditions as computed.
     f = read_gguf(A.dory2_synthetic(seed = 3))
     p = A.dory2_params(f.metadata)
     c = A.loop_constants(f, p, 4, DevArray)
@@ -671,11 +670,16 @@ end
     @test sort!(collect(keys(c.scale[4][4]))) == [2, 3, 4, 5, 6]
     @test length(c.cond[3][1]) == p.ncond && length(c.agate[2][1][3]) == p.adapter_rank && length(c.mix[2][2]) == p.n
     embedding_check(p, 4)
-    loop_check(c, loop_constants_v(f, p, 4, DevArray; from = c), 4)
-    loop_check(c, loop_constants_v(f, p, 4, DevArray), 4)
+    loop_check(c, loop_constants_v(f, p, 4, DevArray, c), 4)
     # A smaller loops_max gives the same values for its loop counts.
     c2 = A.loop_constants(f, p, 2, DevArray)
     @test length(c2.cond) == 2 && c2.cond[2] == c.cond[2] && c2.scale[2] == c.scale[2] && c2.exit_gate == c.exit_gate[1:2]
+    # With the loader's `to_device`s it keeps nothing of what it placed, and a deferred loader's weights are copied
+    # before their products: the same values, run to run.
+    t = A.Tracked(DevArray, Any[])
+    @test A.loop_constants(f, p, 2, t).cond == c2.cond && isempty(t.held)
+    l = A.WeightLoader(DevArray; deferred = true)
+    @test A.loop_constants(f, p, 2, l).scale == c2.scale && isempty(l.allocated) && isempty(l.copies)
 end
 
 @testitem "loop constants from Q4_K, Q6_K and Q8_0 conditioning weights equal a Float64 transcription of build_condition" setup = [Dev, Dory2Ref, LoopCheck] begin
@@ -683,8 +687,8 @@ end
     A = AnviLLM
 
     # As the item above, stage by stage, with each format's own product depth; n = ncond = 256 so that the K-quants'
-    # 256-value blocks hold every conditioning weight's rows.
-    for fmt in (:Q4_K, :Q6_K, :Q8_0)
+    # 256-value blocks hold every conditioning weight's rows. F32 and BF16, which the files keep unquantized, too.
+    for fmt in (:Q4_K, :Q6_K, :Q8_0, :Float32, A.BF16_DTYPE)
         f = read_gguf(A.dory2_synthetic(; ncond = 256, cond_format = fmt, seed = 7))
         @test GGUFForge.tensor_meta(f, "loop_cond_up.weight").dtype === fmt
         @test GGUFForge.tensor_meta(f, "blk.5.loop_gate.weight").dtype === fmt
@@ -692,7 +696,7 @@ end
         @test p.ncond == 256 && p.n == 256
         c = A.loop_constants(f, p, 4, DevArray)
         embedding_check(p, 4)
-        loop_check(c, loop_constants_v(f, p, 4, DevArray; from = c), 4)
+        loop_check(c, loop_constants_v(f, p, 4, DevArray, c), 4)
     end
 end
 
