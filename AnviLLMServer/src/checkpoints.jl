@@ -35,7 +35,7 @@ const CACHE_MIN_KEEP = 0.25f0
 
 The non-rollbackable state (`snap`, in host memory) after the first `pos` tokens of the engine's
 held tokens, taken during request number `task`. With a draft head, `pending` is the target's
-normalized output at position `pos - 1`.
+normalized output at position `pos - 1`; `loops` is a dory2 model's loop count (0 for other models).
 """
 mutable struct Checkpoint
     snap::Any
@@ -43,8 +43,9 @@ mutable struct Checkpoint
     task::Int
     pending::Vector{Float32}
     parked::Bool # the prompt cache holds it too, so its memory is never reused
+    loops::Int
 end
-Checkpoint(snap, pos, task, pending) = Checkpoint(snap, pos, task, pending, false)
+Checkpoint(snap, pos, task, pending, loops = 0) = Checkpoint(snap, pos, task, pending, false, loops)
 
 """
     checkpoint_due(checkpoints, reached, floor, min_step) -> Bool
@@ -87,12 +88,13 @@ function make_room!(checkpoints::Vector, max::Integer, min_step::Integer, task::
 end
 
 """
-    best_checkpoint(checkpoints, start, limit)
+    best_checkpoint(checkpoints, start, limit, loops = 0)
 
-The latest checkpoint with `start < pos <= limit`, or `nothing`.
+The latest checkpoint of `loops` loops with `start < pos <= limit`, or `nothing`.
 """
-function best_checkpoint(checkpoints::Vector, start::Integer, limit::Integer)
+function best_checkpoint(checkpoints::Vector, start::Integer, limit::Integer, loops::Integer = 0)
     for c in Iterators.reverse(checkpoints)
+        c.loops == loops || continue
         c.pos <= limit && return c.pos > start ? c : nothing
     end
     return nothing
@@ -111,8 +113,8 @@ end
     CachedPrompt
 
 A prompt the engine is not holding: its `tokens`, the host copy of the sequence state after them
-(`sequence`, and the draft head's, `draft`), its `checkpoints`, the draft head's `pending` output
-and the host `bytes` it all takes.
+(`sequence`, and the draft head's, `draft`), its `checkpoints`, the draft head's `pending` output,
+the host `bytes` it all takes and the loop count `loops` it was run with (0 for a model without loops).
 """
 struct CachedPrompt
     tokens::Vector{Int32}
@@ -121,7 +123,9 @@ struct CachedPrompt
     checkpoints::Vector{Checkpoint}
     pending::Vector{Float32}
     bytes::Int
+    loops::Int
 end
+CachedPrompt(tokens, sequence, draft, checkpoints, pending, bytes) = CachedPrompt(tokens, sequence, draft, checkpoints, pending, bytes, 0)
 
 """
     PromptCache(limit, limit_tokens)
@@ -183,17 +187,19 @@ function trim!(c::PromptCache)
 end
 
 """
-    best_cached(cache, tokens, shared, held) -> Union{Nothing, CachedPrompt}
+    best_cached(cache, tokens, shared, held; loops = 0, last_loop = false) -> Union{Nothing, CachedPrompt}
 
-The cached prompt that serves a request of `tokens` better than the held prompt of `held` tokens,
+The cached prompt of `loops` loops that serves a request of `tokens` better than the held prompt of `held` tokens,
 which shares `shared` of them: the one sharing more of the request and of itself (at least a quarter),
-as llama-server picks it.
+as llama-server picks it. Under `last_loop` none does: a request's result must not depend on earlier ones.
 """
-function best_cached(c::PromptCache, tokens, shared::Integer, held::Integer)
+function best_cached(c::PromptCache, tokens, shared::Integer, held::Integer; loops::Integer = 0, last_loop::Bool = false)
+    last_loop && return nothing
     keep_best = held > 0 ? Float32(shared / held) : -1.0f0
     sim_best = Float32(shared / length(tokens))
     best = nothing
     for e in c.entries
+        e.loops == loops || continue
         lcp = shared_prefix(e.tokens, tokens)
         keep = Float32(lcp / length(e.tokens))
         sim = Float32(lcp / length(tokens))

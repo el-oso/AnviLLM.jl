@@ -309,7 +309,8 @@ the cache's `expert_cache_mib` MiB of device slots in place of them.
 `expert_static_mib` MiB of further device slots hold the experts that stay on the device (`AnviLLM.load_model`).
 A dory2 model is sized for `loops_max` loops with its recurrent attention's caches kept as `loop_kv` says ([`layer_shapes`](@ref));
 its weights count the loop constants of every count up to `loops_max` ([`loop_constant_bytes`](@ref)) in place of the tensors
-they are computed from ([`dory2_host_bytes`](@ref)).
+they are computed from ([`dory2_host_bytes`](@ref)), and with `draft_max > 0` its state adds the buffers of a speculator for each
+loop count below `loops_max`.
 """
 function memory_layout(
         f; chunk::Integer = 512, snapshots::Integer = 4, draft = nothing, draft_max::Integer = 0, head::Bool = draft_max > 0,
@@ -329,8 +330,12 @@ function memory_layout(
     AnviLLM.keeps_embedding_on_host(f) && (weights -= length(GGUFForge.raw_tensor_bytes(f, "token_embd.weight")))
     isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f))
     weights += Int(expert_static_mib) << 20
-    md["general.architecture"] == "dory2" &&
-        (weights += loop_constant_bytes(f, something(loops_max, AnviLLM.dory2_params(md).max_loops)) - dory2_host_bytes(f))
+    if md["general.architecture"] == "dory2"
+        counts = something(loops_max, AnviLLM.dory2_params(md).max_loops)
+        weights += loop_constant_bytes(f, counts) - dory2_host_bytes(f)
+        # Each loop count below `loops_max` drafts with a speculator of its own, beside the one `scratch_bytes` counts.
+        drafting && (fixed += (counts - 1) * AnviLLM.speculator_buffer_bytes(length(md["tokenizer.ggml.tokens"]), 0, draft_max))
+    end
     snapshot = snapshot_bytes(attention, recurrent, chunk; cache_k, cache_v)
     if head && !isnothing(draft) && get(draft.metadata, "general.architecture", nothing) == "dflash"
         dp, df, ds = dflash_layout(draft, f, chunk, snapshots)

@@ -80,6 +80,25 @@ function count_field(body, key, default, lo)
 end
 
 """
+    loops_field(body, default, loops_max) -> Int
+
+The loop count a request asks a dory2 model for: `num_loops`, or `vllm_xargs.num_loops` (the form the model card's clients
+send), and `default` when it gives neither. A count that is not an integer in `1:loops_max`, two that differ, or either
+field for a model without loops (`loops_max` 0) is a 400.
+"""
+function loops_field(body, default, loops_max)
+    xargs = get(body, "vllm_xargs", nothing)
+    direct, nested = get(body, "num_loops", nothing), xargs isa AbstractDict ? get(xargs, "num_loops", nothing) : nothing
+    isnothing(direct) && isnothing(nested) && return default
+    iszero(loops_max) && throw(bad_request("'num_loops' applies to dory2 models only"))
+    isnothing(direct) || isnothing(nested) || direct == nested ||
+        throw(bad_request("'num_loops' ($(JSON.json(direct))) and 'vllm_xargs.num_loops' ($(JSON.json(nested))) differ; give one loop count in 1:$loops_max"))
+    k = something(direct, nested)
+    k isa Integer && !(k isa Bool) && 1 <= k <= loops_max || throw(bad_request("'num_loops' must be an integer in 1:$loops_max, not $(JSON.json(k))"))
+    return Int(k)
+end
+
+"""
     penalty_error(repeat, frequency, presence) -> Union{Nothing, String}
 
 Why `common_sampler_init` refuses these penalties, or `nothing`: the repeat penalty must be finite and
@@ -507,14 +526,18 @@ tool_call_json(id, call) = obj("id" => id, "type" => "function", "function" => o
 
 openai_finish(finish, reply) = finish === :length ? "length" : isempty(reply.calls) ? "stop" : "tool_calls"
 
-usage_json(prompt, completion) = obj("prompt_tokens" => prompt, "completion_tokens" => completion, "total_tokens" => prompt + completion)
+usage_json(prompt, completion, loops = 0) = loops_usage!(obj("prompt_tokens" => prompt, "completion_tokens" => completion, "total_tokens" => prompt + completion), loops)
+
+# `usage` with a dory2 reply's loop count, `num_loops`; unchanged for a model without loops (`loops` 0).
+loops_usage!(usage, loops) = (iszero(loops) || (usage["num_loops"] = loops); usage)
 
 """
-    chat_response(id, model, reply, ids, finish, usage; logprobs = nothing) -> JSON.Object
+    chat_response(id, model, reply, ids, finish, prompt_tokens, completion_tokens; logprobs = nothing, loops = 0) -> JSON.Object
 
-An OpenAI `chat.completion` object; `logprobs` ([`probs_json`](@ref)) is the choice's `logprobs`.
+An OpenAI `chat.completion` object; `logprobs` ([`probs_json`](@ref)) is the choice's `logprobs`, and the usage has a dory2
+reply's loop count `loops` as `num_loops`.
 """
-function chat_response(id, model, reply::ParsedReply, ids, finish, prompt_tokens, completion_tokens; logprobs = nothing)
+function chat_response(id, model, reply::ParsedReply, ids, finish, prompt_tokens, completion_tokens; logprobs = nothing, loops = 0)
     message = obj("role" => "assistant", "content" => reply.content)
     isempty(reply.reasoning) || (message["reasoning_content"] = reply.reasoning)
     isempty(reply.calls) || (message["tool_calls"] = Any[tool_call_json(ids[k], c) for (k, c) in pairs(reply.calls)])
@@ -522,7 +545,7 @@ function chat_response(id, model, reply::ParsedReply, ids, finish, prompt_tokens
     isnothing(logprobs) || (choice["logprobs"] = logprobs)
     return obj(
         "id" => id, "object" => "chat.completion", "created" => round(Int, time()), "model" => model,
-        "choices" => Any[choice], "usage" => usage_json(prompt_tokens, completion_tokens),
+        "choices" => Any[choice], "usage" => usage_json(prompt_tokens, completion_tokens, loops),
     )
 end
 
@@ -556,9 +579,9 @@ function chunk_json(id, model, delta::JSON.Object, finish = nothing; logprobs = 
     return obj("id" => id, "object" => "chat.completion.chunk", "created" => round(Int, time()), "model" => model, "choices" => Any[choice])
 end
 
-usage_chunk_json(id, model, prompt, completion) = obj(
+usage_chunk_json(id, model, prompt, completion, loops = 0) = obj(
     "id" => id, "object" => "chat.completion.chunk", "created" => round(Int, time()), "model" => model,
-    "choices" => Any[], "usage" => usage_json(prompt, completion),
+    "choices" => Any[], "usage" => usage_json(prompt, completion, loops),
 )
 
 sse(data) = string("data: ", data isa AbstractString ? data : JSON.json(data), "\n\n")
@@ -582,11 +605,12 @@ function parse_arguments(arguments)
 end
 
 """
-    message_response(id, model, reply, ids, finish, stop_string, prompt, completion)
+    message_response(id, model, reply, ids, finish, stop_string, prompt, completion; loops = 0)
 
-An Anthropic `message` object: `thinking`, `text` and `tool_use` content blocks.
+An Anthropic `message` object: `thinking`, `text` and `tool_use` content blocks; the usage has a dory2 reply's loop
+count `loops` as `num_loops`.
 """
-function message_response(id, model, reply::ParsedReply, ids, finish, stop_string, prompt_tokens, completion_tokens)
+function message_response(id, model, reply::ParsedReply, ids, finish, stop_string, prompt_tokens, completion_tokens; loops = 0)
     content = Any[]
     isempty(reply.reasoning) || push!(content, obj("type" => "thinking", "thinking" => reply.reasoning, "signature" => ""))
     isempty(reply.content) || push!(content, obj("type" => "text", "text" => reply.content))
@@ -597,7 +621,7 @@ function message_response(id, model, reply::ParsedReply, ids, finish, stop_strin
         "id" => id, "type" => "message", "role" => "assistant", "content" => content, "model" => model,
         "stop_reason" => isnothing(stop_string) ? anthropic_stop_reason(finish, reply) : "stop_sequence",
         "stop_sequence" => stop_string,
-        "usage" => obj("input_tokens" => prompt_tokens, "output_tokens" => completion_tokens),
+        "usage" => loops_usage!(obj("input_tokens" => prompt_tokens, "output_tokens" => completion_tokens), loops),
     )
 end
 
@@ -672,13 +696,13 @@ function block_events!(s::AnthropicStream, d::ReplyDelta)
 end
 
 """
-    message_stop(s::AnthropicStream, stop_reason, stop_string, completion_tokens) -> String
+    message_stop(s::AnthropicStream, stop_reason, stop_string, completion_tokens; loops = 0) -> String
 
-The events that close the open block and the message.
+The events that close the open block and the message; the usage has a dory2 reply's loop count `loops` as `num_loops`.
 """
-function message_stop(s::AnthropicStream, stop_reason, stop_string, completion_tokens)
+function message_stop(s::AnthropicStream, stop_reason, stop_string, completion_tokens; loops = 0)
     delta = obj("stop_reason" => stop_reason, "stop_sequence" => stop_string)
     return close_block!(s) *
-        sse("message_delta", obj("type" => "message_delta", "delta" => delta, "usage" => obj("output_tokens" => completion_tokens))) *
+        sse("message_delta", obj("type" => "message_delta", "delta" => delta, "usage" => loops_usage!(obj("output_tokens" => completion_tokens), loops))) *
         sse("message_stop", obj("type" => "message_stop"))
 end

@@ -109,7 +109,7 @@ Why a model with GGUF metadata `md` cannot use context shift, or `nothing` when 
 llama.cpp decides: llama-server turns the shift off for a model whose KV cache cannot shift.
 qwen35 and qwen35moe use multi-section RoPE (several position components per token), which
 llama.cpp's cache cannot shift; their recurrent layers' state summarizes the discarded tokens, which
-this server cannot remove either. A sliding-window layer shifts only
+this server cannot remove either; dory2's delta product layers have such a state too. A sliding-window layer shifts only
 when its cache holds every position of the context, which here is a ring of `window + chunk - 1`
 positions at most; llama.cpp requires its window cache to be as large as the full one, whose sizes
 it pads to multiples of 256 and bounds by `n_swa + n_ubatch`, so it accepts somewhat larger contexts. `ctx` is `nothing` when the context is not yet known: only the architecture is
@@ -119,6 +119,7 @@ function shift_unsupported(md, ctx, chunk)
     arch = String(md["general.architecture"])
     arch in ("qwen35", "qwen35moe") &&
         return "context shift is not supported for $arch: it uses multi-section RoPE, which llama.cpp's KV cache cannot shift (llama-server turns context shift off for it), and its recurrent layers' state summarizes the discarded tokens"
+    arch == "dory2" && return "context shift is not supported for dory2: its recurrent (delta product) layers' state summarizes the discarded tokens"
     isnothing(ctx) && return nothing
     attention, recurrent = layer_shapes(md)
     isempty(recurrent) || return "context shift is not supported for $arch: it has recurrent layers"
@@ -195,9 +196,14 @@ one-layer models; `AnviLLM.shift_context!`). Models whose caches cannot shift, w
 also refuses (`shift_unsupported`), throw `ArgumentError` at construction; so does a draft head.
 Without `context_shift` a reply ends with `finish_reason` `length` when the state holds `ctx - 1` tokens.
 
-A dory2 model runs its loop `loops` times and holds the loop constants of every count up to `loops_max`, with its recurrent
-attention's caches kept per loop or once (`loop_kv`, `:per_loop` or `:last_loop`); the defaults come from the file
-([`loop_settings`](@ref)). They are an `ArgumentError` for any other architecture, before the model loads.
+A dory2 model runs its loop `loops` times unless a request names another count (`num_loops`, [`loops_field`](@ref)), from 1 to
+`loops_max`, with its recurrent attention's caches kept per loop or once (`loop_kv`, `:per_loop` or `:last_loop`); the defaults
+come from the file ([`loop_settings`](@ref)). They are an `ArgumentError` for any other architecture, before the model loads.
+One state, built for `loops_max`, serves every count through views (`AnviLLM.loop_state`). A request with another count than
+the tokens the state holds runs its prompt from the start, and cached prompts serve only requests of their own count. Under
+`last_loop` a request's result depends only on its own tokens and the chunk size: the engine runs every prompt from its start
+and reuses no prefix (no held tokens, snapshots, checkpoints or cached prompts), and it refuses lookup drafting. dory2 has no
+draft head; `draft` is an `ArgumentError`.
 
 With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.cpp's `--rope-scaling` and `--yarn-*`
 options scale it (the model and its draft head). As in llama-server, a `ctx` above the training context
@@ -278,6 +284,34 @@ mutable struct Engine
     task::Int # the number of the request being run, which its own checkpoints carry
     prompt_cache::Union{Nothing, PromptCache} # prompts the state does not hold
     resumed::Tuple{Symbol, Int} # how the latest `resume!` found its start: `:state`, `:snapshot`, `:checkpoint` or `:none`, and where
+    # By loop count, a dory2 model's `with_loops` models, their states (views of the state of `loops_max` loops, the
+    # last) and their drafting; for other models, the one model, state and drafting. `model`, `state` and `draft` are
+    # those of `loops`.
+    models::Vector{Model}
+    states::Vector{ModelState}
+    drafts::Vector{Union{Nothing, Drafting}}
+    loops::Int # the loop count of the tokens the state holds; 0 for a model without loops
+    default_loops::Int # the loop count of a request that names none
+end
+
+# A request's loop counts run from 1 to this; 0 for a model without loops.
+loop_limit(e::Engine) = iszero(e.loops) ? 0 : length(e.models)
+
+# Whether the model keeps one KV cache per recurrent attention layer for all loops (`last_loop`). Its results then
+# depend on how a prompt is split into chunks, so the engine runs every prompt from its start, in chunks of
+# `st.pre.chunk`, and reuses no prefix.
+is_last_loop(e::Engine) = !iszero(e.loops) && AnviLLM.loop_kv(e.model) === :last_loop
+
+# Makes the state that of `k` loops. What it holds was computed with `e.loops`, so it is forgotten when `k` differs,
+# and the spare snapshots, sized for the other count's state, are freed.
+function use_loops!(e::Engine, k::Integer)
+    k == e.loops && return nothing
+    invalidate!(e)
+    foreach(release!, e.spare)
+    empty!(e.spare)
+    empty!(e.checkpoint_spare)
+    e.loops, e.model, e.state, e.draft = k, e.models[k], e.states[k], e.drafts[k]
+    return nothing
 end
 
 # The memory object whose finalizer unmaps the file `f` was read from (`Mmap.mmap` attaches it
@@ -324,6 +358,10 @@ function Engine(
     f = AnviLLM.read_split_gguf(path)
     md = f.metadata
     loops, loops_max, loop_kv = loop_settings(md, loops, loops_max, loop_kv)
+    if !isnothing(loops)
+        loop_kv === :last_loop && !(isnothing(draft) && isnothing(lookup)) && throw(ArgumentError("speculative decoding needs --loop-kv per_loop for dory2"))
+        isnothing(draft) || throw(ArgumentError("dory2 has no draft head; n-gram lookup is supported with --loop-kv per_loop"))
+    end
     ctx = slot_ctx(md, ctx, rope)
     # The state's chunk, which sizes its sliding-window rings and buffers: the requested one, capped on a backend without chunk matmul.
     held_chunk = AnviLLM.state_chunk(AnviLLM.weight_backend(device()), chunk, !isnothing(expert_cache_mib))
@@ -346,7 +384,8 @@ function Engine(
         load_model(
             f, device(); nctx = ctx, cache_k, cache_v, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration,
             expert_mtp = engine_expert_mtp(f, path, draft, expert_cache_mib), draft_max = max(nspec, 1), mtp_max = draft_max, chunk,
-            draft_vocab = vocab, rope, loops, loops_max, loop_kv,
+            # The state is built for `loops_max`, and a model of `loops_max` loops makes the views of every count.
+            draft_vocab = vocab, rope, loops = loops_max, loops_max, loop_kv,
         )
     catch
         foreach(unmap!, offloaded)
@@ -354,6 +393,8 @@ function Engine(
     end
     progress!(false)
     head = state = ds = nothing
+    # The views of loop counts below `loops_max` and their speculators, released before the state they view.
+    views, view_drafts = ModelState[], Drafting[]
     # A file that holds its own block shares its embedding and output with the model.
     own = !isnothing(draft) && samefile(draft, path)
     try
@@ -396,6 +437,22 @@ function Engine(
         elseif !isnothing(lookup)
             drafting = Drafting(nothing, AnviLLM.Speculator(model, state; nmax = nspec, lookup), nspec)
         end
+        models, states, drafts = Model[], ModelState[], Union{Nothing, Drafting}[]
+        # Made after the speculator of `loops_max` has grown the state's trails, which the views share.
+        for k in 1:(something(loops_max, 1) - 1)
+            mk = AnviLLM.with_loops(model, k)
+            sk = AnviLLM.loop_state(state, model, mk)
+            push!(views, sk)
+            dk = isnothing(drafting) ? nothing : Drafting(nothing, AnviLLM.Speculator(mk, sk; nmax = nspec, lookup), nspec)
+            isnothing(dk) || push!(view_drafts, dk)
+            push!(models, mk)
+            push!(states, sk)
+            push!(drafts, dk)
+        end
+        push!(models, model)
+        push!(states, state)
+        push!(drafts, drafting)
+        current = something(loops, 1)
         snapshot_bytes = AnviLLM.snapshot_nbytes(state, dflash ? ds : nothing)
         max_checkpoints = checkpoint_count(snapshot_bytes, ctx, ctx_checkpoints, checkpoint_min_step, cache_ram_mib)
         cache_bytes_limit = cache_limit(snapshot_bytes, max_checkpoints, cache_ram_mib)
@@ -405,16 +462,19 @@ function Engine(
             cache_bytes_limit < 0 ? "none" : iszero(cache_bytes_limit) ? "unlimited" : "$(cache_bytes_limit >> 20) MiB",
         )
         return Engine(
-            model, state, GGUFTokenizer(f), template, reply_format(template_source, template), ctx,
+            models[current], states[current], GGUFTokenizer(f), template, reply_format(template_source, template), ctx,
             something(alias, first(splitext(basename(path)))), String(path), (cache_name(cache_k), cache_name(cache_v)),
             token_text("tokenizer.ggml.bos_token_id"), token_text("tokenizer.ggml.eos_token_id"), ReentrantLock(),
-            Int32[], SavedState[], Snapshot[], snapshots, 0, drafting, sampling_defaults, non_thinking_sampling(md, defaults), context_shift, Int(keep),
+            Int32[], SavedState[], Snapshot[], snapshots, 0, drafts[current], sampling_defaults, non_thinking_sampling(md, defaults), context_shift, Int(keep),
             constraint, ConstraintRuntime(), offloaded, gguf_suppress_tokens(md), BreakerCache(),
             Checkpoint[], Snapshot[], max_checkpoints, Int(checkpoint_min_step), snapshot_bytes, 0,
             cache_bytes_limit < 0 ? nothing : PromptCache(cache_bytes_limit, ctx), (:none, 0),
+            models, states, drafts, something(loops, 0), something(loops, 0),
         )
     catch
         # Freed now: the next model loaded does not fit beside them.
+        foreach(d -> release!(d.speculator), view_drafts)
+        foreach(release!, views)
         foreach(x -> isnothing(x) || release!(x), (ds, state, head))
         release!(model)
         foreach(unmap!, offloaded)
@@ -484,13 +544,15 @@ function Base.close(e::Engine)
         empty!(e.spare)
         empty!(e.checkpoint_spare)
         e.prompt_cache = nothing
-        if !isnothing(e.draft)
-            isnothing(e.draft.speculator.lookup) || AnviLLM.lookup_close!(e.draft.speculator.lookup)
-            release!(e.draft.speculator)
-            isnothing(e.draft.state) || release!(e.draft.state)
-            isnothing(e.draft.speculator.head) || release!(e.draft.speculator.head)
+        # The drafting and state of the most loops are the base the others view, and go last.
+        base = last(e.drafts)
+        if !isnothing(base)
+            isnothing(base.speculator.lookup) || AnviLLM.lookup_close!(base.speculator.lookup)
+            foreach(d -> release!(d.speculator), e.drafts)
+            isnothing(base.state) || release!(base.state)
+            isnothing(base.speculator.head) || release!(base.speculator.head)
         end
-        release!(e.state)
+        foreach(release!, e.states)
         e.constrained.pool = nothing
         e.constrained.trie = nothing
         empty!(e.constrained.grammars)
@@ -500,7 +562,8 @@ function Base.close(e::Engine)
         # does not fit beside these weights, and a pool allocation that fails for lack of
         # memory corrupts HIP's runtime heap on ROCm 7.1 (ROCr warns "Can't find memory
         # handle", the process aborts at exit) unless HIP's memory-pool VM heap is off.
-        release!(e.model)
+        # The others share its weights.
+        release!(last(e.models))
         # After the weights: releasing the model unregisters the mapped ranges.
         foreach(unmap!, e.offloaded)
         empty!(e.offloaded)
@@ -603,7 +666,7 @@ The result of [`complete`](@ref): the parsed `reply`, `finish` (`:stop` for an e
 token or a stop string, `:length` for the token limit or a full context), the `stop_string`
 that ended it if any, and the token counts, with `prefilled_tokens` the prompt tokens that were
 run (the others were already in the state). `probs` holds the [`TokenProbs`](@ref) of the reply's
-tokens when the request asked for probabilities.
+tokens when the request asked for probabilities, and `loops` a dory2 model's loop count.
 """
 struct Completion
     reply::ParsedReply
@@ -613,9 +676,10 @@ struct Completion
     completion_tokens::Int
     prefilled_tokens::Int
     probs::Vector{TokenProbs}
+    loops::Int # the loop count the reply ran with; 0 for a model without loops
 end
-Completion(reply, finish, stop_string, prompt_tokens, completion_tokens, prefilled_tokens) =
-    Completion(reply, finish, stop_string, prompt_tokens, completion_tokens, prefilled_tokens, TokenProbs[])
+Completion(reply, finish, stop_string, prompt_tokens, completion_tokens, prefilled_tokens, probs = TokenProbs[]) =
+    Completion(reply, finish, stop_string, prompt_tokens, completion_tokens, prefilled_tokens, probs, 0)
 
 # A request's steps go to stderr, the service's log; a request that stops showing them
 # while its job runs is stuck inside a step.
@@ -640,6 +704,7 @@ none), and the request is decoded without a draft head, which does not compute t
 token, and so ends with [`Cancelled`](@ref) once the job is cancelled.
 """
 function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = identity, on_prefill = identity, on_reply = identity, on_token = identity, on_chunk = identity)
+    loops = loops_field(body, e.default_loops, loop_limit(e))
     tokens, genprompt = prompt_ids(e, body)
     n = length(tokens)
     # A prompt that fills the context is refused whether or not the context shifts, as in llama.cpp.
@@ -650,6 +715,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
         )
     )
     return lock(e.lock) do
+        iszero(loops) || use_loops!(e, loops)
         st, m = e.state, e.model
         # Before the reply starts, so that a grammar that does not parse is an error response.
         active = begin_constraint(e, spec, genprompt)
@@ -768,7 +834,7 @@ function complete(e::Engine, body::AbstractDict, spec::GenSpec; on_start = ident
                 stop_tokens = AnviLLM.tokenize(e.tokenizer, stopper.hit; parse_special = false, add_special = false)
                 resize!(entries, length(entries) - min(length(stop_tokens), length(entries)))
             end
-            Completion(constrained_reply(spec, parse_reply(e.format, genprompt, text, spec.tools, false), false), finish, stopper.hit, n, generated, n - start, entries)
+            Completion(constrained_reply(spec, parse_reply(e.format, genprompt, text, spec.tools, false), false), finish, stopper.hit, n, generated, n - start, entries, loops)
         catch err
             log_request("request ended after ", seconds(time() - t0), " s: ", sprint(showerror, err))
             # `Cancelled` comes between steps; any other error may leave the snapshots unknown.
@@ -794,7 +860,8 @@ function resume!(e::Engine, tokens)
     st = e.state
     ds = dflash_state(e)
     n = length(tokens)
-    shared = shared_prefix(e.held, tokens)
+    # Under `last_loop` nothing is shared: the prompt runs from its start.
+    shared = is_last_loop(e) ? 0 : shared_prefix(e.held, tokens)
     limit = min(shared, n - 1)
     # The state itself, when what it holds is all a prefix of the request.
     start = shared == length(e.held) && length(e.held) <= n - 1 ? length(e.held) : 0
@@ -814,7 +881,7 @@ function resume!(e::Engine, tokens)
         restore_point!(e, best)
         best.stamp = (e.tick += 1)
     end
-    cp = best_checkpoint(e.checkpoints, start, limit)
+    cp = best_checkpoint(e.checkpoints, start, limit, e.loops)
     if !isnothing(cp)
         restore_point!(e, cp)
         start = cp.pos
@@ -861,7 +928,7 @@ function swap_prompt!(e::Engine, tokens)
     shared, held = shared_prefix(e.held, tokens), length(e.held)
     keeps_held(shared, held, length(tokens)) && return nothing
     park!(e, cache)
-    best = best_cached(cache, tokens, shared, held)
+    best = best_cached(cache, tokens, shared, held; e.loops, last_loop = is_last_loop(e))
     isnothing(best) || unpark!(e, cache, best)
     return nothing
 end
@@ -880,14 +947,14 @@ function park!(e::Engine, cache::PromptCache)
     end
     checkpoints = copy(e.checkpoints)
     for s in e.saved
-        push!(checkpoints, Checkpoint(AnviLLM.host_snapshot(s.snap), s.pos, 0, s.pending))
+        push!(checkpoints, Checkpoint(AnviLLM.host_snapshot(s.snap), s.pos, 0, s.pending, e.loops))
     end
     foreach(c -> c.parked = true, checkpoints)
     sort!(checkpoints; by = c -> c.pos)
     push!(
         cache.entries, CachedPrompt(
             copy(e.held), AnviLLM.save_sequence(e.state, len), isnothing(draft_state(e)) ? nothing : AnviLLM.save_sequence(draft_state(e), len),
-            checkpoints, isnothing(e.draft) ? Float32[] : Array(e.draft.speculator.pending), bytes,
+            checkpoints, isnothing(e.draft) ? Float32[] : Array(e.draft.speculator.pending), bytes, e.loops,
         )
     )
     trim!(cache)
@@ -923,7 +990,7 @@ function make_checkpoint!(e::Engine, pos::Integer)
         c.parked || push!(e.checkpoint_spare, c.snap)
     end
     snap = isempty(e.checkpoint_spare) ? snapshot(e.state, dflash_state(e); host = true) : snapshot!(pop!(e.checkpoint_spare), e.state, dflash_state(e))
-    push!(e.checkpoints, Checkpoint(snap, pos, e.task, isnothing(e.draft) ? Float32[] : Array(e.draft.speculator.pending)))
+    push!(e.checkpoints, Checkpoint(snap, pos, e.task, isnothing(e.draft) ? Float32[] : Array(e.draft.speculator.pending), e.loops))
     log_request(
         "created context checkpoint ", length(e.checkpoints), " of ", e.max_checkpoints, " at ", pos, " tokens (",
         round(e.snapshot_bytes / 2^20; digits = 1), " MiB, ", round(1000 * (time() - t0); digits = 1), " ms)",

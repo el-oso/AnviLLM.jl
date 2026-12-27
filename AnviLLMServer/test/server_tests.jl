@@ -1712,3 +1712,187 @@ end
         @test !("--loops" in listed["Q"])
     end
 end
+
+# Engines on the synthetic dory2 model, on the device ANVILLM_TEST_BACKEND names ("cpu" runs them on the host).
+@testmodule Dory2Engine begin
+    using AnviLLM, AnviLLMServer
+    const S = AnviLLMServer
+
+    const BACKEND = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu")
+    BACKEND == "cpu" ? (S.DEVICE[] = Array) : withenv(S.load_device_package, "ANVILLM_DEVICE" => BACKEND)
+
+    # `g` with GPT-2's byte alphabet as its vocabulary (token `b` is byte `b`) and 256 control tokens, and a chat template
+    # that writes the messages' contents, so that a prompt of letters is those letters' tokens.
+    function byte_tokenizer!(g)
+        md = g.metadata
+        md["tokenizer.ggml.model"] = "gpt2"
+        md["tokenizer.ggml.pre"] = "qwen35"
+        md["tokenizer.ggml.tokens"] = [string.(AnviLLM.BYTE_CHARS); ["<|f$i|>" for i in 256:511]]
+        md["tokenizer.ggml.token_type"] = Int32[fill(1, 256); fill(3, 256)]
+        md["tokenizer.ggml.merges"] = ["<|f256|> <|f257|>"]
+        md["tokenizer.ggml.eos_token_id"] = UInt32(510)
+        md["tokenizer.chat_template"] = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+        return g
+    end
+
+    # The synthetic dory2 model with random weights and the KV mode `kv_mode`, written in `dir`.
+    file(dir; kv_mode = "per_loop") =
+        AnviLLM.write_synthetic_gguf(joinpath(dir, "dory2-$kv_mode.gguf"), byte_tokenizer!(AnviLLM.dory2_synthetic_gguf(; seed = 1, kv_mode)))
+
+    engine(path; kw...) = S.Engine(path; ctx = 256, chunk = 8, fit_ctx = () -> 256, kw...)
+
+    # A greedy request for `text`; with `probs`, it asks for the probabilities of its tokens.
+    request(text; probs = true, kw...) = Dict{String, Any}(
+        "messages" => [Dict("role" => "user", "content" => text)], "max_tokens" => 4, "temperature" => 0,
+        (probs ? ("logprobs" => true, "top_logprobs" => 5) : ())..., (String(k) => v for (k, v) in kw)...,
+    )
+
+    # The reply's tokens and their probabilities and candidates, as values that compare bit for bit.
+    function run!(e, body)
+        c = S.complete(e, body, S.gen_spec(body))
+        return [(p.id, p.prob, [(t.id, t.prob) for t in p.top]) for p in c.probs]
+    end
+
+    # The status and message of the `ApiError` that `f()` throws.
+    function api_error(f)
+        try
+            f()
+        catch err
+            err isa S.ApiError && return err.status, err.message
+            rethrow()
+        end
+        return error("no ApiError was thrown")
+    end
+end
+
+@testitem "num_loops outside 1:loops_max, of the wrong type or on another architecture is a 400 naming the range" setup = [Dory2Engine] begin
+    using AnviLLM, AnviLLMServer, JSON
+    const S = AnviLLMServer
+    D = Dory2Engine
+    for (body, loops_max) in (
+            """{"num_loops":0}""" => 4, """{"num_loops":5}""" => 4, """{"num_loops":3}""" => 2, """{"num_loops":2.5}""" => 4,
+            """{"num_loops":"2"}""" => 4, """{"num_loops":2,"vllm_xargs":{"num_loops":3}}""" => 4,
+        )
+        status, message = D.api_error(() -> S.loops_field(JSON.parse(body), 1, loops_max))
+        @test status == 400 && occursin("1:$loops_max", message)
+    end
+    @test S.loops_field(JSON.parse("{}"), 2, 4) == 2
+    @test S.loops_field(JSON.parse("""{"num_loops":3}"""), 2, 4) == 3
+    @test S.loops_field(JSON.parse("""{"vllm_xargs":{"num_loops":4}}"""), 2, 4) == 4
+    @test S.loops_field(JSON.parse("""{"num_loops":1,"vllm_xargs":{"num_loops":1}}"""), 2, 4) == 1
+    @test S.loops_field(JSON.parse("{}"), 0, 0) == 0
+
+    # An engine refuses them before it runs anything; a reply reports the loops it ran with.
+    dir = mktempdir()
+    path = D.file(dir)
+    e = D.engine(path; loops = 2, loops_max = 2)
+    status, message = D.api_error(() -> D.run!(e, D.request("abc"; num_loops = 3)))
+    @test status == 400 && occursin("1:2", message) && isempty(e.held)
+    c = S.complete(e, D.request("abc"), S.gen_spec(D.request("abc")))
+    @test c.loops == 2
+    @test S.chat_response("id", "m", c.reply, String[], c.finish, c.prompt_tokens, c.completion_tokens; c.loops)["usage"]["num_loops"] == 2
+    @test S.usage_chunk_json("id", "m", 3, 4, 2)["usage"]["num_loops"] == 2
+    @test S.message_response("id", "m", c.reply, String[], c.finish, nothing, 3, 4; loops = 2)["usage"]["num_loops"] == 2
+    @test !haskey(S.chat_response("id", "m", c.reply, String[], c.finish, 3, 4)["usage"], "num_loops")
+    close(e)
+    e = D.engine(path)
+    status, message = D.api_error(() -> D.run!(e, D.request("abc"; num_loops = 5)))
+    @test status == 400 && occursin("1:4", message)
+    close(e)
+    q = D.byte_tokenizer!(first(AnviLLM.synthetic_ggufs(Val(:qwen35))))
+    e = D.engine(AnviLLM.write_synthetic_gguf(joinpath(dir, "qwen35.gguf"), q))
+    status, message = D.api_error(() -> D.run!(e, D.request("abc"; vllm_xargs = Dict("num_loops" => 2))))
+    @test status == 400 && occursin("dory2", message)
+    @test iszero(S.complete(e, D.request("abc"), S.gen_spec(D.request("abc"))).loops)
+    close(e)
+end
+
+@testitem "a request with another num_loops recomputes its prompt and equals a fresh run" setup = [Dory2Engine] begin
+    using AnviLLM, AnviLLMServer
+    const S = AnviLLMServer
+    D = Dory2Engine
+    path = D.file(mktempdir())
+    text = "the quick brown fox jumps"
+    e = D.engine(path)
+    a = D.run!(e, D.request(text; num_loops = 2))
+    b = D.run!(e, D.request(text; num_loops = 3))
+    @test e.loops == 3 && e.resumed == (:none, 0)
+    fresh = D.engine(path; loops = 3)
+    @test fresh.loops == 3
+    @test b == D.run!(fresh, D.request(text))
+    close(fresh)
+    @test a != b
+    # The prompt cache keeps the loop count of what it holds: B's prompt is not one of 2 loops.
+    S.park!(e, e.prompt_cache)
+    ids = first(S.prompt_ids(e, D.request(text)))
+    @test !isnothing(S.best_cached(e.prompt_cache, ids, 0, 0; loops = 3))
+    @test isnothing(S.best_cached(e.prompt_cache, ids, 0, 0; loops = 2))
+    @test D.run!(e, D.request(text; num_loops = 2)) == a
+    @test e.loops == 2 && e.resumed == (:none, 0)
+    close(e)
+    # A view's snapshot is refreshed in place: with one snapshot, the second prompt reuses the first's.
+    e = D.engine(path; snapshots = 1)
+    D.run!(e, D.request("zzzz yyyy"; num_loops = 2))
+    @test e.state.aux isa AnviLLM.LoopView
+    @test D.run!(e, D.request(text; num_loops = 2)) == a
+    close(e)
+    # Checkpoints keep their loop count too.
+    points = [S.Checkpoint(nothing, 16, 1, Float32[], 3)]
+    @test isnothing(S.best_checkpoint(points, 0, 20, 2))
+    @test S.best_checkpoint(points, 0, 20, 3) === only(points)
+end
+
+@testitem "under last_loop a request's result does not depend on earlier requests" setup = [Dory2Engine] begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+    D = Dory2Engine
+    dir = mktempdir()
+    p = "the quick brown fox jumps over"
+    pq = p * " the lazy dog"
+    other = "zzzz yyyy xxxx"
+    for mode in ("last_loop", "per_loop")
+        path = D.file(dir; kv_mode = mode)
+        fresh = D.engine(path)
+        want = D.run!(fresh, D.request(pq))
+        close(fresh)
+        e = D.engine(path)
+        last_loop = mode == "last_loop"
+        @test S.is_last_loop(e) == last_loop
+        # P, then P + Q: the state holds P and a snapshot one token before its end.
+        D.run!(e, D.request(p))
+        got = D.run!(e, D.request(pq))
+        @test (e.resumed == (:none, 0)) == last_loop
+        last_loop && @test got == want
+        # P, another prompt, then P + Q: the prompt cache holds P.
+        S.invalidate!(e)
+        D.run!(e, D.request(p))
+        D.run!(e, D.request(other))
+        ids = first(S.prompt_ids(e, D.request(pq)))
+        best = S.best_cached(e.prompt_cache, ids, S.shared_prefix(e.held, ids), length(e.held); e.loops, last_loop = S.is_last_loop(e))
+        @test isnothing(best) == last_loop
+        got = D.run!(e, D.request(pq))
+        @test (e.resumed == (:none, 0)) == last_loop
+        last_loop && @test got == want
+        close(e)
+    end
+end
+
+@testitem "under last_loop lookup drafting is refused" setup = [Dory2Engine] begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+    D = Dory2Engine
+    path = D.file(mktempdir())
+    lookup_options = (; spec_ngram_simple_size_n = 2, spec_ngram_simple_size_m = 4)
+    @test_throws "speculative decoding needs --loop-kv per_loop for dory2" S.serve(path; ctx = 256, chunk = 8, port = 0, spec_type = "ngram-simple", lookup_options, loop_kv = :last_loop)
+    @test_throws "dory2 has no draft head; n-gram lookup is supported with --loop-kv per_loop" D.engine(path; draft = path)
+    @test_throws "context shift is not supported for dory2" D.engine(path; context_shift = true)
+    # The lookup `serve` makes of the same options. (`serve` itself checks the device's free memory, which the CPU
+    # backend does not report.)
+    e = D.engine(path; lookup = S.spec_lookup("ngram-simple", nothing, lookup_options), loop_kv = :per_loop)
+    @test !isnothing(e.draft) && all(!isnothing, e.drafts)
+    # Each loop count decodes with its own speculator.
+    D.run!(e, D.request("abcabcabcabc"; num_loops = 2, probs = false))
+    @test e.loops == 2 && e.draft === e.drafts[2]
+    @test e.draft.speculator.cycles > 0 && iszero(e.drafts[4].speculator.cycles)
+    close(e)
+end

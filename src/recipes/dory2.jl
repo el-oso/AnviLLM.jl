@@ -357,6 +357,9 @@ const LoopViewState = ModelState{<:Tuple, <:NamedTuple, <:Any, <:Any, <:Any, <:A
 
 saved_state(::LoopView, nctx, dup) = nothing
 transfer_state!(::LoopView, ::Nothing) = nothing
+transfer_state!(::Nothing, ::LoopView) = nothing
+sequence_state(::LoopView, nctx, len, take) = nothing
+restore_sequence!(::LoopView, ::Nothing) = nothing
 
 """
     loop_state(st::ModelState, m::Model, mk::Model) -> ModelState

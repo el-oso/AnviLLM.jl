@@ -82,7 +82,7 @@ function chat_completions(e, r, body)
         c = complete(e, body, spec)
         advance!(differ, c.reply)
         logprobs = isempty(c.probs) ? nothing : probs_json(c.probs, post)
-        return send_json!(r, 200, chat_response(id, e.alias, c.reply, differ.ids, c.finish, c.prompt_tokens, c.completion_tokens; logprobs))
+        return send_json!(r, 200, chat_response(id, e.alias, c.reply, differ.ids, c.finish, c.prompt_tokens, c.completion_tokens; logprobs, c.loops))
     end
     # With probabilities, a token's go out with the chunks its text causes, as llama-server sends them: on the last of
     # the token's chunks, and on none when the token causes none, except that the first token's go on the role chunk
@@ -119,7 +119,7 @@ function chat_completions(e, r, body)
     settle()
     role_pending && send_role(nothing)
     sse!(r, sse(chunk_json(id, e.alias, obj(), openai_finish(c.finish, c.reply))))
-    spec.include_usage && sse!(r, sse(usage_chunk_json(id, e.alias, c.prompt_tokens, c.completion_tokens)))
+    spec.include_usage && sse!(r, sse(usage_chunk_json(id, e.alias, c.prompt_tokens, c.completion_tokens, c.loops)))
     return sse!(r, sse("[DONE]"))
 end
 
@@ -132,7 +132,7 @@ function messages(e, r, anthropic_body)
     if !spec.stream
         c = complete(e, body, spec)
         advance!(differ, c.reply)
-        return send_json!(r, 200, message_response(id, e.alias, c.reply, differ.ids, c.finish, c.stop_string, c.prompt_tokens, c.completion_tokens))
+        return send_json!(r, 200, message_response(id, e.alias, c.reply, differ.ids, c.finish, c.stop_string, c.prompt_tokens, c.completion_tokens; c.loops))
     end
     stream = AnthropicStream(id, e.alias)
     emit(reply) = sse!(r, block_events!(stream, advance!(differ, reply)))
@@ -142,7 +142,7 @@ function messages(e, r, anthropic_body)
     end
     c = complete(e, body, spec; on_start = begin_stream, on_prefill = reply -> advance!(differ, reply), on_reply = emit, on_chunk = keepalive(r))
     emit(c.reply)
-    return sse!(r, message_stop(stream, stop_reason(c), c.stop_string, c.completion_tokens))
+    return sse!(r, message_stop(stream, stop_reason(c), c.stop_string, c.completion_tokens; c.loops))
 end
 
 function request_body(http::HTTP.Stream)
@@ -667,9 +667,10 @@ options:
                    of the tiers; --expert-calibration must then count the head with --draft-max drafts per cycle
   --expert-calibration PATH   a file AnviLLM.write_calibration wrote for this model: the experts' use counts that rank
                    them for the tiers (with --models-dir, set it in the model's .anvillm.toml file)
-  --loops N        times a dory2 model runs its loop (default: the file's dory2.num_loops)
-  --loops-max N    the most loops a dory2 model is sized and loaded for (default: --loops; at most the file's
-                   dory2.loop_conditioning.max_loops)
+  --loops N        times a dory2 model runs its loop for a request without num_loops (default: the file's
+                   dory2.num_loops)
+  --loops-max N    the most loops a dory2 model is sized and loaded for, and the largest num_loops a request may
+                   give (default: --loops; at most the file's dory2.loop_conditioning.max_loops)
   --loop-kv M      per_loop or last_loop: whether a dory2 model's recurrent attention keeps a cache per loop or one
                    for every loop (default: the file's dory2.recurrent_kv_cache_mode). The three are refused for
                    other architectures

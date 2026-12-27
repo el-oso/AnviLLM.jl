@@ -44,7 +44,7 @@ file, without its trailing newline; not together with `--api-key`), and `--ssl-c
 `-j`/`--json-schema` and `-jf`/`--json-schema-file` (see [Constrained output](#constrained-output)), and `--cache-type-k`
 and `--cache-type-v` (the key and value cache types, by llama.cpp's names; `f16`, the default,
 or `f32`, the same for both), and `--context-shift` and `--keep` (see [Context shift](#context-shift)), and `--expert-cache-mib` (see
-[Expert offload](#expert-offload)), `--expert-static-mib`, `--expert-host-mib`, `--expert-calibration` and `--host-budget-mib` (see [Expert tiers](#expert-tiers)), and the RoPE options (see [RoPE scaling](#rope-scaling)).
+[Expert offload](#expert-offload)), `--expert-static-mib`, `--expert-host-mib`, `--expert-calibration` and `--host-budget-mib` (see [Expert tiers](#expert-tiers)), and the RoPE options (see [RoPE scaling](#rope-scaling)), and `--loops`, `--loops-max` and `--loop-kv` (see [Looped models](#looped-models-dory2)).
 `~/.julia/bin` must be on `PATH`. A `--ctx` whose states, with the margin of the
 [router's contexts](#router-mode), do not fit in the device memory left after the weights
 stops the load with an error.
@@ -113,6 +113,55 @@ the scaled frequencies and multiplies them by the attention factor again, as ggm
 A `--ctx` above the model's training context is capped to it with a warning, as llama-server caps its slots;
 with YaRN and a scale other than the file's the training context is `--yarn-orig-ctx` divided by the scale, so
 `--rope-scaling yarn --rope-scale 4 --yarn-orig-ctx 262144` allows 1048576 positions.
+
+## Looped models (dory2)
+
+A `dory2` model (NVIDIA Nemotron-Labs Dory2.0) runs a block of its layers several times, its loop count `k`, between an
+input block and an output block. Three options set the loop, with the same keys (`loops`, `loops_max`, `loop_kv`) in a
+model's override file under `--models-dir`; they are refused for other architectures:
+
+- `--loops N`: the count of a request that names none. The default is the file's `dory2.num_loops`.
+- `--loops-max N`: the largest count a request may name. The state and the loop constants are sized for it, and every
+  smaller count runs on views of the same state. The default is `--loops`; the most is the file's
+  `dory2.loop_conditioning.max_loops`.
+- `--loop-kv per_loop|last_loop`: the attention layers of the loop keep a cache for each pass (`per_loop`) or one cache that
+  every pass overwrites (`last_loop`). The default is the file's `dory2.recurrent_kv_cache_mode`.
+
+A request sets its count with `num_loops`, or with `vllm_xargs.num_loops` as the model card's clients send it. A count
+outside `1:loops-max`, one that is not an integer, two fields that differ, or either field for a model of another
+architecture is refused with HTTP 400 naming the range. Replies report the count as `usage.num_loops`, in both APIs and
+in a stream's usage.
+
+The state holds the tokens of one count. A request with another count runs its whole prompt; snapshots, checkpoints and
+cached prompts serve only requests of the count they were made with.
+
+Under `last_loop` a request's result depends only on its own tokens and `--chunk`. Each prompt chunk writes its keys in
+one pass and overwrites them in the next, so a query of an earlier pass sees later-pass keys of earlier chunks: the
+result depends on where chunks start, as llama.cpp's depends on its micro-batch. The server therefore runs every prompt
+from its start, in chunks of the state's chunk size (`--chunk`, capped on a backend without chunk matrix products),
+and reuses no earlier prefix (held tokens, snapshots, checkpoints or
+cached prompts). For the same reason it refuses speculative decoding at startup: `--spec-type` or `--draft` with
+`--loop-kv last_loop` stops with "speculative decoding needs --loop-kv per_loop for dory2". `per_loop` does not depend on
+the chunks beyond rounding and keeps both. A dory2 file has no draft head, so `--draft` is refused in either mode; n-gram lookup
+(`--spec-type ngram-*`) works with `per_loop`, with one speculator for each count up to `--loops-max`. A dory2 model
+cannot use `--context-shift`: its delta product layers' state summarizes the discarded tokens.
+
+The state for `--loops-max` = `K` holds, with `I`, `R` and `O` the attention layers of the input block, the loop and the
+output block, and `i`, `r` and `o` their delta product layers:
+
+| | `per_loop` | `last_loop` |
+|---|---|---|
+| attention caches | `I + K·R + O` | `I + R + O` |
+| delta product states | `i + K·r + o` | `i + K·r + o` |
+
+An attention cache takes `2 · head_count_kv · key_length` values per position in the `--cache-type-k`/`-v` formats. A
+delta product state is `(conv_kernel − 1) · channels + state_size · inner_size` `Float32`
+values (the `ssm.*` keys), with `channels = (householder_count + 1) · group_count · state_size + householder_count ·
+inner_size`, kept in the state, in each snapshot and, when drafting, in each of the `--draft-max` + 1 slots of its
+trail. For Dory2.0-4B (`I, R, O` = 2, 3, 1; `i, r, o` = 6, 11, 6) an `f16` cache takes 4096 bytes per position and a delta product state 921600 bytes, so `per_loop` at `K` = 4 has 15 caches
+(60 KiB per position) and `last_loop` 6 (24 KiB per position), with 56 delta product states either way. The device also
+holds the loop constants of every count up to `K`, computed at load from the conditioning weights, which stay in host
+memory.
 
 ## Expert offload
 
