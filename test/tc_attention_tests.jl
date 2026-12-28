@@ -9,9 +9,9 @@
     # Queries of `T` tokens in rows of `R` values (`nh` heads of `hd` from value 0), scaled as a model's are.
     tc_queries(rng, R, T) = randn(rng, Float32, R * T) ./ 8
     # The worst error ÷ bound of `got` (`hd × nh × T`, token `t` at position `p0 + t`) against `attend_tc_v` over the
-    # cached values `kv`, `vv` (`hd × nkv × ns`, Float64, exact in Float16), and whether every value is within its bound,
-    # for the given tokens and heads.
-    function tc_rows_within(got, y, R, kv, vv, p0, hd, nh, nkv; tokens, heads, parts = 1)
+    # cached values `kv`, `vv` (`hd × nkv × ns`, Float64; `kvexact` when they are exact in Float16), and whether every
+    # value is within its bound, for the given tokens and heads.
+    function tc_rows_within(got, y, R, kv, vv, p0, hd, nh, nkv; tokens, heads, parts = 1, kvexact = true)
         G = nh ÷ nkv
         ns = length(kv) ÷ (hd * nkv)
         Kh = [reshape(kv, hd, nkv, ns)[:, kvh + 1, :] for kvh in 0:(nkv - 1)]
@@ -20,7 +20,7 @@
         for t in tokens, h in heads
             P = p0 + t
             kvh = h ÷ G
-            want = attend_tc_v(view(Kh[kvh + 1], :, 1:(P + 1)), view(Vh[kvh + 1], :, 1:(P + 1)), view(y, (t * R + h * hd) .+ (1:hd)); parts, kvexact = true)
+            want = attend_tc_v(view(Kh[kvh + 1], :, 1:(P + 1)), view(Vh[kvh + 1], :, 1:(P + 1)), view(y, (t * R + h * hd) .+ (1:hd)); parts, kvexact)
             r, o = within(view(got, :, h + 1, t + 1), want)
             worst, ok = max(worst, r), ok & o
         end
@@ -167,6 +167,29 @@ end
     @test !any(isnan, whole)
     @test reinterpret(UInt32, whole) == reinterpret(UInt32, cut)
 end
+@testitem "tensor_chunk_attention! over caches that end inside a key tile reads no cell past them, at parts 1 and 2" setup = [Dev, TCBound] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, Random
+    using AnviLLM: tensor_chunk_attention!
+    # The caches hold exactly p0 + T positions, not a multiple of the 64-position key tile, so the last tile's loads are
+    # clamped to the last slot. Each cache is the head of a larger array whose tail holds NaN: a value read past the
+    # cache poisons its row, and a key read past it is masked (compute-sanitizer's memcheck covers those).
+    rng = Xoshiro(76)
+    for (hd, nh, nkv) in ((128, 24, 8), (64, 12, 2)), (T, p0) in ((17, 0), (100, 65), (31, 1000)), parts in (1, 2)
+        ns = p0 + T
+        R = hd * nh + 16
+        n = hd * nkv * ns
+        kc, vc = (Float16.(randn(rng, Float32, n)) for _ in 1:2)
+        tail = fill(NaN16, 64 * hd * nkv)
+        kd, vd = DevArray(vcat(kc, tail)), DevArray(vcat(vc, tail))
+        y = tc_queries(rng, R, T)
+        out = devfill(NaN32, hd * nh * T)
+        tensor_chunk_attention!(out, DevArray(y), R, 0, view(kd, 1:n), view(vd, 1:n), p0, hd, nh, nkv, parts, DEV_BACKEND)
+        got = reshape(Array(out), hd, nh, T)
+        @test !any(isnan, got)
+        r, ok = tc_rows_within(got, y, R, Float64.(kc), Float64.(vc), p0, hd, nh, nkv; tokens = 0:(T - 1), heads = 0:(nh - 1), parts)
+        @test ok
+    end
+end
 
 @testitem "tensor_chunk_attention takes dory2's shape with Float16 caches at parts 1 and 2; its method refuses a recording, a misaligned query and a cache too short" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, CUDA, GGUFForge
@@ -182,6 +205,9 @@ end
     @test !tensor_chunk_attention(DEV_BACKEND, devzeros(Float16, 256 * nkv * ns), devzeros(Float16, 256 * nkv * ns), 0, 256, nh, nkv, 1)
     @test !tensor_chunk_attention(DEV_BACKEND, q8, q8, 0, hd, nh, nkv, 2)
     @test !tensor_chunk_attention(DEV_BACKEND, f32, f32, 0, hd, nh, nkv, 1)
+    @test !tensor_chunk_attention(DEV_BACKEND, kc, q8, 0, hd, nh, nkv, 2)
+    # 33 query heads per key/value head: a block of 33 warps is past 1024 threads.
+    @test !tensor_chunk_attention(DEV_BACKEND, kc, vc, 0, hd, 33, 1, 1)
     y, out = devzeros(Float32, R * T + 8), devzeros(Float32, hd * nh * T)
     @test_throws "a recording cannot hold its host positions" CUDA.capture(() -> tensor_chunk_attention!(out, y, R, 0, kc, vc, 0, hd, nh, nkv, 1, DEV_BACKEND))
     @test_throws "y must start on a 16-byte boundary" tensor_chunk_attention!(out, view(y, 2:(R * T + 1)), R, 0, kc, vc, 0, hd, nh, nkv, 1, DEV_BACKEND)

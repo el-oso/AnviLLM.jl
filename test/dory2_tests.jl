@@ -1821,20 +1821,22 @@ end
     @test dst[1][1].conv == zeros(Float32, 2)
 end
 
-@testitem "dory2 greedy decoding is deterministic and agrees across chunk sizes 1, 8 and 64 with two-part chunk products" setup = [Dev, Dory2F64, DoryRun] begin
+@testitem "dory2 greedy decoding is deterministic and agrees across chunk sizes 1, 8 and 64 with two-part chunk products, over Float32 and Float16 caches" setup = [Dev, Dory2F64, DoryRun] begin
     using AnviLLM, GGUFForge, LinearAlgebra
     A = AnviLLM
 
-    # A 20-token prompt prefilled in chunks of c on a fresh state (two-part chunk products, F32 caches), then 8 greedy
-    # decode steps, twice for each c: the tokens and the last logits repeat bit for bit. A chunk of 64 runs the prompt as
-    # one chunk of 20 positions where the backend has `has_chunk_matmul` (the tile products and `chunk_attention!` past
-    # SHORT_MAX = 16), which is checked; without it the state's chunk is capped at 16, which runs it as 16 + 4.
+    # A 20-token prompt prefilled in chunks of c on a fresh state (two-part chunk products, F32 and then F16 caches),
+    # then 8 greedy decode steps, twice for each c: the tokens and the last logits repeat bit for bit. A chunk of 64
+    # runs the prompt as one chunk of 20 positions where the backend has `has_chunk_matmul` (the tile products and
+    # `chunk_attention!` past SHORT_MAX = 16, or `tensor_chunk_attention!` over F16 caches where the backend has it),
+    # which is checked; without it the state's chunk is capped at 16, which runs it as 16 + 4.
     # Across c the tokens agree up to rounding: under per_loop the Float64 pass does not depend on the chunk, and each
     # run's hidden state is within 2 f b(p) ‖h64‖ of it (the bound of the "last_loop prompt chunks" item: b the running
     # maximum of the Float32 passes' relative error, the prompt in chunks of c and the decoded positions one at a time;
     # f = 4 where a chunk's products take two `Float16` parts, else 1). Where `greedy_safe` admits a position with the
     # largest of these bounds, every run takes the Float64 argmax; the tokens of c = 1, 8 and 64 are compared up to the
-    # first position it does not admit, which must be past half of them.
+    # first position it does not admit, which must be past half of them. Over F16 caches the Float64 and Float32 passes
+    # round each key and value to Float16 where it enters the cache, as the device does.
     f = read_gguf(A.dory2_synthetic(seed = 7))
     prompt = mod.(11 .* (1:20) .+ 5, 512)
     ngen = 8
@@ -1846,8 +1848,8 @@ end
     n, nv = m.nembd, m.output.w.M
     W = Dory2F64.weight_rows(f, "output.weight", 0:(nv - 1))
     gamma = (n + 8) * u / (1 - (n + 8) * u)
-    function generate(mk, c)
-        st = ModelState(mk, DevArray; nctx = 32, chunk = c, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format())
+    function generate(mk, c, cache)
+        st = ModelState(mk, DevArray; nctx = 32, chunk = c, prefill_parts = 2, cache_k = cache, cache_v = cache)
         @test st.pre.chunk == (tiles ? c : min(c, A.SHORT_MAX))
         prefill!(st, mk, prompt)
         out = Int[]
@@ -1860,18 +1862,18 @@ end
         release!(st)
         return out, logits
     end
-    for k in 1:4
+    for (cache, kv) in ((F32Format(), (;)), (F16Format(), (; kv = Float16))), k in 1:4
         mk = with_loops(m, k)
         outs = Dict{Int, Vector{Int}}()
         for c in (1, 8, 64)
-            out, logits = generate(mk, c)
-            @test generate(mk, c) == (out, logits)
+            out, logits = generate(mk, c, cache)
+            @test generate(mk, c, cache) == (out, logits)
             @test all(t -> 0 <= t < nv, out)
             outs[c] = out
         end
         seq = vcat(prompt, outs[1][1:(ngen - 1)])
-        h64 = Dory2F64.reference_hidden(f, seq; loops = k, kv_mode = :per_loop, chunk = 1, verbose = false)
-        h32(c, ids) = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = :per_loop, chunk = c, T = Float32, verbose = false)
+        h64 = Dory2F64.reference_hidden(f, seq; loops = k, kv_mode = :per_loop, chunk = 1, verbose = false, kv...)
+        h32(c, ids) = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = :per_loop, chunk = c, T = Float32, verbose = false, kv...)
         e1 = rel(h32(1, seq), h64)
         b = accumulate(max, reduce((x, y) -> max.(x, y), (vcat(rel(h32(c, prompt), h64[:, eachindex(prompt)]), e1[(length(prompt) + 1):end]) for c in (8, 64)); init = e1))
         cols = length(prompt):length(seq)
@@ -1879,7 +1881,7 @@ end
         npre = something(findfirst(!, safe), ngen + 1) - 1
         @test npre > ngen ÷ 2
         @test outs[1][1:npre] == outs[8][1:npre] == outs[64][1:npre] == top[1:npre]
-        verbose && println("dory2 greedy across chunks k = $k: compared $npre of $ngen tokens, $(length(unique(outs[1]))) distinct")
+        verbose && println("dory2 greedy across chunks, $cache, k = $k: compared $npre of $ngen tokens, $(length(unique(outs[1]))) distinct")
     end
     release!(m)
 end

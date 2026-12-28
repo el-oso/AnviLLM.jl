@@ -96,6 +96,8 @@ function mul(A::AbstractMatrix{Float32}, B::AbstractVecOrMat{Float32})
 end
 lin(c, name, x) = mul(wt(c, name * ".weight")', x) .+ vt(c, name * ".bias")
 normed(c, x, name) = rmsnorm(x, c.T(c.d.eps)) .* vt(c, name)
+# A key or value as the cache holds it: rounded to `c.kv` (a Float16 cache), then back to `c.T`.
+kv_cell(c, x) = c.kv === c.T ? x : c.T.(c.kv.(x))
 
 # Causal attention without rotation (`build_qkv`, `build_attn` with scale 1/sqrt(hd)) of the positions `pos0 .+ (1:nt)`:
 # their keys and values go into the cache columns of those positions first, then each query attends to every cached
@@ -104,8 +106,8 @@ function attention!(cache, c, p, H, pos0)
     (; nh, nkv, hd) = c.d
     Q = mul(wt(c, p * "attn_q.weight")', H)
     cols = pos0 .+ axes(H, 2)
-    cache.K[:, cols] = mul(wt(c, p * "attn_k.weight")', H)
-    cache.V[:, cols] = mul(wt(c, p * "attn_v.weight")', H)
+    cache.K[:, cols] = kv_cell(c, mul(wt(c, p * "attn_k.weight")', H))
+    cache.V[:, cols] = kv_cell(c, mul(wt(c, p * "attn_v.weight")', H))
     O = zeros(c.T, nh * hd, size(H, 2))
     for t in axes(H, 2), h in 0:(nh - 1)
         r = (h ÷ (nh ÷ nkv)) * hd .+ (1:hd)
@@ -199,7 +201,7 @@ function chunk_ranges(chunk::AbstractVector{<:Integer}, n)
 end
 
 """
-    reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, verbose = true, taps = nothing, states = nothing) -> Matrix{T}
+    reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, kv = T, verbose = true, taps = nothing, states = nothing) -> Matrix{T}
 
 The output of the final norm, one column per token of `ids` (positions 0, 1, ...), of llama.cpp's dory2 graph with
 `loops` passes of the recurrent block, every operation in `T` on the CPU. Positions run `chunk` at a time through the
@@ -216,10 +218,13 @@ With `states`, a dictionary, each GDP virtual layer `il` (0-based) gets the entr
 the last position, the last kw - 1 convolution inputs (`cd × (kw - 1)`, channels [v | k | q]) and each value head's
 `sk × sv` matrix.
 
+With `kv = Float16`, each key and value is rounded to `Float16` where it enters the cache, as a `Float16` cache holds
+it.
+
 `loops` and `kv_mode` override the file's `dory2.num_loops` and `dory2.recurrent_kv_cache_mode`; with `verbose`, a
 line names any that differ.
 """
-function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, verbose = true, taps = nothing, states = nothing)
+function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, kv = T, verbose = true, taps = nothing, states = nothing)
     Base.require_one_based_indexing(ids)
     kv_mode in (:per_loop, :last_loop) || throw(ArgumentError("kv_mode = :$kv_mode: expected :per_loop or :last_loop"))
     loops >= 1 || throw(ArgumentError("loops = $loops must be at least 1"))
@@ -238,7 +243,7 @@ function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T
     caches = Dict(s => (K = zeros(T, d.nkv * d.hd, N), V = zeros(T, d.nkv * d.hd, N)) for s in unique(slot))
     cd = d.m * d.vd + (d.m + 1) * d.hk * d.sk
     gdp = [(conv = zeros(T, cd, d.kw - 1), S = [zeros(T, d.sk, d.vd ÷ d.hv) for _ in 1:d.hv]) for _ in physical]
-    c = (; f, T, d, slot, caches, gdp, taps)
+    c = (; f, T, kv, d, slot, caches, gdp, taps)
 
     conds = map(1:loops) do i
         e = condition_embedding(d.ncond, loops, i, d.max_loops, T)

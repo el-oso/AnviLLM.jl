@@ -9,9 +9,9 @@
 # SPEED_DEVICE is cuda (the default) or amdgpu; SPEED_LOOPS lists the loop counts to run (default "1,2,3,4"). The
 # three prompts are the first 64, SPEED_PROMPT and 1000 tokens of the six bench/nano/prompts texts joined and
 # repeated, cut where the text tokenizes back to the same ids; their texts are written to OUTDIR/prompt64.txt,
-# prompt$SPEED_PROMPT.txt and prompt1000.txt (no trailing newline) for bench/dory2/speed_llamacpp.sh, which feeds
-# llama.cpp the same prompts. The state's prompt chunk is SPEED_CHUNK positions (default 512, the server's default),
-# capped by the backend (`st.pre.chunk`, printed).
+# prompt$SPEED_PROMPT.txt and prompt1000.txt (no trailing newline). bench/dory2/speed_llamacpp.sh feeds llama.cpp
+# prompt64, prompt512 and prompt1000 with a context of 2048. The state's prompt chunk is SPEED_CHUNK positions
+# (default 512, the server's default), capped by the backend (`st.pre.chunk`, printed).
 using AnviLLM, GGUFForge, Printf
 import KernelAbstractions as KA
 

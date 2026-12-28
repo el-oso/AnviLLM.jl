@@ -431,8 +431,9 @@ function tca_kernel!(att, y, kc, vc, kfmt, vfmt, R, qo, p0, T, ns, ::Val{HD}, ::
     kp, vp = pointer(ks), pointer(vs)
     # The lane's own rows of K (key column g) and of V (dimension g), at its 8 values (8tq); every read adds a constant.
     kl, vl = kp + 2 * (tile_pos(0, 0, 0, g) * KST + 8tq), vp + 2 * (g * TCA_VSTRIDE + 8tq)
-    # The query fragments, per 32-dimension window and part, the two rows' 4 registers: the first part is held, and
-    # the second (`P` = 2) is read again from `y` for each tile, which keeps the kernel within its registers.
+    # The query fragments, per 32-dimension window and part, the two rows' 4 registers. At parts 1 they are held
+    # through the key loop; at parts 2 both parts are rebuilt from `y` for each tile, which keeps the kernel within its
+    # registers.
     qparts(::Val{Q}) where {Q} = ntuple(Val(HD ÷ 32)) do sd
         i0 = qo + h * HD + 32(sd - 1) + 8tq
         a, b = parts8(AnviLLM.vload8(y, tg * R + i0), Val(Q)), parts8(AnviLLM.vload8(y, tg8 * R + i0), Val(Q))
@@ -537,9 +538,9 @@ function AnviLLM.tensor_chunk_attention(::CUDABackend, kcache, vcache, window, h
     return parts in (1, 2) && kcache isa AnviLLM.DenseVec{Float16} && vcache isa AnviLLM.DenseVec{Float16}
 end
 
-function AnviLLM.tensor_chunk_attention!(out, y, R, qo, kcache, vcache, p0, hd, nh, nkv, parts, backend::CUDABackend)
+function AnviLLM.tensor_chunk_attention!(out::AnviLLM.DenseVec{Float32}, y::AnviLLM.DenseVec{Float32}, R, qo, kcache, vcache, p0, hd, nh, nkv, parts, backend::CUDABackend)
     AnviLLM.tensor_chunk_attention(backend, kcache, vcache, 0, hd, nh, nkv, parts) ||
-        throw(ArgumentError(lazy"tensor_chunk_attention! takes window 0, hd 64 or 128, whole groups of query heads, and Float16 caches at parts 1 or 2; got hd $hd, nh $nh, nkv $nkv, parts $parts, caches $(typeof(kcache)) and $(typeof(vcache))"))
+        throw(ArgumentError(lazy"tensor_chunk_attention! takes window 0, hd 64 or 128, nkv > 0 key/value heads that divide the nh query heads into groups of at most 32 (one warp per query head of a block of at most 1024 threads), and Float16 caches at parts 1 or 2; got hd $hd, nh $nh, nkv $nkv, parts $parts, caches $(typeof(kcache)) and $(typeof(vcache))"))
     T, rem = divrem(length(out), hd * nh)
     iszero(rem) || throw(DimensionMismatch(lazy"out has $(length(out)) values, not a whole number of tokens of hd * nh = $(hd * nh)"))
     length(y) >= (T - 1) * R + qo + hd * nh || throw(DimensionMismatch(lazy"y has $(length(y)) values, too few for $T tokens of R = $R"))
