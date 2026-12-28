@@ -1836,9 +1836,10 @@ end
     # chunks" item: b the running maximum of the relative error of the Float32 passes over Float32 cells, the prompt in
     # chunks of c and the decoded positions one at a time; f = 4 where a chunk's products take two `Float16` parts,
     # else 1), and each cached key and value within half a cache ulp plus 2 f b(p) ‖k64′‖ of the pass's (‖k64′‖ the
-    # norm of its position's keys or values). A position is admitted where `greedy_safe` admits it for all three runs
-    # and their Float64 argmaxes agree; up to the first that is not, which must be past half of them, every run takes
-    # its Float64 argmax.
+    # norm of its position's keys or values); as the Float64 pass follows the stored cells, that check is the only one
+    # that sees a wrong stored cell, and a cell error below its tolerance is not detected. A position is admitted where
+    # `greedy_safe` admits it for all three runs and their Float64 argmaxes agree; up to the first that is not, which
+    # must be past half of them, every run takes its Float64 argmax.
     f = read_gguf(A.dory2_synthetic(seed = 7))
     d = Dory2F64.dory2_shape(f.metadata)
     prompt = mod.(11 .* (1:20) .+ 5, 512)

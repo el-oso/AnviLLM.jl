@@ -271,7 +271,9 @@ end
         kc, vc = blocks(kf), blocks(vf)
         y = tc_queries(rng, R, T)
         out = devfill(NaN32, hd * nh * T)
-        tensor_chunk_attention!(out, DevArray(y), R, 0, kc, vc, p0, hd, nh, nkv, 1, DEV_BACKEND; overflow = devzeros(UInt32, 1))
+        flag = devzeros(UInt32, 1)
+        tensor_chunk_attention!(out, DevArray(y), R, 0, kc, vc, p0, hd, nh, nkv, 1, DEV_BACKEND; overflow = flag)
+        @test iszero(only(Array(flag)))
         r, ok = tc_rows_within(reshape(Array(out), hd, nh, T), y, R, held_values(kc), held_values(vc), p0, hd, nh, nkv; tokens = 0:(T - 1), heads = [0:2; 21:23], kvexact = false)
         @test ok
         @info "tensor_chunk_attention! over block caches at position 4096: worst error ÷ bound" kf vf r
@@ -353,7 +355,7 @@ end
     @test !run16()
 end
 
-@testitem "prefill! over Q8_0 caches throws for a cached key past the Float16 range, resets, and then prefills" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+@testitem "prefill! over Q8_0 caches throws for a cached key past the Float16 range, resets, and then prefills; a prefill! of at most SHORT_MAX tokens neither resets nor reads the flag" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, GGUFForge
     using AnviLLM: kv_row_bytes, KVCache
     f = read_gguf(AnviLLM.dory2_synthetic(seed = 7))
@@ -371,6 +373,15 @@ end
     # Position 5 is written again from the prompt, on a state whose recurrent layers start over.
     logits = Array(prefill!(AnviLLM.reset!(st), m, prompt))
     @test all(isfinite, logits)
+    release!(st)
+    # A set flag survives a prefill! of SHORT_MAX tokens on an F16 state (no read would throw, no reset would clear it);
+    # one more token reads it, after resetting it.
+    st = ModelState(m, DevArray; nctx = 64, chunk = 64, prefill_parts = 2)
+    fill!(st.pre.buf.tc_overflow, 1)
+    prefill!(st, m, prompt[1:AnviLLM.SHORT_MAX])
+    @test only(Array(st.pre.buf.tc_overflow)) == 1
+    prefill!(AnviLLM.reset!(st), m, prompt[1:(AnviLLM.SHORT_MAX + 1)])
+    @test iszero(only(Array(st.pre.buf.tc_overflow)))
     release!(st)
     release!(m)
 end

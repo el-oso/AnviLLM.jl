@@ -629,13 +629,16 @@ function prefill!(st::ModelState, m::Model, tokens::AbstractVector{<:Integer}, p
     all(t -> 0 <= t < m.embed.M, tokens) || throw(ArgumentError(lazy"tokens outside the vocabulary 0:$(m.embed.M - 1)"))
     check_sync!(st.sync)
     isnothing(logits) || N <= pre.chunk || throw(ArgumentError(lazy"logits for every position need at most $(pre.chunk) tokens, got $N"))
-    # A flag left set by a run that threw before reading it does not belong to these tokens.
-    haskey(pre.buf, :tc_overflow) && fill!(pre.buf.tc_overflow, 0)
+    # Only a chunk of more than SHORT_MAX positions can take `tensor_chunk_attention!`, so shorter calls (a
+    # speculative cycle's verify chunk) neither reset nor read the flag. A flag left set by a run that threw before
+    # reading it does not belong to these tokens.
+    tc = N > SHORT_MAX && haskey(pre.buf, :tc_overflow)
+    tc && fill!(pre.buf.tc_overflow, 0)
     for c in Iterators.partition(eachindex(tokens), pre.chunk)
         prefill_chunk!(st, m, view(tokens, c), pos + (first(c) - firstindex(tokens)); logits)
         isnothing(on_chunk) || on_chunk(st, c)
     end
-    haskey(pre.buf, :tc_overflow) && check_chunk_overflow!(pre.buf.tc_overflow)
+    tc && check_chunk_overflow!(pre.buf.tc_overflow)
     return st.logits
 end
 

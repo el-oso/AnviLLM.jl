@@ -102,7 +102,7 @@ kv_cell(c, x) = c.kv === c.T ? x : c.T.(c.kv.(x))
 # Causal attention without rotation (`build_qkv`, `build_attn` with scale 1/sqrt(hd)) of the positions `pos0 .+ (1:nt)`:
 # their keys and values go into the cache columns of those positions first, then each query attends to every cached
 # position up to its own. Query head h reads key/value head h ÷ (nh ÷ nkv).
-function attention!(cache, c, p, H, pos0, s)
+function attention!(cache, c, p, H, pos0, slot)
     (; nh, nkv, hd) = c.d
     Q = mul(wt(c, p * "attn_q.weight")', H)
     cols = pos0 .+ axes(H, 2)
@@ -110,7 +110,7 @@ function attention!(cache, c, p, H, pos0, s)
     if isnothing(c.cells)
         cache.K[:, cols], cache.V[:, cols] = kv_cell(c, K), kv_cell(c, V)
     else
-        e = c.cells[s]
+        e = c.cells[slot]
         e.K64[:, cols], e.V64[:, cols] = K, V
         cache.K[:, cols], cache.V[:, cols] = e.K[:, cols], e.V[:, cols]
     end
