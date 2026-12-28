@@ -228,7 +228,7 @@ function launch_mv_id!(fmt, y::DenseVec{Float32}, w::DenseVec, x::DenseVec{Float
     nu = length(ids)
     check_matvec_args(K, M, xstride, nu, length(w) * sizeof(eltype(w)), block_bytes(fmt), block_elems(fmt), length(x), length(y))
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
-    backend = KernelAbstractions.get_backend(w)
+    backend = get_backend(w)
     single_matvec!(fmt, y, w, x, ids, K, M, backend) && return nothing
     (; width, Lphys, WG, R, SK) = mv_schedule(fmt, K, M, nu, backend)
     # `combine_segments!` stores `R` sums per segment in `WG` values of workgroup memory.
@@ -308,7 +308,7 @@ function launch_mv_id2!(fmt, y1::DenseVec{Float32}, y2::DenseVec{Float32}, w1::D
     length(y2) >= nu * M ||
         throw(ArgumentError(lazy"y2 has $(length(y2)) values but $nu slots × M = $M need $(nu * M)"))
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
-    backend = KernelAbstractions.get_backend(w1)
+    backend = get_backend(w1)
     pair_matvec!(fmt, y1, y2, w1, w2, x, ids, K, M, epi, halves, backend) && return nothing
     width, wreps = tiling(L, backend)
     # `mv2_lanes` lanes per row, each fetching its chunks as it multiplies them for
@@ -370,7 +370,7 @@ function launch_mv_id_rw!(fmt, ystage::DenseVec{Float32}, yout::DenseVec{Float32
     check_matvec_args(K, M, xstride, nu, length(w) * sizeof(eltype(w)), block_bytes(fmt), block_elems(fmt), length(x), length(ystage))
     check_routed_args(nu, M, length(rw), length(ystage), length(yout))
     L = chunks_per_block(fmt) * (K ÷ block_elems(fmt))
-    backend = KernelAbstractions.get_backend(w)
+    backend = get_backend(w)
     Lphys, nreps = tiling(L, backend)
     WG = rw_workgroup(fmt)
     # Each of the workgroup's segments reduces one slot over `Lphys` lanes.

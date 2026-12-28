@@ -8,6 +8,12 @@ using TOML
 using Libdl, Mmap
 using PrecompileTools: @setup_workload, @compile_workload
 
+# The backend of an array as this package's kernels are compiled and launched for it: KernelAbstractions'
+# backend with the compiler options its extension sets (`launch_backend`). Every kernel here takes its backend
+# from this function.
+get_backend(x) = launch_backend(KernelAbstractions.get_backend(x))
+launch_backend(backend::KernelAbstractions.Backend) = backend
+
 include("quant/common.jl")
 include("contracts.jl")
 include("quant/iq_grids.jl")

@@ -1,5 +1,6 @@
 # CUDA extension (NVIDIA GPUs): the device memory the driver has left to allocate, the
-# release of what CUDA.jl's memory pool keeps for reuse, and the workgroup memory limit.
+# release of what CUDA.jl's memory pool keeps for reuse, the workgroup memory limit, and the
+# compiler options of the package's kernels.
 #
 # The other backend hooks keep their generic fallbacks, so the generic KernelAbstractions
 # kernels run as they are. `mma_tile` is not provided: no mapping of its 16 × 16 tile onto
@@ -21,5 +22,10 @@ AnviLLM.free_device_memory(::CUDABackend) = Int(first(CUDA.memory_info()))
 AnviLLM.reclaim_device_memory!(::CUDABackend) = (CUDA.reclaim(); nothing)
 
 AnviLLM.workgroup_memory_bytes(::CUDABackend) = 49152
+
+# Kernels compile with every call inlined, as AMDGPU.jl always compiles them. Without it the closures that
+# the quantized products map over rows, columns and lanes stay calls that pass their tuples through local
+# memory, and a product runs several times slower (`mv_cols!` of 8 columns about 10 times).
+AnviLLM.launch_backend(b::CUDABackend) = CUDABackend(; b.prefer_blocks, always_inline = true, b.fastmath, b.rdc)
 
 end
