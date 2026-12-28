@@ -70,13 +70,17 @@ end
     nwp = words_per_subgroup(fmt)
     epw = elems_per_word(fmt)
     part = sums_apart(fmt) ? ntuple(_ -> zero_tuple(Val(T)), Val(R)) : acc
-    for s in 0:(nsubgroups(fmt) - 1)
+    # Unrolled, so that the fetched words are indexed by constants and stay in registers: NVPTX leaves these loops
+    # rolled and reads the words from local memory (Q4_K 3072 × 3072 at one column: 24.4 µs rolled, 18.4 unrolled).
+    KernelAbstractions.Extras.@unroll for s in 0:(nsubgroups(fmt) - 1)
         abs = map(f -> sub_affine(rule, f, s), fetched)
         xoff = xbase + s * subgroup_xstride(fmt)
-        for wi in 0:(nwp - 1), b in 0:(epw - 1)
-            vs = map((f, ab) -> element_value(fmt, rule, f, ab, s, wi, b), fetched, abs)
-            xv = ntuple(t -> xload(xp, xoff + wi * epw + b + 1 + (t - 1) * K), Val(T))
-            part = fma_rows(part, vs, xv)
+        KernelAbstractions.Extras.@unroll for wi in 0:(nwp - 1)
+            KernelAbstractions.Extras.@unroll for b in 0:(epw - 1)
+                vs = map((f, ab) -> element_value(fmt, rule, f, ab, s, wi, b), fetched, abs)
+                xv = ntuple(t -> xload(xp, xoff + wi * epw + b + 1 + (t - 1) * K), Val(T))
+                part = fma_rows(part, vs, xv)
+            end
         end
     end
     return sums_apart(fmt) ? map((a, p) -> map(+, a, p), acc, part) : part
