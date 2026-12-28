@@ -1,6 +1,6 @@
 # The tensor-core chunk attention (`tensor_chunk_attention!`) alone, at dory2's attention shape (hd 128, 24 query
 # heads, 8 key/value heads) over caches of 2048 positions: Float16 at parts 1 and 2, then Q8_0 and Q4_0 at parts 1
-# (with the overflow flag): the kernel's registers, local and shared memory and resident blocks per multiprocessor,
+# (all with the overflow flag): the kernel's registers, local and shared memory and resident blocks per multiprocessor,
 # then the time of a chunk of 512 tokens at p0 = 0, 512, 1024 and 1536 (warm, median of 5 launches) and the time of
 # dory2's 6 attention layers per 64 tokens. Then the same chunks through `attention!` in groups of COLS_MAX tokens,
 # the route `chunk_dense_attention!` takes for caches `tensor_chunk_attention` refuses.
@@ -24,7 +24,7 @@ flag = CUDA.zeros(UInt32, 1)
 q8, q4 = (blocks(Q8_0Format()), blocks(Q8_0Format())), (blocks(Q4_0Format()), blocks(Q4_0Format()))
 
 for (name, (kc, vc), parts) in (("F16", f16, 1), ("F16", f16, 2), ("Q8_0", q8, 1), ("Q4_0", q4, 1))
-    overflow = kc isa CuArray ? nothing : flag
+    overflow = flag
     args = (out, y, AnviLLM.cache_data(kc), AnviLLM.cache_data(vc), AnviLLM.cache_block_format(kc), AnviLLM.cache_block_format(vc), overflow, R, 0, 0, T, ns, Val(hd), Val(nkv), Val(G), Val(NTG), Val(parts))
     k = @cuda launch = false always_inline = true ext.tca_kernel!(args...)
     mem = CUDA.memory(k)

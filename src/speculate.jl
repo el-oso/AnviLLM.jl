@@ -176,9 +176,11 @@ drafter_sparse_start(sp::Speculator, head::DraftHead) = something(sparse_start(s
 warm_drafter!(::Speculator, ::Nothing, p) = nothing
 function warm_drafter!(sp::Speculator, head::DraftHead, p)
     (; m, ds, nmax) = sp
+    reset_draft_overflow!(ds)
     for T in 1:min(nmax + 2, ds.chunk)
         draft_rows!(ds, head, warm_tokens(T), ds.hs, p)
     end
+    check_draft_overflow!(ds)
     draft_step!(ds, head, view(ds.hs, 1:hidden_width(m)), p + 1; token = 0)
     return nothing
 end
@@ -186,9 +188,11 @@ end
 warm_drafter_prefix!(::Speculator, ::Nothing, tokens) = nothing
 function warm_drafter_prefix!(sp::Speculator, head::DraftHead, tokens)
     ds = sp.ds
+    reset_draft_overflow!(ds)
     for r in Iterators.partition(eachindex(tokens), ds.chunk)
         draft_rows!(ds, head, view(tokens, r), ds.hs, first(r) - firstindex(tokens))
     end
+    check_draft_overflow!(ds)
     return nothing
 end
 
@@ -232,7 +236,9 @@ end
 # position with the target's output before it (`sp.pending` for the first); `sp.pending` is
 # left as the output at the last position.
 function prefill_prompt!(sp::Speculator, tokens::AbstractVector{<:Integer}, pos::Integer)
+    sp.head isa DraftHead && reset_draft_overflow!(sp.ds)
     prefill!(sp.st, sp.m, tokens, pos; on_chunk = drafter_on_chunk(sp, sp.head, tokens, pos))
+    sp.head isa DraftHead && check_draft_overflow!(sp.ds)
     sp.prefilled = true
     return nothing
 end
@@ -329,6 +335,7 @@ function drafter_settle!(sp::Speculator, head::DraftHead, first_row, k)
     copyto!(view(hs, 1:n), sp.pending)
     k > 1 && copyto!(view(hs, (n + 1):(n * k)), view(sp.hidden, 1:(n * (k - 1))))
     draft_rows!(ds, head, view(sp.rows, 1:k), hs, first_row)
+    k > SHORT_MAX && check_draft_overflow!(ds)
     copyto!(sp.pending, view(sp.hidden, (n * (k - 1) + 1):(n * k)))
     return nothing
 end
@@ -416,7 +423,12 @@ function cycle!(sp::Speculator; nmax::Integer = sp.nmax, constraint = nothing)
 end
 
 drafter_catch_up!(::Speculator, ::Nothing) = nothing
-drafter_catch_up!(sp::Speculator, head::DraftHead) = (draft_rows!(sp.ds, head, sp.rows, sp.ds.hs, sp.n + 1 - length(sp.rows)); nothing)
+function drafter_catch_up!(sp::Speculator, head::DraftHead)
+    draft_rows!(sp.ds, head, sp.rows, sp.ds.hs, sp.n + 1 - length(sp.rows))
+    # Only chunks of more than SHORT_MAX rows take `tensor_chunk_attention!`.
+    length(sp.rows) > SHORT_MAX && check_draft_overflow!(sp.ds)
+    return nothing
+end
 
 drafter_propose!(::Speculator, ::Nothing, nmax) = Int[]
 # The head's chain of at most `sp.mtp_max` tokens, each step fed the hidden state of the one before.

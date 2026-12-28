@@ -1830,27 +1830,43 @@ end
     # runs the prompt as one chunk of 20 positions where the backend has `has_chunk_matmul` (the tile products and
     # `chunk_attention!` past SHORT_MAX = 16, or `tensor_chunk_attention!` over F16 caches where the backend has it),
     # which is checked; without it the state's chunk is capped at 16, which runs it as 16 + 4.
-    # Across c the tokens agree up to rounding: under per_loop the Float64 pass does not depend on the chunk, and each
-    # run's hidden state is within 2 f b(p) ‖h64‖ of it (the bound of the "last_loop prompt chunks" item: b the running
-    # maximum of the Float32 passes' relative error, the prompt in chunks of c and the decoded positions one at a time;
-    # f = 4 where a chunk's products take two `Float16` parts, else 1). Where `greedy_safe` admits a position with the
-    # largest of these bounds, every run takes the Float64 argmax; the tokens of c = 1, 8 and 64 are compared up to the
-    # first position it does not admit, which must be past half of them. Over F16 caches the Float64 and Float32 passes
-    # round each key and value to Float16 where it enters the cache, as the device does.
+    # Each run is compared with its own Float64 pass `h64′`: the run's tokens, with the keys and values its caches hold
+    # in place of the pass's own (`reference_hidden`'s `cells`), so the cache's rounding is the run's and not a term of
+    # the bound. The run's hidden state is then within E = 2 f b(p) ‖h64′‖ of it (the bound of the "last_loop prompt
+    # chunks" item: b the running maximum of the relative error of the Float32 passes over Float32 cells, the prompt in
+    # chunks of c and the decoded positions one at a time; f = 4 where a chunk's products take two `Float16` parts,
+    # else 1), and each cached key and value within half a cache ulp plus 2 f b(p) ‖k64′‖ of the pass's (‖k64′‖ the
+    # norm of its position's keys or values). A position is admitted where `greedy_safe` admits it for all three runs
+    # and their Float64 argmaxes agree; up to the first that is not, which must be past half of them, every run takes
+    # its Float64 argmax.
     f = read_gguf(A.dory2_synthetic(seed = 7))
+    d = Dory2F64.dory2_shape(f.metadata)
     prompt = mod.(11 .* (1:20) .+ 5, 512)
     ngen = 8
+    N = length(prompt) + ngen - 1
     u = 2.0^-24
     tiles = A.has_chunk_matmul(DEV_BACKEND)
+    fp = tiles ? 4 : 1
     verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
     rel(X, h64) = [norm(X[:, t] .- h64[:, t]) / norm(h64[:, t]) for t in axes(h64, 2)]
     m = load_model(f, DevArray; warm = false, loop_kv = :per_loop)
     n, nv = m.nembd, m.output.w.M
     W = Dory2F64.weight_rows(f, "output.weight", 0:(nv - 1))
     gamma = (n + 8) * u / (1 - (n + 8) * u)
-    function generate(mk, c, cache)
+    # The virtual layer (0-based, `reference_hidden`'s cache slot under per_loop) of a layer's state key in a model of
+    # k loops: `(L, 0)` for an input or output layer L, `(L, i)` for the recurrent layer L in loop i.
+    function virtual_layer((L, i), k)
+        L < d.ninput && return L
+        L < d.ninput + d.nrec && return d.ninput + (i - 1) * d.nrec + L - d.ninput
+        return d.ninput + k * d.nrec + L - d.ninput - d.nrec
+    end
+    # Whether a chunk of more than SHORT_MAX positions attends every cache of a state with `tensor_chunk_attention!`.
+    takes_tc(st) = all(x -> !A.mma_products(DEV_BACKEND) && A.tensor_chunk_attention(DEV_BACKEND, x.k, x.v, 0, d.hd, d.nh, d.nkv, 2), kv_caches(st))
+    kv_caches(st) = [x for ss in st.states for ls in ss for x in ls if x isa A.KVCache]
+    function generate(mk, c, cache, k)
         st = ModelState(mk, DevArray; nctx = 32, chunk = c, prefill_parts = 2, cache_k = cache, cache_v = cache)
         @test st.pre.chunk == (tiles ? c : min(c, A.SHORT_MAX))
+        @test takes_tc(st) == (get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cuda" && cache isa F16Format)
         prefill!(st, mk, prompt)
         out = Int[]
         for p in length(prompt):(length(prompt) + ngen - 1)
@@ -1859,29 +1875,47 @@ end
             forward!(st, mk, p)
         end
         logits = Array(st.logits)
-        release!(st)
-        return out, logits
-    end
-    for (cache, kv) in ((F32Format(), (;)), (F16Format(), (; kv = Float16))), k in 1:4
-        mk = with_loops(m, k)
-        outs = Dict{Int, Vector{Int}}()
-        for c in (1, 8, 64)
-            out, logits = generate(mk, c, cache)
-            @test generate(mk, c, cache) == (out, logits)
-            @test all(t -> 0 <= t < nv, out)
-            outs[c] = out
+        w = d.hd * d.nkv
+        cells = Dict{Int, Any}()
+        for (layers, ss) in zip(mk.kinds, st.states), (layer, ls) in zip(layers, ss), (s, x) in zip(layer, ls)
+            x isa A.KVCache || continue
+            @test x.nslots >= N
+            K, V = (reshape(Array(a)[1:(w * N)], w, N) for a in (x.k, x.v))
+            cells[virtual_layer(A.state_key(s.block), k)] = (; K, V, K64 = zeros(w, N), V64 = zeros(w, N))
         end
-        seq = vcat(prompt, outs[1][1:(ngen - 1)])
-        h64 = Dory2F64.reference_hidden(f, seq; loops = k, kv_mode = :per_loop, chunk = 1, verbose = false, kv...)
-        h32(c, ids) = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = :per_loop, chunk = c, T = Float32, verbose = false, kv...)
+        release!(st)
+        return out, logits, cells
+    end
+    for cache in (F32Format(), F16Format()), k in 1:4
+        mk = with_loops(m, k)
+        runs = Dict{Int, Any}()
+        for c in (1, 8, 64)
+            out, logits, cells = generate(mk, c, cache, k)
+            @test generate(mk, c, cache, k)[1:2] == (out, logits)
+            @test all(t -> 0 <= t < nv, out)
+            runs[c] = (; out, cells)
+        end
+        seq = vcat(prompt, runs[1].out[1:(ngen - 1)])
+        h64 = Dory2F64.reference_hidden(f, seq; loops = k, kv_mode = :per_loop, chunk = 1, verbose = false)
+        h32(c, ids) = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = :per_loop, chunk = c, T = Float32, verbose = false)
         e1 = rel(h32(1, seq), h64)
         b = accumulate(max, reduce((x, y) -> max.(x, y), (vcat(rel(h32(c, prompt), h64[:, eachindex(prompt)]), e1[(length(prompt) + 1):end]) for c in (8, 64)); init = e1))
-        cols = length(prompt):length(seq)
-        safe, top = greedy_safe(W, h64[:, cols], [2 * (tiles ? 4 : 1) * b[t] * norm(h64[:, t]) for t in cols]; gamma)
-        npre = something(findfirst(!, safe), ngen + 1) - 1
+        cols = length(prompt):N
+        admitted = trues(length(cols))
+        tops = Dict{Int, Vector{Int}}()
+        for c in (1, 8, 64)
+            (; out, cells) = runs[c]
+            h64c = Dory2F64.reference_hidden(f, vcat(prompt, out[1:(ngen - 1)]); loops = k, kv_mode = :per_loop, chunk = 1, verbose = false, cells)
+            within(X, X64, t) = all(abs(x - y) <= eps(eltype(X)(abs(y))) / 2 + 2 * fp * b[t] * norm(view(X64, :, t)) for (x, y) in zip(view(X, :, t), view(X64, :, t)))
+            @test all(within(X, X64, t) for e in values(cells) for (X, X64) in ((e.K, e.K64), (e.V, e.V64)) for t in 1:N)
+            safe, tops[c] = greedy_safe(W, h64c[:, cols], [2 * fp * b[t] * norm(h64c[:, t]) for t in cols]; gamma)
+            admitted .&= safe
+        end
+        admitted .&= tops[1] .== tops[8] .== tops[64]
+        npre = something(findfirst(!, admitted), ngen + 1) - 1
         @test npre > ngen ÷ 2
-        @test outs[1][1:npre] == outs[8][1:npre] == outs[64][1:npre] == top[1:npre]
-        verbose && println("dory2 greedy across chunks, $cache, k = $k: compared $npre of $ngen tokens, $(length(unique(outs[1]))) distinct")
+        @test all(runs[c].out[1:npre] == tops[c][1:npre] for c in (1, 8, 64))
+        verbose && println("dory2 greedy across chunks, $cache, k = $k: compared $npre of $ngen tokens, $(length(unique(runs[1].out))) distinct")
     end
     release!(m)
 end

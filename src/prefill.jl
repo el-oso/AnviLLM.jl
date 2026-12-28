@@ -112,13 +112,15 @@ attention_specs(b) = ()
 attention_specs(a::Attention) = (spec(a),)
 attention_specs(p::Parallel) = (attention_specs(p.a)..., attention_specs(p.b)...)
 
-# The buffers block caches read with one part need for chunks of more than `SHORT_MAX`
-# positions: on a backend with `mma_products`, the staging of `chunk_attention!`
-# (`STAGE_POSITIONS` positions of the widest layer); on one with `tensor_chunk_overflow`, the
-# flag `tensor_chunk_attention!` sets for a value past the Float16 range, which `prefill!` reads.
+# The attention buffers of chunks of more than `SHORT_MAX` positions: on a backend with
+# `tensor_chunk_overflow`, the flag `tensor_chunk_attention!` sets for a value it cannot attend
+# in Float16, which `prefill!` reads; for block caches read with one part on a backend with
+# `mma_products`, the staging of `chunk_attention!` (`STAGE_POSITIONS` positions of the widest
+# layer).
 function chunk_staging(blocks, chunk, parts, cache_k, cache_v, backend)
-    parts == 1 && chunk > SHORT_MAX && (cache_k isa KVBlockFormat || cache_v isa KVBlockFormat) || return (;)
+    chunk > SHORT_MAX || return (;)
     flag = tensor_chunk_overflow(backend) ? (tc_overflow = (UInt32, 1),) : (;)
+    parts == 1 && (cache_k isa KVBlockFormat || cache_v isa KVBlockFormat) || return flag
     specs = [s for b in blocks for s in attention_specs(b)]
     mma_products(backend) && !isempty(specs) || return flag
     W = maximum(s -> s.hd * s.nkv, specs)
@@ -627,6 +629,8 @@ function prefill!(st::ModelState, m::Model, tokens::AbstractVector{<:Integer}, p
     all(t -> 0 <= t < m.embed.M, tokens) || throw(ArgumentError(lazy"tokens outside the vocabulary 0:$(m.embed.M - 1)"))
     check_sync!(st.sync)
     isnothing(logits) || N <= pre.chunk || throw(ArgumentError(lazy"logits for every position need at most $(pre.chunk) tokens, got $N"))
+    # A flag left set by a run that threw before reading it does not belong to these tokens.
+    haskey(pre.buf, :tc_overflow) && fill!(pre.buf.tc_overflow, 0)
     for c in Iterators.partition(eachindex(tokens), pre.chunk)
         prefill_chunk!(st, m, view(tokens, c), pos + (first(c) - firstindex(tokens)); logits)
         isnothing(on_chunk) || on_chunk(st, c)
@@ -635,10 +639,9 @@ function prefill!(st::ModelState, m::Model, tokens::AbstractVector{<:Integer}, p
     return st.logits
 end
 
-# Throws if `tensor_chunk_attention!` met a block-format cache value past the Float16 range since the last check, after
-# resetting the flag.
+# Throws if `tensor_chunk_attention!` set the flag since it was last reset, after resetting it.
 function check_chunk_overflow!(flag)
     iszero(only(Array(flag))) && return nothing
     fill!(flag, 0)
-    throw(ArgumentError("a key or value in the block-format KV cache is past the Float16 range (65504) that prompt-chunk attention computes in; the prompt's outputs and the state are not valid. Use an F32 cache for this model"))
+    throw(ArgumentError("prompt-chunk attention computes in Float16 and met a query or key past its range (65504) or a value that is not finite; the prompt's outputs and the state are not valid"))
 end

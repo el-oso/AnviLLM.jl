@@ -102,12 +102,18 @@ kv_cell(c, x) = c.kv === c.T ? x : c.T.(c.kv.(x))
 # Causal attention without rotation (`build_qkv`, `build_attn` with scale 1/sqrt(hd)) of the positions `pos0 .+ (1:nt)`:
 # their keys and values go into the cache columns of those positions first, then each query attends to every cached
 # position up to its own. Query head h reads key/value head h ÷ (nh ÷ nkv).
-function attention!(cache, c, p, H, pos0)
+function attention!(cache, c, p, H, pos0, s)
     (; nh, nkv, hd) = c.d
     Q = mul(wt(c, p * "attn_q.weight")', H)
     cols = pos0 .+ axes(H, 2)
-    cache.K[:, cols] = kv_cell(c, mul(wt(c, p * "attn_k.weight")', H))
-    cache.V[:, cols] = kv_cell(c, mul(wt(c, p * "attn_v.weight")', H))
+    K, V = mul(wt(c, p * "attn_k.weight")', H), mul(wt(c, p * "attn_v.weight")', H)
+    if isnothing(c.cells)
+        cache.K[:, cols], cache.V[:, cols] = kv_cell(c, K), kv_cell(c, V)
+    else
+        e = c.cells[s]
+        e.K64[:, cols], e.V64[:, cols] = K, V
+        cache.K[:, cols], cache.V[:, cols] = e.K[:, cols], e.V[:, cols]
+    end
     O = zeros(c.T, nh * hd, size(H, 2))
     for t in axes(H, 2), h in 0:(nh - 1)
         r = (h ÷ (nh ÷ nkv)) * hd .+ (1:hd)
@@ -177,7 +183,7 @@ function dory2_layer!(c, X, q, il, cond, pos0)
     Y = if kind == '-'
         mul(wt(c, p * "ffn_down.weight")', max.(mul(wt(c, p * "ffn_up.weight")', H), 0) .^ 2)
     elseif kind == '*'
-        attention!(c.caches[c.slot[il + 1]], c, p, H, pos0)
+        attention!(c.caches[c.slot[il + 1]], c, p, H, pos0, c.slot[il + 1])
     elseif kind == 'M'
         gdp!(c.gdp[il + 1], c, p, H)
     else
@@ -201,7 +207,7 @@ function chunk_ranges(chunk::AbstractVector{<:Integer}, n)
 end
 
 """
-    reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, kv = T, verbose = true, taps = nothing, states = nothing) -> Matrix{T}
+    reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, kv = T, cells = nothing, verbose = true, taps = nothing, states = nothing) -> Matrix{T}
 
 The output of the final norm, one column per token of `ids` (positions 0, 1, ...), of llama.cpp's dory2 graph with
 `loops` passes of the recurrent block, every operation in `T` on the CPU. Positions run `chunk` at a time through the
@@ -221,10 +227,14 @@ the last position, the last kw - 1 convolution inputs (`cd × (kw - 1)`, channel
 With `kv = Float16`, each key and value is rounded to `Float16` where it enters the cache, as a `Float16` cache holds
 it.
 
+With `cells`, a dictionary from each attention cache slot (the virtual layer under `:per_loop`) to `(K, V, K64, V64)`,
+four `nkv * hd × length(ids)` matrices: the cache holds the columns of `K` and `V` (a device run's stored keys and
+values, say) in place of the keys and values the pass computes, which it writes to `K64` and `V64`.
+
 `loops` and `kv_mode` override the file's `dory2.num_loops` and `dory2.recurrent_kv_cache_mode`; with `verbose`, a
 line names any that differ.
 """
-function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, kv = T, verbose = true, taps = nothing, states = nothing)
+function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T = Float64, kv = T, cells = nothing, verbose = true, taps = nothing, states = nothing)
     Base.require_one_based_indexing(ids)
     kv_mode in (:per_loop, :last_loop) || throw(ArgumentError("kv_mode = :$kv_mode: expected :per_loop or :last_loop"))
     loops >= 1 || throw(ArgumentError("loops = $loops must be at least 1"))
@@ -243,7 +253,7 @@ function reference_hidden(f, ids; loops, kv_mode::Symbol, chunk = length(ids), T
     caches = Dict(s => (K = zeros(T, d.nkv * d.hd, N), V = zeros(T, d.nkv * d.hd, N)) for s in unique(slot))
     cd = d.m * d.vd + (d.m + 1) * d.hk * d.sk
     gdp = [(conv = zeros(T, cd, d.kw - 1), S = [zeros(T, d.sk, d.vd ÷ d.hv) for _ in 1:d.hv]) for _ in physical]
-    c = (; f, T, kv, d, slot, caches, gdp, taps)
+    c = (; f, T, kv, cells, d, slot, caches, gdp, taps)
 
     conds = map(1:loops) do i
         e = condition_embedding(d.ncond, loops, i, d.max_loops, T)

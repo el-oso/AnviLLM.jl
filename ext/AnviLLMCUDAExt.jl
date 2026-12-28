@@ -389,17 +389,29 @@ end
             ntuple(_ -> isnothing(fmt) ? zero(Float16) : 0.0f0, Val(8))
         end
         h = map(Float16, x)
-        tca_overflow!(flag, fmt, h, x, (i < NK8) & (kt * Int32(TCA_BC) + pl <= last))
+        tca_check!(flag, fmt, vt, h, x, (i < NK8) & (kt * Int32(TCA_BC) + pl <= last))
         h
     end
 end
 
-# Sets `flag[1]` when a dequantized value of an attended position (`keep`) is finite but past the Float16 range, where
-# it would enter the multiplies as Inf. A Float16 cache's values are Float16 already, and F8E4M3's decode to at most
-# 448 in magnitude (code 0x7E is the Float16 1.75 scaled by 2^8; 0x7F is NaN), so neither can overflow.
-@inline tca_overflow!(flag, ::Union{Nothing, AnviLLM.F8E4M3Format}, h, x, keep) = nothing
-@inline function tca_overflow!(flag, fmt, h, x, keep)
-    keep & any(map((a, b) -> isinf(a) & isfinite(b), h, x)) && (flag[1] = UInt32(1))
+# Sets `flag[1]` for 8 loaded values `x`, as `Float16` `h`, of a position up to the block's last key (`keep`) that the
+# kernel cannot attend as exact attention would. A value (`VT`) that is not finite: its zero weight in the rows before
+# its position gives NaN there. A key past the Float16 range though finite in Float32: it would score as Inf. A Float16
+# cache's keys are Float16 already, and F8E4M3's decode to at most 448 in magnitude (code 0x7E is the Float16 1.75
+# scaled by 2^8; 0x7F is NaN), so neither can overflow; a key that is not finite is masked where it is past a row, and
+# exact attention gives the same Inf or NaN elsewhere.
+@inline function tca_check!(flag, fmt, ::Val{true}, h, x, keep)
+    keep & (Base.Cartesian.@ncall 8 (|) k -> !isfinite(h[k])) && (flag[1] = UInt32(1))
+    return nothing
+end
+@inline tca_check!(flag, ::Union{Nothing, AnviLLM.F8E4M3Format}, ::Val{false}, h, x, keep) = nothing
+@inline function tca_check!(flag, fmt, ::Val{false}, h, x, keep)
+    keep & (Base.Cartesian.@ncall 8 (|) k -> isinf(h[k]) & isfinite(x[k])) && (flag[1] = UInt32(1))
+    return nothing
+end
+# Sets `flag[1]` when one of 8 queries is finite but past the Float16 range: its Float16 part would be Inf.
+@inline function tca_query_check!(flag, x)
+    (Base.Cartesian.@ncall 8 (|) k -> (abs(x[k]) >= 65520.0f0) & (abs(x[k]) < Inf32)) && (flag[1] = UInt32(1))
     return nothing
 end
 
@@ -452,6 +464,13 @@ function tca_kernel!(att, y, kc, vc, kfmt, vfmt, flag, R, qo, p0, T, ns, ::Val{H
         ((a[1], b[1]), (a[Q], b[Q]))
     end
     qhi = map(q -> (q[1],), qparts(Val(1)))
+    if active
+        ntuple(Val(HD ÷ 32)) do sd
+            i0 = qo + h * HD + 32(sd - 1) + 8tq
+            tca_query_check!(flag, AnviLLM.vload8(y, tg * R + i0))
+            tca_query_check!(flag, AnviLLM.vload8(y, tg8 * R + i0))
+        end
+    end
     m1 = m2 = -Inf32
     z1 = z2 = 0.0f0
     o = ntuple(_ -> (0.0f0, 0.0f0, 0.0f0, 0.0f0), Val(HD ÷ 8))
@@ -552,12 +571,10 @@ end
 # Float16 caches at one or two parts; block-format caches at one part (their values enter the multiplies as one
 # Float16 part each).
 tca_cache(c, parts) = c isa AnviLLM.DenseVec{Float16} || parts == 1 && c isa AnviLLM.BlockRows{<:AnviLLM.KVBlockFormat, <:AnviLLM.DenseVec{UInt8}}
-# Whether a cache's dequantized values can leave the Float16 range, so that the kernel needs an overflow flag.
-tca_may_overflow(c) = !isnothing(AnviLLM.cache_block_format(c)) && !(AnviLLM.cache_block_format(c) isa AnviLLM.F8E4M3Format)
 
 AnviLLM.tensor_chunk_overflow(::CUDABackend) = true
 
-function AnviLLM.tensor_chunk_attention!(out::AnviLLM.DenseVec{Float32}, y::AnviLLM.DenseVec{Float32}, R, qo, kcache, vcache, p0, hd, nh, nkv, parts, backend::CUDABackend; overflow = nothing)
+function AnviLLM.tensor_chunk_attention!(out::AnviLLM.DenseVec{Float32}, y::AnviLLM.DenseVec{Float32}, R, qo, kcache, vcache, p0, hd, nh, nkv, parts, backend::CUDABackend; overflow)
     AnviLLM.tensor_chunk_attention(backend, kcache, vcache, 0, hd, nh, nkv, parts) ||
         throw(ArgumentError(lazy"tensor_chunk_attention! takes window 0, hd 64 or 128, nkv > 0 key/value heads that divide the nh query heads into groups of at most 32 (one warp per query head of a block of at most 1024 threads), and Float16 caches at parts 1 or 2 or block-format caches at parts 1; got hd $hd, nh $nh, nkv $nkv, parts $parts, caches $(typeof(kcache)) and $(typeof(vcache))"))
     T, rem = divrem(length(out), hd * nh)
@@ -573,9 +590,7 @@ function AnviLLM.tensor_chunk_attention!(out::AnviLLM.DenseVec{Float32}, y::Anvi
         throw(ArgumentError(lazy"the queries are read 8 at a time: R = $R and qo = $qo must be multiples of 8 and y must start on a 16-byte boundary"))
     all(c -> iszero(UInt(pointer(AnviLLM.cache_data(c))) % 16), (kcache, vcache)) ||
         throw(ArgumentError("the caches must start on 16-byte boundaries"))
-    isnothing(overflow) && (tca_may_overflow(kcache) || tca_may_overflow(vcache)) &&
-        throw(ArgumentError(lazy"block-format caches ($(AnviLLM.cache_block_format(kcache)), $(AnviLLM.cache_block_format(vcache))) need an overflow flag"))
-    isnothing(overflow) || overflow isa AnviLLM.DenseVec{UInt32} && length(overflow) >= 1 ||
+    overflow isa AnviLLM.DenseVec{UInt32} && length(overflow) >= 1 ||
         throw(ArgumentError(lazy"overflow must be a vector of at least one UInt32, got $(typeof(overflow))"))
     CUDA.is_capturing() && throw(ArgumentError(lazy"tensor_chunk_attention! of $T tokens is launched directly; a recording cannot hold its host positions"))
     iszero(T) && return out

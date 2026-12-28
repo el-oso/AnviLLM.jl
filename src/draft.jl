@@ -285,6 +285,11 @@ function draft_rows!(ds::DraftState, head::DraftHead, tokens::AbstractVector{<:I
     return spread_logits!(ds, head)
 end
 
+# Throws if `tensor_chunk_attention!` set the drafter's flag since it was last reset (see
+# `check_chunk_overflow!`); `reset_draft_overflow!` clears it.
+check_draft_overflow!(ds::DraftState) = (haskey(ds.st.pre.buf, :tc_overflow) && check_chunk_overflow!(ds.st.pre.buf.tc_overflow); nothing)
+reset_draft_overflow!(ds::DraftState) = (haskey(ds.st.pre.buf, :tc_overflow) && fill!(ds.st.pre.buf.tc_overflow, 0); nothing)
+
 last_hidden(ds::DraftState, head::DraftHead, T::Integer) = view(chunk_hidden(ds.st, head.model, T), ((T - 1) * hidden_width(head.model) + 1):(T * hidden_width(head.model)))
 
 """

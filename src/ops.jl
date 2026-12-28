@@ -1227,8 +1227,8 @@ function attention_direct! end
 # prompt chunk of more than `SHORT_MAX` positions with `tensor_chunk_attention!`.
 tensor_chunk_attention(backend, kcache, vcache, window, hd, nh, nkv, parts) = false
 # tensor_chunk_attention!(out, y, R, qo, kcache, vcache, p0, hd, nh, nkv, parts, backend; overflow) -> out:
-# `chunk_attention!`'s contract with window 0, on a backend with `tensor_chunk_attention`. With a block-format cache,
-# `overflow` (a device vector of one `UInt32`) is set to nonzero when an attended value is past the Float16 range.
+# `chunk_attention!`'s contract with window 0, on a backend with `tensor_chunk_attention`. `overflow` (a device vector
+# of one `UInt32`) is set to nonzero when the chunk meets a query, key or value it cannot attend in Float16.
 function tensor_chunk_attention! end
 # tensor_chunk_overflow(backend) -> Bool: whether `tensor_chunk_attention!` on `backend` takes `overflow`.
 tensor_chunk_overflow(backend) = false

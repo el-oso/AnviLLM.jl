@@ -52,6 +52,7 @@ end
 @testitem "tensor_chunk_attention! over Float16 caches at parts 1 and 2 is within attend_tc_v of the Float64 attention for each shape and chunk boundary" setup = [Dev, TCBound] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, Random
     using AnviLLM: tensor_chunk_attention!
+    flag = devzeros(UInt32, 1)
     rng = Xoshiro(71)
     ratios = Dict(1 => 0.0, 2 => 0.0)
     # dory2's shape; two query heads per key/value head; one (six token groups per block); six (one token group).
@@ -61,7 +62,8 @@ end
         kc, vc = (Float16.(randn(rng, Float32, hd * nkv * ns)) for _ in 1:2)
         y = tc_queries(rng, R, T)
         out = devfill(NaN32, hd * nh * T)
-        tensor_chunk_attention!(out, DevArray(y), R, 0, DevArray(kc), DevArray(vc), p0, hd, nh, nkv, parts, DEV_BACKEND)
+        tensor_chunk_attention!(out, DevArray(y), R, 0, DevArray(kc), DevArray(vc), p0, hd, nh, nkv, parts, DEV_BACKEND; overflow = flag)
+        @test iszero(only(Array(flag)))
         got = reshape(Array(out), hd, nh, T)
         r, ok = tc_rows_within(got, y, R, Float64.(kc), Float64.(vc), p0, hd, nh, nkv; tokens = 0:(T - 1), heads = 0:(nh - 1), parts)
         @test ok
@@ -73,6 +75,7 @@ end
 @testitem "tensor_chunk_attention! at position 4096 (64 key tiles per row) is within attend_tc_v at parts 1 and 2" setup = [Dev, TCBound] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, Random
     using AnviLLM: tensor_chunk_attention!
+    flag = devzeros(UInt32, 1)
     rng = Xoshiro(72)
     hd, nh, nkv, ns, T = 128, 24, 8, 4096, 64
     p0 = ns - T
@@ -81,7 +84,8 @@ end
     y = tc_queries(rng, R, T)
     for parts in (1, 2)
         out = devfill(NaN32, hd * nh * T)
-        tensor_chunk_attention!(out, DevArray(y), R, 0, DevArray(kc), DevArray(vc), p0, hd, nh, nkv, parts, DEV_BACKEND)
+        tensor_chunk_attention!(out, DevArray(y), R, 0, DevArray(kc), DevArray(vc), p0, hd, nh, nkv, parts, DEV_BACKEND; overflow = flag)
+        @test iszero(only(Array(flag)))
         # The heads of the first and last key/value heads.
         r, ok = tc_rows_within(reshape(Array(out), hd, nh, T), y, R, Float64.(kc), Float64.(vc), p0, hd, nh, nkv; tokens = 0:(T - 1), heads = [0:2; 21:23], parts)
         @test ok
@@ -92,6 +96,7 @@ end
 @testitem "tensor_chunk_attention! of a one-hot softmax returns the selected position's values exactly, for each position of a key tile" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM
     using AnviLLM: tensor_chunk_attention!
+    flag = devzeros(UInt32, 1)
     # Key `pos` is one in dimensions `pos % 64` and `64 + pos ÷ 64`, so a query of 48 in the two dimensions of a target
     # position scores 96 there and at most 48 elsewhere: every other weight, exp(-48), is 0 in Float16 and below
     # 2^-24 of the total. The values are small integers, exact in Float16, so the output is the target's values with
@@ -117,7 +122,8 @@ end
             y[t * R + h * hd + 64 + τ ÷ 64 + 1] = 48
         end
         out = devfill(NaN32, hd * nh * T)
-        tensor_chunk_attention!(out, DevArray(y), R, 0, DevArray(vec(kc)), DevArray(vec(vc)), p0, hd, nh, nkv, 1, DEV_BACKEND)
+        tensor_chunk_attention!(out, DevArray(y), R, 0, DevArray(vec(kc)), DevArray(vec(vc)), p0, hd, nh, nkv, 1, DEV_BACKEND; overflow = flag)
+        @test iszero(only(Array(flag)))
         got = reshape(Array(out), hd, nh, T)
         @test all(got[:, h + 1, t + 1] == Float32.(vc[:, h ÷ G + 1, target(t, h) + 1]) for t in 0:(T - 1), h in 0:(nh - 1))
     end
@@ -126,6 +132,7 @@ end
 @testitem "tensor_chunk_attention! reads no key or value past a row's position: NaN cells above the chunk leave every output finite" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, Random
     using AnviLLM: tensor_chunk_attention!
+    flag = devzeros(UInt32, 1)
     rng = Xoshiro(74)
     for (hd, nh, nkv) in ((128, 24, 8), (64, 12, 2)), T in (17, 100), p0 in (0, 65)
         ns = cld(p0 + T + 4, 64) * 64
@@ -137,7 +144,8 @@ end
             vc[p * nkv * hd .+ (1:(nkv * hd))] .= NaN32
         end
         out = devfill(NaN32, hd * nh * T)
-        tensor_chunk_attention!(out, DevArray(randn(rng, Float32, R * T) ./ 8), R, 0, DevArray(Float16.(kc)), DevArray(Float16.(vc)), p0, hd, nh, nkv, 1, DEV_BACKEND)
+        tensor_chunk_attention!(out, DevArray(randn(rng, Float32, R * T) ./ 8), R, 0, DevArray(Float16.(kc)), DevArray(Float16.(vc)), p0, hd, nh, nkv, 1, DEV_BACKEND; overflow = flag)
+        @test iszero(only(Array(flag)))
         @test !any(isnan, Array(out))
     end
 end
@@ -145,6 +153,7 @@ end
 @testitem "tensor_chunk_attention! gives the same bits for every position however the prompt is cut into chunks" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, Random
     using AnviLLM: tensor_chunk_attention!
+    flag = devzeros(UInt32, 1)
     # Positions 64:191 as one chunk of 128 and as chunks of 17, 30 and 81: the warp of positions 111:126 and 127:142
     # crosses the key tile boundary at 128, so the row of position 127 meets a key tile it masks wholly after real
     # data. Two hardware properties make the bits equal: an mma whose products are all zero returns its accumulator
@@ -158,7 +167,8 @@ end
         out = devfill(NaN32, nq * 192)
         p0 = 0
         for T in cuts
-            tensor_chunk_attention!(view(out, (p0 * nq + 1):((p0 + T) * nq)), view(y, (p0 * R + 1):((p0 + T) * R)), R, 0, kc, vc, p0, hd, nh, nkv, 1, DEV_BACKEND)
+            tensor_chunk_attention!(view(out, (p0 * nq + 1):((p0 + T) * nq)), view(y, (p0 * R + 1):((p0 + T) * R)), R, 0, kc, vc, p0, hd, nh, nkv, 1, DEV_BACKEND; overflow = flag)
+            @test iszero(only(Array(flag)))
             p0 += T
         end
         return Array(out)
@@ -170,6 +180,7 @@ end
 @testitem "tensor_chunk_attention! over caches that end inside a key tile reads no cell past them, at parts 1 and 2" setup = [Dev, TCBound] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, Random
     using AnviLLM: tensor_chunk_attention!
+    flag = devzeros(UInt32, 1)
     # The caches hold exactly p0 + T positions, not a multiple of the 64-position key tile, so the last tile's loads are
     # clamped to the last slot. Each cache is the head of a larger array whose tail holds NaN: a value read past the
     # cache poisons its row, and a key read past it is masked (compute-sanitizer's memcheck covers those).
@@ -183,7 +194,8 @@ end
         kd, vd = DevArray(vcat(kc, tail)), DevArray(vcat(vc, tail))
         y = tc_queries(rng, R, T)
         out = devfill(NaN32, hd * nh * T)
-        tensor_chunk_attention!(out, DevArray(y), R, 0, view(kd, 1:n), view(vd, 1:n), p0, hd, nh, nkv, parts, DEV_BACKEND)
+        tensor_chunk_attention!(out, DevArray(y), R, 0, view(kd, 1:n), view(vd, 1:n), p0, hd, nh, nkv, parts, DEV_BACKEND; overflow = flag)
+        @test iszero(only(Array(flag)))
         got = reshape(Array(out), hd, nh, T)
         @test !any(isnan, got)
         r, ok = tc_rows_within(got, y, R, Float64.(kc), Float64.(vc), p0, hd, nh, nkv; tokens = 0:(T - 1), heads = 0:(nh - 1), parts)
@@ -191,9 +203,10 @@ end
     end
 end
 
-@testitem "tensor_chunk_attention takes dory2's shape with Float16 caches at parts 1 and 2 and block caches at parts 1; its method refuses a recording, a misaligned query, a cache too short and block caches without an overflow flag" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+@testitem "tensor_chunk_attention takes dory2's shape with Float16 caches at parts 1 and 2 and block caches at parts 1; its method refuses a recording, a misaligned query, a cache too short and a missing overflow flag" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, CUDA, GGUFForge
     using AnviLLM: tensor_chunk_attention, tensor_chunk_attention!, BlockRows, kv_row_bytes
+    flag = devzeros(UInt32, 1)
     hd, nh, nkv, ns, T = 128, 24, 8, 128, 32
     R = hd * nh + 16
     kc, vc = devzeros(Float16, hd * nkv * ns), devzeros(Float16, hd * nkv * ns)
@@ -211,10 +224,11 @@ end
     # 33 query heads per key/value head: a block of 33 warps is past 1024 threads.
     @test !tensor_chunk_attention(DEV_BACKEND, kc, vc, 0, hd, 33, 1, 1)
     y, out = devzeros(Float32, R * T + 8), devzeros(Float32, hd * nh * T)
-    @test_throws "a recording cannot hold its host positions" CUDA.capture(() -> tensor_chunk_attention!(out, y, R, 0, kc, vc, 0, hd, nh, nkv, 1, DEV_BACKEND))
-    @test_throws "y must start on a 16-byte boundary" tensor_chunk_attention!(out, view(y, 2:(R * T + 1)), R, 0, kc, vc, 0, hd, nh, nkv, 1, DEV_BACKEND)
-    @test_throws "a cache of 128 slots cannot hold the 129 positions 32 tokens from 97 attend" tensor_chunk_attention!(out, y, R, 0, kc, vc, ns - T + 1, hd, nh, nkv, 1, DEV_BACKEND)
-    @test_throws "block-format caches (AnviLLM.Q8_0Format(), AnviLLM.Q8_0Format()) need an overflow flag" tensor_chunk_attention!(out, y, R, 0, q8, q8, 0, hd, nh, nkv, 1, DEV_BACKEND)
+    @test_throws "a recording cannot hold its host positions" CUDA.capture(() -> tensor_chunk_attention!(out, y, R, 0, kc, vc, 0, hd, nh, nkv, 1, DEV_BACKEND; overflow = flag))
+    @test_throws "y must start on a 16-byte boundary" tensor_chunk_attention!(out, view(y, 2:(R * T + 1)), R, 0, kc, vc, 0, hd, nh, nkv, 1, DEV_BACKEND; overflow = flag)
+    @test_throws "a cache of 128 slots cannot hold the 129 positions 32 tokens from 97 attend" tensor_chunk_attention!(out, y, R, 0, kc, vc, ns - T + 1, hd, nh, nkv, 1, DEV_BACKEND; overflow = flag)
+    @test_throws "keyword argument `overflow` not assigned" tensor_chunk_attention!(out, y, R, 0, kc, vc, 0, hd, nh, nkv, 1, DEV_BACKEND)
+    @test_throws "overflow must be a vector of at least one UInt32" tensor_chunk_attention!(out, y, R, 0, kc, vc, 0, hd, nh, nkv, 1, DEV_BACKEND; overflow = devzeros(Int32, 1))
 end
 
 @testitem "tensor_chunk_attention! over block-format caches at parts 1 is within attend_tc_v of the Float64 attention over the values they hold" setup = [Dev, TCBound, AttnRef] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
@@ -271,7 +285,7 @@ end
     @test maximum(abs, filter(!isnan, vals)) == 448
 end
 
-@testitem "tensor_chunk_attention! flags a block-format value past the Float16 range at an attended position, and only there" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+@testitem "tensor_chunk_attention! flags a key past the Float16 range, a value that is not finite and a query past the Float16 range at an attended position, and only there" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, GGUFForge, Random
     using AnviLLM: tensor_chunk_attention!, BlockRows, quantize_kv_row!, kv_row_bytes
     rng = Xoshiro(79)
@@ -308,12 +322,35 @@ end
     for side in (:k, :v), pos in (p0 + T, p0 + T + 20, ns - 1)
         @test !first(run(Q8_0Format(), side, pos, 516, 127))
     end
-    # A NaN scale is not an overflow: it poisons the rows that attend its position, in the heads of its key/value head,
-    # as it does exact attention.
+    # A key with a NaN scale is not flagged: it poisons the rows that attend its position, in the heads of its key/value
+    # head, as it does exact attention, and the mask replaces its scores elsewhere.
     pos = p0 + 7
     flagged, got = run(Q8_0Format(), :k, pos, NaN, 1)
     @test !flagged
     @test all(isnan(got[d, h + 1, t + 1]) == (h ÷ G == 0 && p0 + t >= pos) for d in 1:hd, h in 0:(nh - 1), t in 0:(T - 1))
+    # A value with a NaN scale is flagged, as the zero weights of the rows before it would turn it into NaN there. The
+    # rows that attend it give NaN in its 32 dimensions, as exact attention does.
+    flagged, got = run(Q8_0Format(), :v, pos, NaN, 1)
+    @test flagged
+    @test all(isnan(got[d, h + 1, t + 1]) for d in 1:32, h in 0:(G - 1), t in (pos - p0):(T - 1))
+    @test first(run(Q4_0Format(), :v, pos, Inf, 1))
+    # Float16 caches: an Inf value is flagged and an Inf key is not; a query finite in Float32 but past the Float16 range
+    # (70000) is flagged, and one inside it (65000) is not.
+    function run16(; kinf = false, vinf = false, q = nothing)
+        kc, vc = (Float16.(randn(rng, Float32, hd * nkv * ns)) for _ in 1:2)
+        kinf && (kc[pos * nkv * hd + 1] = Inf16)
+        vinf && (vc[pos * nkv * hd + 1] = Inf16)
+        yq = randn(rng, Float32, R * T) ./ 8
+        isnothing(q) || (yq[5R + 3hd + 1] = q)
+        flag = devzeros(UInt32, 1)
+        tensor_chunk_attention!(devfill(NaN32, hd * nh * T), DevArray(yq), R, 0, DevArray(kc), DevArray(vc), p0, hd, nh, nkv, 1, DEV_BACKEND; overflow = flag)
+        return !iszero(only(Array(flag)))
+    end
+    @test run16(vinf = true)
+    @test !run16(kinf = true)
+    @test run16(q = 70000.0f0)
+    @test !run16(q = 65000.0f0)
+    @test !run16()
 end
 
 @testitem "prefill! over Q8_0 caches throws for a cached key past the Float16 range, resets, and then prefills" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
@@ -329,7 +366,7 @@ end
     nkv = length(c.k.data) ÷ (c.nslots * kv_row_bytes(Q8_0Format(), 64))
     o = 5 * nkv * kv_row_bytes(Q8_0Format(), 64)
     copyto!(c.k.data, o + 1, [reinterpret(UInt8, [Float16(516)]); fill(0x7f, 32)], 1, 34)
-    @test_throws "a key or value in the block-format KV cache is past the Float16 range" prefill!(st, m, prompt, 20)
+    @test_throws "prompt-chunk attention computes in Float16 and met a query or key past its range (65504) or a value that is not finite" prefill!(st, m, prompt, 20)
     @test iszero(only(Array(st.pre.buf.tc_overflow)))
     # Position 5 is written again from the prompt, on a state whose recurrent layers start over.
     logits = Array(prefill!(AnviLLM.reset!(st), m, prompt))
@@ -338,13 +375,23 @@ end
     release!(m)
 end
 
-@testitem "on CUDA, prompt chunks over block caches take the overflow flag and no chunk_attention! staging" setup = [Dev, RandomGlimmer] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+@testitem "on CUDA, prompt chunks over block caches take the overflow flag and no chunk_attention! staging, and tensor_chunk_attention! attends them" setup = [Dev, RandomGlimmer] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, GGUFForge, Random
+    using AnviLLM: KVCache
     m = load_model(random_glimmer(MersenneTwister(13)), DevArray; warm = false, nctx = 256)
     st = ModelState(m, DevArray; nctx = 256, chunk = 64, prefill_parts = 1, cache_k = Q8_0Format(), cache_v = Q4_0Format())
     @test haskey(st.pre.buf, :tc_overflow)
     @test !any(k -> haskey(st.pre.buf, k), (:stage_k, :stage_v, :stage_acc))
-    @test all(isfinite, Array(prefill!(st, m, collect(0:99) .% m.embed.M)))
+    tokens = collect(0:163) .% m.embed.M
+    @test all(isfinite, Array(prefill!(st, m, tokens[1:100])))
+    # A NaN scale in the first value block of position 5 in every cache: only `tensor_chunk_attention!` flags it, so the
+    # next chunk's throw shows that the chunk's attention takes it.
+    for c in (s for kind in st.states for layer in kind for s in layer if s isa KVCache)
+        o = 5 * (length(c.v.data) ÷ c.nslots)
+        copyto!(c.v.data, o + 1, collect(reinterpret(UInt8, [NaN16])), 1, 2)
+    end
+    @test_throws "prompt-chunk attention computes in Float16 and met a query or key past its range (65504) or a value that is not finite" prefill!(st, m, tokens[101:164], 100)
+    @test iszero(only(Array(st.pre.buf.tc_overflow)))
     release!(st)
     release!(m)
 end
