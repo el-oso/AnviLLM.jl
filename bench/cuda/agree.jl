@@ -34,6 +34,7 @@
 # Environment: LLAMA_COMPLETION (default ~/Documents/claude/ext-build/llama.cpp/build/bin/llama-completion),
 # AGREE_DEVICE (cuda, amdgpu, or cpu), AGREE_PROMPTS (a directory; default bench/nano/prompts), AGREE_NAMES (the
 # prompts to run, file names in AGREE_PROMPTS without .txt, comma-separated; default the six of bench/nano/prompts),
+# AGREE_CTX (llama.cpp's context, `-c`; default 2048, which holds a prompt and its tokens up to 2048 in all),
 # AGREE_OUT (a directory: when set, NAME.llama.txt gets llama.cpp's generated text and NAME.ids three lines of
 # comma-separated ids: the prompt, AnviLLM's generated tokens and llama.cpp's), ANVILLM_LIBGGML_BASE (the libggml-base the
 # Float64 passes dequantize with; see `AnviLLM.libggml_base`), AGREE_UBATCH (llama.cpp's `-ub` and AnviLLM's chunk;
@@ -221,7 +222,7 @@ end
 # llama.cpp's generated text (trailer removed), its log, and the token ids of its session file.
 function llama_run(bin, model, prompt_file, n, dir, extra = ``)
     out, err, session = joinpath(dir, "out.txt"), joinpath(dir, "err.txt"), joinpath(dir, "session.bin")
-    cmd = `$bin -m $model -f $prompt_file -n $n --temp 0 --repeat-penalty 1.0 -ngl 99 -c 2048 -no-cnv --no-display-prompt --verbose-prompt --prompt-cache $session --prompt-cache-all $extra`
+    cmd = `$bin -m $model -f $prompt_file -n $n --temp 0 --repeat-penalty 1.0 -ngl 99 -c $(get(ENV, "AGREE_CTX", "2048")) -no-cnv --no-display-prompt --verbose-prompt --prompt-cache $session --prompt-cache-all $extra`
     run(pipeline(cmd; stdout = out, stderr = err))
     return strip_trailer(read(out)), read(err, String), session_ids(session)
 end
