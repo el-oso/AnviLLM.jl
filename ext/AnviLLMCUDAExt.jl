@@ -431,11 +431,14 @@ function tca_kernel!(att, y, kc, vc, kfmt, vfmt, R, qo, p0, T, ns, ::Val{HD}, ::
     kp, vp = pointer(ks), pointer(vs)
     # The lane's own rows of K (key column g) and of V (dimension g), at its 8 values (8tq); every read adds a constant.
     kl, vl = kp + 2 * (tile_pos(0, 0, 0, g) * KST + 8tq), vp + 2 * (g * TCA_VSTRIDE + 8tq)
-    qf = ntuple(Val(HD ÷ 32)) do sd
+    # The query fragments, per 32-dimension window and part, the two rows' 4 registers: the first part is held, and
+    # the second (`P` = 2) is read again from `y` for each tile, which keeps the kernel within its registers.
+    qparts(::Val{Q}) where {Q} = ntuple(Val(HD ÷ 32)) do sd
         i0 = qo + h * HD + 32(sd - 1) + 8tq
-        a, b = parts8(AnviLLM.vload8(y, tg * R + i0), Val(P)), parts8(AnviLLM.vload8(y, tg8 * R + i0), Val(P))
-        ntuple(q -> (a[q], b[q]), Val(P))
+        a, b = parts8(AnviLLM.vload8(y, tg * R + i0), Val(Q)), parts8(AnviLLM.vload8(y, tg8 * R + i0), Val(Q))
+        ((a[1], b[1]), (a[Q], b[Q]))
     end
+    qhi = map(q -> (q[1],), qparts(Val(1)))
     m1 = m2 = -Inf32
     z1 = z2 = 0.0f0
     o = ntuple(_ -> (0.0f0, 0.0f0, 0.0f0, 0.0f0), Val(HD ÷ 8))
@@ -454,6 +457,7 @@ function tca_kernel!(att, y, kc, vc, kfmt, vfmt, R, qo, p0, T, ns, ::Val{HD}, ::
         k0 = kt * TCA_BC
         # A tile wholly past the warp's last row changes none of its sums, so the warp skips it.
         if active && k0 <= wlast
+            qf = P == 1 ? qhi : map(q -> (q[1], q[2]), qparts(Val(2)))
             raw = ntuple(Val(8)) do J
                 w, s, j = (J - 1) ÷ 4, ((J - 1) ÷ 2) % 2, (J - 1) % 2
                 tca_scores(qf, kl, (32w + 4s + 2j) * KST, Val(P))
@@ -530,12 +534,12 @@ function AnviLLM.tensor_chunk_attention(::CUDABackend, kcache, vcache, window, h
     iszero(window) && hd in (64, 128) && nkv > 0 && iszero(nh % nkv) || return false
     G = nh ÷ nkv
     32 * G * tca_groups(G) <= 1024 || return false
-    return parts == 1 && kcache isa AnviLLM.DenseVec{Float16} && vcache isa AnviLLM.DenseVec{Float16}
+    return parts in (1, 2) && kcache isa AnviLLM.DenseVec{Float16} && vcache isa AnviLLM.DenseVec{Float16}
 end
 
 function AnviLLM.tensor_chunk_attention!(out, y, R, qo, kcache, vcache, p0, hd, nh, nkv, parts, backend::CUDABackend)
     AnviLLM.tensor_chunk_attention(backend, kcache, vcache, 0, hd, nh, nkv, parts) ||
-        throw(ArgumentError(lazy"tensor_chunk_attention! takes window 0, hd 64 or 128, whole groups of query heads, and Float16 caches at parts 1; got hd $hd, nh $nh, nkv $nkv, parts $parts, caches $(typeof(kcache)) and $(typeof(vcache))"))
+        throw(ArgumentError(lazy"tensor_chunk_attention! takes window 0, hd 64 or 128, whole groups of query heads, and Float16 caches at parts 1 or 2; got hd $hd, nh $nh, nkv $nkv, parts $parts, caches $(typeof(kcache)) and $(typeof(vcache))"))
     T, rem = divrem(length(out), hd * nh)
     iszero(rem) || throw(DimensionMismatch(lazy"out has $(length(out)) values, not a whole number of tokens of hd * nh = $(hd * nh)"))
     length(y) >= (T - 1) * R + qo + hd * nh || throw(DimensionMismatch(lazy"y has $(length(y)) values, too few for $T tokens of R = $R"))

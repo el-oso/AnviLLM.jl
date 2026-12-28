@@ -49,28 +49,28 @@ end
     end
 end
 
-@testitem "tensor_chunk_attention! over Float16 caches is within attend_tc_v of the Float64 attention for each shape and chunk boundary" setup = [Dev, TCBound] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+@testitem "tensor_chunk_attention! over Float16 caches at parts 1 and 2 is within attend_tc_v of the Float64 attention for each shape and chunk boundary" setup = [Dev, TCBound] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, Random
     using AnviLLM: tensor_chunk_attention!
     rng = Xoshiro(71)
-    ratios = Float64[]
+    ratios = Dict(1 => 0.0, 2 => 0.0)
     # dory2's shape; two query heads per key/value head; one (six token groups per block); six (one token group).
-    for (hd, nh, nkv) in ((128, 24, 8), (64, 4, 2), (128, 8, 8), (64, 12, 2)), T in (17, 31, 64, 100), p0 in (0, 5, 63, 64, 65, 1000)
+    for (hd, nh, nkv) in ((128, 24, 8), (64, 4, 2), (128, 8, 8), (64, 12, 2)), T in (17, 31, 64, 100), p0 in (0, 5, 63, 64, 65, 1000), parts in (1, 2)
         ns = cld(p0 + T, 64) * 64
         R = hd * nh + 16
         kc, vc = (Float16.(randn(rng, Float32, hd * nkv * ns)) for _ in 1:2)
         y = tc_queries(rng, R, T)
         out = devfill(NaN32, hd * nh * T)
-        tensor_chunk_attention!(out, DevArray(y), R, 0, DevArray(kc), DevArray(vc), p0, hd, nh, nkv, 1, DEV_BACKEND)
+        tensor_chunk_attention!(out, DevArray(y), R, 0, DevArray(kc), DevArray(vc), p0, hd, nh, nkv, parts, DEV_BACKEND)
         got = reshape(Array(out), hd, nh, T)
-        r, ok = tc_rows_within(got, y, R, Float64.(kc), Float64.(vc), p0, hd, nh, nkv; tokens = 0:(T - 1), heads = 0:(nh - 1))
+        r, ok = tc_rows_within(got, y, R, Float64.(kc), Float64.(vc), p0, hd, nh, nkv; tokens = 0:(T - 1), heads = 0:(nh - 1), parts)
         @test ok
-        push!(ratios, r)
+        ratios[parts] = max(ratios[parts], r)
     end
-    @info "tensor_chunk_attention!, Float16 caches: worst error ÷ bound" worst = maximum(ratios)
+    @info "tensor_chunk_attention!, Float16 caches: worst error ÷ bound" parts1 = ratios[1] parts2 = ratios[2]
 end
 
-@testitem "tensor_chunk_attention! at position 4096 (64 key tiles per row) is within attend_tc_v" setup = [Dev, TCBound] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+@testitem "tensor_chunk_attention! at position 4096 (64 key tiles per row) is within attend_tc_v at parts 1 and 2" setup = [Dev, TCBound] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, Random
     using AnviLLM: tensor_chunk_attention!
     rng = Xoshiro(72)
@@ -79,12 +79,14 @@ end
     R = hd * nh + 16
     kc, vc = (Float16.(randn(rng, Float32, hd * nkv * ns)) for _ in 1:2)
     y = tc_queries(rng, R, T)
-    out = devfill(NaN32, hd * nh * T)
-    tensor_chunk_attention!(out, DevArray(y), R, 0, DevArray(kc), DevArray(vc), p0, hd, nh, nkv, 1, DEV_BACKEND)
-    # The heads of the first and last key/value heads.
-    r, ok = tc_rows_within(reshape(Array(out), hd, nh, T), y, R, Float64.(kc), Float64.(vc), p0, hd, nh, nkv; tokens = 0:(T - 1), heads = [0:2; 21:23])
-    @test ok
-    @info "tensor_chunk_attention! at position 4096: worst error ÷ bound" r
+    for parts in (1, 2)
+        out = devfill(NaN32, hd * nh * T)
+        tensor_chunk_attention!(out, DevArray(y), R, 0, DevArray(kc), DevArray(vc), p0, hd, nh, nkv, parts, DEV_BACKEND)
+        # The heads of the first and last key/value heads.
+        r, ok = tc_rows_within(reshape(Array(out), hd, nh, T), y, R, Float64.(kc), Float64.(vc), p0, hd, nh, nkv; tokens = 0:(T - 1), heads = [0:2; 21:23], parts)
+        @test ok
+        @info "tensor_chunk_attention! at position 4096: worst error ÷ bound" parts r
+    end
 end
 
 @testitem "tensor_chunk_attention! of a one-hot softmax returns the selected position's values exactly, for each position of a key tile" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
@@ -166,7 +168,7 @@ end
     @test reinterpret(UInt32, whole) == reinterpret(UInt32, cut)
 end
 
-@testitem "tensor_chunk_attention takes dory2's shape with Float16 caches at parts 1 only; its method refuses a recording, a misaligned query and a cache too short" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+@testitem "tensor_chunk_attention takes dory2's shape with Float16 caches at parts 1 and 2; its method refuses a recording, a misaligned query and a cache too short" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, CUDA, GGUFForge
     using AnviLLM: tensor_chunk_attention, tensor_chunk_attention!, BlockRows, kv_row_bytes
     hd, nh, nkv, ns, T = 128, 24, 8, 128, 32
@@ -175,6 +177,7 @@ end
     q8 = BlockRows(Q8_0Format(), devzeros(UInt8, kv_row_bytes(Q8_0Format(), hd) * nkv * ns))
     f32 = devzeros(Float32, hd * nkv * ns)
     @test tensor_chunk_attention(DEV_BACKEND, kc, vc, 0, hd, nh, nkv, 1)
+    @test tensor_chunk_attention(DEV_BACKEND, kc, vc, 0, hd, nh, nkv, 2)
     @test !tensor_chunk_attention(DEV_BACKEND, kc, vc, 512, hd, nh, nkv, 1)
     @test !tensor_chunk_attention(DEV_BACKEND, devzeros(Float16, 256 * nkv * ns), devzeros(Float16, 256 * nkv * ns), 0, 256, nh, nkv, 1)
     @test !tensor_chunk_attention(DEV_BACKEND, q8, q8, 0, hd, nh, nkv, 2)
