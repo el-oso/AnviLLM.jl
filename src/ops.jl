@@ -1203,6 +1203,9 @@ end
 # Whether `attention!` attends several tokens with `attention_tokens_kernel!` where it has no
 # mma path, rather than one token per launch.
 batched_attention(::KernelAbstractions.Backend) = false
+# The most tokens a workgroup of `attention_tokens_kernel!` takes on `backend`: fewer give
+# more workgroups for the same launch.
+attention_tokens_cap(::KernelAbstractions.Backend) = typemax(Int)
 
 # attention_partials!(part, q, kcache, vcache, last_from, window, nchunks, tokens, qstride,
 # hd, nh, nkv, ns, backend) -> Bool: a backend's own kernel for `attention_tokens_kernel!`'s
@@ -1223,12 +1226,13 @@ function attention_direct! end
 # `attention!` of `tokens` consecutive tokens, the last at position `last`, with
 # `attention_tokens_kernel!` and `attention_combine_kernel!`: as many tokens per workgroup as
 # keep its queries within 4096 values, and within 16 query rows for a `BlockRows` cache
-# (Metal's compiler does not finish the kernel for a Q5_1 cache at 32 rows of 128).
+# (Metal's compiler does not finish the kernel for a Q5_1 cache at 32 rows of 128), and no
+# more than `attention_tokens_cap(backend)`.
 function attention_tokens!(out, q, kcache, vcache, scratch, last_from, last, hd, nh, nkv, ns, window, tokens, qstride, backend)
     W = default_reduction_width(backend)
     wg = 256
     rows = kcache isa BlockRows || vcache isa BlockRows ? min(16, 4096 ÷ hd) : 4096 ÷ hd
-    TQ = max(1, rows ÷ (nh ÷ nkv))
+    TQ = min(attention_tokens_cap(backend), max(1, rows ÷ (nh ÷ nkv)))
     nchunks = cld(last - first_position(last - tokens + 1, window) + 1, ATTN_CHUNK)
     G = nh ÷ nkv
     if !attention_partials!(scratch, q, kcache, vcache, last_from, Int(window), nchunks, Int(tokens), Int(qstride), Int(hd), Int(nh), Int(nkv), Int(ns), backend)

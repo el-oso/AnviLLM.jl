@@ -1478,10 +1478,10 @@ end
     indexed_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.IndexedState]
     st = mk()
     AnviLLM.enable_trail!(st, 4)
-    # Compared bit for bit only where the chunk of 4 and the chunk of j add each product's columns in the same order
-    # (`same_cols_order`), of which there is at least one j > 0.
-    @test any(j -> same_cols_order(m, 4, j), 1:3)
-    for j in filter(j -> iszero(j) || same_cols_order(m, 4, j), 0:3)
+    # Compared bit for bit only where the chunk of 4 and the chunk of j run the same kernels in the same order
+    # (`same_chunk_order`), of which there is at least one j > 0.
+    @test any(j -> same_chunk_order(m, 4, j), 1:3)
+    for j in filter(j -> iszero(j) || same_chunk_order(m, 4, j), 0:3)
         reset!(st)
         prefill!(st, m, toks[1:20])
         prefill!(st, m, toks[21:24], 20)
@@ -2404,10 +2404,12 @@ end
     rows = Array(AnviLLM.draft_rows!(ds, head, [5, 9, 17], h, 0))
     hidden = Array(AnviLLM.last_hidden(ds, head, 3))
     @test all(isfinite, rows) && maximum(abs, rows) > 0
-    AnviLLM.draft_rows!(ds, head, [5, 9], h, 0)
-    pieces = Array(AnviLLM.draft_rows!(ds, head, [17], view(h, (2n + 1):(3n)), 2))
+    AnviLLM.draft_rows!(ds, head, [5], h, 0)
+    pieces = Array(AnviLLM.draft_rows!(ds, head, [9, 17], view(h, (n + 1):(3n)), 1))
     # A column's product with a row is summed in the same order whatever the number of columns
-    # `matvec_cols!` runs (src/quant/cols.jl), so rows in pieces are the rows in one launch.
+    # `matvec_cols!` runs (src/quant/cols.jl), so rows in pieces are the rows in one launch. The
+    # last row is attended together with another in both, as a backend with `batched_attention`
+    # attends a single row with another kernel.
     @test pieces == rows
     step = Array(AnviLLM.draft_step!(ds, head, view(h, (2n + 1):(3n)), 2; token = 17))
     @test maximum(abs, step .- rows) <= 1.0e-5 * maximum(abs, rows)
