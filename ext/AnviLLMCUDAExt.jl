@@ -31,6 +31,18 @@ AnviLLM.workgroup_memory_bytes(::CUDABackend) = 49152
 AnviLLM.batched_attention(::CUDABackend) = true
 AnviLLM.attention_tokens_cap(::CUDABackend) = 2
 
+# Lane exchanges by warp shuffles, for the kernels that need no `mma_tile`. The shuffle waits for every lane of
+# the warp, so a kernel that calls it runs whole warps through the same calls.
+@inline AnviLLM.lane_xor(v::Float32, mask, ::CUDABackend) = CUDA.shfl_xor_sync(0xffffffff, v, mask)
+@inline AnviLLM.lane_xor(v::Float32, ::Val{M}, b::CUDABackend) where {M} = AnviLLM.lane_xor(v, M, b)
+AnviLLM.has_lane_xor(::CUDABackend) = true
+
+# The Householder chunk kernel in workgroups of one warp, 8 lanes to a column: the fastest of a sweep on an RTX 4070
+# (sm_89) at dory2's shape (96 heads, dk 64, dv 32, 3 updates; 64 and 512 tokens) over 1 to 16 lanes per column and
+# workgroups of 32 to 256 lanes. Shapes that 8 lanes and 4 columns do not divide take the generic shape.
+AnviLLM.hdn_shape(b::CUDABackend, dk, dv) =
+    iszero(dk % 8) && iszero(dv % 4) ? (8, 4) : invoke(AnviLLM.hdn_shape, Tuple{Any, Any, Any}, b, dk, dv)
+
 # Recorded steps: CUDA graphs. `CUDA.capture` records on a stream of its own, which is the task's stream while
 # `f` runs, so the launches go into the graph. An executable graph is updated in place when the driver accepts
 # the new graph (the same nodes with new grids or arguments), else instantiated anew.

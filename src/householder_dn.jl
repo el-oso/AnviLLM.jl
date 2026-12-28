@@ -163,12 +163,7 @@ end
         TR && t < nsave && store_strided!(trail, sb + t * H * DK * DV, s, Val(IC * DV))
         qo = t * KH * DK * (1 + R) + h ÷ (H ÷ KH) * DK + lane + 1
         s = scale_state(s, gates[t * H + h + 1])
-        for u in 0:(R - 1)
-            k = rows_strided(qk, qo + KH * DK * (1 + u), Val(IC), Val(DK ÷ IC))
-            sk = xor_sum(fma_dot(0.0f0, s, k), Val(IC), backend)
-            d = (v[(t * R + u) * H * DV + h * DV + j] - sk) * gates[T * H + (t * R + u) * H + h + 1]
-            s = update_state(s, k, d)
-        end
+        s = hdn_updates(s, qk, v, gates, qo + KH * DK, t * R * H * DV + h * DV + j, T * H + t * R * H + h + 1, Val(R), Val(KH * DK), Val(H * DV), Val(H), Val(IC), Val(DK ÷ IC), backend)
         q = rows_strided(qk, qo, Val(IC), Val(DK ÷ IC))
         acc = xor_sum(fma_dot(0.0f0, s, q), Val(IC), backend)
         if iszero(lane)
@@ -176,6 +171,38 @@ end
         end
     end
     store_strided!(state, sb, s, Val(IC * DV))
+end
+
+# `U` updates of a lane's rows `s`, in order. Update `u` (from 0) reads its lane's rows of the key at
+# `qk[ko + u * KD]`, its value at `v[vo + u * HV]` and its `sigmoid(beta)` at `gates[go + u * H]`. A recursion
+# over `U`: each update is straight-line code at constant offsets from `ko`, `vo` and `go`.
+@inline hdn_updates(s, qk, v, gates, ko, vo, go, ::Val{0}, ::Val, ::Val, ::Val, ::Val, ::Val, backend) = s
+@inline function hdn_updates(s, qk, v, gates, ko, vo, go, ::Val{U}, ::Val{KD}, ::Val{HV}, ::Val{H}, ::Val{IC}, ::Val{RL}, backend) where {U, KD, HV, H, IC, RL}
+    k = rows_strided(qk, ko, Val(IC), Val(RL))
+    sk = xor_sum(fma_dot(0.0f0, s, k), Val(IC), backend)
+    s = update_state(s, k, (v[vo] - sk) * gates[go])
+    return hdn_updates(s, qk, v, gates, ko + KD, vo + HV, go + H, Val(U - 1), Val(KD), Val(HV), Val(H), Val(IC), Val(RL), backend)
+end
+
+"""
+    hdn_shape(backend, dk, dv) -> (ic, jb)
+
+The lanes per value column and the value columns per workgroup of `hdn_chunk_kernel!` for keys of `dk` and
+values of `dv`. Generic: 16 rows of state per lane, as many lanes as a wavefront holds, in workgroups of up to
+256 lanes; without lane exchanges (`has_lane_xor`) a lane holds a whole column. A backend may define its own;
+`householder_mix!` rejects a shape that `check_hdn_shape` does.
+"""
+function hdn_shape(backend, dk, dv)
+    ic = has_lane_xor(backend) ? min(default_reduction_width(backend), nextpow(2, cld(dk, 16))) : 1
+    return ic, gcd(dv, 256 ÷ ic)
+end
+
+# Throws unless `ic` lanes per column and `jb` columns per workgroup divide `dk` and `dv` and, with several lanes
+# per column, fill whole wavefronts of `W` lanes (a column's lanes exchange within one wavefront).
+function check_hdn_shape(ic, jb, dk, dv, W)
+    ic >= 1 && jb >= 1 && iszero(dk % ic) && iszero(dv % jb) && (ic == 1 || iszero(jb * ic % W)) ||
+        throw(ArgumentError(lazy"dk = $dk, dv = $dv do not fit a wavefront of $W lanes at $ic lanes per column and $jb columns per workgroup"))
+    return nothing
 end
 
 """
@@ -216,11 +243,8 @@ function householder_mix!(y::DenseVec{Float32}, d::HouseholderDeltaNet, r::Recur
     st_trail = trail ? trail_or(r.s_trail, r.s) : r.s
     nsave = st_trail === r.s ? 0 : min(Int(T), length(st_trail) ÷ length(r.s))
     W = default_reduction_width(backend)
-    # Lanes per column: 16 rows of state each, as many as a wavefront holds; without lane
-    # exchanges a lane holds a whole column.
-    ic = has_lane_xor(backend) ? min(W, nextpow(2, cld(DK, 16))) : 1
-    jb = gcd(DV, 256 ÷ ic)
-    iszero(DK % ic) && (ic == 1 || iszero(jb * ic % W)) || throw(ArgumentError(lazy"dk = $DK, dv = $DV do not fit a wavefront of $W lanes"))
+    ic, jb = hdn_shape(backend, DK, DV)
+    check_hdn_shape(ic, jb, DK, DV, W)
     att = view(work.hdn_att, 1:(H * DV * T))
     hdn_chunk_kernel!(backend, jb * ic)(
         att, r.s, st_trail, nsave, qk, v, gates, p, ldy, off.gate, Int(T), Val(H), Val(KH), Val(DK), Val(DV), Val(R), Val(jb), Val(ic), Val(nsave > 0), backend;

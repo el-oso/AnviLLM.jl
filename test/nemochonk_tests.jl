@@ -273,52 +273,97 @@ end
     end
 end
 
-@testitem "the Householder chunk kernel at dk = 128 equals a Float64 transcription" setup = [Dev] begin
+# `hdn_chunk_kernel!` in the running bounds of test/path_bound.jl, from Float32 inputs the device holds exactly:
+# per column `j` of head `h`, the decay, `R` updates `s += k (β (v - sᵀk))` with the keys of key head
+# `h ÷ (H ÷ KH)`, then `sᵀq / sqrt(dk)` times `silu` of the gate. `muladd` is taken as two roundings.
+@testmodule HDNBound begin
+    export hdn_chunk_v, within
+    using AnviLLM
+    include(joinpath(pkgdir(AnviLLM), "test", "path_bound.jl"))
+
+    # Returns the outputs and the state after `T` tokens, each a value and its bound.
+    function hdn_chunk_v(state, qk, v, gates, y, ldy, goff, T, H, KH, DK, DV, R)
+        o = Vector{V}(undef, H * DV * T)
+        snew = Vector{V}(undef, H * DK * DV)
+        for h in 0:(H - 1), j in 1:DV
+            s = [val(state[h * DK * DV + j + i * DV]) for i in 0:(DK - 1)]
+            for t in 0:(T - 1)
+                qo = t * KH * DK * (1 + R) + h ÷ (H ÷ KH) * DK
+                decay = val(gates[t * H + h + 1])
+                s = [x * decay for x in s]
+                for u in 0:(R - 1)
+                    k = val.(qk[(qo + KH * DK * (1 + u)) .+ (1:DK)])
+                    d = (val(v[(t * R + u) * H * DV + h * DV + j]) - dot_v(s, k)) * val(gates[T * H + (t * R + u) * H + h + 1])
+                    s = [k[i] * d + s[i] for i in 1:DK]
+                end
+                q = val.(qk[qo .+ (1:DK)])
+                o[t * H * DV + h * DV + j] = dot_v(s, q) / sqrt(val(DK)) * silu_v(val(y[t * ldy + goff + h * DV + j]))
+            end
+            for i in 0:(DK - 1)
+                snew[h * DK * DV + j + i * DV] = s[i + 1]
+            end
+        end
+        return o, snew
+    end
+end
+
+@testitem "the Householder chunk kernel equals a Float64 transcription within its running bound, in the backend's shape" setup = [Dev, HDNBound] begin
     using AnviLLM, Random
 
-    H, DK, DV, R, T = 1, 128, 4, 3, 2
     rng = Xoshiro(11)
     backend = DEV_BACKEND
     W = AnviLLM.default_reduction_width(backend)
-    ic = AnviLLM.has_lane_xor(backend) ? min(W, nextpow(2, cld(DK, 16))) : 1
-    jb = gcd(DV, 256 ÷ ic)
-    state = 0.1f0 .* randn(rng, Float32, H * DK * DV)
-    qk = 0.1f0 .* randn(rng, Float32, H * DK * (1 + R) * T)
-    v = randn(rng, Float32, R * H * DV * T)
-    gates = 0.5f0 .+ 0.5f0 .* rand(rng, Float32, (R + 1) * H * T)
-    ldy = 2 * H * DV
-    y = randn(rng, Float32, ldy * T)
+    # dk = 128 with one head; dory2's proportions (key heads shared by value heads) at 1, 2 and 9 tokens; one update.
+    for (H, KH, DK, DV, R, T) in ((1, 1, 128, 4, 3, 2), (4, 2, 64, 32, 3, 1), (4, 2, 64, 32, 3, 2), (4, 2, 64, 32, 3, 9), (2, 1, 64, 32, 1, 9))
+        ic, jb = AnviLLM.hdn_shape(backend, DK, DV)
+        AnviLLM.check_hdn_shape(ic, jb, DK, DV, W)
+        state = 0.1f0 .* randn(rng, Float32, H * DK * DV)
+        qk = 0.1f0 .* randn(rng, Float32, KH * DK * (1 + R) * T)
+        v = randn(rng, Float32, R * H * DV * T)
+        gates = 0.5f0 .+ 0.5f0 .* rand(rng, Float32, (R + 1) * H * T)
+        goff = 3
+        ldy = goff + H * DV + 5
+        y = randn(rng, Float32, ldy * T)
+        want_o, want_s = hdn_chunk_v(state, qk, v, gates, y, ldy, goff, T, H, KH, DK, DV, R)
 
-    # Per column j of head h: decay, R updates S += k (β (v - Sᵀk))ᵀ, then Sᵀq / sqrt(dk) * silu(gate).
-    silu(a) = a / (1 + exp(-a))
-    want_o = zeros(Float64, H * DV * T)
-    want_s = Float64.(state)
-    for h in 0:(H - 1), j in 1:DV
-        s = [Float64(state[h * DK * DV + j + i * DV]) for i in 0:(DK - 1)]
-        for t in 0:(T - 1)
-            qo = t * H * DK * (1 + R) + h * DK
-            s .*= gates[t * H + h + 1]
-            for u in 0:(R - 1)
-                k = Float64.(qk[(qo + H * DK * (1 + u) + 1):(qo + H * DK * (1 + u) + DK)])
-                d = (v[(t * R + u) * H * DV + h * DV + j] - sum(s .* k)) * gates[T * H + (t * R + u) * H + h + 1]
-                s .+= k .* d
-            end
-            q = Float64.(qk[(qo + 1):(qo + DK)])
-            want_o[t * H * DV + h * DV + j] = sum(s .* q) / sqrt(DK) * silu(Float64(y[t * ldy + h * DV + j]))
+        run() = begin
+            o = DevArray(zeros(Float32, H * DV * T))
+            st = DevArray(copy(state))
+            AnviLLM.hdn_chunk_kernel!(backend, jb * ic)(
+                o, st, st, 0, DevArray(qk), DevArray(v), DevArray(gates), DevArray(y), ldy, goff, T, Val(H), Val(KH), Val(DK), Val(DV), Val(R), Val(jb), Val(ic), Val(false), backend;
+                ndrange = H * DV * ic
+            )
+            Array(o), Array(st)
         end
-        for i in 0:(DK - 1)
-            want_s[h * DK * DV + j + i * DV] = s[i + 1]
-        end
+        o, st = run()
+        ro, oko = within(o, want_o)
+        rs, oks = within(st, want_s)
+        @test oko
+        @test oks
+        # The bounds are small against the values they bound: a wrong key head or a missing update is far outside them.
+        @test maximum(w -> w.e, want_o) < 1.0e-2 * maximum(w -> abs(w.z), want_o)
+        @test maximum(w -> w.e, want_s) < 1.0e-2 * maximum(w -> abs(w.z), want_s)
+        # The same launch again gives the same bits.
+        o2, st2 = run()
+        @test o2 == o && st2 == st
     end
+end
 
-    o = DevArray(zeros(Float32, H * DV * T))
-    st = DevArray(state)
-    AnviLLM.hdn_chunk_kernel!(backend, jb * ic)(
-        o, st, st, 0, DevArray(qk), DevArray(v), DevArray(gates), DevArray(y), ldy, 0, T, Val(H), Val(H), Val(DK), Val(DV), Val(R), Val(jb), Val(ic), Val(false), backend;
-        ndrange = H * DV * ic
-    )
-    @test maximum(abs, Array(o) .- want_o) ≤ 1.0e-4 * maximum(abs, want_o)
-    @test maximum(abs, Array(st) .- want_s) ≤ 1.0e-4 * maximum(abs, want_s)
+@testitem "hdn_shape gives every backend a shape that divides dk and dv and fills whole wavefronts" setup = [Dev] begin
+    using AnviLLM
+
+    W = AnviLLM.default_reduction_width(DEV_BACKEND)
+    for dk in (16, 32, 64, 128, 256), dv in (4, 8, 16, 32, 64, 128)
+        ic, jb = AnviLLM.hdn_shape(DEV_BACKEND, dk, dv)
+        @test AnviLLM.check_hdn_shape(ic, jb, dk, dv, W) === nothing
+        @test ic * jb <= 256
+    end
+    @test AnviLLM.check_hdn_shape(1, 32, 64, 32, W) === nothing
+    @test AnviLLM.check_hdn_shape(W, 4, 4W, 32, W) === nothing
+    @test_throws "dk = 64, dv = 32 do not fit a wavefront of $W lanes at 3 lanes per column" AnviLLM.check_hdn_shape(3, 4, 64, 32, W)
+    @test_throws "do not fit a wavefront" AnviLLM.check_hdn_shape(4, 5, 64, 32, W)
+    @test_throws "do not fit a wavefront" AnviLLM.check_hdn_shape(2, 1, 64, 32, W)
+    @test_throws "do not fit a wavefront" AnviLLM.check_hdn_shape(0, 4, 64, 32, W)
 end
 
 @testitem "a trail rolls back the Householder delta net's state to any position of a chunk" setup = [Dev, HDNRef] begin
