@@ -179,8 +179,8 @@ end
     l2_v(xs, eps) = (s = val(1) / sqrt(dot_v(xs, xs) + val(eps)); [x * s for x in xs])
 
     # `conv` (`ch × (kw - 1)`) and `S` (per head `dk × dv`) are the layer's state before the token, `w` the weights of
-    # `hdn_weights` and `x` the token's input. Returns the output, the state after the token and the projections that
-    # become the convolution state's newest column.
+    # `hdn_weights` and `x` the token's input. Returns the output, the state after the token, the projections that
+    # become the convolution state's newest column and the group norms' mean squares (Float64).
     function gdp_step_v(conv, S, w, x, eps_l2, eps_norm)
         (; heads, kheads, dk, dv, r, kw, ch, norm_group) = w.dims
         isinteger(sqrt(dk)) || throw(ArgumentError("dk = $dk: the bounds take sqrt(dk) to be exact"))
@@ -220,7 +220,8 @@ end
             scale = val(1) / sqrt(dot_v(o[idx], o[idx]) / val(norm_group) + val(eps_norm))
             a[idx] = [o[i] * scale * val(w.norm[i]) for i in idx]
         end
-        return product_v(f64(w.wo), a), Snew, qkv
+        ms = [sum(abs2, zs(o[grp * norm_group .+ (1:norm_group)])) / norm_group for grp in 0:(heads * dv ÷ norm_group - 1)]
+        return product_v(f64(w.wo), a), Snew, qkv, ms
     end
 end
 
@@ -231,7 +232,8 @@ end
     #     operation by operation (test/path_bound.jl) from the step's actual values, so every stage's condition comes from
     #     the values at that stage. The step's Float64 values must also equal `hdn_reference!` restarted from that state.
     #     The first tokens' group norms, from a state that starts at zero, take mean squares of the order of
-    #     `hdn_layer`'s `eps_norm` (1e-6), so (a) checks that norm where its eps sets the result.
+    #     `hdn_layer`'s `eps_norm` (1e-6), so (a) checks that norm where its eps sets the result; a test requires some
+    #     of them within 10 times eps_norm.
     # (b) T = 5 and 64 in one chunk, against the Float64 run from the start: the chunk's error is required to be at most
     #     twice the one-position path's error (a) over the same tokens, plus 4γ(N) maximum(abs, want), N the longest
     #     product + 4. This is a measured margin, not a derived bound: the two paths differ only in the projections'
@@ -266,10 +268,12 @@ end
         pos_out = zeros(Tmax)
         pos_s = Dict{Int, Float64}()
         worst = (out = 0.0, state = 0.0, conv = 0.0)
+        near = 0
         tie = 0.0
         for t in 1:Tmax
             conv0, S0 = layer_state(st)
-            yv, Sv, pv = gdp_step_v(conv0, S0, w, X[:, t], 1.0e-6, 1.0e-6)
+            yv, Sv, pv, ms = gdp_step_v(conv0, S0, w, X[:, t], 1.0e-6, 1.0e-6)
+            near += count(s -> 1.0e-7 ≤ s ≤ 1.0e-5, ms)
             restart = RefState(copy(conv0), [hcat(M, zeros(dk, dk - dv)) for M in S0])
             yr = hdn_reference!(restart, w, X[:, t], 1.0e-6, 1.0e-6)
             tie = max(tie, maximum(abs, yr .- zs(yv)) / maximum(abs, yr), maximum(maximum(abs, restart.s[h][:, 1:dv] .- zs(Sv[h])) for h in 1:heads) / maximum(maximum(abs, M) for M in restart.s))
@@ -291,7 +295,9 @@ end
             end
         end
         @test tie ≤ 1.0e-9
-        verbose && println("GDP heads = $heads, one-position steps: largest error / bound: output $(worst.out), state $(worst.state), conv $(worst.conv)")
+        # Group mean squares within 10 times eps_norm (1e-6) either way: (a) checks the group norm's eps.
+        @test near > 0
+        verbose && println("GDP heads = $heads, one-position steps: largest error / bound: output $(worst.out), state $(worst.state), conv $(worst.conv); $near group mean squares within 10 times eps_norm")
 
         # (b) and (c).
         N = max(nembd, dk, heads * dv) + 4
@@ -1195,10 +1201,11 @@ end
     #   one sample: devices reach up to about 1.1. Each block's own arithmetic is bounded by the block items; this item
     #   checks how the blocks are put together (order, keys, constants per (k, i), states and caches). A wrong seam
     #   (a loop input without `hin`, an exit without its gate) lands 10^4 to 10^6 times past this bound; a constant
-    #   off by a rounding-sized amount need not, so such constants are checked where they matter. The RMS norms' eps
-    #   is run at a scale where it sets the result by the LoopEntry item (the entry norm), the DoryLayer item (the
-    #   layer's input norm and the output head's norm, by `forward!` and `prefill!`) and the GDP step item (the group
-    #   norm); below, the model's eps and each GDP layer's `eps_norm` are checked against the file.
+    #   off by a rounding-sized amount need not, so the RMS norms' eps is checked where it matters. It is run at a
+    #   scale where it sets the result by the LoopEntry item (the entry norm), the DoryLayer item (the layer's input
+    #   norm and the output head's norm, by `forward!` and `prefill!`) and the GDP step item (the group norm); below,
+    #   the model's eps and each GDP layer's `eps_norm` are checked against the file. The GDP layers' l2 eps
+    #   (`eps_l2`, an `HDNSpec` default) is not run at its scale.
     # - The logits: the output head's product from the hidden state the run produced (the "21-token prompt" item of
     #   test/model_tests.jl): |logit_v − W_v ⋅ h64| ≤ Σ_k |W_vk| |h_k − h64_k| + γ Σ_k |W_vk h_k|, γ = γ(n + 8).
     ids = mod.(7 .* (1:12) .+ 3, 512)
