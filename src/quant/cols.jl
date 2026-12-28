@@ -167,9 +167,11 @@ end
 
 # `y[(t - 1) * ldy + yoff + r] = (W x_t)[r]` for any number `T` of columns of `x`, `COLS_MAX` columns
 # per `matvec_cols!` launch from the first. A column's sum order depends on its launch's column count only
-# through `cols_rows` (rows per lane, which sets the row segments); for the formats whose `cols_rows` is
-# constant (Q4_K, Q5_K, Q8_0) a column's product equals the one a launch of fewer columns gives it, bit for
-# bit. For other formats they may differ in the last bits.
+# through the launch's schedule (`cols_schedule`: rows per lane and segments per row). Where the schedule is the
+# same for every column count, a column's product equals the one a launch of fewer columns gives it, bit for
+# bit; elsewhere they may differ in the last bits. The generic schedules keep it the same for Q4_K, Q5_K and
+# Q8_0 (constant `cols_rows`); the CUDA extension's schedules for Q4_K and Q6_K split rows into fewer segments
+# above one column.
 function cols_project!(y, w::QWeight, x, T; ldy = w.M, yoff = 0)
     for t0 in 0:COLS_MAX:(T - 1)
         nc = min(COLS_MAX, T - t0)
