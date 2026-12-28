@@ -12,6 +12,10 @@ env_dir="$HOME/Documents/claude/anvillm-cuda-env"
 [[ $# -ge 2 && $1 =~ ^[0-9]+$ ]] || { echo "usage: gpu_job.sh TIMEOUT_S CMD..." >&2; exit 2; }
 timeout_s=$1
 shift
+# --kill-after needs GNU timeout: uutils' timeout 0.2.2 sends the TERM but never the KILL, so a program that does not
+# exit on TERM outlives the job and keeps its lock.
+tmo=$(command -v gnutimeout || command -v timeout)
+"$tmo" --version 2>/dev/null | grep -q 'GNU coreutils' || { echo "gpu_job: needs GNU timeout (gnutimeout or timeout); found ${tmo:-none}" >&2; exit 2; }
 if [[ -e $env_dir/GPU_STOP ]]; then
     echo "gpu_job: $env_dir/GPU_STOP exists; inspect the card, then remove it" >&2
     exit 3
@@ -38,7 +42,7 @@ xids_since() {
 start_epoch=$(date +%s)
 xids_since "$start_epoch" > /dev/null || { echo "gpu_job: journalctl -k cannot be read; the Xid check would be blind" >&2; exit 5; }
 start=$SECONDS
-timeout --kill-after=30 "$timeout_s" "$@"
+"$tmo" --kill-after=30 "$timeout_s" "$@"
 rc=$?
 if ! n=$(xids_since "$start_epoch"); then
     echo "gpu_job: journalctl -k failed after the command; treating the card as suspect" >&2
