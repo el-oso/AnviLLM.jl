@@ -326,14 +326,14 @@ end
         y = randn(rng, Float32, ldy * T)
         want_o, want_s = hdn_chunk_v(state, qk, v, gates, y, ldy, goff, T, H, KH, DK, DV, R)
 
-        run() = begin
-            o = DevArray(zeros(Float32, H * DV * T))
-            st = DevArray(copy(state))
+        function run()
+            od = DevArray(zeros(Float32, H * DV * T))
+            sd = DevArray(copy(state))
             AnviLLM.hdn_chunk_kernel!(backend, jb * ic)(
-                o, st, st, 0, DevArray(qk), DevArray(v), DevArray(gates), DevArray(y), ldy, goff, T, Val(H), Val(KH), Val(DK), Val(DV), Val(R), Val(jb), Val(ic), Val(false), backend;
+                od, sd, sd, 0, DevArray(qk), DevArray(v), DevArray(gates), DevArray(y), ldy, goff, T, Val(H), Val(KH), Val(DK), Val(DV), Val(R), Val(jb), Val(ic), Val(false), backend;
                 ndrange = H * DV * ic
             )
-            Array(o), Array(st)
+            return Array(od), Array(sd)
         end
         o, st = run()
         ro, oko = within(o, want_o)
