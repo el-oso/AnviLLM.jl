@@ -6,11 +6,11 @@
 #
 #   julia +1.13 --project=ENV bench/dory2/speed.jl MODEL.gguf per_loop|last_loop OUTDIR
 #
-# SPEED_DEVICE is cuda (the default) or amdgpu. The three prompts are the first 64, 512 and 1000 tokens of the six
-# bench/nano/prompts texts joined and repeated, cut where the text tokenizes back to the same ids; their texts are
-# written to OUTDIR/prompt64.txt, prompt512.txt and prompt1000.txt (no trailing newline) for
-# bench/dory2/speed_llamacpp.sh, which feeds llama.cpp the same prompts. The state's prompt chunk is 64 positions
-# (as the server's), capped by the backend (`st.pre.chunk`, printed).
+# SPEED_DEVICE is cuda (the default) or amdgpu; SPEED_LOOPS lists the loop counts to run (default "1,2,3,4"). The
+# three prompts are the first 64, 512 and 1000 tokens of the six bench/nano/prompts texts joined and repeated, cut
+# where the text tokenizes back to the same ids; their texts are written to OUTDIR/prompt64.txt, prompt512.txt and
+# prompt1000.txt (no trailing newline) for bench/dory2/speed_llamacpp.sh, which feeds llama.cpp the same prompts. The
+# state's prompt chunk is 64 positions (as the server's), capped by the backend (`st.pre.chunk`, printed).
 using AnviLLM, GGUFForge, Printf
 import KernelAbstractions as KA
 
@@ -60,7 +60,7 @@ m = load_model(f, DevArray; nctx = LONG + 2NLONG, loops = 4, loops_max = 4, loop
 @printf("load %.1f s\n", time() - t0)
 flush(stdout)
 
-for k in 1:4
+for k in parse.(Int, split(get(ENV, "SPEED_LOOPS", "1,2,3,4"), ","))
     mk = with_loops(m, k)
     st = ModelState(mk, DevArray; nctx = LONG + 2NLONG, chunk = 64)
     backend = KA.get_backend(st.x)
