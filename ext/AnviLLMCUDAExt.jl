@@ -28,6 +28,18 @@ AnviLLM.workgroup_memory_bytes(::CUDABackend) = 49152
 # memory, and a product runs several times slower (`mv_cols!` of 8 columns about 10 times).
 AnviLLM.launch_backend(b::CUDABackend) = CUDABackend(; b.prefer_blocks, always_inline = true, b.fastmath, b.rdc)
 
+# Reduction across the calling lane's `Lphys`-wide segment by warp shuffles, without workgroup memory or
+# barriers: segments never straddle a warp (`Lphys` is at most the reduction width, 32), so XOR with a power of
+# two below `Lphys` pairs lanes of one segment. The sums are added in the generic method's order.
+@inline function AnviLLM.tree_reduce!(buf, li, plane, Lphys, acc, ::CUDABackend)
+    o = Lphys ÷ 2
+    while o >= 1
+        acc += CUDA.shfl_xor_sync(CUDA.active_mask(), acc, o)
+        o ÷= 2
+    end
+    return acc
+end
+
 # Q4_K and Q6_K product schedules from a sweep on an RTX 4070 (sm_89) over workgroup size, lanes per row,
 # rows per lane and segments per row, at dory2's shapes (K = 3072 or 12288, M = 1536 to 131072) with the
 # weights read from memory. Q4_K keeps the generic lanes and rows (4 lanes, 2 rows, 64 threads); more than
