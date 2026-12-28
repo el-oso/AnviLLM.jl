@@ -185,3 +185,78 @@ function attend_mma_v(K, Vs, q, nsplits, C; qparts = 2, kparts, vparts)
         return N / Z
     end
 end
+# CUDA's tensor-core chunk attention (`tca_kernel!` of AnviLLMCUDAExt) of the query `q` (`Float32`, scaled) over the key
+# and value columns of `K` and `Vs` (the cells' stored values, as `Float64`), positions `0:n-1` for `n = size(K, 2)`, all
+# of which the row attends. Every multiply is `mma16816`, whose sums are within `γ_17(2^-23)` of `|C| + Σ |a b|`; the
+# Float32 scalar operations round within `U`. The query and the weights enter the multiplies as `parts` `Float16`
+# parts (losing `u16 |x| + 2^-25` with one, `u16² |x| + 2^-25` with two); keys and values as one part, exact for a
+# `Float16` cache (`kvexact`), else losing `u16 |x| + 2^-25`.
+# - Scores: per 32-dimension window, two multiplies of 16 dimensions (the lane's 8 consecutive dimensions, first 4 then
+#   last 4), each taken once per query part, chained from zero.
+# - Weights: `exp(score - m)` with `m` the running maximum, then rescaled by `exp(m_old - m)` at each later key tile of
+#   `Bc` positions (`cld(n, Bc)` exponentials in all, 6 u each). The subtractions add up to the score less the final
+#   maximum, as in `attend_mma_v`.
+# - Total weight: a lane's 16 weights per tile and one rescale product per tile, then the 4 lanes' partial sums
+#   (2 additions).
+# - Values: per tile the multiplies of its 16-position slices in order (window `w`, then slice `s`; slice `s` of window
+#   `w` holds positions `32w + 8t + 4s .+ (0:3)`, `t = 0:3`), each taken once per weight part, chained over the tiles;
+#   the accumulator before a multiply is bounded by the terms before it. Each tile's rescale product rounds the sum
+#   once more.
+function attend_tc_v(K, Vs, q; Bc = 64, parts, kvexact)
+    size(K) == size(Vs) && size(K, 1) == length(q) || throw(DimensionMismatch("K $(size(K)), Vs $(size(Vs)), q $(length(q))"))
+    parts in (1, 2) || throw(ArgumentError("parts must be 1 or 2"))
+    iszero(size(K, 1) % 32) && iszero(Bc % 32) || throw(ArgumentError("hd $(size(K, 1)) and Bc $Bc must be multiples of 32"))
+    Base.require_one_based_indexing(K, Vs, q)
+    hd, n = size(K)
+    U16, SUB = 2.0^-11, 2.0^-25
+    TG = 17 * 2.0^-23 / (1 - 17 * 2.0^-23)
+    loss(x, p) = (p == 2 ? U16^2 : U16) * abs(x) + SUB
+    qd = Float64.(q)
+    aq, δq = abs.(qd), loss.(qd, parts)
+    absK = abs.(K)
+    δK = kvexact ? zero(absK) : loss.(K, 1)
+    # The dimensions of each score multiply, in the kernel's order.
+    dgroups = [[32sd + 8t + 4h + j + 1 for t in 0:3 for j in 0:3] for sd in 0:(hd ÷ 32 - 1) for h in 0:1]
+    s = map(1:n) do p
+        k, δk = view(absK, :, p), view(δK, :, p)
+        e = sum(k .* δq .+ aq .* δk .+ δq .* δk)
+        C = et = 0.0
+        for d in dgroups
+            S = sum((aq[d] .+ δq[d]) .* (k[d] .+ δk[d]))
+            for _ in 1:parts
+                et += TG * (C + et + S)
+                C += S
+            end
+        end
+        V(sum(view(K, :, p) .* qd), e + et)
+    end
+    c, E = maximum(x -> x.z, s), maximum(x -> x.e, s)
+    nt = cld(n, Bc)
+    w = map(s) do x
+        e = x.e + E
+        p = map_v(exp, V(x.z - c, e + 2U * (abs(x.z - c) + e)), 0)
+        return more(p, abs(p.z), 6nt)
+    end
+    wz = map(x -> x.z, w)
+    mag = [abs(x.z) + x.e for x in w]
+    Z = V(sum(wz), sum(x -> x.e, w) + γ(17nt + 2) * sum(mag))
+    δw = loss.(mag, parts)
+    # The value multiplies' positions (1-based) in the kernel's order, past `n` left out (their weights are zero).
+    slices = [filter(<=(n), [Bc * kt + 32wi + 8t + 4si + j + 1 for t in 0:3 for j in 0:3]) for kt in 0:(nt - 1) for wi in 0:(Bc ÷ 32 - 1) for si in 0:1]
+    num = Vs * wz
+    return map(axes(Vs, 1)) do d
+        av = abs.(view(Vs, d, :))
+        δv = kvexact ? zero(av) : loss.(view(Vs, d, :), 1)
+        terms = (mag .+ δw) .* (av .+ δv)
+        e = sum(((wi, vi),) -> wi.e * vi, zip(w, av)) + sum(δw .* av .+ mag .* δv .+ δw .* δv)
+        C = et = 0.0
+        for sl in slices
+            S = sum(view(terms, sl))
+            for _ in 1:parts
+                et += TG * (C + et + S)
+                C += S
+            end
+        end
+        return more(V(num[d], e + et), sum(terms), nt) / Z
+    end
+end
