@@ -1478,7 +1478,9 @@ end
     indexed_states(st) = [s for kind in st.states for layer in kind for s in layer if s isa AnviLLM.IndexedState]
     st = mk()
     AnviLLM.enable_trail!(st, 4)
-    for j in 0:3
+    # Compared bit for bit only where the chunk of 4 and the chunk of j add each product's columns in the same order
+    # (`same_cols_order`).
+    for j in filter(j -> iszero(j) || same_cols_order(m, 4, j), 0:3)
         reset!(st)
         prefill!(st, m, toks[1:20])
         prefill!(st, m, toks[21:24], 20)

@@ -4,7 +4,8 @@
 # environment; the others need not be. ANVILLM_TEST_MODELS is the directory of the GGUF files
 # the tests read.
 @testmodule Dev begin
-    export DevArray, devzeros, devones, devfill, devsync, DEV_BACKEND, DEV_TRAP, MODELS, relmax
+    using AnviLLM: AnviLLM
+    export DevArray, devzeros, devones, devfill, devsync, DEV_BACKEND, DEV_TRAP, MODELS, relmax, same_cols_order
 
     const MODELS = get(ENV, "ANVILLM_TEST_MODELS", "/home/el_oso/Documents/claude/ornith15/models")
     const NAME = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu")
@@ -53,5 +54,23 @@
     function relmax(a, b)
         d = maximum(abs, a .- b)
         return iszero(d) ? d : d / max(maximum(abs, a), maximum(abs, b))
+    end
+
+    # Whether chunks of `T` and of `j` positions add each column of every quantized product reachable from `m` in the
+    # same order: each weight's `matvec_cols!` schedule (`cols_schedule`) is the same at both column counts. Where it
+    # is not, the columns can differ in their last bits (`cols_project!`).
+    same_cols_order(m, T, j) = all(w -> cols_schedule(w, T) == cols_schedule(w, j), quantized_weights(m))
+    cols_schedule(w, T) = AnviLLM.cols_schedule(w.fmt, w.K, w.M, T, DEV_BACKEND)
+    function quantized_weights(x, seen = Base.IdSet{Any}(), found = AnviLLM.QWeight[])
+        (isbits(x) || x isa Union{Module, Type, Function, AbstractString, Symbol} || x in seen) && return found
+        push!(seen, x)
+        if x isa AnviLLM.QWeight
+            push!(found, x)
+        elseif x isa AbstractArray
+            isbitstype(eltype(x)) || foreach(y -> quantized_weights(y, seen, found), x)
+        else
+            foreach(i -> isdefined(x, i) && quantized_weights(getfield(x, i), seen, found), 1:nfields(x))
+        end
+        return found
     end
 end
