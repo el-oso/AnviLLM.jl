@@ -12,6 +12,11 @@
 # prompt$SPEED_PROMPT.txt and prompt1000.txt (no trailing newline). bench/dory2/speed_llamacpp.sh feeds llama.cpp
 # prompt64, prompt512 and prompt1000 with a context of 2048. The state's prompt chunk is SPEED_CHUNK positions
 # (default 512, the server's default), capped by the backend (`st.pre.chunk`, printed).
+#
+# With SPEED_LOGITS, a directory, each loop count k writes there the logits after the timed prompt, after the timed
+# decode from position 64 and after the one from 1000 (`k<k>-prompt.f32`, `-short.f32`, `-long.f32`, raw Float32), and
+# `k<k>-buffers.txt`: the name, element type and length of every prompt-chunk buffer (`st.pre.buf`) of the state and
+# of one with Q8_0 caches read with one part, whose chunks past SHORT_MAX need `chunk_attention!`'s staging.
 using AnviLLM, GGUFForge, Printf
 import KernelAbstractions as KA
 
@@ -101,6 +106,19 @@ for k in parse.(Int, split(get(ENV, "SPEED_LOOPS", "1,2,3,4"), ","))
     reset!(st); prefill!(st, mk, first(prompts[LONG]), 0)
     greedy!(st); decode(LONG, NLONG)
     greedy!(st); long = decode(LONG, NLONG)
+    if haskey(ENV, "SPEED_LOGITS")
+        dir = mkpath(ENV["SPEED_LOGITS"])
+        logits(ids) = (reset!(st); prefill!(st, mk, ids, 0); Array(st.logits))
+        write(joinpath(dir, "k$k-prompt.f32"), logits(first(prompts[PROMPT])))
+        reset!(st); prefill!(st, mk, first(prompts[SHORT]), 0); greedy!(st); decode(SHORT, NSHORT)
+        write(joinpath(dir, "k$k-short.f32"), Array(st.logits))
+        reset!(st); prefill!(st, mk, first(prompts[LONG]), 0); greedy!(st); decode(LONG, NLONG)
+        write(joinpath(dir, "k$k-long.f32"), Array(st.logits))
+        q8 = ModelState(mk, DevArray; nctx = max(LONG + 2NLONG, PROMPT), chunk = CHUNK, prefill_parts = 1, cache_k = Q8_0Format(), cache_v = Q8_0Format())
+        lines = ["$label.$n $(eltype(b)) $(length(b))" for (label, s) in (("default", st), ("q8_0", q8)) for (n, b) in pairs(s.pre.buf)]
+        write(joinpath(dir, "k$k-buffers.txt"), join(lines, "\n") * "\n")
+        release!(q8)
+    end
     @printf(
         "anvillm k=%d %s chunk=%d: prompt %d tokens %.2f tok/s; decode %.2f tok/s at %d–%d, %.2f at %d–%d (%.1f s)\n",
         k, mode, st.pre.chunk, PROMPT, pp, short, SHORT, SHORT + NSHORT - 1, long, LONG, LONG + NLONG - 1, time() - t1
