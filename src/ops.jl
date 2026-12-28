@@ -1227,13 +1227,17 @@ function attention_direct! end
 # `attention_tokens_kernel!` and `attention_combine_kernel!`: as many tokens per workgroup as
 # keep its queries within 4096 values, and within 16 query rows for a `BlockRows` cache
 # (Metal's compiler does not finish the kernel for a Q5_1 cache at 32 rows of 128), and no
-# more than `attention_tokens_cap(backend)`.
+# more than `attention_tokens_cap(backend)`. The grid has `attention_chunks(last, window)`
+# chunks, as `attention!` promises recorded launches and its scratch: with a window, a
+# workgroup of `TQ` tokens spans up to `window + TQ - 1` positions, so `TQ` stays within what
+# that many chunks hold.
 function attention_tokens!(out, q, kcache, vcache, scratch, last_from, last, hd, nh, nkv, ns, window, tokens, qstride, backend)
     W = default_reduction_width(backend)
     wg = 256
     rows = kcache isa BlockRows || vcache isa BlockRows ? min(16, 4096 ÷ hd) : 4096 ÷ hd
     TQ = min(attention_tokens_cap(backend), max(1, rows ÷ (nh ÷ nkv)))
-    nchunks = cld(last - first_position(last - tokens + 1, window) + 1, ATTN_CHUNK)
+    iszero(window) || (TQ = min(TQ, ATTN_CHUNK - (window - 1) % ATTN_CHUNK))
+    nchunks = attention_chunks(last, window)
     G = nh ÷ nkv
     if !attention_partials!(scratch, q, kcache, vcache, last_from, Int(window), nchunks, Int(tokens), Int(qstride), Int(hd), Int(nh), Int(nkv), Int(ns), backend)
         check_workgroup_memory("attention_tokens_kernel!", 4 * (TQ * G * (Int(hd) + ATTN_CHUNK + 2) + wg), backend)
@@ -2377,8 +2381,12 @@ function attention!(
         (last_from isa AbstractVector && length(last_from) >= tokens) ||
             throw(ArgumentError(lazy"$tokens tokens need last_from, a device array of their last positions"))
         direct && return attention_direct!(out, q, kcache, vcache, last_from, hd, nh, nkv, ns, tokens, qstride, backend)
-        batched_attention(backend) && !mma_attention(backend, W, G, (q, kcache, vcache)) &&
+        if batched_attention(backend) && !mma_attention(backend, W, G, (q, kcache, vcache))
+            # The scratch is sized from `first`, the grid from the window.
+            first <= first_position(last, window) ||
+                throw(ArgumentError(lazy"positions $first:$last do not cover the window of $window positions ending at $last"))
             return attention_tokens!(out, q, kcache, vcache, scratch, last_from, last, hd, nh, nkv, ns, window, tokens, qstride, backend)
+        end
         if isone(nchunks) || !iszero(qstride % 8) || !mma_attention(backend, W, G, (q, kcache, vcache))
             nq = hd * nh
             for t in 0:(tokens - 1)

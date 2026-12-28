@@ -2408,8 +2408,8 @@ end
     pieces = Array(AnviLLM.draft_rows!(ds, head, [9, 17], view(h, (n + 1):(3n)), 1))
     # A column's product with a row is summed in the same order whatever the number of columns
     # `matvec_cols!` runs (src/quant/cols.jl), so rows in pieces are the rows in one launch. The
-    # last row is attended together with another in both, as a backend with `batched_attention`
-    # attends a single row with another kernel.
+    # last row goes through the same attention kernel in both: a backend with `batched_attention`
+    # attends several rows with `attention_tokens_kernel!` and a single row with another kernel.
     @test pieces == rows
     step = Array(AnviLLM.draft_step!(ds, head, view(h, (2n + 1):(3n)), 2; token = 17))
     @test maximum(abs, step .- rows) <= 1.0e-5 * maximum(abs, rows)

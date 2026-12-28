@@ -1806,6 +1806,96 @@ end
     release!(m)
 end
 
+@testitem "with every attention layer sliding, launches recorded before the window fills replay after it: a model's logits equal the direct launches', and attention! is within its derived bound of the Float64 softmax" setup = [Dev, RandomGlimmer, PathBound] begin
+    using AnviLLM, Random
+    A = AnviLLM
+
+    rng = MersenneTwister(11)
+    graphs = A.has_graphs(DEV_BACKEND)
+    # A window of 64, a multiple of `ATTN_CHUNK`: a workgroup of several tokens past the window's filling reaches more
+    # positions than the window's chunks hold. Positions 8:15 and 120:127 have the same `attention_chunks`, so a
+    # recording made at the first serves the second.
+    hd, nh, nkv, window, T = 128, 2, 1, 64, 8
+    ns = window + T - 1
+    @test A.attention_chunks(15, window) == A.attention_chunks(127, window)
+    K, Vs = (Float16.(randn(rng, Float32, hd * nkv, ns)) for _ in 1:2)
+    kc, vc = DevArray(vec(K)), DevArray(vec(Vs))
+    # Scaled as a model scales its queries, so that every cell of the window carries a share of the weight.
+    q = randn(rng, Float32, hd * nh * T) ./ sqrt(Float32(hd))
+    qd = DevArray(q)
+    # The scratch the docstring asks for at the window's full span, followed by values no launch may write.
+    need = A.attention_scratch_length(window, nh, hd; tokens = T)
+    sbuf = DevArray(fill(7.0f0, 2need))
+    scratch = view(sbuf, 1:need)
+    lasts = DevArray(Int32.(8:15))
+    out = DevArray(fill(NaN32, hd * nh * T))
+    attend!(first, last) = attention!(out, qd, kc, vc, scratch, first, last, hd, nh, nkv, ns; last_from = lasts, window, tokens = T, qstride = hd * nh)
+    # Each token's heads against `attend_v` over its window's cells (as many as 2 chunks' parts), the cells exact.
+    worst = Ref(0.0)
+    function check(got, ps)
+        for (t, P) in enumerate(ps), h in 0:(nh - 1)
+            kvh = h ÷ (nh ÷ nkv)
+            rows = (kvh * hd + 1):((kvh + 1) * hd)
+            slots = [p % ns + 1 for p in max(0, P - window + 1):P]
+            hs = ((t - 1) * hd * nh + h * hd + 1):((t - 1) * hd * nh + (h + 1) * hd)
+            want = attend_v(Float64.(K[rows, slots]), Float64.(Vs[rows, slots]), Float64.(q[hs]), 2)
+            r, ok = within(got[hs], want)
+            worst[] = max(worst[], r)
+            ok || @info "token at $P, head $h: error / bound $r"
+            @test ok
+        end
+        return nothing
+    end
+    attend!(0, 15)
+    check(Array(out), 8:15)
+    if graphs
+        exec = A.record_launches(() -> attend!(0, 15), DEV_BACKEND, nothing)
+        copyto!(lasts, Int32.(120:127))
+        fill!(out, NaN32)
+        A.replay!(exec, DEV_BACKEND)
+        replayed = Array(out)
+        check(replayed, 120:127)
+    end
+    copyto!(lasts, Int32.(120:127))
+    fill!(out, NaN32)
+    attend!(127 - window + 1, 127)
+    check(Array(out), 120:127)
+    graphs && @test replayed == Array(out)
+    @test all(==(7.0f0), Array(sbuf)[(need + 1):end])
+    @info "attention!: largest error / bound" worst[]
+
+    # A model's chunks of 8 positions from 0 to 127, every one with the key of the first: the state with graphs records
+    # at 0 and replays the rest, past the window's filling at 64.
+    if graphs
+        g = random_glimmer(rng)
+        pattern = "muse-glimmer.attention.sliding_window_pattern"
+        g.metadata[pattern] = fill(true, length(g.metadata[pattern]))
+        @test g.metadata["muse-glimmer.attention.sliding_window"] == window
+        m = load_model(g, DevArray; warm = false, nctx = 256)
+        V = m.output.w.M
+        sg, sd = (ModelState(m, DevArray; nctx = 256, chunk = A.COLS_MAX, graphs) for graphs in (true, false))
+        @test sg.graphs.keys == (A.AttentionWindow(window),)
+        key = A.chunk_key(sg.graphs.keys, 0, T, 0)
+        @test !isnothing(key) && key == A.chunk_key(sg.graphs.keys, 128 - T, T, 0)
+        differ = 0
+        for p in 0:T:(128 - T)
+            toks = Int32.(rand(rng, 0:(V - 1), T))
+            lg, ld = devzeros(Float32, V * T), devzeros(Float32, V * T)
+            prefill!(sg, m, toks, p; logits = lg)
+            prefill!(sd, m, toks, p; logits = ld)
+            global differ += Array(lg) != Array(ld)
+        end
+        @test iszero(differ)
+        @test !isnothing(sg.graphs.chunks[T].exec)
+        @test maximum(abs, Array(sd.logits)) > 1
+        release!(sg)
+        release!(sd)
+        release!(m)
+    else
+        @info "$DEV_BACKEND records no launches: only the direct launches ran"
+    end
+end
+
 @testitem "release! of a state destroys its recorded steps, so the device memory it and its model held is free again while both are still reachable" setup = [Dev, RandomGlimmer] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, Random
 

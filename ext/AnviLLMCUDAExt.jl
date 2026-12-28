@@ -24,10 +24,9 @@ AnviLLM.reclaim_device_memory!(::CUDABackend) = (CUDA.reclaim(); nothing)
 AnviLLM.workgroup_memory_bytes(::CUDABackend) = 49152
 
 # Several tokens of a prompt chunk to a workgroup (`attention_tokens_kernel!`), each cached key and value read once for
-# all of them. One launch per token costs dory2 6.3 ms of a 64-position chunk's 29 ms on an RTX 4070. Its grid has a
-# workgroup per key/value head and 64 positions, too few to fill the device at prompt lengths of hundreds, so a
-# workgroup takes 2 tokens rather than as many as its queries fit (10 for dory2: a 512-token prompt in 209 ms at
-# k = 1; 1 to 3 tokens: 195.6 to 196.6 ms).
+# all of them, in one launch per group of a chunk. Its grid has a workgroup per key/value head and 64 positions, too few
+# to fill the device at prompt lengths of hundreds, so a workgroup takes 2 tokens rather than as many as its queries
+# fit (dory2's 512-token prompt on an RTX 4070: 196 ms against 209 ms at 10 tokens to a workgroup).
 AnviLLM.batched_attention(::CUDABackend) = true
 AnviLLM.attention_tokens_cap(::CUDABackend) = 2
 
@@ -279,8 +278,8 @@ end
 # split's scratch is allocated per product; then into the fewest of 2, 4 and 8 that give `8 nsm` blocks where the
 # unsplit product gives fewer than `4 nsm`, each split keeping at least 3 passes.
 #
-# A block of 33 to 64 tokens takes 4 warps of 16 tokens (NB = 2), not 2 of 32: dory2's 512-token prompt in chunks of 64
-# takes 191.0 ms with 4 warps against 209.5 with 2 and 195.5 with 8 (k = 1, RTX 4070).
+# A block of 33 to 64 tokens takes 4 warps of 16 tokens (NB = 2): dory2's 512-token prompt in chunks of 64 takes 191 ms
+# with them against 209.5 ms with 2 warps of 32 (RTX 4070).
 function tc_shape(KT, M, T, P, nsm)
     NB = T <= 8 ? 1 : T <= 16 ? 2 : T <= 32 ? 4 : T <= 64 ? 2 : 4
     TN = T <= 32 ? 8NB : T <= 64 ? 64 : 128

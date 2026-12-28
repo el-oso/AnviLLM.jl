@@ -64,6 +64,8 @@
     # Whether chunks of `T` and of `j` positions run the same kernels in the same order: `same_cols_order`, and the same
     # attention kernel. A backend with `batched_attention` attends several positions of a chunk together
     # (`attention_tokens_kernel!`) and a single position alone, and the two can differ in their last bits.
+    # It holds for chunks of up to `COLS_MAX` positions; more can take other routes (`attention_direct!`, Metal's
+    # `attention_partials!`).
     same_chunk_order(m, T, j) = same_cols_order(m, T, j) && (!AnviLLM.batched_attention(DEV_BACKEND) || (T > 1) == (j > 1))
     function quantized_weights(x, seen = Base.IdSet{Any}(), found = AnviLLM.QWeight[])
         (isbits(x) || x isa Union{Module, Type, Function, AbstractString, Symbol} || x in seen) && return found
