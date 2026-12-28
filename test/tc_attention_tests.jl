@@ -406,3 +406,30 @@ end
     release!(st)
     release!(m)
 end
+
+@testitem "on AMDGPU, prompt chunks of more than SHORT_MAX positions over block caches read with one part take chunk_attention!'s staging and no overflow flag; other states take neither" setup = [Dev, RandomGlimmer] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM, Random
+    using AnviLLM: STAGE_POSITIONS, SHORT_MAX, chunk_acc_length, attention_specs
+    @test AnviLLM.mma_products(DEV_BACKEND)
+    m = load_model(random_glimmer(MersenneTwister(13)), DevArray; warm = false, nctx = 256)
+    specs = [a for kind in m.kinds for layer in kind for s in layer for a in attention_specs(s.block)]
+    @test !isempty(specs)
+    # The staging holds STAGE_POSITIONS positions of the widest layer's keys and values.
+    W = maximum(s -> s.hd * s.nkv, specs)
+    staged(chunk) = Dict(
+        :stage_k => (Float16, STAGE_POSITIONS * W), :stage_v => (Float16, STAGE_POSITIONS * W),
+        :stage_acc => (Float32, maximum(s -> chunk_acc_length(chunk, s.nh, s.hd), specs)),
+    )
+    names = (:stage_k, :stage_v, :stage_acc, :tc_overflow)
+    for (chunk, parts, ck, cv) in (
+            (64, 1, Q8_0Format(), Q4_0Format()), (64, 1, F16Format(), Q8_0Format()), (64, 1, F16Format(), F16Format()),
+            (64, 2, Q8_0Format(), Q4_0Format()), (SHORT_MAX, 1, Q8_0Format(), Q4_0Format()),
+        )
+        st = ModelState(m, DevArray; nctx = 256, chunk, prefill_parts = parts, cache_k = ck, cache_v = cv)
+        got = Dict(k => (eltype(st.pre.buf[k]), length(st.pre.buf[k])) for k in names if haskey(st.pre.buf, k))
+        want = chunk > SHORT_MAX && parts == 1 && (ck isa AnviLLM.KVBlockFormat || cv isa AnviLLM.KVBlockFormat) ? staged(chunk) : Dict()
+        @test got == want
+        release!(st)
+    end
+    release!(m)
+end
