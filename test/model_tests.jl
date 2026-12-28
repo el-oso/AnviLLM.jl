@@ -1806,6 +1806,47 @@ end
     release!(m)
 end
 
+@testitem "release! of a state destroys its recorded steps, so the device memory it and its model held is free again while both are still reachable" setup = [Dev, RandomGlimmer] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, Random
+
+    # A CUDA recording keeps the memory of every array it launches with allocated until it is destroyed.
+    function settled_free()
+        GC.gc(true)
+        AnviLLM.reclaim_device_memory!(DEV_BACKEND)
+        return AnviLLM.free_device_memory(DEV_BACKEND)
+    end
+    g = random_glimmer(MersenneTwister(3))
+    # Three chunks of SHORT_MAX positions and four steps: the first of each runs directly, the later ones record and
+    # replay.
+    function run_recorded()
+        m = load_model(g, DevArray; warm = false, nctx = 4096)
+        st = ModelState(m, DevArray; nctx = 4096, chunk = AnviLLM.SHORT_MAX, graphs = true)
+        N = AnviLLM.SHORT_MAX
+        toks = Int32.(rand(MersenneTwister(4), 0:(m.output.w.M - 1), 3N + 4))
+        foreach(p -> prefill!(st, m, toks[(p + 1):(p + N)], p), 0:N:(2N))
+        foreach(p -> forward!(st, m, toks[p + 1], p), (3N):(3N + 3))
+        return m, st
+    end
+    # Once to load the kernels, whose code stays on the device.
+    m, st = run_recorded()
+    release!(st)
+    release!(m)
+    m = st = nothing
+    before = settled_free()
+    m, st = run_recorded()
+    @test !isnothing(st.graphs.exec) && any(c -> !isnothing(c.exec), st.graphs.chunks)
+    used = before - settled_free()
+    held = GC.@preserve m st begin
+        release!(st)
+        release!(m)
+        before - settled_free()
+    end
+    @info "device memory used by the model and state, and still held after release!" used held
+    @test used > 0
+    @test held <= used ÷ 4
+end
+
+
 @testitem "without has_chunk_matmul a chunk of SHORT_MAX positions equals two chunks of COLS_MAX bit for bit" setup = [Dev, RandomGlimmer] begin
     using AnviLLM, Random
 

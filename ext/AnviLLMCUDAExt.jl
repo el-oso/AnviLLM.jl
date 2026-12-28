@@ -28,10 +28,16 @@ AnviLLM.workgroup_memory_bytes(::CUDABackend) = 49152
 # the new graph (the same nodes with new grids or arguments), else instantiated anew.
 AnviLLM.has_graphs(::CUDABackend) = true
 AnviLLM.graph_handle(::CUDABackend) = CUDA.CuGraphExec
+# The captured graph is destroyed once the executable graph holds its launches: until then it keeps the memory of
+# every array they use allocated.
 function AnviLLM.record_launches(f, ::CUDABackend, old)
     graph = CUDA.capture(f)
-    !isnothing(old) && CUDA.update(old, graph; throw_error = false) && return old
-    return CUDA.instantiate(graph)
+    try
+        !isnothing(old) && CUDA.update(old, graph; throw_error = false) && return old
+        return CUDA.instantiate(graph)
+    finally
+        finalize(graph)
+    end
 end
 AnviLLM.replay!(exec::CUDA.CuGraphExec, ::CUDABackend) = (CUDA.launch(exec); nothing)
 

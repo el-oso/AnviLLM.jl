@@ -420,12 +420,8 @@ function enable_trail!(st::LoopViewState, n::Integer)
 end
 
 function release!(st::LoopViewState)
-    g = st.graphs
-    isnothing(g) && return nothing
-    for r in (g, g.chunks...)
-        exec, r.exec = r.exec, nothing
-        isnothing(exec) || finalize(exec)
-    end
+    isnothing(st.graphs) && return nothing
+    drop_recordings!(st.graphs)
     # A destroyed graph may give device memory back to the backend, where a later upload can land.
     settle_frees!(get_backend(st.x))
     return nothing

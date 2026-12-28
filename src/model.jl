@@ -363,7 +363,7 @@ end
     has_graphs(backend) -> Bool
 
 Whether `backend` can record a sequence of launches once and replay it (HIP graphs on
-AMDGPU), for `ModelState`'s `graphs`.
+AMDGPU, CUDA graphs on CUDA), for `ModelState`'s `graphs`.
 """
 has_graphs(::KernelAbstractions.Backend) = false
 
@@ -963,9 +963,11 @@ clear_recurrent!(::Any) = nothing
     release!(st::ModelState) -> nothing
 
 Frees the device memory of `st`'s caches and buffers now, instead of when the garbage
-collector finalizes them; `st` must not be used afterwards. A state that layers share (`state_key`) is freed once.
+collector finalizes them, and destroys its recorded steps; `st` must not be used afterwards. A state that layers share
+(`state_key`) is freed once.
 """
 function release!(st::ModelState)
+    drop_recordings!(st.graphs)
     distinct = IdSet{Any}()
     for layers in st.states, layer in layers, s in layer
         push!(distinct, s)
@@ -985,7 +987,8 @@ end
 
 Frees the device memory of `m`'s weights now, instead of when the garbage collector
 finalizes them; `m`, and anything sharing its weights (a draft head loaded with `m` as its
-target), must not be used afterwards. A model that shares another's weights and does not own them
+target), must not be used afterwards. Release the states that ran `m` first: on CUDA a state's recorded steps keep
+the memory of the weights they read allocated until `release!(st)` destroys them. A model that shares another's weights and does not own them
 (`with_loops`) refuses with an `ArgumentError`.
 """
 function release!(m::Model)
@@ -1058,6 +1061,17 @@ end
 
 # After the first recording into `g` (`StepGraphs` or `Recorded`), throws as `check_reserve` does, having dropped and
 # finalized the graph.
+# Destroys every recorded step and chunk of `g`. A CUDA recording keeps the memory of the arrays it launches with
+# allocated until it is destroyed, so freeing those arrays returns nothing while it exists.
+function drop_recordings!(g::StepGraphs)
+    for r in (g, g.chunks...)
+        exec, r.exec, r.key = r.exec, nothing, map(_ -> -1, r.key)
+        isnothing(exec) || finalize(exec)
+    end
+    return nothing
+end
+drop_recordings!(::Nothing) = nothing
+
 function check_recording(g, backend, what)
     try
         check_reserve(backend, what)
