@@ -26,7 +26,15 @@ end
 sigmoid(x) = 1 / (1 + exp(-x))
 silu(x) = x * sigmoid(x)
 softplus(x) = x > 20 ? x : log1p(exp(x))
-rmsnorm(x, eps) = x ./ sqrt.((sum(abs2, x; dims = 1) ./ size(x, 1)) .+ eps)
+# Sums: of all of `x`, of each column (a vector's whole, shaped as `sum(x; dims = 1)`) and of each row. In Float32 the
+# terms are added in order, as in `mul`: Base's `sum` reassociates in SIMD lanes whose width depends on the host.
+seqsum(f, x) = sum(f, x)
+seqsum(f, x::AbstractArray{Float32}) = foldl((a, v) -> a + f(v), x; init = 0.0f0)
+colsums(f, x) = sum(f, x; dims = 1)
+colsums(f, x::AbstractVecOrMat{Float32}) = reshape([seqsum(f, c) for c in eachcol(x)], 1, size(x)[2:end]...)
+rowsums(x) = vec(sum(x; dims = 2))
+rowsums(x::AbstractMatrix{Float32}) = [seqsum(identity, r) for r in eachrow(x)]
+rmsnorm(x, eps) = x ./ sqrt.((colsums(abs2, x) ./ size(x, 1)) .+ eps)
 
 # The file's dory2 shape; head_count_kv and key_length take llama.cpp's defaults. The head counts divide one another
 # as llama.cpp's loader requires; the head mappings rely on it.
@@ -53,7 +61,25 @@ end
 # `weight` gives Float64 already; skipping the copy then matters because every chunk dequantizes every weight again.
 wt(c, name) = (w = weight(c.f, name); eltype(w) === c.T ? w : c.T.(w))
 vt(c, name) = c.T.(reinterpret(Float32, GGUFForge.raw_tensor_bytes(c.f, name)))
-lin(c, name, x) = wt(c, name * ".weight")' * x .+ vt(c, name * ".bias")
+# The product `A B`. In Float32 each entry adds its terms in order of the inner index, each term rounded once and
+# then added (no `fma`), the same on every host. BLAS's Float32 kernels sum in an order chosen for the CPU, and
+# OpenBLAS's AVX-512 kernel makes this pass about twice as accurate as its AVX2 one: the tests take this pass's
+# Float32 error as the scale of a device's, so that scale must not depend on the host. A sequential sum's realized
+# error is typically at the large end of the orders of the same terms; the tests' factor over it is measured headroom.
+mul(A, B) = A * B
+function mul(A::AbstractMatrix{Float32}, B::AbstractVecOrMat{Float32})
+    axes(A, 2) == axes(B, 1) || throw(DimensionMismatch("mul: A has columns $(axes(A, 2)), B has rows $(axes(B, 1))"))
+    C = similar(B, Float32, (axes(A, 1), axes(B)[2:end]...))
+    for j in axes(B, 2), i in axes(A, 1)
+        acc = 0.0f0
+        for k in axes(A, 2)
+            acc += A[i, k] * B[k, j]
+        end
+        C[i, j] = acc
+    end
+    return C
+end
+lin(c, name, x) = mul(wt(c, name * ".weight")', x) .+ vt(c, name * ".bias")
 normed(c, x, name) = rmsnorm(x, c.T(c.d.eps)) .* vt(c, name)
 
 # Causal attention without rotation (`build_qkv`, `build_attn` with scale 1/sqrt(hd)) of the positions `pos0 .+ (1:nt)`:
@@ -61,18 +87,18 @@ normed(c, x, name) = rmsnorm(x, c.T(c.d.eps)) .* vt(c, name)
 # position up to its own. Query head h reads key/value head h ÷ (nh ÷ nkv).
 function attention!(cache, c, p, H, pos0)
     (; nh, nkv, hd) = c.d
-    Q = wt(c, p * "attn_q.weight")' * H
+    Q = mul(wt(c, p * "attn_q.weight")', H)
     cols = pos0 .+ axes(H, 2)
-    cache.K[:, cols] = wt(c, p * "attn_k.weight")' * H
-    cache.V[:, cols] = wt(c, p * "attn_v.weight")' * H
+    cache.K[:, cols] = mul(wt(c, p * "attn_k.weight")', H)
+    cache.V[:, cols] = mul(wt(c, p * "attn_v.weight")', H)
     O = zeros(c.T, nh * hd, size(H, 2))
     for t in axes(H, 2), h in 0:(nh - 1)
         r = (h ÷ (nh ÷ nkv)) * hd .+ (1:hd)
-        s = (view(cache.K, r, 1:(pos0 + t))' * Q[h * hd .+ (1:hd), t]) .* (1 / sqrt(c.T(hd)))
+        s = mul(view(cache.K, r, 1:(pos0 + t))', Q[h * hd .+ (1:hd), t]) .* (1 / sqrt(c.T(hd)))
         w = exp.(s .- maximum(s))
-        O[h * hd .+ (1:hd), t] = view(cache.V, r, 1:(pos0 + t)) * (w ./ sum(w))
+        O[h * hd .+ (1:hd), t] = mul(view(cache.V, r, 1:(pos0 + t)), w ./ seqsum(identity, w))
     end
-    return wt(c, p * "attn_output.weight")' * O
+    return mul(wt(c, p * "attn_output.weight")', O)
 end
 
 # The gated delta product layer (`build_gdp`) of the columns of `H`, one position at a time from the layer's state
@@ -85,18 +111,18 @@ function gdp!(st, c, p, H)
     (; hv, hk, sk, vd, m, kw) = c.d
     T = c.T
     sv, kd = vd ÷ hv, hk * sk
-    X = vcat(wt(c, p * "attn_v.weight")' * H, wt(c, p * "attn_k.weight")' * H, wt(c, p * "attn_q.weight")' * H)
-    Z = wt(c, p * "attn_gate.weight")' * H
-    A = wt(c, p * "ssm_alpha.weight")' * H
-    B = sigmoid.(wt(c, p * "ssm_beta.weight")' * H)
+    X = vcat(mul(wt(c, p * "attn_v.weight")', H), mul(wt(c, p * "attn_k.weight")', H), mul(wt(c, p * "attn_q.weight")', H))
+    Z = mul(wt(c, p * "attn_gate.weight")', H)
+    A = mul(wt(c, p * "ssm_alpha.weight")', H)
+    B = sigmoid.(mul(wt(c, p * "ssm_beta.weight")', H))
     w = reshape(vt(c, p * "ssm_conv1d.weight"), kw, :)
     size(w, 2) == size(X, 1) || error("$(p)ssm_conv1d.weight has $(size(w, 2)) channels; the projections give $(size(X, 1))")
     dt, a = vt(c, p * "ssm_dt.bias"), vt(c, p * "ssm_a")
-    l2(x) = x ./ sqrt(sum(abs2, x) + T(1.0f-6))
+    l2(x) = x ./ sqrt(seqsum(abs2, x) + T(1.0f-6))
     O = zeros(T, vd, size(H, 2))
     for t in axes(H, 2)
         window = hcat(st.conv, X[:, t])
-        x = silu.(vec(sum(w' .* window; dims = 2)))
+        x = silu.(rowsums(w' .* window))
         st.conv .= window[:, 2:end]
         q = [l2(x[m * (vd + kd) + g * sk .+ (1:sk)]) for g in 0:(hk - 1)]
         k = [l2(x[m * vd + j * kd + g * sk .+ (1:sk)]) for g in 0:(hk - 1), j in 0:(m - 1)]
@@ -106,14 +132,14 @@ function gdp!(st, c, p, H)
             for j in 0:(m - 1)
                 iszero(j) && (S .*= exp(softplus(A[h + 1, t] + dt[h + 1]) * a[h + 1]))
                 kj = k[g + 1, j + 1]
-                d = (x[j * vd + h * sv .+ (1:sv)] .- S' * kj) .* B[j * hv + h + 1, t]
-                S .+= kj * d'
+                d = (x[j * vd + h * sv .+ (1:sv)] .- mul(S', kj)) .* B[j * hv + h + 1, t]
+                S .+= kj .* d'
             end
-            O[h * sv .+ (1:sv), t] = (S' * q[g + 1]) .* (1 / sqrt(T(sk)))
+            O[h * sv .+ (1:sv), t] = mul(S', q[g + 1]) .* (1 / sqrt(T(sk)))
         end
     end
     O = reshape(rmsnorm(reshape(O .* silu.(Z), vd ÷ hk, :), T(c.d.eps)), vd, :) .* vt(c, p * "ssm_norm.weight")
-    return wt(c, p * "ssm_out.weight")' * O
+    return mul(wt(c, p * "ssm_out.weight")', O)
 end
 
 # `build_layer`: the pre-norm; with a condition `cond`, its scale (1 + gamma), shift (beta), output gate (1 + gate)
@@ -126,13 +152,13 @@ function dory2_layer!(c, X, q, il, cond, pos0)
         H = H .* (lin(c, p * "loop_gamma", cond) .+ 1) .+ lin(c, p * "loop_beta", cond)
         gate = lin(c, p * "loop_gate", cond) .+ 1
         if c.d.rank > 0
-            ad = (wt(c, p * "loop_adapter_down.weight")' * H) .* lin(c, p * "loop_adapter_gate", cond)
-            H = H .+ wt(c, p * "loop_adapter_up.weight")' * ad
+            ad = mul(wt(c, p * "loop_adapter_down.weight")', H) .* lin(c, p * "loop_adapter_gate", cond)
+            H = H .+ mul(wt(c, p * "loop_adapter_up.weight")', ad)
         end
     end
     kind = c.d.pattern[q + 1]
     Y = if kind == '-'
-        wt(c, p * "ffn_down.weight")' * (max.(wt(c, p * "ffn_up.weight")' * H, 0) .^ 2)
+        mul(wt(c, p * "ffn_down.weight")', max.(mul(wt(c, p * "ffn_up.weight")', H), 0) .^ 2)
     elseif kind == '*'
         attention!(c.caches[c.slot[il + 1]], c, p, H, pos0)
     elseif kind == 'M'
