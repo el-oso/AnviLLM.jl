@@ -32,9 +32,10 @@
 # prompts have been judged. The Float64 passes run on the CPU after the model is released.
 #
 # Environment: LLAMA_COMPLETION (default ~/Documents/claude/ext-build/llama.cpp/build/bin/llama-completion),
-# AGREE_DEVICE (cuda, amdgpu, or cpu), AGREE_PROMPTS (a directory; default bench/nano/prompts), AGREE_OUT (a
-# directory: when set, NAME.llama.txt gets llama.cpp's generated text and NAME.ids three lines of comma-separated
-# ids: the prompt, AnviLLM's generated tokens and llama.cpp's), ANVILLM_LIBGGML_BASE (the libggml-base the
+# AGREE_DEVICE (cuda, amdgpu, or cpu), AGREE_PROMPTS (a directory; default bench/nano/prompts), AGREE_NAMES (the
+# prompts to run, file names in AGREE_PROMPTS without .txt, comma-separated; default the six of bench/nano/prompts),
+# AGREE_OUT (a directory: when set, NAME.llama.txt gets llama.cpp's generated text and NAME.ids three lines of
+# comma-separated ids: the prompt, AnviLLM's generated tokens and llama.cpp's), ANVILLM_LIBGGML_BASE (the libggml-base the
 # Float64 passes dequantize with; see `AnviLLM.libggml_base`), AGREE_UBATCH (llama.cpp's `-ub` and AnviLLM's chunk;
 # dory2 only, and required there), AGREE_SAVE (an empty or new directory: when set, each first divergence is written to
 # NAME.divergence there, their names to `saved`, and the script stops before the Float64 passes; `agree.jl --judge DIR`
@@ -75,7 +76,7 @@ module F64Dory2
     include(joinpath(@__DIR__, "..", "remeasure", "dory2_f64_math.jl"))
 end
 
-const PROMPTS = ["dispatch_types_03", "performance_05", "metaprogramming_02", "strings_io_dates_04", "lessons_07", "linalg_sparse_02"]
+const PROMPTS = haskey(ENV, "AGREE_NAMES") ? split(ENV["AGREE_NAMES"], ",") : ["dispatch_types_03", "performance_05", "metaprogramming_02", "strings_io_dates_04", "lessons_07", "linalg_sparse_02"]
 const F64_ARCHS = ("qwen35", "qwen35moe", "gemma4", "dory2")
 const NCOMPETE = 64
 const BOUND_MAX = 1.0
