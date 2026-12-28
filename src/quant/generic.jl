@@ -530,7 +530,9 @@ end
 # The activations a dot product reads: a device array (through a raw pointer) or an `ActivationTile`
 # a kernel has staged in workgroup memory. `xload(xp, i)` is the 1-based `i`th value.
 @inline act_pointer(x) = reinterpret(Core.LLVMPtr{Float32, 1}, pointer(x))
-@inline xload(xp::Core.LLVMPtr{Float32, 1}, i) = unsafe_load(xp, i)
+# With its natural alignment: a `Core.LLVMPtr` load is 1-byte aligned unless told otherwise, which NVPTX splits
+# into four byte loads.
+@inline xload(xp::Core.LLVMPtr{Float32, 1}, i) = unsafe_load(xp, i, Val(4))
 
 """
     ActivationTile(buf)

@@ -75,7 +75,7 @@ end
         xoff = xbase + s * subgroup_xstride(fmt)
         for wi in 0:(nwp - 1), b in 0:(epw - 1)
             vs = map((f, ab) -> element_value(fmt, rule, f, ab, s, wi, b), fetched, abs)
-            xv = ntuple(t -> unsafe_load(xp, xoff + wi * epw + b + 1 + (t - 1) * K), Val(T))
+            xv = ntuple(t -> xload(xp, xoff + wi * epw + b + 1 + (t - 1) * K), Val(T))
             part = fma_rows(part, vs, xv)
         end
     end
@@ -156,7 +156,7 @@ function matvec_cols!(y::DenseVec{Float32}, w::QWeight, x::DenseVec{Float32}, T:
         throw(ArgumentError(lazy"y has $(length(y)) values; $T columns of M = $M at ldy = $ldy, yoff = $yoff need $((T - 1) * ldy + yoff + M)"))
     check_matvec_args(K, M, K, T, length(w.data) * sizeof(eltype(w.data)), block_bytes(fmt), block_elems(fmt), length(x), T * M) == 1 ||
         throw(ArgumentError("matvec_cols! takes a weight of one matrix"))
-    backend = KernelAbstractions.get_backend(w.data)
+    backend = get_backend(w.data)
     (; L, Lphys, WG, R, SK) = cols_schedule(fmt, K, M, T, backend)
     nreps = cld(L, Lphys * SK)
     groups = padded_groups(cld(M, WG ÷ Lphys ÷ SK * R), WG)
