@@ -1223,6 +1223,13 @@ direct_attention(backend, kcache, window, hd, nh, nkv) = false
 # `attention!` of `tokens` consecutive tokens on a backend with `direct_attention`.
 function attention_direct! end
 
+# tensor_chunk_attention(backend, kcache, vcache, window, hd, nh, nkv, parts) -> Bool: whether `backend` attends a
+# prompt chunk of more than `SHORT_MAX` positions with `tensor_chunk_attention!`.
+tensor_chunk_attention(backend, kcache, vcache, window, hd, nh, nkv, parts) = false
+# tensor_chunk_attention!(out, y, R, qo, kcache, vcache, p0, hd, nh, nkv, parts, backend) -> out: `chunk_attention!`'s
+# contract with window 0, on a backend with `tensor_chunk_attention`.
+function tensor_chunk_attention! end
+
 # `attention!` of `tokens` consecutive tokens, the last at position `last`, with
 # `attention_tokens_kernel!` and `attention_combine_kernel!`: as many tokens per workgroup as
 # keep its queries within 4096 values, and within 16 query rows for a `BlockRows` cache

@@ -343,6 +343,8 @@ function chunk_dense_attention!(att, a::Attention, c::KVCache, st, m, p, T, y, R
     if T > SHORT_MAX && mma_products(get_backend(att))
         staging = haskey(pre.buf, :stage_k) ? (k = pre.buf.stage_k, v = pre.buf.stage_v, acc = pre.buf.stage_acc) : nothing
         chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window, pre.parts, staging)
+    elseif T > SHORT_MAX && tensor_chunk_attention(get_backend(att), c.k, c.v, s.window, s.hd, s.nh, s.nkv, pre.parts)
+        tensor_chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv, pre.parts, get_backend(att))
     else
         # Up to `COLS_MAX` positions per launch of `attention!` (its scratch holds that many),
         # or all of them where the backend attends them directly: the chunk kernel's grid

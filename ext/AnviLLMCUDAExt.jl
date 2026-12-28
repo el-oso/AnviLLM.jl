@@ -1,13 +1,14 @@
 # CUDA extension (NVIDIA GPUs): the device memory the driver has left to allocate, the
 # release of what CUDA.jl's memory pool keeps for reuse, the workgroup memory limit, the
 # compiler options of the package's kernels, recorded steps (CUDA graphs), product schedules,
-# and the tile product of a chunk's columns on the tensor cores (`packed_matmul!`).
+# and on the tensor cores the tile product of a chunk's columns (`packed_matmul!`) and the
+# attention of a prompt chunk (`tensor_chunk_attention!`).
 #
 # The other backend hooks keep their generic fallbacks, so the generic KernelAbstractions
 # kernels run as they are. `mma_tile` is not provided: no mapping of its 16 × 16 tile onto
-# NVIDIA's matrix instructions is written here, so attention and the expert products take their
-# paths without matrix instructions. `has_grid_sync` stays false, and there is no expert offload
-# (`host_alloc` and the copies and captures of src/offload.jl).
+# NVIDIA's matrix instructions is written here, so decode attention and the expert products
+# take their paths without matrix instructions. `has_grid_sync` stays false, and there is no
+# expert offload (`host_alloc` and the copies and captures of src/offload.jl).
 #
 # A block holds 48 KiB of static shared memory; more needs dynamic shared memory, which
 # KernelAbstractions' `@localmem` does not allocate. The generic limit is 64 KiB.
@@ -312,4 +313,250 @@ function AnviLLM.packed_matmul!(y, w, x, pair, xp, fmt, K, M, T, KT, parts, ldy,
     return y
 end
 
+# --- Attention of a prompt chunk on the tensor cores -------------------------------------------
+
+# A block takes one key/value head and `16 NTG` tokens: warp `w` takes query head `kvh G + w % G` and the 16 tokens
+# `16 (w ÷ G) .+ (0:15)` of the block, one per row of its tiles. The keys go in tiles of `TCA_BC` positions from
+# position 0, staged in shared memory once for all the block's warps: K by position (`[pos][dim]`) and V transposed
+# (`[dim][pos]`), each row padded by 32 values so that the 16-byte reads of a quarter warp (two rows) fall in distinct
+# banks. A tile's scores are `mma16816` from zero over the dimensions, relabeled as `tc_pass` relabels them; the
+# weights go from the scores' C layout to the A layout of the value multiply without a shuffle, because the key
+# columns of each 32-position window are relabeled by `tile_pos`. The softmax is online, in `Float32`.
+const TCA_BC = 64
+tca_kstride(HD) = HD + 32
+const TCA_VSTRIDE = TCA_BC + 32
+
+# The position, within its tile, of key column `c` (0..7) of score tile `j` (0 or 1) of slice `s` (0 or 1) of the
+# 32-position window `w`. Slice `s` of window `w` is the k = 16 slice of the value multiply that holds positions
+# `32w + 8t + 4s .+ (0:3)` at k = 2t, 2t + 1, 2t + 8, 2t + 9, so that a lane's B fragment of V is one 16-byte read of
+# 8 consecutive positions; score tile `j` gives that slice's k = 2t + 8j, 2t + 8j + 1 from its columns 2t, 2t + 1.
+@inline tile_pos(w, s, j, c) = 32w + 8(c ÷ 2) + 4s + 2j + c % 2
+
+@inline pack2(a, b) = UInt32(reinterpret(UInt16, a)) | (UInt32(reinterpret(UInt16, b)) << 16)
+@inline pack8(x) = (pack2(x[1], x[2]), pack2(x[3], x[4]), pack2(x[5], x[6]), pack2(x[7], x[8]))
+# 8 values as `P` `Float16` parts, each packed in pairs: the rounding, then the rounded remainder.
+@inline function parts8(x::NTuple{8}, ::Val{P}) where {P}
+    hi = map(Float16, x)
+    P == 1 && return (pack8(hi),)
+    return (pack8(hi), pack8(map((v, a) -> Float16(Float32(v) - Float32(a)), x, hi)))
+end
+
+@inline function sts16(p::Core.LLVMPtr{Float16, AS}, i, v::NTuple{4, UInt32}) where {AS}
+    unsafe_store!(reinterpret(Core.LLVMPtr{NTuple{4, VecElement{UInt32}}, AS}, p + 2i), map(VecElement, v), 1, Val(16))
+    return nothing
+end
+
+# The scores of one 8-key tile for the lane's rows g and g + 8: the key `k0` values past `kl` in the staged K, against the
+# query fragments `qf` (per 32-dimension window, per part, the two rows' 4 registers).
+@inline function tca_scores(qf::NTuple{NS}, kl, k0, ::Val{P}) where {NS, P}
+    return Base.afoldl((0.0f0, 0.0f0, 0.0f0, 0.0f0), ntuple(identity, Val(NS))...) do c, sd
+        kv = lds8(kl, k0 + 32(sd - 1))
+        tca_qk(qf[sd], kv[3], kv[4], Val(2), tca_qk(qf[sd], kv[1], kv[2], Val(1), c))
+    end
+end
+
+# `acc` plus the weights of one slice (its `P` parts) times the B fragment `b1`, `b2` of V.
+@inline tca_pv(pf::Tuple{Any}, b1, b2, acc) = mma16816(pf[1][1], pf[1][2], pf[1][3], pf[1][4], b1, b2, acc)
+@inline tca_pv(pf::Tuple{Any, Any}, b1, b2, acc) = tca_pv((pf[2],), b1, b2, tca_pv((pf[1],), b1, b2, acc))
+
+# `c` plus the query parts `qp` (the two rows' registers) of half `H` of a 32-dimension window times the key fragment.
+@inline tca_qk(qp::Tuple{Any}, b1, b2, ::Val{1}, c) = mma16816(qp[1][1][1], qp[1][2][1], qp[1][1][2], qp[1][2][2], b1, b2, c)
+@inline tca_qk(qp::Tuple{Any}, b1, b2, ::Val{2}, c) = mma16816(qp[1][1][3], qp[1][2][3], qp[1][1][4], qp[1][2][4], b1, b2, c)
+@inline tca_qk(qp::Tuple{Any, Any}, b1, b2, h, c) = tca_qk((qp[2],), b1, b2, h, tca_qk((qp[1],), b1, b2, h, c))
+
+# One operand's 8-value loads of tile `kt` (in rounds of `NT` threads), as `Float16`, positions clamped to `cap`. K
+# (`VT` false) by position-major chunks of 8 dimensions; V (`VT` true) with the position fastest, so that the
+# transposing stores of a warp fall in distinct banks. Index arithmetic is in `Int32` (the method checks the caches'
+# lengths).
+@inline function tca_coords(i, ::Val{HD}, ::Val{VT}) where {HD, VT}
+    if VT
+        ch, pl = divrem(i, Int32(TCA_BC))
+    else
+        pl, ch = divrem(i, Int32(HD ÷ 8))
+    end
+    return pl, ch
+end
+@inline function tca_loads(c, fmt, kt, li, kvh, cap, ::Val{HD}, ::Val{NKV}, ::Val{NT}, vt::Val{VT}) where {HD, NKV, NT, VT}
+    NK8 = Int32(TCA_BC * (HD ÷ 8))
+    return ntuple(Val(cld(TCA_BC * (HD ÷ 8), NT))) do r
+        i = Int32(li - 1 + (r - 1) * NT)
+        pl, ch = tca_coords(i, Val(HD), vt)
+        pos = min(kt * Int32(TCA_BC) + pl, cap)
+        x = if i < NK8
+            AnviLLM.cache_load8(c, fmt, Int((pos * Int32(NKV) + kvh) * Int32(HD) + 8ch))
+        else
+            ntuple(_ -> zero(Float16), Val(8))
+        end
+        map(Float16, x)
+    end
+end
+
+@inline function tca_stores!(p, loads::NTuple{NL}, li, ::Val{HD}, ::Val{NT}, vt::Val{VT}) where {NL, HD, NT, VT}
+    NK8 = Int32(TCA_BC * (HD ÷ 8))
+    ntuple(Val(NL)) do r
+        i = Int32(li - 1 + (r - 1) * NT)
+        pl, ch = tca_coords(i, Val(HD), vt)
+        x = loads[r]
+        if i < NK8
+            if VT
+                Base.Cartesian.@nexprs 8 k -> unsafe_store!(p, x[k], (8ch + k - 1) * TCA_VSTRIDE + pl + 1)
+            else
+                sts16(p, pl * tca_kstride(HD) + 8ch, pack8(x))
+            end
+        end
+        nothing
+    end
+    return nothing
+end
+
+function tca_kernel!(att, y, kc, vc, kfmt, vfmt, R, qo, p0, T, ns, ::Val{HD}, ::Val{NKV}, ::Val{G}, ::Val{NTG}, ::Val{P}) where {HD, NKV, G, NTG, P}
+    KST = tca_kstride(HD)
+    NT = 32 * G * NTG
+    li = Int(CUDA.threadIdx().x)
+    wp, lane = divrem(li - 1, 32)
+    g, tq = divrem(lane, 4)
+    kvh = Int(CUDA.blockIdx().x) - 1
+    tb0 = (Int(CUDA.blockIdx().y) - 1) * 16NTG
+    h = kvh * G + wp % G
+    tw0 = tb0 + 16(wp ÷ G)
+    lastkey = p0 + min(tb0 + 16NTG, T) - 1
+    ntiles = lastkey ÷ TCA_BC + 1
+    active = tw0 < T
+    # The lane's rows; those past the last token repeat it and are not stored.
+    tg, tg8 = min(tw0 + g, T - 1), min(tw0 + g + 8, T - 1)
+    Pg, Pg8 = p0 + tg, p0 + tg8
+    wfirst, wlast = p0 + tw0, p0 + min(tw0 + 15, T - 1)
+    ks = CUDA.CuStaticSharedArray(Float16, TCA_BC * tca_kstride(HD))
+    vs = CUDA.CuStaticSharedArray(Float16, HD * TCA_VSTRIDE)
+    kp, vp = pointer(ks), pointer(vs)
+    # The lane's own rows of K (key column g) and of V (dimension g), at its 8 values (8tq); every read adds a constant.
+    kl, vl = kp + 2 * (tile_pos(0, 0, 0, g) * KST + 8tq), vp + 2 * (g * TCA_VSTRIDE + 8tq)
+    qf = ntuple(Val(HD ÷ 32)) do sd
+        i0 = qo + h * HD + 32(sd - 1) + 8tq
+        a, b = parts8(AnviLLM.vload8(y, tg * R + i0), Val(P)), parts8(AnviLLM.vload8(y, tg8 * R + i0), Val(P))
+        ntuple(q -> (a[q], b[q]), Val(P))
+    end
+    m1 = m2 = -Inf32
+    z1 = z2 = 0.0f0
+    o = ntuple(_ -> (0.0f0, 0.0f0, 0.0f0, 0.0f0), Val(HD ÷ 8))
+    # A key past a row's position gives a score the mask replaces, whatever the cell holds; a value there is multiplied
+    # by a zero weight, so it must be finite, and values are clamped to the block's last key.
+    kcap, vcap = Int32(ns - 1), Int32(lastkey)
+    kvh32 = Int32(kvh)
+    ldk(kt) = tca_loads(kc, kfmt, Int32(kt), li, kvh32, kcap, Val(HD), Val(NKV), Val(NT), Val(false))
+    ldv(kt) = tca_loads(vc, vfmt, Int32(kt), li, kvh32, vcap, Val(HD), Val(NKV), Val(NT), Val(true))
+    for kt in 0:(ntiles - 1)
+        # Each tile is loaded, stored and multiplied in turn: holding the next tile's loads in registers through the
+        # multiplies spills them on sm_89.
+        tca_stores!(kp, ldk(kt), li, Val(HD), Val(NT), Val(false))
+        tca_stores!(vp, ldv(kt), li, Val(HD), Val(NT), Val(true))
+        CUDA.sync_threads()
+        k0 = kt * TCA_BC
+        # A tile wholly past the warp's last row changes none of its sums, so the warp skips it.
+        if active && k0 <= wlast
+            raw = ntuple(Val(8)) do J
+                w, s, j = (J - 1) ÷ 4, ((J - 1) ÷ 2) % 2, (J - 1) % 2
+                tca_scores(qf, kl, (32w + 4s + 2j) * KST, Val(P))
+            end
+            # The causal mask: a score past its row's position is -Inf (its weight 0).
+            sc = ntuple(Val(8)) do J
+                w, s, j = (J - 1) ÷ 4, ((J - 1) ÷ 2) % 2, (J - 1) % 2
+                pa = k0 + tile_pos(w, s, j, 2tq)
+                c = raw[J]
+                (ifelse(pa > Pg, -Inf32, c[1]), ifelse(pa + 1 > Pg, -Inf32, c[2]), ifelse(pa > Pg8, -Inf32, c[3]), ifelse(pa + 1 > Pg8, -Inf32, c[4]))
+            end
+            mx1 = mapreduce(c -> max(c[1], c[2]), max, sc)
+            mx2 = mapreduce(c -> max(c[3], c[4]), max, sc)
+            mx1 = max(mx1, CUDA.shfl_xor_sync(0xffffffff, mx1, 1))
+            mx1 = max(mx1, CUDA.shfl_xor_sync(0xffffffff, mx1, 2))
+            mx2 = max(mx2, CUDA.shfl_xor_sync(0xffffffff, mx2, 1))
+            mx2 = max(mx2, CUDA.shfl_xor_sync(0xffffffff, mx2, 2))
+            n1, n2 = max(m1, mx1), max(m2, mx2)
+            a1 = n1 == -Inf32 ? 1.0f0 : exp(m1 - n1)
+            a2 = n2 == -Inf32 ? 1.0f0 : exp(m2 - n2)
+            m1, m2 = n1, n2
+            pw = map(c -> (exp(c[1] - n1), exp(c[2] - n1), exp(c[3] - n2), exp(c[4] - n2)), sc)
+            z1 = Base.afoldl((z, c) -> z + c[1] + c[2], z1 * a1, pw...)
+            z2 = Base.afoldl((z, c) -> z + c[3] + c[4], z2 * a2, pw...)
+            # The weights of slice `S` (window `(S - 1) ÷ 2`, slice `(S - 1) % 2`) from its two score tiles.
+            pf = ntuple(Val(4)) do S
+                c0, c1 = pw[2S - 1], pw[2S]
+                parts8((c0[1], c0[2], c0[3], c0[4], c1[1], c1[2], c1[3], c1[4]), Val(P))
+            end
+            o = let o = o
+                ntuple(Val(HD ÷ 8)) do nd
+                    acc = o[nd]
+                    acc = (acc[1] * a1, acc[2] * a1, acc[3] * a2, acc[4] * a2)
+                    vo = 8(nd - 1) * TCA_VSTRIDE
+                    v0, v1 = lds8(vl, vo), lds8(vl, vo + 32)
+                    acc = tca_pv(pf[1], v0[1], v0[2], acc)
+                    acc = tca_pv(pf[2], v0[3], v0[4], acc)
+                    acc = tca_pv(pf[3], v1[1], v1[2], acc)
+                    tca_pv(pf[4], v1[3], v1[4], acc)
+                end
+            end
+        end
+        CUDA.sync_threads()
+    end
+    if active
+        z1 += CUDA.shfl_xor_sync(0xffffffff, z1, 1)
+        z1 += CUDA.shfl_xor_sync(0xffffffff, z1, 2)
+        z2 += CUDA.shfl_xor_sync(0xffffffff, z2, 1)
+        z2 += CUDA.shfl_xor_sync(0xffffffff, z2, 2)
+        nq = HD * G * NKV
+        let o = o, z1 = z1, z2 = z2
+            ntuple(Val(HD ÷ 8)) do nd
+                d = h * HD + 8(nd - 1) + 2tq + 1
+                c = o[nd]
+                if tw0 + g < T
+                    att[(tw0 + g) * nq + d] = c[1] / z1
+                    att[(tw0 + g) * nq + d + 1] = c[2] / z1
+                end
+                if tw0 + g + 8 < T
+                    att[(tw0 + g + 8) * nq + d] = c[3] / z2
+                    att[(tw0 + g + 8) * nq + d + 1] = c[4] / z2
+                end
+                nothing
+            end
+        end
+    end
+    return nothing
+end
+
+# Warps per block: the `G` query heads of a key/value head times `tca_groups(G)` groups of 16 tokens, about 6 in all.
+tca_groups(G) = max(1, 6 ÷ G)
+
+function AnviLLM.tensor_chunk_attention(::CUDABackend, kcache, vcache, window, hd, nh, nkv, parts)
+    iszero(window) && hd in (64, 128) && nkv > 0 && iszero(nh % nkv) || return false
+    G = nh ÷ nkv
+    32 * G * tca_groups(G) <= 1024 || return false
+    return parts == 1 && kcache isa AnviLLM.DenseVec{Float16} && vcache isa AnviLLM.DenseVec{Float16}
+end
+
+function AnviLLM.tensor_chunk_attention!(out, y, R, qo, kcache, vcache, p0, hd, nh, nkv, parts, backend::CUDABackend)
+    AnviLLM.tensor_chunk_attention(backend, kcache, vcache, 0, hd, nh, nkv, parts) ||
+        throw(ArgumentError(lazy"tensor_chunk_attention! takes window 0, hd 64 or 128, whole groups of query heads, and Float16 caches at parts 1; got hd $hd, nh $nh, nkv $nkv, parts $parts, caches $(typeof(kcache)) and $(typeof(vcache))"))
+    T, rem = divrem(length(out), hd * nh)
+    iszero(rem) || throw(DimensionMismatch(lazy"out has $(length(out)) values, not a whole number of tokens of hd * nh = $(hd * nh)"))
+    length(y) >= (T - 1) * R + qo + hd * nh || throw(DimensionMismatch(lazy"y has $(length(y)) values, too few for $T tokens of R = $R"))
+    n = AnviLLM.cache_length(kcache)
+    ns, crem = divrem(n, hd * nkv)
+    AnviLLM.cache_length(vcache) == n && ns > 0 && iszero(crem) || throw(DimensionMismatch(lazy"caches must be equal positive multiples of hd * nkv = $(hd * nkv)"))
+    n <= typemax(Int32) || throw(ArgumentError(lazy"caches of $n values are past the kernel's 32-bit indices"))
+    p0 >= 0 || throw(ArgumentError(lazy"p0 = $p0 is negative"))
+    p0 + T <= ns || throw(ArgumentError(lazy"a cache of $ns slots cannot hold the $(p0 + T) positions $T tokens from $p0 attend"))
+    iszero(R % 8) && iszero(qo % 8) && iszero(UInt(pointer(y)) % 16) ||
+        throw(ArgumentError(lazy"the queries are read 8 at a time: R = $R and qo = $qo must be multiples of 8 and y must start on a 16-byte boundary"))
+    all(c -> iszero(UInt(pointer(AnviLLM.cache_data(c))) % 16), (kcache, vcache)) ||
+        throw(ArgumentError("the caches must start on 16-byte boundaries"))
+    CUDA.is_capturing() && throw(ArgumentError(lazy"tensor_chunk_attention! of $T tokens is launched directly; a recording cannot hold its host positions"))
+    iszero(T) && return out
+    G = nh ÷ nkv
+    NTG = tca_groups(G)
+    CUDA.@cuda always_inline = true threads = 32G * NTG blocks = (nkv, cld(T, 16NTG)) tca_kernel!(
+        out, y, AnviLLM.cache_data(kcache), AnviLLM.cache_data(vcache), AnviLLM.cache_block_format(kcache), AnviLLM.cache_block_format(vcache),
+        Int(R), Int(qo), Int(p0), T, ns, Val(Int(hd)), Val(Int(nkv)), Val(G), Val(NTG), Val(Int(parts)),
+    )
+    return out
+end
 end

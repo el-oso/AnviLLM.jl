@@ -211,25 +211,30 @@ function attend_tc_v(K, Vs, q; Bc = 64, parts, kvexact)
     U16, SUB = 2.0^-11, 2.0^-25
     TG = 17 * 2.0^-23 / (1 - 17 * 2.0^-23)
     loss(x, p) = (p == 2 ? U16^2 : U16) * abs(x) + SUB
+    # `C` chained over the multiplies of sums `Ss` (each taken `parts` times): the rounding it adds.
+    function chained(Ss)
+        C = et = 0.0
+        for S in Ss, _ in 1:parts
+            et += TG * (C + et + S)
+            C += S
+        end
+        return et
+    end
     qd = Float64.(q)
     aq, δq = abs.(qd), loss.(qd, parts)
     absK = abs.(K)
     δK = kvexact ? zero(absK) : loss.(K, 1)
-    # The dimensions of each score multiply, in the kernel's order.
+    # The dimensions of each score multiply, in the kernel's order, as the columns of an indicator scaled by the query
+    # magnitudes: `Sg[g, p]` is multiply `g`'s sum of magnitudes for position `p`.
     dgroups = [[32sd + 8t + 4h + j + 1 for t in 0:3 for j in 0:3] for sd in 0:(hd ÷ 32 - 1) for h in 0:1]
-    s = map(1:n) do p
-        k, δk = view(absK, :, p), view(δK, :, p)
-        e = sum(k .* δq .+ aq .* δk .+ δq .* δk)
-        C = et = 0.0
-        for d in dgroups
-            S = sum((aq[d] .+ δq[d]) .* (k[d] .+ δk[d]))
-            for _ in 1:parts
-                et += TG * (C + et + S)
-                C += S
-            end
-        end
-        V(sum(view(K, :, p) .* qd), e + et)
+    Mq = zeros(hd, length(dgroups))
+    for (g, d) in pairs(dgroups)
+        Mq[d, g] .= aq[d] .+ δq[d]
     end
+    Sg = Mq' * (absK .+ δK)
+    e0 = absK' * δq .+ δK' * (aq .+ δq)
+    sz = K' * qd
+    s = [V(sz[p], e0[p] + chained(view(Sg, :, p))) for p in 1:n]
     c, E = maximum(x -> x.z, s), maximum(x -> x.e, s)
     nt = cld(n, Bc)
     w = map(s) do x
@@ -238,25 +243,24 @@ function attend_tc_v(K, Vs, q; Bc = 64, parts, kvexact)
         return more(p, abs(p.z), 6nt)
     end
     wz = map(x -> x.z, w)
-    mag = [abs(x.z) + x.e for x in w]
-    Z = V(sum(wz), sum(x -> x.e, w) + γ(17nt + 2) * sum(mag))
+    we = map(x -> x.e, w)
+    mag = abs.(wz) .+ we
+    Z = V(sum(wz), sum(we) + γ(17nt + 2) * sum(mag))
     δw = loss.(mag, parts)
-    # The value multiplies' positions (1-based) in the kernel's order, past `n` left out (their weights are zero).
+    # The value multiplies' positions (1-based) in the kernel's order, past `n` left out (their weights are zero; an
+    # empty multiply still rounds the chain), as an indicator scaled by the weight magnitudes.
     slices = [filter(<=(n), [Bc * kt + 32wi + 8t + 4si + j + 1 for t in 0:3 for j in 0:3]) for kt in 0:(nt - 1) for wi in 0:(Bc ÷ 32 - 1) for si in 0:1]
+    Mw = zeros(n, length(slices))
+    for (i, sl) in pairs(slices)
+        Mw[sl, i] .= mag[sl] .+ δw[sl]
+    end
+    absV = abs.(Vs)
+    δV = kvexact ? zero(absV) : loss.(Vs, 1)
+    Ssl = (absV .+ δV) * Mw
     num = Vs * wz
+    e1 = absV * (we .+ δw) .+ δV * (mag .+ δw)
+    tot = (absV .+ δV) * (mag .+ δw)
     return map(axes(Vs, 1)) do d
-        av = abs.(view(Vs, d, :))
-        δv = kvexact ? zero(av) : loss.(view(Vs, d, :), 1)
-        terms = (mag .+ δw) .* (av .+ δv)
-        e = sum(((wi, vi),) -> wi.e * vi, zip(w, av)) + sum(δw .* av .+ mag .* δv .+ δw .* δv)
-        C = et = 0.0
-        for sl in slices
-            S = sum(view(terms, sl))
-            for _ in 1:parts
-                et += TG * (C + et + S)
-                C += S
-            end
-        end
-        return more(V(num[d], e + et), sum(terms), nt) / Z
+        return more(V(num[d], e1[d] + chained(view(Ssl, d, :))), tot[d], nt) / Z
     end
 end
