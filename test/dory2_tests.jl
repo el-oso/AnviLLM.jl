@@ -179,8 +179,8 @@ end
     l2_v(xs, eps) = (s = val(1) / sqrt(dot_v(xs, xs) + val(eps)); [x * s for x in xs])
 
     # `conv` (`ch × (kw - 1)`) and `S` (per head `dk × dv`) are the layer's state before the token, `w` the weights of
-    # `hdn_weights` and `x` the token's input. Returns the output, the state after the token and the projections that
-    # become the convolution state's newest column.
+    # `hdn_weights` and `x` the token's input. Returns the output, the state after the token, the projections that
+    # become the convolution state's newest column and the group norms' mean squares (Float64).
     function gdp_step_v(conv, S, w, x, eps_l2, eps_norm)
         (; heads, kheads, dk, dv, r, kw, ch, norm_group) = w.dims
         isinteger(sqrt(dk)) || throw(ArgumentError("dk = $dk: the bounds take sqrt(dk) to be exact"))
@@ -220,7 +220,8 @@ end
             scale = val(1) / sqrt(dot_v(o[idx], o[idx]) / val(norm_group) + val(eps_norm))
             a[idx] = [o[i] * scale * val(w.norm[i]) for i in idx]
         end
-        return product_v(f64(w.wo), a), Snew, qkv
+        ms = [sum(abs2, zs(o[grp * norm_group .+ (1:norm_group)])) / norm_group for grp in 0:(heads * dv ÷ norm_group - 1)]
+        return product_v(f64(w.wo), a), Snew, qkv, ms
     end
 end
 
@@ -230,6 +231,9 @@ end
     # (a) One token at a time (T = 1), each step checked from the layer's own state: the bounds of `gdp_step_v`, derived
     #     operation by operation (test/path_bound.jl) from the step's actual values, so every stage's condition comes from
     #     the values at that stage. The step's Float64 values must also equal `hdn_reference!` restarted from that state.
+    #     The first tokens' group norms, from a state that starts at zero, take mean squares of the order of
+    #     `hdn_layer`'s `eps_norm` (1e-6), so (a) checks that norm where its eps sets the result; a test requires some
+    #     of them within 10 times eps_norm.
     # (b) T = 5 and 64 in one chunk, against the Float64 run from the start: the chunk's error is required to be at most
     #     twice the one-position path's error (a) over the same tokens, plus 4γ(N) maximum(abs, want), N the longest
     #     product + 4. This is a measured margin, not a derived bound: the two paths differ only in the projections'
@@ -264,10 +268,12 @@ end
         pos_out = zeros(Tmax)
         pos_s = Dict{Int, Float64}()
         worst = (out = 0.0, state = 0.0, conv = 0.0)
+        near = 0
         tie = 0.0
         for t in 1:Tmax
             conv0, S0 = layer_state(st)
-            yv, Sv, pv = gdp_step_v(conv0, S0, w, X[:, t], 1.0e-6, 1.0e-6)
+            yv, Sv, pv, ms = gdp_step_v(conv0, S0, w, X[:, t], 1.0e-6, 1.0e-6)
+            near += count(s -> 1.0e-7 ≤ s ≤ 1.0e-5, ms)
             restart = RefState(copy(conv0), [hcat(M, zeros(dk, dk - dv)) for M in S0])
             yr = hdn_reference!(restart, w, X[:, t], 1.0e-6, 1.0e-6)
             tie = max(tie, maximum(abs, yr .- zs(yv)) / maximum(abs, yr), maximum(maximum(abs, restart.s[h][:, 1:dv] .- zs(Sv[h])) for h in 1:heads) / maximum(maximum(abs, M) for M in restart.s))
@@ -289,7 +295,9 @@ end
             end
         end
         @test tie ≤ 1.0e-9
-        verbose && println("GDP heads = $heads, one-position steps: largest error / bound: output $(worst.out), state $(worst.state), conv $(worst.conv)")
+        # Group mean squares within 10 times eps_norm (1e-6) either way: (a) checks the group norm's eps.
+        @test near > 0
+        verbose && println("GDP heads = $heads, one-position steps: largest error / bound: output $(worst.out), state $(worst.state), conv $(worst.conv); $near group mean squares within 10 times eps_norm")
 
         # (b) and (c).
         N = max(nembd, dk, heads * dv) + 4
@@ -937,68 +945,98 @@ end
     check_input(st, x) = R.within(Array(view(st.buf.dory_h, 1:n)), R.rms_v(x, norm, eps))[2]
     check_residual(st, x, u) = R.within(Array(st.x), [R.val(a) + R.val(b) for (a, b) in zip(x, u)])[2]
     verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
+    # At unit scale `eps` is far below the mean square and barely moves the norms; at `scale = sqrt(eps / 2)` the mean
+    # square of `x` is about `eps`, so they use `eps` as the model gives it: one off by a factor of 10 moves `h` by tens
+    # of percent.
+    for scale in (1.0f0, sqrt(eps / 2))
+        # Gated delta product: four tokens, each from the state the earlier ones left.
+        w = hdn_weights(rng; heads = 4, kheads = 2, dk = 64, dv = 32, nembd = n, norm_group = 64)
+        layer = A.DoryLayer(hdn_layer(w, DevArray), DevArray(norm), nothing, (0, 0))
+        (; heads, dk, dv, ch, kw) = w.dims
+        state = A.state_for(layer, 16, nothing, DevArray)
+        @test state isa A.RecurrentState
+        for t in 1:4
+            x = scale .* randn(rng, Float32, n)
+            conv0 = Float64.(reshape(Array(state.conv), ch, kw - 1))
+            S0 = [Float64.(permutedims(M)) for M in eachslice(reshape(Array(state.s), dv, dk, heads); dims = 3)]
+            st = dory_run(layer, state, x; pos = t - 1, eps)
+            h = Array(view(st.buf.dory_h, 1:n))
+            u = Array(view(st.buf.dory_u, 1:n))
+            @test check_input(st, x)
+            r, ok = G.within(u, first(G.gdp_step_v(conv0, S0, w, h, 1.0e-6, 1.0e-6)))
+            verbose && println("DoryLayer GDP token $t, scale = $scale: op error / bound $r")
+            @test ok
+            @test check_residual(st, x, u)
+        end
 
-    # Gated delta product: four tokens, each from the state the earlier ones left.
-    w = hdn_weights(rng; heads = 4, kheads = 2, dk = 64, dv = 32, nembd = n, norm_group = 64)
-    layer = A.DoryLayer(hdn_layer(w, DevArray), DevArray(norm), nothing, (0, 0))
-    (; heads, dk, dv, ch, kw) = w.dims
-    state = A.state_for(layer, 16, nothing, DevArray)
-    @test state isa A.RecurrentState
-    for t in 1:4
-        x = randn(rng, Float32, n)
-        conv0 = Float64.(reshape(Array(state.conv), ch, kw - 1))
-        S0 = [Float64.(permutedims(M)) for M in eachslice(reshape(Array(state.s), dv, dk, heads); dims = 3)]
-        st = dory_run(layer, state, x; pos = t - 1, eps)
-        h = Array(view(st.buf.dory_h, 1:n))
+        # Attention of 4 heads over 2 key/value heads, at position p0 after p0 exact cached positions.
+        hd, nh, nkv, p0, nctx = 64, 4, 2, 5, 8
+        sp = A.AttentionSpec(hd, nh, nkv, 0, false, 1.0f0; rot = 0, vnorm = false, scale = 1.0f0 / sqrt(Float32(hd)))
+        mat(rows, cols) = randn(rng, Float32, rows, cols) ./ sqrt(Float32(cols))
+        wq, wk, wv, wo = mat(nh * hd, n), mat(nkv * hd, n), mat(nkv * hd, n), mat(n, nh * hd)
+        layer = A.DoryLayer(A.Attention{sp}((qw(wq), qw(wk), qw(wv)), qw(wo), nothing, nothing, nothing), DevArray(norm), nothing, (1, 0))
+        K0, V0 = randn(rng, Float32, nkv * hd, nctx), randn(rng, Float32, nkv * hd, nctx)
+        K0[:, (p0 + 1):end] .= 0
+        V0[:, (p0 + 1):end] .= 0
+        c = A.KVCache(DevArray(vec(K0)), DevArray(vec(V0)), nctx)
+        x = scale .* randn(rng, Float32, n)
+        st = dory_run(layer, c, x; pos = p0, eps)
+        h = Float64.(Array(view(st.buf.dory_h, 1:n)))
         u = Array(view(st.buf.dory_u, 1:n))
         @test check_input(st, x)
-        r, ok = G.within(u, first(G.gdp_step_v(conv0, S0, w, h, 1.0e-6, 1.0e-6)))
-        verbose && println("DoryLayer GDP token $t: op error / bound $r")
+        hv = P.val.(h)
+        Kv, Vv = P.val.(Float64.(K0[:, 1:(p0 + 1)])), P.val.(Float64.(V0[:, 1:(p0 + 1)]))
+        Kv[:, p0 + 1] = P.product_v(Float64.(wk), hv)
+        Vv[:, p0 + 1] = P.product_v(Float64.(wv), hv)
+        q = [v * P.val(1 / sqrt(hd)) for v in P.product_v(Float64.(wq), hv)]
+        head(g) = (kv = (g ÷ (nh ÷ nkv)) * hd .+ (1:hd); P.attend_head_v(Kv[kv, :], Vv[kv, :], q[g * hd .+ (1:hd)]))
+        r, ok = P.within(u, P.product_v(Float64.(wo), reduce(vcat, map(head, 0:(nh - 1)))))
+        verbose && println("DoryLayer attention, scale = $scale: op error / bound $r")
         @test ok
         @test check_residual(st, x, u)
+
+        # The relu(x)² MLP.
+        ff = 256
+        up, down = 4.0f0 .* mat(ff, n), mat(n, ff)
+        layer = A.DoryLayer(A.ReluSqFFN(qw(up), qw(down), A.relu_sq), DevArray(norm), nothing, (3, 0))
+        @test isnothing(A.state_for(layer, 16, nothing, DevArray))
+        x = scale .* randn(rng, Float32, n)
+        st = dory_run(layer, nothing, x; eps)
+        h = Float64.(Array(view(st.buf.dory_h, 1:n)))
+        u = Array(view(st.buf.dory_u, 1:n))
+        @test check_input(st, x)
+        act = [(z = P.map_lip(v -> max(v, 0.0), a, 1, 0); z * z) for a in P.product_v(Float64.(up), P.val.(h))]
+        r, ok = P.within(u, P.product_v(Float64.(down), act))
+        verbose && println("DoryLayer MLP, scale = $scale: op error / bound $r")
+        @test ok
+        @test check_residual(st, x, u)
+
+        # The same layer in a model before the output head, one token by `forward!` and a chunk by `prefill!`: the
+        # layer's input norm from the embedding row, and the head's norm from the hidden vector the layer leaves. `down`
+        # times `scale / 16` keeps that vector at the embedding's scale.
+        nvocab, T = 16, 3
+        E = scale .* randn(rng, Float32, nvocab, n)
+        outnorm = 1 .+ 0.2f0 .* randn(rng, Float32, n)
+        layer = A.DoryLayer(A.ReluSqFFN(qw(up), qw((scale / 16) .* down), A.relu_sq), DevArray(norm), nothing, (0, 0))
+        m = A.Model(
+            [(A.Sublayer(layer, (), nothing, 1.0f0),)]; embed = qw(E), embed_scale = 1, output = A.OutputHead(qw(E), DevArray(outnorm), 0.0f0),
+            eps, ids0 = DevArray(Int32[0]),
+        )
+        ms = A.ModelState(m, DevArray; nctx = 8, graphs = false, chunk = T)
+        A.forward!(ms, m, 5, 0)
+        r1, ok1 = R.within(Array(view(ms.buf.dory_h, 1:n)), R.rms_v(E[6, :], norm, eps))
+        r2, ok2 = R.within(Array(view(ms.h, 1:n)), R.rms_v(Array(view(ms.x, 1:n)), outnorm, eps))
+        @test ok1 && ok2
+        ids = [2, 9, 0]
+        A.prefill!(ms, m, ids, 0)
+        Hin, X, H = (reshape(Array(view(b, 1:(n * T))), n, T) for b in (ms.pre.buf.dory_h, ms.pre.x, ms.pre.h))
+        rc = [R.within(Hin[:, t], R.rms_v(E[ids[t] + 1, :], norm, eps)) for t in 1:T]
+        rh = [R.within(H[:, t], R.rms_v(X[:, t], outnorm, eps)) for t in 1:T]
+        @test all(last, rc) && all(last, rh)
+        verbose && println(
+            "DoryLayer in a model, scale = $scale: error / bound: input norm $r1, chunk $(maximum(first, rc)); head norm $r2, chunk $(maximum(first, rh))"
+        )
     end
-
-    # Attention of 4 heads over 2 key/value heads, at position p0 after p0 exact cached positions.
-    hd, nh, nkv, p0, nctx = 64, 4, 2, 5, 8
-    sp = A.AttentionSpec(hd, nh, nkv, 0, false, 1.0f0; rot = 0, vnorm = false, scale = 1.0f0 / sqrt(Float32(hd)))
-    mat(rows, cols) = randn(rng, Float32, rows, cols) ./ sqrt(Float32(cols))
-    wq, wk, wv, wo = mat(nh * hd, n), mat(nkv * hd, n), mat(nkv * hd, n), mat(n, nh * hd)
-    layer = A.DoryLayer(A.Attention{sp}((qw(wq), qw(wk), qw(wv)), qw(wo), nothing, nothing, nothing), DevArray(norm), nothing, (1, 0))
-    K0, V0 = randn(rng, Float32, nkv * hd, nctx), randn(rng, Float32, nkv * hd, nctx)
-    K0[:, (p0 + 1):end] .= 0
-    V0[:, (p0 + 1):end] .= 0
-    c = A.KVCache(DevArray(vec(K0)), DevArray(vec(V0)), nctx)
-    x = randn(rng, Float32, n)
-    st = dory_run(layer, c, x; pos = p0, eps)
-    h = Float64.(Array(view(st.buf.dory_h, 1:n)))
-    u = Array(view(st.buf.dory_u, 1:n))
-    @test check_input(st, x)
-    hv = P.val.(h)
-    Kv, Vv = P.val.(Float64.(K0[:, 1:(p0 + 1)])), P.val.(Float64.(V0[:, 1:(p0 + 1)]))
-    Kv[:, p0 + 1] = P.product_v(Float64.(wk), hv)
-    Vv[:, p0 + 1] = P.product_v(Float64.(wv), hv)
-    q = [v * P.val(1 / sqrt(hd)) for v in P.product_v(Float64.(wq), hv)]
-    head(g) = (kv = (g ÷ (nh ÷ nkv)) * hd .+ (1:hd); P.attend_head_v(Kv[kv, :], Vv[kv, :], q[g * hd .+ (1:hd)]))
-    r, ok = P.within(u, P.product_v(Float64.(wo), reduce(vcat, map(head, 0:(nh - 1)))))
-    verbose && println("DoryLayer attention: op error / bound $r")
-    @test ok
-    @test check_residual(st, x, u)
-
-    # The relu(x)² MLP.
-    ff = 256
-    up, down = 4.0f0 .* mat(ff, n), mat(n, ff)
-    layer = A.DoryLayer(A.ReluSqFFN(qw(up), qw(down), A.relu_sq), DevArray(norm), nothing, (3, 0))
-    @test isnothing(A.state_for(layer, 16, nothing, DevArray))
-    x = randn(rng, Float32, n)
-    st = dory_run(layer, nothing, x; eps)
-    h = Float64.(Array(view(st.buf.dory_h, 1:n)))
-    u = Array(view(st.buf.dory_u, 1:n))
-    @test check_input(st, x)
-    act = [(z = P.map_lip(v -> max(v, 0.0), a, 1, 0); z * z) for a in P.product_v(Float64.(up), P.val.(h))]
-    r, ok = P.within(u, P.product_v(Float64.(down), act))
-    verbose && println("DoryLayer MLP: op error / bound $r")
-    @test ok
-    @test check_residual(st, x, u)
 end
 
 @testitem "a DoryLayer middle with FiLM and adapter equals Float64: x + (1 + gate) .* op(h), h = rmsnorm(x) .* attn_norm .* (1 + gamma) + beta + up((down h) .* agate)" setup = [Dev, Dory2Ref, LoopCheck, DoryRun] begin
@@ -1082,23 +1120,36 @@ end
     # From the exact `state` and `hin`: `loopin = state + hin` one rounding, then `rmsnorm` (n squares within γ(n),
     # the mean, `+ eps`, `sqrt` 3 ulp, the quotient 2.5 ulp, two products per value) with the weight
     # `Float32.(entry_norm .* (1 + eg))` folded on the host (`folded`), `+ eb`, and with mixing `+ hin .* mix` (a
-    # product and a sum). `loopin` itself is kept for the exit.
+    # product and a sum). `loopin` itself is kept for the exit. At unit scale `eps` is far below the mean square and
+    # barely moves the result; at `scale = sqrt(eps / 2)` the mean square of `loopin` is about `eps`, so the norm
+    # uses `eps` as the model gives it: one off by a factor of 10 moves the output by tens of percent.
     n, eps = 256, 1.0f-5
     rng = Xoshiro(84)
-    state, hin = randn(rng, Float32, n), randn(rng, Float32, n)
+    state0, hin0 = randn(rng, Float32, n), randn(rng, Float32, n)
     enorm, escale = 1 .+ 0.2f0 .* randn(rng, Float32, n), 1 .+ 0.3f0 .* randn(rng, Float32, n)
     eshift, mix = 0.5f0 .* randn(rng, Float32, n), 0.5f0 .* randn(rng, Float32, n)
-    for mx in (mix, nothing)
+    for scale in (1.0f0, sqrt(eps / 2)), mx in (mix, nothing)
+        state, hin = scale .* state0, scale .* hin0
         buf = alloc_buffers(A.buffers(A.LoopBegin(n), nothing))
         copyto!(buf.dory_state, state)
         copyto!(buf.dory_hin, hin)
         entry = A.LoopEntry(2, DevArray(Float32.(enorm .* escale)), DevArray(eshift), isnothing(mx) ? nothing : DevArray(mx))
         st = dory_run(entry, nothing, zeros(Float32, n); eps, buf)
         r, ok = R.within(Array(st.x), R.entry_v(state, hin, R.folded(enorm, escale), eps, eshift, mx))
-        get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" && println("LoopEntry, mixing = $(!isnothing(mx)): error / bound $r")
+        get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" && println("LoopEntry, scale = $scale, mixing = $(!isnothing(mx)): error / bound $r")
         @test ok
         @test R.within(Array(view(buf.dory_loopin, 1:n)), [R.val(a) + R.val(b) for (a, b) in zip(state, hin)])[2]
         @test Array(view(buf.dory_state, 1:n)) == state && Array(view(buf.dory_hin, 1:n)) == hin
+        # `chunk_middle!` on T positions, each column within the same bound. Its state holds only what the method
+        # reads: the chunk's hidden vectors and seam buffers.
+        T = 3
+        S, Hin = scale .* randn(rng, Float32, n, T), scale .* randn(rng, Float32, n, T)
+        pre = (; x = DevArray(zeros(Float32, n * T)), buf = (; dory_state = DevArray(vec(S)), dory_hin = DevArray(vec(Hin)), dory_loopin = DevArray(zeros(Float32, n * T))))
+        A.chunk_middle!(entry, nothing, (; pre), (; nembd = n, eps), 0, T)
+        X = reshape(Array(pre.x), n, T)
+        rs = [R.within(X[:, t], R.entry_v(S[:, t], Hin[:, t], R.folded(enorm, escale), eps, eshift, mx)) for t in axes(X, 2)]
+        get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" && println("LoopEntry chunk of $T, scale = $scale, mixing = $(!isnothing(mx)): error / bound $(maximum(first, rs))")
+        @test all(last, rs)
     end
 end
 
@@ -1140,15 +1191,21 @@ end
     # llama.cpp's token-by-token graph in both KV modes.
     # - The hidden state (the final norm's output, `step_hidden`), relative to ‖h64‖ at each position p:
     #   ‖h − h64‖ / ‖h64‖ ≤ 2 b(p), b(p) = max over positions q ≤ p of ‖h32 − h64‖ / ‖h64‖ at q, in the same (k, mode) run,
-    #   h32 the same Float64 pass run in Float32 (`T = Float32`). Both runs round the same operations at the same
-    #   precision from the same dequantized weights, so h32's error is the size Float32 arithmetic of this graph
-    #   reaches, k = 1 included. At one position it is a single sample of that rounding and can be small by chance (on
-    #   POCL, half its neighbors' at one position); the error carried in the recurrent and attention states builds up
-    #   along positions, so the largest relative error so far is the scale the arithmetic has reached by p. The device
-    #   differs from h32 only in the order of its sums and in where it rounds (constants folded on the host, fused
-    #   products): an error of the same kind and scale, and the factor 2 allows the two to add up. Each block's own
-    #   arithmetic is bounded by the block items; this item checks how the blocks are put together (order, keys,
-    #   constants per (k, i), states and caches), where an error is thousands of times larger than this bound.
+    #   h32 the same operations in Float32 (`T = Float32`), each sum taken in sequence. Both runs round the same
+    #   operations at the same precision from the same dequantized weights, so h32's error is the size Float32
+    #   arithmetic of this graph reaches, k = 1 included. At one position it is a single sample of that rounding and can
+    #   be small by chance (on POCL, half its neighbors' at one position); the error carried in the recurrent and
+    #   attention states builds up along positions, so the largest relative error so far is the scale the arithmetic has
+    #   reached by p. The device differs from h32 only in the order of its sums and in where it rounds (constants folded
+    #   on the host, fused products): an error of the same kind and scale. The factor 2 is measured headroom over that
+    #   one sample: devices reach up to about 1.1. Each block's own arithmetic is bounded by the block items; this item
+    #   checks how the blocks are put together (order, keys, constants per (k, i), states and caches). A wrong seam
+    #   (a loop input without `hin`, an exit without its gate) lands 10^4 to 10^6 times past this bound; a constant
+    #   off by a rounding-sized amount need not, so the RMS norms' eps is checked where it matters. It is run at a
+    #   scale where it sets the result by the LoopEntry item (the entry norm), the DoryLayer item (the layer's input
+    #   norm and the output head's norm, by `forward!` and `prefill!`) and the GDP step item (the group norm); below,
+    #   the model's eps and each GDP layer's `eps_norm` are checked against the file. The GDP layers' l2 eps
+    #   (`eps_l2`, an `HDNSpec` default) is not run at its scale.
     # - The logits: the output head's product from the hidden state the run produced (the "21-token prompt" item of
     #   test/model_tests.jl): |logit_v − W_v ⋅ h64| ≤ Σ_k |W_vk| |h_k − h64_k| + γ Σ_k |W_vk h_k|, γ = γ(n + 8).
     ids = mod.(7 .* (1:12) .+ 3, 512)
@@ -1160,6 +1217,10 @@ end
     verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
     for (fi, f) in enumerate(files), mode in (:per_loop, :last_loop)
         m = load_model(f, DevArray; warm = false, loop_kv = mode)
+        file_eps = Float32(f.metadata["dory2.attention.layer_norm_rms_epsilon"])
+        @test m.eps === file_eps
+        gdp = [l.op for l in dory_layers(m) if l.op isa A.HouseholderDeltaNet]
+        @test !isempty(gdp) && all(d -> A.spec(d).eps_norm === file_eps, gdp)
         n, nv = m.nembd, m.output.w.M
         W = Dory2F64.weight_rows(f, "output.weight", 0:(nv - 1))
         gamma = (n + 8) * u / (1 - (n + 8) * u)
@@ -1441,7 +1502,7 @@ end
     # Float64 pass's (`reference_hidden`'s `states`) by the same argument applied to the states: the Float32 pass with
     # the run's chunk schedule rounds the same operations, so its relative state error ‖S32 − S64‖ / ‖S64‖ (S per value
     # head, conv per layer) is the scale Float32 arithmetic reaches in that part of the state, and the run is held to
-    # 2 times it (the run's error and the Float32 pass's may add up). As b(p) takes the running maximum along
+    # 2 times it (measured headroom, as in the decode item). As b(p) takes the running maximum along
     # positions, the scale of virtual layer il is the largest Float32 state error of the GDP layers up to il (for S, of
     # the same value head): errors carried into a layer's inputs build up along the layers. Under last_loop a chunk of
     # one position is per-token decoding, so c = 1 is checked there too.

@@ -170,18 +170,19 @@ llama.cpp PR 32766 built for sm_89 by `bench/cuda/build_llamacpp_dory2.sh`; Q8_0
 
 ### Test file
 
-`wm_test.sh dory2_tests ""` (`--check-bounds=yes`), run in two parts: 2736 passed, **5 failed** in three items; no skips. The `persistent = true` item runs only its refusal on CUDA (1 check against 13 on galen): CUDA has no device-scope atomics.
-Every failure is a Float64 accuracy check that passes on galen's GPU (AMDGPU) at a fraction of the bound:
+`wm_test.sh dory2_tests ""` (`--check-bounds=yes`), run in two parts (2026-12-28, at 5bf0a00): 2741 passed; no skips. The `persistent = true` item runs only its refusal on CUDA (1 check against 13 on galen): CUDA has no device-scope atomics.
+The Float64 accuracy checks closest to their bounds, CUDA against galen's GPU (AMDGPU) at the same commit:
 
 | item | check | CUDA | galen |
 |---|---|---|---|
-| dory2 decode steps equal the Float64 pass | (‖h − h64‖/‖h64‖) / b ≤ 2, file 1 | k = 4: 2.67 (per_loop), 3.01 (last_loop) | 0.76, 0.76 |
-| per_loop prompt chunks of 1, 3 and 8 | forward!'s state ratio ≤ 1, last_loop k = 4 c = 1 | 1.031 | 0.36 |
-| last_loop prompt chunks equal the Float64 pass | hidden / bound ≤ 1, k = 4 c = 1, both modes | 1.14, 1.25 | 0.34, 0.31 |
+| dory2 decode steps equal the Float64 pass | (‖h − h64‖/‖h64‖) / b ≤ 2, file 1, k = 4 | 1.06 (per_loop), 1.06 (last_loop) | 1.07, 1.07 |
+| per_loop prompt chunks of 1, 3 and 8 | forward!'s state ratio ≤ 1, last_loop k = 4 c = 1 | 0.41 | 0.32 |
+| last_loop prompt chunks equal the Float64 pass | hidden / bound ≤ 1, k = 4 c = 1, both modes | 0.40, 0.53 | 0.36, 0.51 |
 
-On CUDA the ratios of file 1 are 1.2 to 1.5 at k = 1..3 against 0.67 to 0.91 on galen: the CUDA forward pass of this
-synthetic model is about twice as far from Float64 as the AMDGPU one at every k, and k = 4 crosses the bounds. The cause
-is not determined.
+These bounds scale with the error of the Float32 pass (`reference_hidden(...; T = Float32)`), which adds its terms in
+one order on every host. With BLAS's products instead, that error depended on the host CPU: on wintermute's Zen 4
+OpenBLAS's AVX-512 kernel made it about half of galen's (Zen 3, AVX2), and the same CUDA results came to 2.67 and 3.01
+in the first row (1.02 and 1.23 with `OPENBLAS_CORETYPE=Haswell`, which reproduces galen's Float32 pass bit for bit).
 
 | run | estimate / timeout | actual |
 |---|---|---|

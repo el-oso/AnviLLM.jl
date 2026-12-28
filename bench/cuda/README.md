@@ -87,8 +87,7 @@ and it skips the three QSA items above, which run on POCL.
 
 The server's CUDA extension: `wm_bench.sh server-env` (2 min 14 s) and `server-smoke` (1 min 55 s) pass.
 
-dory2_tests (2026-12-27, two parts, 104 s and 275 s): 2736 passed, 5 failed in three Float64 accuracy items at k = 4, no
-skips; the table is in bench/dory2/README.md.
+dory2_tests (2026-12-28, two parts, 90 s and 241 s): 2741 passed, no skips; the table is in bench/dory2/README.md.
 
 ## llama.cpp and greedy agreement (2026-12-23)
 
