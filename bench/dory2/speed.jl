@@ -1,17 +1,17 @@
 # Speed of a dory2 model at 1 to 4 loops in one recurrent KV mode: greedy decode tokens per second after a 64-token
 # prompt (positions 64–127) and after a 1000-token prompt (positions 1000–1031), measured as
 # bench/remeasure/decode.jl measures (the next token chosen on the device and read back every step; each range
-# decoded twice from the same start and the second run timed), and prompt tokens per second for a 512-token prompt
-# (prefilled twice, the second run timed).
+# decoded twice from the same start and the second run timed), and prompt tokens per second for a prompt of
+# SPEED_PROMPT tokens (default 512; prefilled twice, the second run timed).
 #
 #   julia +1.13 --project=ENV bench/dory2/speed.jl MODEL.gguf per_loop|last_loop OUTDIR
 #
 # SPEED_DEVICE is cuda (the default) or amdgpu; SPEED_LOOPS lists the loop counts to run (default "1,2,3,4"). The
-# three prompts are the first 64, 512 and 1000 tokens of the six bench/nano/prompts texts joined and repeated, cut
-# where the text tokenizes back to the same ids; their texts are written to OUTDIR/prompt64.txt, prompt512.txt and
-# prompt1000.txt (no trailing newline) for bench/dory2/speed_llamacpp.sh, which feeds llama.cpp the same prompts. The
-# state's prompt chunk is SPEED_CHUNK positions (default 512, the server's default), capped by the backend
-# (`st.pre.chunk`, printed).
+# three prompts are the first 64, SPEED_PROMPT and 1000 tokens of the six bench/nano/prompts texts joined and
+# repeated, cut where the text tokenizes back to the same ids; their texts are written to OUTDIR/prompt64.txt,
+# prompt$SPEED_PROMPT.txt and prompt1000.txt (no trailing newline) for bench/dory2/speed_llamacpp.sh, which feeds
+# llama.cpp the same prompts. The state's prompt chunk is SPEED_CHUNK positions (default 512, the server's default),
+# capped by the backend (`st.pre.chunk`, printed).
 using AnviLLM, GGUFForge, Printf
 import KernelAbstractions as KA
 
@@ -31,7 +31,11 @@ else
 end
 
 const PROMPTS = ["dispatch_types_03", "performance_05", "metaprogramming_02", "strings_io_dates_04", "lessons_07", "linalg_sparse_02"]
-const SHORT, LONG, PROMPT = 64, 1000, 512
+const SHORT, LONG = 64, 1000
+const PROMPT = let s = get(ENV, "SPEED_PROMPT", "512"), n = tryparse(Int, s)
+    !isnothing(n) && n > 0 || error("SPEED_PROMPT is $(repr(s)), not a positive number of tokens")
+    n
+end
 const NSHORT, NLONG = 64, 32
 
 length(ARGS) == 3 || error("usage: speed.jl MODEL.gguf per_loop|last_loop OUTDIR")
@@ -61,13 +65,13 @@ for (n, (_, t)) in prompts
 end
 
 t0 = time()
-m = load_model(f, DevArray; nctx = LONG + 2NLONG, loops = 4, loops_max = 4, loop_kv = mode)
+m = load_model(f, DevArray; nctx = max(LONG + 2NLONG, PROMPT), loops = 4, loops_max = 4, loop_kv = mode)
 @printf("load %.1f s\n", time() - t0)
 flush(stdout)
 
 for k in parse.(Int, split(get(ENV, "SPEED_LOOPS", "1,2,3,4"), ","))
     mk = with_loops(m, k)
-    st = ModelState(mk, DevArray; nctx = LONG + 2NLONG, chunk = CHUNK)
+    st = ModelState(mk, DevArray; nctx = max(LONG + 2NLONG, PROMPT), chunk = CHUNK)
     backend = KA.get_backend(st.x)
     function decode(start, n)
         KA.synchronize(backend)
