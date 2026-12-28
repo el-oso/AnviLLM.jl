@@ -1755,7 +1755,7 @@ end
     end
 end
 
-@testitem "prefill! chunks of up to SHORT_MAX positions replay their recorded launches with the direct launches' logits" setup = [Dev, RandomGlimmer] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+@testitem "prefill! chunks of up to SHORT_MAX positions replay their recorded launches with the direct launches' logits" setup = [Dev, RandomGlimmer] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") ∉ ("amdgpu", "cuda") begin
     using AnviLLM, Random
 
     rng = MersenneTwister(3)
