@@ -375,7 +375,7 @@ end
     @test all(isfinite, logits)
     release!(st)
     # A set flag survives a prefill! of SHORT_MAX tokens on an F16 state (no read would throw, no reset would clear it);
-    # one more token reads it, after resetting it.
+    # one more token resets it. That such a call also reads it is the Q8_0 throw above, of 20 tokens.
     st = ModelState(m, DevArray; nctx = 64, chunk = 64, prefill_parts = 2)
     fill!(st.pre.buf.tc_overflow, 1)
     prefill!(st, m, prompt[1:AnviLLM.SHORT_MAX])
