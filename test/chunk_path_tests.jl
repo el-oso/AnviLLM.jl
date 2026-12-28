@@ -584,3 +584,47 @@ end
     release!(st)
     release!(m)
 end
+
+@testitem "CUDA's one-column Q4_K schedules for wide products: matvec_cols! and matvec! at each schedule's first row count, and one more, within their derived bounds" setup = [Dev, Qwen4Random, ProductBound, ChunkPaths] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, Random
+    A = AnviLLM
+    PB = ProductBound
+    rng = Xoshiro(29)
+    fmt = A.Q4KFormat()
+    # 20 chunks per row: more than `FETCH_ALL_MAX`, so `mv_id!` fetches each chunk as it multiplies it, as at K = 3072.
+    K = 1280
+    # The first row count at which each schedule starts, found from the schedules themselves (they depend on the
+    # device's multiprocessor count).
+    first_M(f) = findfirst(f, 1:65536)
+    cases = (
+        cols_wg32 = first_M(M -> A.cols_schedule(fmt, K, M, 1, DEV_BACKEND).WG == 32),
+        cols_r4 = first_M(M -> A.cols_schedule(fmt, K, M, 1, DEV_BACKEND).R == 4),
+        mv_r4 = first_M(M -> A.mv_schedule(fmt, K, M, 1, DEV_BACKEND).R == 4),
+    )
+    @test all(!isnothing, cases)
+    worst = Dict{Symbol, Float64}()
+    for (name, M0) in pairs(cases), M in (M0, M0 + 1)
+        w = random_weight(Qwen4Random.fill_block!, DevArray, fmt, K, M, rng)
+        x = randn(rng, Float32, K)
+        X = Float64.(reshape(x, K, 1))
+        y = DevArray(fill(NaN32, M))
+        sched = if name === :mv_r4
+            A.matvec!(y, w, DevArray(x), DevArray(Int32[0]))
+            A.mv_schedule(fmt, K, M, 1, DEV_BACKEND)
+        else
+            A.matvec_cols!(y, w, DevArray(x), 1)
+            A.cols_schedule(fmt, K, M, 1, DEV_BACKEND)
+        end
+        got = Array(y)
+        # Every row is stored; the first and the last rows (the last workgroup's, past which rows are computed and not
+        # stored) are checked against the Float64 product.
+        @test !any(isnan, got)
+        rows = vcat(1:64, (M - 127):M)
+        tb = PB.weight_tables(w; rows)
+        bound = name === :mv_r4 ? PB.gather_bound(tb, sched, X) : PB.cols_bound(tb, sched, X)
+        r = maximum(abs.(Float64.(got[rows]) .- tb.W * X) ./ bound)
+        worst[name] = max(get(worst, name, 0.0), r)
+        @test r <= 1
+    end
+    @info "row counts and largest error / bound" cases worst
+end
