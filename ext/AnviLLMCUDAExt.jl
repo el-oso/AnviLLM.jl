@@ -64,21 +64,21 @@ end
 
 # Q4_K and Q6_K product schedules from a sweep on an RTX 4070 (sm_89) over workgroup size, lanes per row,
 # rows per lane and segments per row, at dory2's shapes (K = 3072 or 12288, M = 1536 to 131072) with the
-# weights read from memory. Q4_K keeps the generic lanes and rows (4 lanes, 2 rows, 64 threads); more than
-# 2 segments per row lose at one column and more than one at several (3072→3072, 8 columns: 88 µs with
-# one segment, 198 with the generic 4). Q6_K takes 16 lanes and 2 rows in 64 threads, with 4 segments at one
-# column (12288→3072: 70 µs against 80 to 96 with the generic schedules).
+# weights read from memory. Q4_K keeps the generic 4 lanes per row; above one column it takes one segment per
+# row (3072→3072, 8 columns: 88 µs with one segment, 198 with the generic 4). Q6_K takes 16 lanes and 2 rows in
+# 64 threads, with 4 segments at one column (12288→3072: 70 µs against 80 to 96 with the generic schedules).
 function AnviLLM.cols_schedule(fmt::AnviLLM.Q4KFormat, K, M, T, backend::CUDABackend)
     s = invoke(AnviLLM.cols_schedule, Tuple{Any, Any, Any, Any, Any}, fmt, K, M, T, backend)
     isone(T) || return (; s..., SK = 1)
     # At one column the best schedule depends on how many workgroups the 2-segment schedule gives per
-    # multiprocessor. Under 2: 4 segments (3072→96: 6.3 µs against 9.6; 3072→512: 8.2 against 10.1). Under 8:
+    # multiprocessor. Under 2: up to 4 segments, no more than the row's chunks fill, and a power of 2, which the
+    # workgroup's lane groups divide into (3072→96: 6.3 µs against 9.6; 3072→512: 8.2 against 10.1). Under 8:
     # workgroups of 32 (3072→1536: 11.3 against 13.0; 3072→3072: 17.1 against 18.3). Above: 4 rows per lane
-    # (3072→9216: 41.7 against 45.3), no more than a row's lanes, which the segments' reduction needs.
-    groups = cld(M, s.WG ÷ s.Lphys ÷ 2 * s.R) / multiprocessors()
+    # (3072→9216: 41.7 against 45.3).
+    groups = cld(M, s.WG ÷ s.Lphys ÷ 2 * s.R) / AnviLLM.multiprocessor_count(backend)
     groups < 2 && return (; s..., SK = prevpow(2, clamp(s.L ÷ s.Lphys, 1, 4)))
     groups < 8 && return (; s..., WG = 32, SK = clamp(s.L ÷ s.Lphys, 1, 2))
-    return (; s..., R = min(4, s.Lphys), SK = clamp(s.L ÷ s.Lphys, 1, 2))
+    return (; s..., R = 4, SK = clamp(s.L ÷ s.Lphys, 1, 2))
 end
 function AnviLLM.cols_schedule(fmt::AnviLLM.Q6KFormat, K, M, T, ::CUDABackend)
     L = AnviLLM.chunks_per_block(fmt) * (K ÷ AnviLLM.block_elems(fmt))
@@ -93,12 +93,12 @@ function AnviLLM.mv_schedule(fmt::AnviLLM.Q4KFormat, K, M, nu, backend::CUDABack
     s = invoke(AnviLLM.mv_schedule, Tuple{Any, Any, Any, Any, Any}, fmt, K, M, nu, backend)
     isone(nu) || return s
     Lphys, WG = 4, 64
-    cld(M, WG ÷ Lphys * 4) >= 4 * multiprocessors() && return (; s..., Lphys, WG, R = 4, SK = 1)
+    cld(M, WG ÷ Lphys * 4) >= 4 * AnviLLM.multiprocessor_count(backend) && return (; s..., Lphys, WG, R = 4, SK = 1)
     R = 2
     sk = AnviLLM.split_segments(M, R, 1, Lphys, s.L, WG, AnviLLM.cols_split_lanes(fmt))
     return (; s..., Lphys, WG, R, SK = min(sk, 2))
 end
-multiprocessors() = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+AnviLLM.multiprocessor_count(::CUDABackend) = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
 function AnviLLM.mv_schedule(fmt::AnviLLM.Q6KFormat, K, M, nu, backend::CUDABackend)
     s = invoke(AnviLLM.mv_schedule, Tuple{Any, Any, Any, Any, Any}, fmt, K, M, nu, backend)
     isone(nu) || return s

@@ -1646,7 +1646,7 @@ end
     # run the same kernels on the same data: under last_loop a chunk's position attends only to the positions before
     # it, whose keys in the shared cache are the same in both. The next decode step then matches bit for bit.
     # That holds only where the chunk of 3 and the chunk of j add each product's columns in the same order
-    # (`same_cols_order`); the other j are not compared.
+    # (`same_cols_order`); the other j are not compared, and at least one j > 0 is.
     # The views made after `enable_trail!(base, 3)` serve a lookup `Speculator` with nmax = 2 (below).
     f = read_gguf(A.dory2_synthetic(seed = 6))
     ids = mod.(13 .* (1:12) .+ 1, 512)
@@ -1667,6 +1667,7 @@ end
         gamma = (n + 8) * u / (1 - (n + 8) * u)
         base = mk_state(m4; nctx = length(prompt) + ngen + 8)
         A.enable_trail!(base, 3)
+        @test any(j -> same_cols_order(m4, 3, j), 1:2)
         for k in 1:4
             mk = with_loops(m4, k)
             v = loop_state(base, m4, mk)

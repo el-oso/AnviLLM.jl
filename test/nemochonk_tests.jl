@@ -1479,7 +1479,8 @@ end
     st = mk()
     AnviLLM.enable_trail!(st, 4)
     # Compared bit for bit only where the chunk of 4 and the chunk of j add each product's columns in the same order
-    # (`same_cols_order`).
+    # (`same_cols_order`), of which there is at least one j > 0.
+    @test any(j -> same_cols_order(m, 4, j), 1:3)
     for j in filter(j -> iszero(j) || same_cols_order(m, 4, j), 0:3)
         reset!(st)
         prefill!(st, m, toks[1:20])
