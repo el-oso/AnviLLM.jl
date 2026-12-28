@@ -383,7 +383,10 @@ end
     AnviLLM.enable_trail!(st, 4)
     prefill!(st, m, toks[1:20])
     prefill!(st, m, toks[21:24], 20)   # the trail's slots follow this chunk
-    for j in 0:3
+    # Compared bit for bit only where the chunk of 4 and the chunk of j run the same kernels in the same order
+    # (`same_chunk_order`), of which there is at least one j > 0.
+    @test any(j -> same_chunk_order(m, 4, j), 1:3)
+    for j in filter(j -> iszero(j) || same_chunk_order(m, 4, j), 0:3)
         AnviLLM.rollback!(st, j)
         # The state after 20 + j tokens continues as a state that ran them in chunks without a trail: the trail
         # restores what the chunk computed for its first j positions.
