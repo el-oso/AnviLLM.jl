@@ -407,7 +407,7 @@ end
     release!(m)
 end
 
-@testitem "on AMDGPU, prompt chunks of more than SHORT_MAX positions over block caches read with one part take chunk_attention!'s staging and no overflow flag; other states take neither" setup = [Dev, RandomGlimmer] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+@testitem "on AMDGPU, prompt chunks of more than SHORT_MAX positions over block caches read with one part hold chunk_attention!'s staging buffers and no overflow flag; other states hold neither" setup = [Dev, RandomGlimmer] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
     using AnviLLM, Random
     using AnviLLM: STAGE_POSITIONS, SHORT_MAX, chunk_acc_length, attention_specs
     @test AnviLLM.mma_products(DEV_BACKEND)

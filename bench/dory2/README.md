@@ -281,8 +281,11 @@ plus the load and start measured there.
 ### Tensor-core chunk attention (2026-12-28)
 
 Prompt chunks of more than SHORT_MAX positions over F16 caches attend with `tensor_chunk_attention!` (mma.sync
-m16n8k16). `speed.jl` with `SPEED_CHUNK=512`, per_loop, prompts of 512 and 2048 tokens (`SPEED_PROMPT`), at 8548374
-and at 033f34c, where the same chunks attend with `attention!`:
+m16n8k16). All figures are from wintermute's RTX 4070 with the Q4_K_M file. src/ and ext/ are the same from fc6f393
+through ee26134; the speed and attention runs are at 8548374, the agreement runs at 37d1690 (`AGREE_CTX`), and the
+033f34c runs use 033f34c's src/ and ext/. `speed.jl` with `SPEED_CHUNK=512`,
+per_loop, prompts of 512 and 2048 tokens (`SPEED_PROMPT`), at 8548374 and at 033f34c, where the same chunks attend
+with `attention!`:
 
 | case | 033f34c | 8548374 | llama.cpp ub 512 |
 |---|---|---|---|
@@ -293,8 +296,9 @@ and at 033f34c, where the same chunks attend with `attention!`:
 | decode k=1, 64–127 / 1000–1031 (512 run; 2048 run) | 130.00 / 129.21; 130.43 / 129.07 | 129.79 / 128.63; 130.93 / 129.69 | |
 | decode k=4 (512 run; 2048 run) | 57.41 / 56.72; 57.63 / 54.46 | 57.39 / 56.78; 57.65 / 57.01 | |
 
-Tokens per second. Decode does not take the new kernel. The two runs of one build differ by up to 0.9 % (k = 1 at
-64–127, 129.79 against 130.93 at 8548374); every decode figure at 8548374 is within that of 033f34c's.
+Tokens per second. Decode does not take the new kernel. 8548374's two runs differ by up to 0.9 % (k = 1 at 64–127,
+129.79 against 130.93), and every decode figure at 8548374 is within 0.9 % of 130.2 / 128.9 (k = 1) and 57.5 / 56.9
+(k = 4). 033f34c's k = 4 figure at 1000–1031 in its 2048 run, 54.46, is an outlier: 4 % below its other run.
 
 Attention in ms per 64 tokens of the 2048-token prompt at k = 1 (CUPTI). 8548374: `CUDA.@profile` around each
 512-position window of one prefill, 6 `tca_kernel!` launches per window. 033f34c: `attention_tokens_kernel!` and
@@ -311,7 +315,7 @@ Over the whole prompt at 8548374, attention is 0.2198 ms per 64 tokens at chunk 
 all kernels take 15.03 and 15.42 ms per 64 tokens.
 
 Agreement (`bench/cuda/agree.jl`, Q4_K_M, per_loop, `AGREE_UBATCH=512`, `AGREE_CTX=4096`, 256 greedy tokens, on
-speed.jl's 512- and 2048-token prompts through `AGREE_NAMES`), the same at 033f34c and at 8548374:
+speed.jl's 512- and 2048-token prompts through `AGREE_NAMES`), the same at 033f34c and at 37d1690:
 
 | k | prompt512 | prompt2048 |
 |---|---|---|
@@ -320,7 +324,7 @@ speed.jl's 512- and 2048-token prompts through `AGREE_NAMES`), the same at 033f3
 
 The two builds generate the same ids in all four runs. At the one divergence (k = 1, prompt512, AnviLLM 1096 against
 llama.cpp 12997) their logits differ by at most 0.0036 (largest logit 17.03); AnviLLM's top two are 0.0037 apart at
-8548374 and 0.0055 at 033f34c, with the same token first. Its Float64 verdict was not run.
+37d1690 and 0.0055 at 033f34c, with the same token first. Its Float64 verdict was not run.
 
 ### Fit at 12 GB
 

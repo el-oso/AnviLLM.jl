@@ -10,7 +10,8 @@
 #   2. AnviLLM with a chunk of 8 (AGREE_UBATCH when set) on the device, keeping every step's logits.
 # The session file makes llama.cpp decode its prompt in two parts (all but the last token, then the last) so that
 # it can save the state between them; AnviLLM runs the same two parts (`prefill!` of all but the last token, then
-# `forward!` of the last), and both engines then decode one token at a time. llama.cpp's stdout ends with what it writes after the text (" [end of text]\n"
+# `forward!` of the last), and both engines then decode one token at a time. llama.cpp's stdout ends with what it
+# writes after the text (" [end of text]\n"
 # after an end-of-generation token, the session file line, a blank line); that is removed, and the generated ids
 # must detokenize to the rest. Both engines stop at an end-of-generation token. The generated token ids are
 # compared; the first that differs is the first divergence. The texts are also compared byte by byte, and a byte
@@ -33,14 +34,15 @@
 #
 # Environment: LLAMA_COMPLETION (default ~/Documents/claude/ext-build/llama.cpp/build/bin/llama-completion),
 # AGREE_DEVICE (cuda, amdgpu, or cpu), AGREE_PROMPTS (a directory; default bench/nano/prompts), AGREE_NAMES (the
-# prompts to run, file names in AGREE_PROMPTS without .txt, comma-separated; default the six of bench/nano/prompts),
-# AGREE_CTX (llama.cpp's context, `-c`; default 2048, which holds a prompt and its tokens up to 2048 in all),
-# AGREE_OUT (a directory: when set, NAME.llama.txt gets llama.cpp's generated text and NAME.ids three lines of
-# comma-separated ids: the prompt, AnviLLM's generated tokens and llama.cpp's), ANVILLM_LIBGGML_BASE (the libggml-base the
-# Float64 passes dequantize with; see `AnviLLM.libggml_base`), AGREE_UBATCH (llama.cpp's `-ub` and AnviLLM's chunk;
-# dory2 only, and required there), AGREE_SAVE (an empty or new directory: when set, each first divergence is written to
-# NAME.divergence there, their names to `saved`, and the script stops before the Float64 passes; `agree.jl --judge DIR`
-# then judges them on the CPU alone, with the same verdict).
+# prompts to run, file names in AGREE_PROMPTS without .txt, comma-separated, spaces around a name ignored; default
+# the six of bench/nano/prompts), AGREE_CTX (llama.cpp's context, `-c`, a positive number; default 2048, which
+# holds a prompt and its tokens up to 2048 in all), AGREE_OUT (a directory: when set, NAME.llama.txt gets
+# llama.cpp's generated text and NAME.ids three lines of comma-separated ids: the prompt, AnviLLM's generated
+# tokens and llama.cpp's), ANVILLM_LIBGGML_BASE (the libggml-base the Float64 passes dequantize with; see
+# `AnviLLM.libggml_base`), AGREE_UBATCH (llama.cpp's `-ub` and AnviLLM's chunk; dory2 only, and required there),
+# AGREE_SAVE (an empty or new directory: when set, each first divergence is written to NAME.divergence there,
+# their names to `saved`, and the script stops before the Float64 passes; `agree.jl --judge DIR` then judges them
+# on the CPU alone, with the same verdict).
 #
 # dory2: AGREE_LOOPS (default 2) and AGREE_LOOP_KV (per_loop or last_loop; default per_loop) are given to llama.cpp as
 # `--override-kv dory2.num_loops=int:K,dory2.recurrent_kv_cache_mode=str:MODE` with `-lv 4` (the library's log, which
@@ -77,7 +79,17 @@ module F64Dory2
     include(joinpath(@__DIR__, "..", "remeasure", "dory2_f64_math.jl"))
 end
 
-const PROMPTS = haskey(ENV, "AGREE_NAMES") ? split(ENV["AGREE_NAMES"], ",") : ["dispatch_types_03", "performance_05", "metaprogramming_02", "strings_io_dates_04", "lessons_07", "linalg_sparse_02"]
+const PROMPTS = if haskey(ENV, "AGREE_NAMES")
+    names = String.(strip.(split(ENV["AGREE_NAMES"], ",")))
+    any(isempty, names) && error("AGREE_NAMES is $(repr(ENV["AGREE_NAMES"])), which has an empty name")
+    names
+else
+    ["dispatch_types_03", "performance_05", "metaprogramming_02", "strings_io_dates_04", "lessons_07", "linalg_sparse_02"]
+end
+const CTX = let s = get(ENV, "AGREE_CTX", "2048"), c = tryparse(Int, s)
+    !isnothing(c) && c > 0 || error("AGREE_CTX is $(repr(s)), not a positive number of positions")
+    c
+end
 const F64_ARCHS = ("qwen35", "qwen35moe", "gemma4", "dory2")
 const NCOMPETE = 64
 const BOUND_MAX = 1.0
@@ -222,7 +234,7 @@ end
 # llama.cpp's generated text (trailer removed), its log, and the token ids of its session file.
 function llama_run(bin, model, prompt_file, n, dir, extra = ``)
     out, err, session = joinpath(dir, "out.txt"), joinpath(dir, "err.txt"), joinpath(dir, "session.bin")
-    cmd = `$bin -m $model -f $prompt_file -n $n --temp 0 --repeat-penalty 1.0 -ngl 99 -c $(get(ENV, "AGREE_CTX", "2048")) -no-cnv --no-display-prompt --verbose-prompt --prompt-cache $session --prompt-cache-all $extra`
+    cmd = `$bin -m $model -f $prompt_file -n $n --temp 0 --repeat-penalty 1.0 -ngl 99 -c $CTX -no-cnv --no-display-prompt --verbose-prompt --prompt-cache $session --prompt-cache-all $extra`
     run(pipeline(cmd; stdout = out, stderr = err))
     return strip_trailer(read(out)), read(err, String), session_ids(session)
 end
