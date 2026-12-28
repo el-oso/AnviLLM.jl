@@ -1082,23 +1082,36 @@ end
     # From the exact `state` and `hin`: `loopin = state + hin` one rounding, then `rmsnorm` (n squares within γ(n),
     # the mean, `+ eps`, `sqrt` 3 ulp, the quotient 2.5 ulp, two products per value) with the weight
     # `Float32.(entry_norm .* (1 + eg))` folded on the host (`folded`), `+ eb`, and with mixing `+ hin .* mix` (a
-    # product and a sum). `loopin` itself is kept for the exit.
+    # product and a sum). `loopin` itself is kept for the exit. At unit scale `eps` is far below the mean square and
+    # barely moves the result; at `scale = sqrt(eps / 2)` the mean square of `loopin` is about `eps`, so the norm
+    # uses `eps` as the model gives it: one off by a factor of 10 moves the output by tens of percent.
     n, eps = 256, 1.0f-5
     rng = Xoshiro(84)
-    state, hin = randn(rng, Float32, n), randn(rng, Float32, n)
+    state0, hin0 = randn(rng, Float32, n), randn(rng, Float32, n)
     enorm, escale = 1 .+ 0.2f0 .* randn(rng, Float32, n), 1 .+ 0.3f0 .* randn(rng, Float32, n)
     eshift, mix = 0.5f0 .* randn(rng, Float32, n), 0.5f0 .* randn(rng, Float32, n)
-    for mx in (mix, nothing)
+    for scale in (1.0f0, sqrt(eps / 2)), mx in (mix, nothing)
+        state, hin = scale .* state0, scale .* hin0
         buf = alloc_buffers(A.buffers(A.LoopBegin(n), nothing))
         copyto!(buf.dory_state, state)
         copyto!(buf.dory_hin, hin)
         entry = A.LoopEntry(2, DevArray(Float32.(enorm .* escale)), DevArray(eshift), isnothing(mx) ? nothing : DevArray(mx))
         st = dory_run(entry, nothing, zeros(Float32, n); eps, buf)
         r, ok = R.within(Array(st.x), R.entry_v(state, hin, R.folded(enorm, escale), eps, eshift, mx))
-        get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" && println("LoopEntry, mixing = $(!isnothing(mx)): error / bound $r")
+        get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" && println("LoopEntry, scale = $scale, mixing = $(!isnothing(mx)): error / bound $r")
         @test ok
         @test R.within(Array(view(buf.dory_loopin, 1:n)), [R.val(a) + R.val(b) for (a, b) in zip(state, hin)])[2]
         @test Array(view(buf.dory_state, 1:n)) == state && Array(view(buf.dory_hin, 1:n)) == hin
+        # `chunk_middle!` on T positions, each column within the same bound. Its state holds only what the method
+        # reads: the chunk's hidden vectors and seam buffers.
+        T = 3
+        S, Hin = scale .* randn(rng, Float32, n, T), scale .* randn(rng, Float32, n, T)
+        pre = (; x = DevArray(zeros(Float32, n * T)), buf = (; dory_state = DevArray(vec(S)), dory_hin = DevArray(vec(Hin)), dory_loopin = DevArray(zeros(Float32, n * T))))
+        A.chunk_middle!(entry, nothing, (; pre), (; nembd = n, eps), 0, T)
+        X = reshape(Array(pre.x), n, T)
+        rs = [R.within(X[:, t], R.entry_v(S[:, t], Hin[:, t], R.folded(enorm, escale), eps, eshift, mx)) for t in axes(X, 2)]
+        get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1" && println("LoopEntry chunk of $T, scale = $scale, mixing = $(!isnothing(mx)): error / bound $(maximum(first, rs))")
+        @test all(last, rs)
     end
 end
 
@@ -1140,15 +1153,18 @@ end
     # llama.cpp's token-by-token graph in both KV modes.
     # - The hidden state (the final norm's output, `step_hidden`), relative to ‖h64‖ at each position p:
     #   ‖h − h64‖ / ‖h64‖ ≤ 2 b(p), b(p) = max over positions q ≤ p of ‖h32 − h64‖ / ‖h64‖ at q, in the same (k, mode) run,
-    #   h32 the same Float64 pass run in Float32 (`T = Float32`). Both runs round the same operations at the same
-    #   precision from the same dequantized weights, so h32's error is the size Float32 arithmetic of this graph
-    #   reaches, k = 1 included. At one position it is a single sample of that rounding and can be small by chance (on
-    #   POCL, half its neighbors' at one position); the error carried in the recurrent and attention states builds up
-    #   along positions, so the largest relative error so far is the scale the arithmetic has reached by p. The device
-    #   differs from h32 only in the order of its sums and in where it rounds (constants folded on the host, fused
-    #   products): an error of the same kind and scale, and the factor 2 allows the two to add up. Each block's own
-    #   arithmetic is bounded by the block items; this item checks how the blocks are put together (order, keys,
-    #   constants per (k, i), states and caches), where an error is thousands of times larger than this bound.
+    #   h32 the same operations in Float32 (`T = Float32`), each sum taken in sequence. Both runs round the same
+    #   operations at the same precision from the same dequantized weights, so h32's error is the size Float32
+    #   arithmetic of this graph reaches, k = 1 included. At one position it is a single sample of that rounding and can
+    #   be small by chance (on POCL, half its neighbors' at one position); the error carried in the recurrent and
+    #   attention states builds up along positions, so the largest relative error so far is the scale the arithmetic has
+    #   reached by p. The device differs from h32 only in the order of its sums and in where it rounds (constants folded
+    #   on the host, fused products): an error of the same kind and scale. The factor 2 is measured headroom over that
+    #   one sample: devices reach up to about 1.1. Each block's own arithmetic is bounded by the block items; this item
+    #   checks how the blocks are put together (order, keys, constants per (k, i), states and caches). A wrong seam
+    #   (a loop input without `hin`, an exit without its gate) lands 10^4 to 10^6 times past this bound; a constant
+    #   off by a rounding-sized amount need not, so such constants are checked where they matter: the norms' eps by
+    #   the LoopEntry item, at a scale where eps sets the result, and against the file below.
     # - The logits: the output head's product from the hidden state the run produced (the "21-token prompt" item of
     #   test/model_tests.jl): |logit_v − W_v ⋅ h64| ≤ Σ_k |W_vk| |h_k − h64_k| + γ Σ_k |W_vk h_k|, γ = γ(n + 8).
     ids = mod.(7 .* (1:12) .+ 3, 512)
@@ -1160,6 +1176,8 @@ end
     verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
     for (fi, f) in enumerate(files), mode in (:per_loop, :last_loop)
         m = load_model(f, DevArray; warm = false, loop_kv = mode)
+        # The norms take the file's eps; the LoopEntry item checks the norm at a scale where eps matters.
+        @test m.eps === Float32(f.metadata["dory2.attention.layer_norm_rms_epsilon"])
         n, nv = m.nembd, m.output.w.M
         W = Dory2F64.weight_rows(f, "output.weight", 0:(nv - 1))
         gamma = (n + 8) * u / (1 - (n + 8) * u)
@@ -1441,7 +1459,7 @@ end
     # Float64 pass's (`reference_hidden`'s `states`) by the same argument applied to the states: the Float32 pass with
     # the run's chunk schedule rounds the same operations, so its relative state error ‖S32 − S64‖ / ‖S64‖ (S per value
     # head, conv per layer) is the scale Float32 arithmetic reaches in that part of the state, and the run is held to
-    # 2 times it (the run's error and the Float32 pass's may add up). As b(p) takes the running maximum along
+    # 2 times it (measured headroom, as in the decode item). As b(p) takes the running maximum along
     # positions, the scale of virtual layer il is the largest Float32 state error of the GDP layers up to il (for S, of
     # the same value head): errors carried into a layer's inputs build up along the layers. Under last_loop a chunk of
     # one position is per-token decoding, so c = 1 is checked there too.

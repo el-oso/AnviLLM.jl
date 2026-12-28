@@ -27,13 +27,26 @@ sigmoid(x) = 1 / (1 + exp(-x))
 silu(x) = x * sigmoid(x)
 softplus(x) = x > 20 ? x : log1p(exp(x))
 # Sums: of all of `x`, of each column (a vector's whole, shaped as `sum(x; dims = 1)`) and of each row. In Float32 the
-# terms are added in order, as in `mul`: Base's `sum` reassociates in SIMD lanes whose width depends on the host.
+# terms are added in order, as in `mul`: Base's `sum` may reassociate in `@simd` lanes, whose width LLVM picks for
+# the host.
 seqsum(f, x) = sum(f, x)
 seqsum(f, x::AbstractArray{Float32}) = foldl((a, v) -> a + f(v), x; init = 0.0f0)
 colsums(f, x) = sum(f, x; dims = 1)
-colsums(f, x::AbstractVecOrMat{Float32}) = reshape([seqsum(f, c) for c in eachcol(x)], 1, size(x)[2:end]...)
+function colsums(f, x::AbstractVecOrMat{Float32})
+    s = similar(x, Float32, (Base.reduced_index(axes(x, 1)), axes(x)[2:end]...))
+    for j in axes(x, 2)
+        s[begin, j] = seqsum(f, view(x, :, j))
+    end
+    return s
+end
 rowsums(x) = vec(sum(x; dims = 2))
-rowsums(x::AbstractMatrix{Float32}) = [seqsum(identity, r) for r in eachrow(x)]
+function rowsums(x::AbstractMatrix{Float32})
+    s = similar(x, Float32, (axes(x, 1), Base.reduced_index(axes(x, 2))))
+    for i in axes(x, 1)
+        s[i, begin] = seqsum(identity, view(x, i, :))
+    end
+    return vec(s)
+end
 rmsnorm(x, eps) = x ./ sqrt.((colsums(abs2, x) ./ size(x, 1)) .+ eps)
 
 # The file's dory2 shape; head_count_kv and key_length take llama.cpp's defaults. The head counts divide one another
@@ -62,10 +75,12 @@ end
 wt(c, name) = (w = weight(c.f, name); eltype(w) === c.T ? w : c.T.(w))
 vt(c, name) = c.T.(reinterpret(Float32, GGUFForge.raw_tensor_bytes(c.f, name)))
 # The product `A B`. In Float32 each entry adds its terms in order of the inner index, each term rounded once and
-# then added (no `fma`), the same on every host. BLAS's Float32 kernels sum in an order chosen for the CPU, and
-# OpenBLAS's AVX-512 kernel makes this pass about twice as accurate as its AVX2 one: the tests take this pass's
-# Float32 error as the scale of a device's, so that scale must not depend on the host. A sequential sum's realized
-# error is typically at the large end of the orders of the same terms; the tests' factor over it is measured headroom.
+# then added (no `fma`). BLAS's Float32 kernels sum in an order chosen for the CPU, and OpenBLAS's AVX-512 kernel
+# makes this pass about twice as accurate as its AVX2 one: the tests take this pass's Float32 error as the scale of a
+# device's, so that scale must not depend on the host. With these sums the Float32 pass is the same bit for bit on a
+# Zen 3 and a Zen 4 host under Julia 1.13.5; Base's Float32 `exp` and `log1p` use `muladd`, which fuses only on hosts
+# with FMA, and they can change between Julia versions. Its error is of the size the AVX2 kernel's was, larger at some
+# positions and smaller at others; the tests' factor over it is measured headroom.
 mul(A, B) = A * B
 function mul(A::AbstractMatrix{Float32}, B::AbstractVecOrMat{Float32})
     axes(A, 2) == axes(B, 1) || throw(DimensionMismatch("mul: A has columns $(axes(A, 2)), B has rows $(axes(B, 1))"))
