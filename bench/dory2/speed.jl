@@ -10,11 +10,16 @@
 # three prompts are the first 64, 512 and 1000 tokens of the six bench/nano/prompts texts joined and repeated, cut
 # where the text tokenizes back to the same ids; their texts are written to OUTDIR/prompt64.txt, prompt512.txt and
 # prompt1000.txt (no trailing newline) for bench/dory2/speed_llamacpp.sh, which feeds llama.cpp the same prompts. The
-# state's prompt chunk is 64 positions (as the server's), capped by the backend (`st.pre.chunk`, printed).
+# state's prompt chunk is SPEED_CHUNK positions (default 512, the server's default), capped by the backend
+# (`st.pre.chunk`, printed).
 using AnviLLM, GGUFForge, Printf
 import KernelAbstractions as KA
 
 const DEVICE = get(ENV, "SPEED_DEVICE", "cuda")
+const CHUNK = let s = get(ENV, "SPEED_CHUNK", "512"), c = tryparse(Int, s)
+    !isnothing(c) && c > 0 || error("SPEED_CHUNK is $(repr(s)), not a positive number of positions")
+    c
+end
 if DEVICE == "cuda"
     using CUDA
     const DevArray = CuArray
@@ -62,7 +67,7 @@ flush(stdout)
 
 for k in parse.(Int, split(get(ENV, "SPEED_LOOPS", "1,2,3,4"), ","))
     mk = with_loops(m, k)
-    st = ModelState(mk, DevArray; nctx = LONG + 2NLONG, chunk = 64)
+    st = ModelState(mk, DevArray; nctx = LONG + 2NLONG, chunk = CHUNK)
     backend = KA.get_backend(st.x)
     function decode(start, n)
         KA.synchronize(backend)
