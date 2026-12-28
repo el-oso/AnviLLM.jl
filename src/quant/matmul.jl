@@ -178,15 +178,15 @@ end
     end
 end
 
-# The loaded weights into local memory, each job's chunk at its row and place in the pass.
-@inline function mm_stores!(ws, fmt, loads::NTuple{NJ}, li, ::Val{P}, ::Val{TM}, ::Val{WG}) where {NJ, P, TM, WG}
+# The loaded weights into local memory, each job's chunk at its row and place in the pass, rows `kpad` values apart.
+@inline function mm_stores!(ws, fmt, loads::NTuple{NJ}, li, ::Val{P}, ::Val{TM}, ::Val{WG}, kpad = mm_kpad(P)) where {NJ, P, TM, WG}
     CV = mm_chunk_values(fmt)
     CPP = mm_kp(P) ÷ CV
     ntuple(Val(NJ)) do jj
         job = li - 1 + (jj - 1) * WG
         if job < TM * CPP
             rr, go = divrem(job, CPP)
-            obase = rr * mm_kpad(P) + go * CV
+            obase = rr * kpad + go * CV
             valid, ld = loads[jj]
             if valid
                 chunk_store!(fmt, ws, ld, obase, mm_group_values(fmt))

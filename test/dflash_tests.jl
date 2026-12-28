@@ -1066,7 +1066,6 @@ end
     for types in typesets
         c = draft_case(DevArray; block = 16, chunk = 16, pos0 = 32, types, seed = 31)
         backend = get_backend(c.ds.g)
-        mma = AnviLLM.has_mma_tile(backend) && AnviLLM.default_reduction_width(backend) == 32
         @test all(L -> L.gate != L.up, c.ref.layers)
         L1 = c.head.layers[1].mats
         products = [(string(s), getproperty(L1, s), c.ref.layers[1][s], "blk.0.$(names[s]).weight") for s in keys(names)]
@@ -1093,9 +1092,9 @@ end
                 )
                 for route in (:tile, :cols, :few)
                     AnviLLM.route_available(route, qw, T, backend) || continue
-                    # Without `mma_tile`, a backend with `has_chunk_matmul` runs `:tile` as its own `packed_matmul!`, whose
-                    # matrix operation has no documented order of operations: no bound exists for that path.
-                    route === :tile && !mma && AnviLLM.has_chunk_matmul(backend) && continue
+                    # A backend with `has_chunk_matmul` but without a tile bound (`tile_products`) runs `:tile` as its own
+                    # `packed_matmul!`, whose matrix operation has no documented order of operations.
+                    route === :tile && AnviLLM.has_chunk_matmul(backend) && !ProductBound.tile_products(backend) && continue
                     y = DevArray(zeros(Float32, M * T))
                     pair = gated ? (DevArray(vec(u)), AnviLLM.silu_glu) : nothing
                     AnviLLM.dflash_product!(y, qw, DevArray(vec(x)), T, scratch; pair, prefer = route)
@@ -1104,10 +1103,12 @@ end
                     e = ProductBound.product_bound(route, tb, dec, backend, act) .+ abs.(W) * ((gated ? ProductBound.GLU_LOSS : 0.0) .* abs.(act))
                     err = abs.(reshape(Array(y), M, T) .- ref)
                     @test all(err .<= e)
-                    @test maximum(err ./ e) >= 0.01
+                    # CUDA's tile bound takes γ_17(2^-23) per multiply (`tile_rule`), several times the error its tensor
+                    # cores show on random tiles (under 8·2^-24), so it reaches less of its bound.
+                    @test maximum(err ./ e) >= (route === :tile && nameof(typeof(backend)) === :CUDABackend ? 0.005 : 0.01)
                     # The tile bound of a backend with `mma_tile` can only be compared with a device product there; here it must
                     # at least be finite and positive for the same weight.
-                    route === :tile && T == 4 && name == "q" && @test all(e -> isfinite(e) && e > 0, ProductBound.tile_bound(tb, act))
+                    route === :tile && T == 4 && name == "q" && @test all(e -> isfinite(e) && e > 0, ProductBound.tile_bound(tb, act; backend))
                 end
             end
         end

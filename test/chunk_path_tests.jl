@@ -265,7 +265,7 @@ end
         y[1:head_rows, :] .= val.(heads)
         for t in 1:T
             x = Float64.(h[((t - 1) * m.nembd + 1):(t * m.nembd)])
-            y[(head_rows + 1):R, t] = route === :tile ? V.(ba.W * x, vec(PB.tile_bound(ba, reshape(x, :, 1); parts = P))) :
+            y[(head_rows + 1):R, t] = route === :tile ? V.(ba.W * x, vec(PB.tile_bound(ba, reshape(x, :, 1); backend = DEV_BACKEND, parts = P, cols = T))) :
                 [dot_v(val.(ba.W[i, :]), val.(x)) for i in axes(ba.W, 1)]
         end
         return y
@@ -418,7 +418,7 @@ end
     # affine combination) relative to `(|α q| + |β|) |x|`, plus the reference's own rounding of `α` (`Wd`).
     function rows_v(tb, x, tile, P)
         xz, xe = [v.z for v in x], [v.e for v in x]
-        tile && return V.(tb.W * xz, vec(PB.tile_bound(tb, reshape(xz, :, 1); parts = P, E = reshape(xe, :, 1))) .+ abs.(tb.W) * xe)
+        tile && return V.(tb.W * xz, vec(PB.tile_bound(tb, reshape(xz, :, 1); backend = DEV_BACKEND, parts = P, E = reshape(xe, :, 1))) .+ abs.(tb.W) * xe)
         mag = tb.Wd ./ PB.U32
         return V.(tb.W * xz, tb.Wd * abs.(xz) .+ abs.(tb.W) * xe .+ tb.Wd * xe .+ γ(tb.K + 5) .* (mag * (abs.(xz) .+ xe)))
     end
@@ -514,7 +514,7 @@ end
         route === :tile || route === :cols || error("no bound for a $(nameof(typeof(tb.fmt))) product on :$route")
         route === :cols && return [dot_v(val.(tb.W[r, :]), x) for r in axes(tb.W, 1)]
         xz, xe = [v.z for v in x], [v.e for v in x]
-        return V.(tb.W * xz, vec(PB.tile_bound(tb, reshape(xz, :, 1); parts = P, E = reshape(xe, :, 1))) .+ abs.(tb.W) * xe)
+        return V.(tb.W * xz, vec(PB.tile_bound(tb, reshape(xz, :, 1); backend = DEV_BACKEND, parts = P, E = reshape(xe, :, 1))) .+ abs.(tb.W) * xe)
     end
     # One token's steps: the previous sublayer's output `o` joins each stream `s` times `2 sigmoid(injp[s])`; each
     # stream's RMS norm times its weight (`xn`); `down xn` over `S`, whose first `rank` values pass through SiLU (`act`)
@@ -627,4 +627,112 @@ end
         @test r <= 1
     end
     @info "row counts and largest error / bound" cases worst
+end
+
+@testitem "CUDA's tensor-core tile product: m16n8k16's fragments exact and its sums within γ_17(2^-23), rounded toward zero; matmul! exact where the arithmetic is and within tile_bound of the Float64 product" setup = [Dev, Qwen4Random, ProductBound, ChunkPaths] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, CUDA, Random
+    A = AnviLLM
+    PB = ProductBound
+    # A constant: the kernel below calls into it.
+    const ext = Base.get_extension(A, :AnviLLMCUDAExt)
+    @test A.has_chunk_matmul(DEV_BACKEND) && !A.has_mma_tile(DEV_BACKEND)
+    rng = Xoshiro(47)
+
+    # One m16n8k16 per warp `w`, its operands placed by `mma16816`'s fragment map: `a` 16 × 16 row-major, `b` 16 × 8
+    # (`b[16n + k + 1]`), `c` and `d` 16 × 8 (`d[16n + r + 1]`).
+    h2(lo, hi) = UInt32(reinterpret(UInt16, lo)) | (UInt32(reinterpret(UInt16, hi)) << 16)
+    function tile_kernel!(d, a, b, c)
+        w = blockIdx().x - 1
+        g, t = divrem(threadIdx().x - 1, 4)
+        av(r, k) = a[256w + 16r + k + 1]
+        bv(k, n) = b[128w + 16n + k + 1]
+        cv(r, n) = c[128w + 16n + r + 1]
+        o = ext.mma16816(
+            h2(av(g, 2t), av(g, 2t + 1)), h2(av(g + 8, 2t), av(g + 8, 2t + 1)), h2(av(g, 2t + 8), av(g, 2t + 9)), h2(av(g + 8, 2t + 8), av(g + 8, 2t + 9)),
+            h2(bv(2t, g), bv(2t + 1, g)), h2(bv(2t + 8, g), bv(2t + 9, g)), (cv(g, 2t), cv(g, 2t + 1), cv(g + 8, 2t), cv(g + 8, 2t + 1)),
+        )
+        d[128w + 16(2t) + g + 1] = o[1]
+        d[128w + 16(2t + 1) + g + 1] = o[2]
+        d[128w + 16(2t) + g + 9] = o[3]
+        d[128w + 16(2t + 1) + g + 9] = o[4]
+        return nothing
+    end
+    function tiles(a, b, c)
+        d = CUDA.fill(NaN32, length(c))
+        @cuda threads = 32 blocks = length(c) ÷ 128 tile_kernel!(d, CuArray(a), CuArray(b), CuArray(c))
+        return Array(d)
+    end
+    exact(a, b, c) = [c[128w + 16n + r + 1] + sum(Float64(a[256w + 16r + k + 1]) * b[128w + 16n + k + 1] for k in 0:15) for r in 0:15, n in 0:7, w in 0:(length(c) ÷ 128 - 1)]
+    mags(a, b, c) = [abs(c[128w + 16n + r + 1]) + sum(abs(Float64(a[256w + 16r + k + 1]) * b[128w + 16n + k + 1]) for k in 0:15) for r in 0:15, n in 0:7, w in 0:(length(c) ÷ 128 - 1)]
+
+    # Every entry of A, of B and of C a different integer, and every sum exact in Float32: a misplaced entry changes
+    # the result.
+    a, b, c = Float16.(shuffle(rng, -128:127)), Float16.(shuffle(rng, -64:63)), Float32.(shuffle(rng, -1000:1000)[1:128])
+    @test vec(tiles(a, b, c)) == vec(exact(a, b, c))
+
+    # The sums are not rounded to nearest but toward zero, so the unit of their bound is u = 2^-23: C = 1 plus one
+    # product 1 + 3·2^-25 gives 1 (to nearest, 1 + 2^-23), and 1 - 3·2^-25 gives 1 - 2^-24 (to nearest, 1 - 2^-23).
+    # Random tiles are within γ_17(u) (|A||B| + |C|) of the exact sums.
+    nw = 1024
+    a = Float16.(randn(rng, 256nw) .* exp2.(rand(rng, -6:6, 256nw)))
+    b = Float16.(randn(rng, 128nw) .* exp2.(rand(rng, -6:6, 128nw)))
+    c = Float32.(randn(rng, 128nw) .* exp2.(rand(rng, -8:8, 128nw)))
+    u = 2.0^-23
+    err = abs.(vec(tiles(a, b, c)) .- vec(exact(a, b, c)))
+    @test all(err .<= 17u / (1 - 17u) .* vec(mags(a, b, c)))
+    function one_plus(p, q)
+        a, b = zeros(Float16, 256), zeros(Float16, 128)
+        a[1], b[1] = p, q
+        return first(tiles(a, b, ones(Float32, 128)))
+    end
+    @test one_plus(Float16(2.0^-12), Float16(3 * 2.0^-13)) == 1
+    @test one_plus(Float16(-2.0^-12), Float16(3 * 2.0^-13)) == 1 - 2.0^-24
+
+    # `matmul!` of Q8_0 rows of quants |q| <= 3 at scale 2^-6 with activations n / 16 (|n| < 2^10): both exact in one
+    # Float16 part, and every product and partial sum a multiple of 2^-10 below 2^12 for K <= 1024, exact in Float32 in
+    # any order and under any rounding; so the product is the exact one bit for bit. The column counts take every tile
+    # shape `tc_shape` gives (8, 16, 32, 64 and 128 tokens, a partial last tile), K = 1024 at more than SHORT_MAX columns a
+    # split K, and M = 37 a partial row tile; `y` is strided, and the values between its columns stay as they were.
+    function q8(q)
+        K, M = size(q)
+        raw = UInt8[]
+        for r in 1:M, b in 0:(K ÷ 32 - 1)
+            append!(raw, reinterpret(UInt8, [Float16(1 / 64)]), reinterpret(UInt8, q[(32b + 1):(32b + 32), r]))
+        end
+        return DevArray(raw), Float64.(permutedims(q)) ./ 64
+    end
+    splits = Set{Int}()
+    for (K, M) in ((256, 64), (1024, 37)), T in (1, 5, 9, 16, 17, 40, 70, 150), parts in (1, 2)
+        w, Wd = q8(rand(rng, Int8(-3):Int8(3), K, M))
+        x = Float32.(rand(rng, -1023:1023, K * T)) ./ 16
+        ldy, yoff = M + 5, 3
+        y = DevArray(fill(NaN32, T * ldy + yoff))
+        A.matmul!(y, w, DevArray(x), Q8_0Format(), K, M; parts, ldy, yoff)
+        yh = Array(y)
+        cols = [((t - 1) * ldy + yoff + 1):((t - 1) * ldy + yoff + M) for t in 1:T]
+        @test reduce(hcat, (yh[r] for r in cols)) == Wd * reshape(Float64.(x), K, T)
+        written = falses(length(yh))
+        foreach(r -> written[r] .= true, cols)
+        @test all(isnan, yh[.!written])
+        push!(splits, last(ext.tc_shape(A.mm_packed_length(Q8_0Format(), K, parts), M, T, parts, A.multiprocessor_count(DEV_BACKEND))))
+    end
+    @test maximum(splits) > 1
+
+    # Random Q4_K and Q6_K weights and activations: within `tile_bound` (`product_bound` of `:tile`) of the Float64
+    # product, at 16 columns and at 40 (a split K), with one and two parts.
+    worst = Ref(0.0)
+    for fmt in (A.Q4KFormat(), A.Q6KFormat()), T in (16, 40), parts in (1, 2)
+        K, M = 3072, 300
+        w = random_weight(Qwen4Random.fill_block!, DevArray, fmt, K, M, rng)
+        tb = PB.weight_tables(w)
+        x = randn(rng, Float32, K * T)
+        X = Float64.(reshape(x, K, T))
+        y = DevArray(fill(NaN32, M * T))
+        A.matmul!(y, w.data, DevArray(x), fmt, K, M; parts)
+        e = abs.(reshape(Float64.(Array(y)), M, T) .- tb.W * X) ./ PB.product_bound(:tile, tb, nothing, DEV_BACKEND, X; parts)
+        @test all(<=(1), e)
+        worst[] = max(worst[], maximum(e))
+    end
+    @test worst[] >= 0.001
+    @info "largest error / tile_bound" worst[]
 end

@@ -1583,7 +1583,8 @@ end
     #   to COLS_MAX = 8 columns on every backend, and every chunk without `has_chunk_matmul`; the premise of the per_loop
     #   chunk item, checked there). Past COLS_MAX with `has_chunk_matmul` the products and `chunk_attention!` take their
     #   inputs as two `Float16` parts, 22 significant bits (`matmul!`, `mma_parts`): each input's rounding is at most
-    #   2^-22 = 4u relative where h32 rounds it to u = 2^-24, with the sums in Float32 in both, so f = 4. (A second part
+    #   2^-22 = 4u relative where h32 rounds it to u = 2^-24, and each sum's at most 2u (CUDA's tensor cores round
+    #   toward zero) where h32's is u, so f = 4. (A second part
     #   below Float16's normal range keeps an absolute 2^-25 instead: this bound takes the relative 4u for every input,
     #   which holds for the normalized inputs of the products here.)
     # - logits (every position's, from `prefill!`'s `logits`): |logit_v − W_v ⋅ h64| ≤ Σ_k |W_vk| |h_k − h64_k| +

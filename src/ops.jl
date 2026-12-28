@@ -29,12 +29,14 @@
     nwp = words_per_subgroup(fmt)
     epw = elems_per_word(fmt)
     d, dmin = dd
-    for s in 0:(nsg - 1)
+    # Unrolled, so that the loaded words are indexed by constants and stay in registers: NVPTX leaves these loops
+    # rolled and keeps the words in local memory.
+    KernelAbstractions.Extras.@unroll for s in 0:(nsg - 1)
         sc, mn = scmn[s + 1]
         o = obase + s * sstride
-        for wi in 0:(nwp - 1)
+        KernelAbstractions.Extras.@unroll for wi in 0:(nwp - 1)
             word = group_word(fmt, words, s, wi)
-            for b in 0:(epw - 1)
+            KernelAbstractions.Extras.@unroll for b in 0:(epw - 1)
                 out[o + wi * epw + b + 1] = dequant_value(rule, d, dmin, sc, mn, gather_byte(fmt, word, s, b))
             end
         end

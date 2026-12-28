@@ -3,8 +3,9 @@
 # layouts), carrying for every value the exact Float64 counterpart `z` and a bound `e` on the computed value's distance from it
 # (Higham §3.3): each `Float32` rounding of a result adds `u32 (|a| + |b| + 2e)` for operands `a` and `b` of the rounded
 # operation (so terms that cancel count by magnitude), and each loss on the inputs enters where the input does.
-# `few_ref.jl`'s `few_bound` is the bound of `:few`. The `:tile` bound of a backend with `mma_tile` follows `mm_kernel!`
-# and assumes of the tile multiply what `few_ref.jl` does: at most `4 u32 (|C| + Σ |a b|)` per multiply.
+# `few_ref.jl`'s `few_bound` is the bound of `:few`. The `:tile` bound follows `mm_kernel!` on a backend with `mma_tile`,
+# assuming of the tile multiply what `few_ref.jl` does (at most `4 u32 (|C| + Σ |a b|)` per multiply), and CUDA's
+# `packed_matmul!` (`tile_rule`).
 # Needs `AnviLLM`, `LinearAlgebra` and `Random` loaded by the includer.
 
 include(joinpath(@__DIR__, "few_ref.jl"))
@@ -19,6 +20,10 @@ const SUBNORMAL = 2.0^-25
 # relative to itself), the sum u32, the division 2.5 ulp (5 u32), the two products u32 each; 14 roundings of u32 at
 # most, `γ(14)`.
 const GLU_LOSS = 14 * U32 / (1 - 14 * U32)
+# CUDA's tensor-core multiply (`mma16816` of AnviLLMCUDAExt) rounds its sums toward zero, a unit of 2^-23 (checked by
+# the "CUDA's tensor-core tile product" item): 16 products, exact in Float32, and C added within γ_17 of that unit.
+const TC_U = 2.0^-23
+const TC_GAMMA = 17 * TC_U / (1 - 17 * TC_U)
 
 # A computed value's exact counterpart and a bound on their distance: arrays of the output's shape.
 rnd(operands, e) = e .+ U32 .* (operands .+ 2 .* e)
@@ -95,8 +100,8 @@ function product_bound(route, tb, dec, backend, xv; parts = 2)
             e[:, cols] = cols_bound(tb, A.cols_schedule(fmt, K, Mw, nc, backend), xv[:, cols])
         end
         return e
-    elseif A.has_mma_tile(backend) && A.default_reduction_width(backend) == 32
-        return tile_bound(tb, xv; parts)
+    elseif tile_products(backend)
+        return tile_bound(tb, xv; backend, parts)
     elseif A.has_chunk_matmul(backend)
         throw(ArgumentError("no bound for `packed_matmul!` of $(nameof(typeof(backend)))"))
     end
@@ -118,8 +123,8 @@ function perturbed_bound(route, tb, backend, X, E; parts = 2)
     route === :few && throw(ArgumentError("no bound for a :few product of activations known only within a bound"))
     size(E) == size(X) || throw(DimensionMismatch("E is $(size(E)), X $(size(X))"))
     spread = abs.(tb.W) * E
-    if route !== :cols && A.has_mma_tile(backend) && A.default_reduction_width(backend) == 32
-        return tile_bound(tb, X; parts, E) .+ spread
+    if route !== :cols && tile_products(backend)
+        return tile_bound(tb, X; backend, parts, E) .+ spread
     end
     mags = merge(tb, (; W = abs.(tb.W), Q = abs.(tb.Q), SC = abs.(tb.SC), MN = abs.(tb.MN), D = abs.(tb.D), DM = .-abs.(tb.DM)))
     return product_bound(route, mags, nothing, backend, abs.(X) .+ E; parts) .+ spread
@@ -203,14 +208,37 @@ function gather_bound(tb, sched, X)
     return row_bound(chunk, z0, sched.L, sched.Lphys, sched.SK)
 end
 
-# `mm_kernel!` with `parts` `Float16` parts. The activations and the weights (formed in `Float32`) enter as one
-# `Float16` (`parts = 1`, losing at most `u16 = 2^-11` of the value and `2^-25`) or as `hi + lo` (`parts = 2`, losing at
-# most `u16²` and `2^-25` each, with the product of the `lo` parts left out). The values of a pass (`mm_kp(parts)`
-# positions in `mm_kpos`'s order) are multiplied 16 at a time by `mma_parts_sum`'s tile multiplies (1 with one part, 3
-# with two), each adding at most `4 u32 (|C| + Σ |a b|)`; the pass's sum starts from zero, and the passes are added in
-# order in `Float32`. With `E` (`K × T`), the bound of a product of activations within `E` of `X` (each partial sum
-# then within `|W| E` of its value for `X`); with `E` zero, of the activations `X` themselves.
-function tile_bound(tb, X; parts = 2, E = zero(X))
+# Whether `:tile` products on `backend` have a bound here: `mm_kernel!` with `mma_tile`, or CUDA's `packed_matmul!`.
+tile_products(backend) = A.mma_products(backend) || nameof(typeof(backend)) === :CUDABackend
+
+# The tile multiply of `backend` for a product of `T` columns of `tb`'s weight with `P` parts: the coefficient `c` of
+# its bound `c (|C| + Σ |a b|)` per multiply, whether a pass reads its slices of 16 values in 32-value windows, and the
+# number of splits of the passes. CUDA's `packed_matmul!` (`tc_kernel!`): `TC_GAMMA`, windows, and `tc_shape`'s split.
+function tile_rule(backend, tb, T, P)
+    nameof(typeof(backend)) === :CUDABackend || return (; c = 4 * U32, windows = false, splits = 1)
+    ext = Base.get_extension(A, :AnviLLMCUDAExt)
+    S = last(ext.tc_shape(A.mm_packed_length(tb.fmt, tb.K, P), tb.Mw, T, P, A.multiprocessor_count(backend)))
+    return (; c = TC_GAMMA, windows = true, splits = S)
+end
+
+# The packed values (0-based, within a pass) of slice `s` of 16: in order, or with `windows` the two slices of each
+# 32-value window `w` taking values 8t .. 8t + 3 and 8t + 4 .. 8t + 7 of it (t = 0..3).
+function slice_values(s, windows)
+    windows || return (16s):(16s + 15)
+    w, h = divrem(s, 2)
+    return [32w + 8t + 4h + i for t in 0:3 for i in 0:3]
+end
+
+# The tile product of `backend` (`tile_products`) with `parts` `Float16` parts. The activations and the weights (formed
+# in `Float32`) enter as one `Float16` (`parts = 1`, losing at most `u16 = 2^-11` of the value and `2^-25`) or as
+# `hi + lo` (`parts = 2`, losing at most `u16²` and `2^-25` each, with the product of the `lo` parts left out). The
+# values of a pass (`mm_kp(parts)` positions in `mm_kpos`'s order) are multiplied 16 at a time (`slice_values`) by the
+# tile multiplies (1 with one part, 3 with two), each adding at most `tile_rule`'s `c (|C| + Σ |a b|)`; the pass's sum
+# starts from zero, and the passes are added in order in `Float32`: with `S` splits, those of each split
+# (`cld(NP, S)` passes) from zero and then the splits' sums in order. `cols` is the product's column count, on which
+# the split depends. With `E` (`K × T`), the bound of a product of activations within `E` of `X` (each partial sum then
+# within `|W| E` of its value for `X`); with `E` zero, of the activations `X` themselves.
+function tile_bound(tb, X; backend, parts = 2, E = zero(X), cols = size(X, 2))
     (; fmt, K, M) = tb
     T = size(X, 2)
     P = parts
@@ -222,6 +250,9 @@ function tile_bound(tb, X; parts = 2, E = zero(X))
     NP = KT ÷ KP
     tail = cld(nch * A.mm_chunk_values(fmt) % KP, 16)
     nmul = count(((i, j),) -> i + j <= P + 1, Iterators.product(1:P, 1:P))
+    rule = tile_rule(backend, tb, cols, P)
+    rule.windows && isodd(tail) && throw(ArgumentError("a last pass of $tail slices has no window layout"))
+    NPS = cld(NP, rule.splits)
     absW, absX = abs.(tb.W), abs.(X) .+ E
     rep = P == 1 ? U16 : U16SQ
     δW = tb.Wd .+ rep .* absW .+ SUBNORMAL
@@ -229,12 +260,13 @@ function tile_bound(tb, X; parts = 2, E = zero(X))
     inputs = δW * absX .+ absW * δX .+ δW * δX .+ (P == 2 ? U16SQ .* (absW * absX) : 0.0)
     acc = (zeros(M, T), zeros(M, T))
     eacc = zeros(M, T)
+    total, etotal = nothing, zeros(M, T)
     for p in 0:(NP - 1)
         z, e, ez = zeros(M, T), zeros(M, T), zeros(M, T)
         nslices = p == NP - 1 && !iszero(tail) ? tail : KP ÷ 16
         for s in 0:(nslices - 1)
             ks = Int[]
-            for u in (16s):(16s + 15)
+            for u in slice_values(s, rule.windows)
                 k, valid = A.mm_kpos(fmt, u, p, nch, KP)
                 valid && push!(ks, k + 1)
             end
@@ -243,7 +275,7 @@ function tile_bound(tb, X; parts = 2, E = zero(X))
             S = (absW[:, ks] .+ δW[:, ks]) * (absX[ks, :] .+ δX[ks, :])
             # Each multiply takes the sum before the slice, which cancellation can leave as large as `|z| + S`.
             for _ in 1:nmul
-                e = e .+ 4 .* U32 .* (abs.(z) .+ ez .+ e .+ S)
+                e = e .+ rule.c .* (abs.(z) .+ ez .+ e .+ S)
             end
             z = z .+ zs
             ez = ez .+ absW[:, ks] * E[ks, :]
@@ -251,8 +283,15 @@ function tile_bound(tb, X; parts = 2, E = zero(X))
         # The sum of the passes rounds operands up to `|W| E` larger than those of `X`.
         acc = addb(acc, (z, e .+ U32 .* (eacc .+ ez)))
         eacc = eacc .+ ez
+        # The end of a split: its sum is the first, or added to the earlier splits' (rounding operands up to `|W| E`
+        # larger than those of `X`).
+        if rule.splits > 1 && ((p + 1) % NPS == 0 || p == NP - 1)
+            total = isnothing(total) ? acc : addb(total, (first(acc), last(acc) .+ U32 .* (etotal .+ eacc)))
+            etotal = etotal .+ eacc
+            acc, eacc = (zeros(M, T), zeros(M, T)), zeros(M, T)
+        end
     end
-    return last(acc) .+ inputs
+    return last(rule.splits > 1 ? total : acc) .+ inputs
 end
 
 # Checks of products as `dflash_product!` runs them inside a caller, launch layout and activation pair included.
