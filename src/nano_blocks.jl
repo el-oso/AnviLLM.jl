@@ -44,8 +44,15 @@ nc_products(moe::LatentMoE, chunk, parts) = (
     (moe.router, chunk, 2), (moe.latent_down, chunk, parts), (moe.latent_up, chunk, parts),
     (moe.up_exps, moe.k * chunk, parts), (moe.down_exps, moe.k * chunk, parts), nc_products(moe.shared, chunk, parts)...,
 )
-chunk_packed(b::NCBlock, chunk, parts) = maximum(((w, cols, p),) -> matmul_scratch_length(w.fmt, w.K, cols; parts = p), nc_products(b.ffn, chunk, parts); init = 0)
-few_weights(b::NCBlock) = nc_few_weights(b.ffn)
+# The weights of a mixer's chunk projections, which go through `chunk_matmul!`.
+mixer_weights(a::Attention) = (a.proj..., a.wo)
+mixer_weights(d::HouseholderDeltaNet) = (d.wq, d.wk, d.wv, d.wgate, d.walpha, d.wbeta, d.wo)
+mixer_weights(ia::IndexedAttention) = (mixer_weights(ia.attn)..., ia.idx.wq_b, ia.idx.proj, ia.idx.wk)
+mixer_weights(_) = ()
+# The `packed` length the products `ws` (`(weight, columns, parts)` each) need.
+products_packed(ws) = maximum(((w, cols, p),) -> matmul_scratch_length(w.fmt, w.K, cols; parts = p), ws; init = 0)
+chunk_packed(b::NCBlock, chunk, parts) = products_packed((nc_products(b.ffn, chunk, parts)..., map(w -> (w, chunk, parts), mixer_weights(b.mixer))...))
+few_weights(b::NCBlock) = (nc_few_weights(b.ffn)..., mixer_weights(b.mixer)...)
 nc_few_weights(::Nothing) = ()
 nc_few_weights(f::ReluSqFFN) = (f.up, f.down)
 nc_few_weights(moe::LatentMoE) = (moe.router, moe.latent_down, moe.latent_up, nc_few_weights(moe.shared)...)
@@ -66,8 +73,8 @@ chunk_head!(::PrefillBuffers, ::NCBlock, T) = nothing
 chunk_first_input!(st, m, ::Sublayer{<:NCBlock}, T) = nothing
 
 # `trail` is always on: a chunk of one position still leaves the state it started from in slot 0 of an enabled trail.
-nc_chunk_mixer!(u, d::HouseholderDeltaNet, r, h, st, m, p, T) = householder_mix!(u, d, r, h, T; trail = true, work = st.pre.buf)
-nc_chunk_mixer!(u, ia::IndexedAttention, s, h, st, m, p, T) = indexed_attention!(u, ia, s, h, view(st.pre.pos, 1:T), p, T; work = st.pre.buf)
+nc_chunk_mixer!(u, d::HouseholderDeltaNet, r, h, st, m, p, T) = householder_mix!(u, d, r, h, T; trail = true, work = st.pre.buf, st.pre)
+nc_chunk_mixer!(u, ia::IndexedAttention, s, h, st, m, p, T) = indexed_attention!(u, ia, s, h, view(st.pre.pos, 1:T), p, T; work = st.pre.buf, st.pre)
 
 nc_chunk_ffn!(u, f::ReluSqFFN, h, shortcut, st, m, T) =
     relusq_ffn!(u, f, h, view(st.pre.buf.lm_sact, 1:(f.up.M * T)), (y, w, x) -> chunk_matmul!(st.pre, y, w, x, T))

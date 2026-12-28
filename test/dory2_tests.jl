@@ -471,7 +471,8 @@ end
             elseif T == 1
                 A.nc_mixer!(y, a, c, x, (; buf = work, pos), nothing, p0)
             else
-                pre = (; pos, buf = alloc(A.nc_chunk_buffers(a, T, nctx)))
+                # The prefill scratch `nc_chunk_mixer!` reads; the products of T <= COLS_MAX columns leave `packed` unused.
+                pre = (; pos, buf = alloc(A.nc_chunk_buffers(a, T, nctx)), packed = DevArray(zeros(Float16, 1)), parts = 1)
                 A.nc_chunk_mixer!(y, a, c, x, (; pre, buf = work), nothing, p0, T)
             end
 

@@ -17,9 +17,9 @@ function nc_chunk_mixer!(u, a::Attention, c::KVCache, h, st, m, p, T)
     sp = spec(a)
     nq = sp.hd * sp.nh
     length(pre.buf.ia_att) >= nq * T || throw(ArgumentError(lazy"the prefill scratch holds fewer than $T tokens"))
-    y = projected_heads!(pre.buf.ia_y, a, c, u, h, view(pre.pos, 1:T), p, T)
+    y = projected_heads!(pre.buf.ia_y, a, c, u, h, view(pre.pos, 1:T), p, T; pre)
     att = chunk_dense_attention!(view(pre.buf.ia_att, 1:(nq * T)), a, c, st, m, p, T, y, projection_rows(sp); scores = st.buf.ia_scores)
-    return cols_project!(u, a.wo, att, T; ldy = a.wo.M, yoff = 0)
+    return chunk_matmul!(pre, u, a.wo, att, T)
 end
 
 # --- The looped layers and the seams of the loop ---------------------------------------------
@@ -218,18 +218,22 @@ end
 
 # --- A chunk ---------------------------------------------------------------------------------
 # The blocks run on the chunk's `T` positions at once, as `middle!` does on one: `pre.x` holds every position's hidden
-# vector (`n` values each), and the prefill scratch holds `T` columns of each buffer `middle!` names. The FFN's
-# products go through `chunk_matmul!`; the adapter's and the exit's are Float32 column products (`cols_project!`), as
-# the mixers' projections are.
+# vector (`n` values each), and the prefill scratch holds `T` columns of each buffer `middle!` names. Every product goes
+# through `chunk_matmul!`.
 
 chunk_rows(::DoryBlock) = 0
 dory_ffn(f::ReluSqFFN) = f
 dory_ffn(_) = nothing
-chunk_packed(l::DoryLayer, chunk, parts) =
-    maximum(((w, cols, p),) -> matmul_scratch_length(w.fmt, w.K, cols; parts = p), nc_products(dory_ffn(l.op), chunk, parts); init = 0)
-chunk_packed(::Union{LoopBegin, LoopEntry, LoopExit}, chunk, parts) = 0
-few_weights(l::DoryLayer) = nc_few_weights(dory_ffn(l.op))
-few_weights(::Union{LoopBegin, LoopEntry, LoopExit}) = ()
+adapter_weights(::Nothing) = ()
+adapter_weights(c::LoopFiLM) = isnothing(c.adapter) ? () : (c.adapter.down, c.adapter.up)
+# The weights of a layer's products besides its FFN's.
+dory_weights(l::DoryLayer) = (mixer_weights(l.op)..., adapter_weights(l.cond)...)
+chunk_packed(l::DoryLayer, chunk, parts) = products_packed((nc_products(dory_ffn(l.op), chunk, parts)..., map(w -> (w, chunk, parts), dory_weights(l))...))
+chunk_packed(::Union{LoopBegin, LoopEntry}, chunk, parts) = 0
+chunk_packed(e::LoopExit, chunk, parts) = matmul_scratch_length(e.update.fmt, e.update.K, chunk; parts)
+few_weights(l::DoryLayer) = (nc_few_weights(dory_ffn(l.op))..., dory_weights(l)...)
+few_weights(::Union{LoopBegin, LoopEntry}) = ()
+few_weights(e::LoopExit) = (e.update,)
 
 function chunk_buffers(l::DoryLayer, chunk, nctx)
     n = length(l.pre)
@@ -255,9 +259,9 @@ function chunk_condition!(h, u, c::LoopFiLM, st, n, T)
     isnothing(a) && return nothing
     R = a.down.M
     r = view(st.pre.buf.dory_a, 1:(R * T))
-    cols_project!(r, a.down, h, T)
+    chunk_matmul!(st.pre, r, a.down, h, T)
     reshape(r, R, T) .*= a.agate
-    cols_project!(u, a.up, r, T)
+    chunk_matmul!(st.pre, u, a.up, r, T)
     h .+= u
     return nothing
 end
@@ -309,7 +313,7 @@ end
 function chunk_middle!(e::LoopExit, state, st, m, p, T)
     n = m.nembd
     x, s, q = view(st.pre.x, 1:(n * T)), chunk_seam(st, :dory_state, n, T), view(st.pre.o, 1:(n * T))
-    cols_project!(q, e.update, chunk_seam(st, :dory_loopin, n, T), T)
+    chunk_matmul!(st.pre, q, e.update, chunk_seam(st, :dory_loopin, n, T), T)
     S, X, Q = reshape(s, n, T), reshape(x, n, T), reshape(q, n, T)
     S .= S .+ ((S .+ (sigmoid.(Q .+ e.bias) .* e.alpha) .* (X .- S)) .- S) .* e.gate
     e.last && (x .= s)

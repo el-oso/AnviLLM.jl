@@ -156,9 +156,10 @@ end
 # The scratch the output head's own products need beyond the blocks'.
 head_packed(pre, chunk, parts) = 0
 
-# `y[t * ldy + yoff .+ (1:w.M)] = w * x[t * w.K .+ (1:w.K)]` for the chunk's `T` tokens.
+# `y[t * ldy + yoff .+ (1:w.M)] = w * x[t * w.K .+ (1:w.K)]` for the chunk's `T` tokens, with the scratch `pre` (the
+# `packed`, `parts` and `buf` of `PrefillBuffers`).
 # Up to `SHORT_MAX` tokens take the path `product_route` gives (`dflash_product!`, which `stored` goes to).
-chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, x, T; ldy = w.M, yoff = 0, stored = false) =
+chunk_matmul!(pre, y, w::QWeight, x, T; ldy = w.M, yoff = 0, stored = false) =
 if !has_chunk_matmul(get_backend(y))
     cols_project!(y, w, view(x, 1:(w.K * T)), T; ldy, yoff)
 elseif T <= SHORT_MAX
@@ -166,6 +167,11 @@ elseif T <= SHORT_MAX
 else
     matmul!(y, w.data, view(x, 1:(w.K * T)), w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff)
 end
+
+# A product of `T` columns through `chunk_matmul!` with a prompt chunk's scratch `pre`, and through `cols_project!`
+# without one (a decode step).
+chunk_project!(::Nothing, y, w::QWeight, x, T; ldy = w.M, yoff = 0) = cols_project!(y, w, x, T; ldy, yoff)
+chunk_project!(pre, y, w::QWeight, x, T; ldy = w.M, yoff = 0) = chunk_matmul!(pre, y, w, x, T; ldy, yoff)
 
 # A gated block's activations `act.(x, u)`, formed by the product that takes them.
 struct Gated{V, A}

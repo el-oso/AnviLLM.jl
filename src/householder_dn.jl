@@ -179,7 +179,7 @@ end
 end
 
 """
-    householder_mix!(y, d::HouseholderDeltaNet, r::RecurrentState, x, T; trail = T > 1, work) -> y
+    householder_mix!(y, d::HouseholderDeltaNet, r::RecurrentState, x, T; trail = T > 1, work, pre = nothing) -> y
 
 Runs `d` over `T` tokens in order: `x` holds the `T` columns of `n` normalized inputs, `y`
 receives `T` columns of `n` outputs, and `r` becomes the state after the last token. With `trail`
@@ -188,8 +188,10 @@ receives `T` columns of `n` outputs, and `r` becomes the state after the last to
 the L2 norms of queries and keys, the gates, the `r` updates per token in one kernel launch,
 the output times `silu(wgate x)`, the RMS norm of each group of `norm_group` values times `norm`, and `wo`.
 `work` holds the arrays of [`hdn_buffers`](@ref) (a model state's `buf` does, and [`hdn_work`](@ref) allocates them); without it each call allocates its own.
+With `pre`, the `PrefillBuffers` of a prompt chunk, the projections go through `chunk_matmul!`; without it they are
+column products (`cols_project!`).
 """
-function householder_mix!(y::DenseVec{Float32}, d::HouseholderDeltaNet, r::RecurrentState, x::DenseVec{Float32}, T::Integer; trail::Bool = T > 1, work = hdn_work(d, x, T))
+function householder_mix!(y::DenseVec{Float32}, d::HouseholderDeltaNet, r::RecurrentState, x::DenseVec{Float32}, T::Integer; trail::Bool = T > 1, work = hdn_work(d, x, T), pre = nothing)
     S = spec(d)
     H, KH, DK, DV, R = S.heads, S.kheads, S.dk, S.dv, S.r
     n = d.wq.K
@@ -201,7 +203,7 @@ function householder_mix!(y::DenseVec{Float32}, d::HouseholderDeltaNet, r::Recur
     ldy = off.rows
     p = view(work.hdn_proj, 1:(ldy * T))
     for (w, o) in ((d.wq, off.q), (d.wk, off.k), (d.wv, off.v), (d.wgate, off.gate), (d.walpha, off.alpha), (d.wbeta, off.beta))
-        cols_project!(p, w, x, T; ldy, yoff = o)
+        chunk_project!(pre, p, w, x, T; ldy, yoff = o)
     end
     nqk = KH * DK * (1 + R)
     qk = view(work.hdn_qk, 1:(nqk * T))
@@ -226,7 +228,7 @@ function householder_mix!(y::DenseVec{Float32}, d::HouseholderDeltaNet, r::Recur
     )
     rmsnorm!(att, att, nothing, S.eps_norm, S.norm_group)
     reshape(att, H * DV, T) .*= d.norm
-    cols_project!(y, d.wo, att, T; ldy = d.wo.M, yoff = 0)
+    chunk_project!(pre, y, d.wo, att, T)
     return y
 end
 
