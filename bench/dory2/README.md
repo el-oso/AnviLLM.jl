@@ -278,6 +278,50 @@ Q4_K_M agreement runs (prompt and generated tokens over their wall time: 10.7, 6
 plus the load and start measured there.
 
 
+### Tensor-core chunk attention (2026-12-28)
+
+Prompt chunks of more than SHORT_MAX positions over F16 caches attend with `tensor_chunk_attention!` (mma.sync
+m16n8k16). `speed.jl` with `SPEED_CHUNK=512`, per_loop, prompts of 512 and 2048 tokens (`SPEED_PROMPT`), at 8548374
+and at 033f34c, where the same chunks attend with `attention!`:
+
+| case | 033f34c | 8548374 | llama.cpp ub 512 |
+|---|---|---|---|
+| k=1, 512 prompt | 3413.88 | 3901.36 | 4731 |
+| k=1, 2048 prompt | 3205.14 | 4261.05 | 5245 |
+| k=4, 512 prompt | 1561.77 | 1781.14 | 2133 |
+| k=4, 2048 prompt | 1325.72 | 1780.50 | 2230 |
+| decode k=1, 64–127 / 1000–1031 (512 run; 2048 run) | 130.00 / 129.21; 130.43 / 129.07 | 129.79 / 128.63; 130.93 / 129.69 | |
+| decode k=4 (512 run; 2048 run) | 57.41 / 56.72; 57.63 / 54.46 | 57.39 / 56.78; 57.65 / 57.01 | |
+
+Tokens per second. Decode does not take the new kernel. The two runs of one build differ by up to 0.9 % (k = 1 at
+64–127, 129.79 against 130.93 at 8548374); every decode figure at 8548374 is within that of 033f34c's.
+
+Attention in ms per 64 tokens of the 2048-token prompt at k = 1 (CUPTI). 8548374: `CUDA.@profile` around each
+512-position window of one prefill, 6 `tca_kernel!` launches per window. 033f34c: `attention_tokens_kernel!` and
+`attention_combine_kernel!`, each chunk profiled alone. llama.cpp: its flash-attention kernels at ub 512.
+
+| chunk positions | 033f34c | 8548374 | llama.cpp |
+|---|---|---|---|
+| 0–511 | 2.081 | 0.0743 | 0.067 |
+| 512–1023 | 4.298 | 0.1709 | 0.112 |
+| 1024–1535 | 6.580 | 0.2682 | 0.158 |
+| 1536–2047 | 8.877 | 0.3652 | 0.202 |
+
+Over the whole prompt at 8548374, attention is 0.2198 ms per 64 tokens at chunk 512 and 0.2950 at chunk 256 (1.34×);
+all kernels take 15.03 and 15.42 ms per 64 tokens.
+
+Agreement (`bench/cuda/agree.jl`, Q4_K_M, per_loop, `AGREE_UBATCH=512`, `AGREE_CTX=4096`, 256 greedy tokens, on
+speed.jl's 512- and 2048-token prompts through `AGREE_NAMES`), the same at 033f34c and at 8548374:
+
+| k | prompt512 | prompt2048 |
+|---|---|---|
+| 1 | div 10 | all 256 |
+| 4 | all 256 | all 222 |
+
+The two builds generate the same ids in all four runs. At the one divergence (k = 1, prompt512, AnviLLM 1096 against
+llama.cpp 12997) their logits differ by at most 0.0036 (largest logit 17.03); AnviLLM's top two are 0.0037 apart at
+8548374 and 0.0055 at 033f34c, with the same token first. Its Float64 verdict was not run.
+
 ### Fit at 12 GB
 
 Not measured. `anvillm serve MODEL.gguf` without `--ctx` serves 32768 positions (the option's default) and calls no
