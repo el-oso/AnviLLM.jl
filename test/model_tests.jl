@@ -1861,6 +1861,9 @@ end
     attend!(127 - window + 1, 127)
     check(Array(out), 120:127)
     graphs && @test replayed == Array(out)
+    # Several tokens attend the whole window: a span starting inside it is refused.
+    A.batched_attention(DEV_BACKEND) &&
+        @test_throws "several tokens attend from first_position(last, window) = 64, not from first = 65" attend!(65, 127)
     @test all(==(7.0f0), Array(sbuf)[(need + 1):end])
     @info "attention!: largest error / bound" worst[]
 
@@ -1877,8 +1880,11 @@ end
         @test sg.graphs.keys == (A.AttentionWindow(window),)
         key = A.chunk_key(sg.graphs.keys, 0, T, 0)
         @test !isnothing(key) && key == A.chunk_key(sg.graphs.keys, 128 - T, T, 0)
-        differ = 0
+        # A chunk replays when the state holds a recording whose key is the chunk's (`launch_chunk!`).
+        differ = replays = 0
         for p in 0:T:(128 - T)
+            c = sg.graphs.chunks[T]
+            global replays += !isnothing(c.exec) && c.key == A.chunk_key(sg.graphs.keys, p, T, 0)
             toks = Int32.(rand(rng, 0:(V - 1), T))
             lg, ld = devzeros(Float32, V * T), devzeros(Float32, V * T)
             prefill!(sg, m, toks, p; logits = lg)
@@ -1886,7 +1892,7 @@ end
             global differ += Array(lg) != Array(ld)
         end
         @test iszero(differ)
-        @test !isnothing(sg.graphs.chunks[T].exec)
+        @test replays == 128 ÷ T - 1
         @test maximum(abs, Array(sd.logits)) > 1
         release!(sg)
         release!(sd)

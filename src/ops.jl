@@ -2384,7 +2384,7 @@ function attention!(
         if batched_attention(backend) && !mma_attention(backend, W, G, (q, kcache, vcache))
             # The scratch is sized from `first`, the grid from the window.
             first <= first_position(last, window) ||
-                throw(ArgumentError(lazy"positions $first:$last do not cover the window of $window positions ending at $last"))
+                throw(ArgumentError(lazy"several tokens attend from first_position(last, window) = $(first_position(last, window)), not from first = $first"))
             return attention_tokens!(out, q, kcache, vcache, scratch, last_from, last, hd, nh, nkv, ns, window, tokens, qstride, backend)
         end
         if isone(nchunks) || !iszero(qstride % 8) || !mma_attention(backend, W, G, (q, kcache, vcache))
