@@ -42,11 +42,15 @@ AnviLLM.launch_backend(b::CUDABackend) = CUDABackend(; b.prefer_blocks, always_i
 
 # Reduction across the calling lane's `Lphys`-wide segment by warp shuffles, without workgroup memory or
 # barriers: segments never straddle a warp (`Lphys` is at most the reduction width, 32), so XOR with a power of
-# two below `Lphys` pairs lanes of one segment. The sums are added in the generic method's order.
+# two below `Lphys` pairs lanes of one segment. The sums are added in the generic method's order. The shuffles name
+# the segment's lanes, which all reach the call (`tree_reduce!`'s contract), and wait for them, so the result does not
+# depend on how the warp happens to be converged.
 @inline function AnviLLM.tree_reduce!(buf, li, plane, Lphys, acc, ::CUDABackend)
+    first = (CUDA.laneid() - 1) & -Lphys
+    mask = (Lphys == 32 ? 0xffffffff : (UInt32(1) << Lphys) - UInt32(1)) << first
     o = Lphys ÷ 2
     while o >= 1
-        acc += CUDA.shfl_xor_sync(CUDA.active_mask(), acc, o)
+        acc += CUDA.shfl_xor_sync(mask, acc, o)
         o ÷= 2
     end
     return acc
@@ -72,8 +76,9 @@ q6k_segments(L, T) = isone(T) ? prevpow(2, clamp(L ÷ 16, 1, 4)) : 1
 function AnviLLM.mv_schedule(fmt::AnviLLM.Q4KFormat, K, M, nu, backend::CUDABackend)
     s = invoke(AnviLLM.mv_schedule, Tuple{Any, Any, Any, Any, Any}, fmt, K, M, nu, backend)
     isone(nu) || return s
-    sk = AnviLLM.split_segments(M, 2, 1, 4, s.L, 64, AnviLLM.cols_split_lanes(fmt))
-    return (; s..., Lphys = 4, WG = 64, R = 2, SK = min(sk, 2))
+    Lphys, WG, R = 4, 64, 2
+    sk = AnviLLM.split_segments(M, R, 1, Lphys, s.L, WG, AnviLLM.cols_split_lanes(fmt))
+    return (; s..., Lphys, WG, R, SK = min(sk, 2))
 end
 function AnviLLM.mv_schedule(fmt::AnviLLM.Q6KFormat, K, M, nu, backend::CUDABackend)
     s = invoke(AnviLLM.mv_schedule, Tuple{Any, Any, Any, Any, Any}, fmt, K, M, nu, backend)
