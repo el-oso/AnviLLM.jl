@@ -101,7 +101,7 @@ function product_bound(route, tb, dec, backend, xv; parts = 2)
         end
         return e
     elseif tile_products(backend)
-        return tile_bound(tb, xv; backend, parts)
+        return tile_bound(tb, xv; backend, parts, cols = T)
     elseif A.has_chunk_matmul(backend)
         throw(ArgumentError("no bound for `packed_matmul!` of $(nameof(typeof(backend)))"))
     end
@@ -124,7 +124,7 @@ function perturbed_bound(route, tb, backend, X, E; parts = 2)
     size(E) == size(X) || throw(DimensionMismatch("E is $(size(E)), X $(size(X))"))
     spread = abs.(tb.W) * E
     if route !== :cols && tile_products(backend)
-        return tile_bound(tb, X; backend, parts, E) .+ spread
+        return tile_bound(tb, X; backend, parts, E, cols = size(X, 2)) .+ spread
     end
     mags = merge(tb, (; W = abs.(tb.W), Q = abs.(tb.Q), SC = abs.(tb.SC), MN = abs.(tb.MN), D = abs.(tb.D), DM = .-abs.(tb.DM)))
     return product_bound(route, mags, nothing, backend, abs.(X) .+ E; parts) .+ spread
@@ -238,7 +238,7 @@ end
 # (`cld(NP, S)` passes) from zero and then the splits' sums in order. `cols` is the product's column count, on which
 # the split depends. With `E` (`K × T`), the bound of a product of activations within `E` of `X` (each partial sum then
 # within `|W| E` of its value for `X`); with `E` zero, of the activations `X` themselves.
-function tile_bound(tb, X; backend, parts = 2, E = zero(X), cols = size(X, 2))
+function tile_bound(tb, X; backend, cols, parts = 2, E = zero(X))
     (; fmt, K, M) = tb
     T = size(X, 2)
     P = parts

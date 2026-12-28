@@ -1108,7 +1108,7 @@ end
                     @test maximum(err ./ e) >= (route === :tile && nameof(typeof(backend)) === :CUDABackend ? 0.005 : 0.01)
                     # The tile bound of a backend with `mma_tile` can only be compared with a device product there; here it must
                     # at least be finite and positive for the same weight.
-                    route === :tile && T == 4 && name == "q" && @test all(e -> isfinite(e) && e > 0, ProductBound.tile_bound(tb, act; backend))
+                    route === :tile && T == 4 && name == "q" && @test all(e -> isfinite(e) && e > 0, ProductBound.tile_bound(tb, act; backend, cols = T))
                 end
             end
         end

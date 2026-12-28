@@ -438,7 +438,7 @@ end
     # as computed (a Float32 cache); the attention of `attention_head_kernel!`, which every backend but Metal runs for
     # at most `ATTN_CHUNK` positions; then `wo`. Query head h reads key/value head h ÷ (nh ÷ nkv), as llama.cpp's
     # `build_attn` broadcasts them: heads 0 and 1 read key/value head 0, heads 2 and 3 key/value head 1. The paths are
-    # `projected_attention!` and the `NCBlock` mixer's decode step (T = 1) and chunk (T = 8). For at most `SHORT_MAX`
+    # `projected_attention!` and the `NCBlock` mixer's decode step (T = 1) and chunk (T = 8). For at most `COLS_MAX`
     # positions the chunk mixer launches the kernels of `projected_attention!` with the same arguments (its projections,
     # `attention!` in groups of `COLS_MAX` with the same positions, `wo`), so the two paths agree bit for bit.
     n, hd, nh, nkv, p0 = 64, 128, 4, 2, 20

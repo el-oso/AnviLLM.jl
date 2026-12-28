@@ -289,6 +289,8 @@ function AnviLLM.packed_matmul!(y, w, x, pair, xp, fmt, K, M, T, KT, parts, ldy,
         throw(ArgumentError(lazy"the last pass of K = $K holds an odd number of 16-value slices, which the tile product does not read"))
     AnviLLM.mm_pack_kernel!(backend, 256)(xp, x, pair, nothing, T, fmt, Val(K), Val(KT), Val(parts); ndrange = T * KT)
     TN, NB, S = tc_shape(KT, M, T, parts, AnviLLM.multiprocessor_count(backend))
+    S > 1 && CUDA.is_capturing() &&
+        throw(ArgumentError(lazy"a product of $T columns splits K and allocates its scratch per product, which a recording cannot hold"))
     part = S > 1 ? similar(y, Float32, S * M * T) : y
     CUDA.@cuda always_inline = true threads = (TN ÷ 8NB) * 32 blocks = (cld(M, TC_TM), cld(T, TN), S) tc_kernel!(
         y, part, w, xp, fmt, T, ldy, yoff, Val(K), Val(M), Val(KT), Val(parts), Val(TN), Val(NB), Val(S)

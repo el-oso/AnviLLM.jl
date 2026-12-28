@@ -210,7 +210,7 @@ end
     # tensor-operation kernels (several tokens) read the values rounded to `Float16`.
     r16(x) = Float32.(Float16.(x))
     mma = AnviLLM.has_mma_tile(DEV_BACKEND)
-    tensor = nameof(typeof(DEV_BACKEND)) === :MetalBackend
+    tensor = nameof(typeof(DEV_BACKEND)) === :MetalBackend && AnviLLM.has_chunk_matmul(DEV_BACKEND)
     fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat(), F8E4M3Format())
     for (kf, vf) in (((f, f) for f in fmts)..., (Q8_0Format(), Q4_0Format()))
         (kb, kv), (vb, vv) = stored(kf), stored(vf)

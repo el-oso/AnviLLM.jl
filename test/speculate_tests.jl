@@ -154,7 +154,6 @@ end
     γ(k) = k * u / (1 - k * u)
     st = ModelState(m, DevArray; nctx = 128, chunk = AnviLLM.SHORT_MAX)
     backend = get_backend(st.logits)
-    mma = AnviLLM.has_mma_tile(backend) && AnviLLM.default_reduction_width(backend) == 32
     tb = ProductBound.weight_tables(m.output.w)
     @test maximum(abs, tb.W .- W) <= 1.0e-12 * maximum(abs, W)
     @test all(T -> isnothing(AnviLLM.measured_route(m.output.w, T, backend)), 1:AnviLLM.SHORT_MAX)
@@ -168,9 +167,9 @@ end
         h = reshape(Float64.(Array(st.pre.h)[1:(n * T)]), n, T)
         @test all(abs.(got .- W * h) .<= γ(n + 4) .* (abs.(W) * abs.(h)))
         @test got[:, T] == Array(st.logits)
-        # A backend's own `packed_matmul!` (`has_chunk_matmul` without `mma_tile`) has no documented order of
-        # operations, so no bound exists for its tile product.
-        if mma || !AnviLLM.has_chunk_matmul(backend)
+        # A backend with `has_chunk_matmul` but without a tile bound (`tile_products`) runs `:tile` as its own
+        # `packed_matmul!`, whose matrix operation has no documented order of operations.
+        if !AnviLLM.has_chunk_matmul(backend) || ProductBound.tile_products(backend)
             y = devzeros(Float32, V * T)
             scratch = (; packed = st.pre.packed, act = nothing, few = nothing)
             AnviLLM.dflash_product!(y, m.output.w, view(st.pre.h, 1:(n * T)), T, scratch; parts = st.pre.parts, prefer = :tile)

@@ -418,7 +418,8 @@ end
     # affine combination) relative to `(|α q| + |β|) |x|`, plus the reference's own rounding of `α` (`Wd`).
     function rows_v(tb, x, tile, P)
         xz, xe = [v.z for v in x], [v.e for v in x]
-        tile && return V.(tb.W * xz, vec(PB.tile_bound(tb, reshape(xz, :, 1); backend = DEV_BACKEND, parts = P, E = reshape(xe, :, 1))) .+ abs.(tb.W) * xe)
+        # `tile` only with `mma_tile`, whose tile bound does not depend on the product's column count.
+        tile && return V.(tb.W * xz, vec(PB.tile_bound(tb, reshape(xz, :, 1); backend = DEV_BACKEND, parts = P, E = reshape(xe, :, 1), cols = 1)) .+ abs.(tb.W) * xe)
         mag = tb.Wd ./ PB.U32
         return V.(tb.W * xz, tb.Wd * abs.(xz) .+ abs.(tb.W) * xe .+ tb.Wd * xe .+ γ(tb.K + 5) .* (mag * (abs.(xz) .+ xe)))
     end
@@ -508,13 +509,13 @@ end
     gamma = Array(mix.norm)
     eps = Float64(m.eps)
     # Each row's product with `x` (`V`s) on `route`: dot products of `K` terms in `Float32` (`:cols`, and the decode
-    # launches), or the tile multiplies of `P` `Float16` parts, within `tile_bound` of the product of the computed
-    # activations and `|W| e` more.
-    function rows_v(tb, x, route, P)
+    # launches), or the tile multiplies of `P` `Float16` parts of a product of `cols` columns, within `tile_bound` of
+    # the product of the computed activations and `|W| e` more.
+    function rows_v(tb, x, route, P, cols)
         route === :tile || route === :cols || error("no bound for a $(nameof(typeof(tb.fmt))) product on :$route")
         route === :cols && return [dot_v(val.(tb.W[r, :]), x) for r in axes(tb.W, 1)]
         xz, xe = [v.z for v in x], [v.e for v in x]
-        return V.(tb.W * xz, vec(PB.tile_bound(tb, reshape(xz, :, 1); backend = DEV_BACKEND, parts = P, E = reshape(xe, :, 1))) .+ abs.(tb.W) * xe)
+        return V.(tb.W * xz, vec(PB.tile_bound(tb, reshape(xz, :, 1); backend = DEV_BACKEND, parts = P, E = reshape(xe, :, 1), cols)) .+ abs.(tb.W) * xe)
     end
     # One token's steps: the previous sublayer's output `o` joins each stream `s` times `2 sigmoid(injp[s])`; each
     # stream's RMS norm times its weight (`xn`); `down xn` over `S`, whose first `rank` values pass through SiLU (`act`)
@@ -544,7 +545,7 @@ end
         end
         return nothing
     end
-    decode = (down = (:cols, 2), up = (:cols, 2))
+    decode = (down = (:cols, 2, 1), up = (:cols, 2, 1))
     for T in (1, 5, 16)
         x = randn(rng, Float32, C, T)
         o = randn(rng, Float32, n, T)
@@ -554,12 +555,12 @@ end
         copyto!(pre.o, 1, DevArray(vec(o)), 1, n * T)
         copyto!(pre.buf.hc_inj, 1, DevArray(vec(injp)), 1, S * T)
         # The route of each product as `dflash_product!` records it; `matvec_cols!` (`:cols`) where it runs none.
-        recs = Dict{Int, Tuple{Symbol, Int}}()
-        PB.with_product_hook((y, w, x, T, route, pair, ldy, yoff, parts) -> (recs[w.M] = (route, parts))) do
+        recs = Dict{Int, Tuple{Symbol, Int, Int}}()
+        PB.with_product_hook((y, w, x, T, route, pair, ldy, yoff, parts) -> (recs[w.M] = (route, parts, T))) do
             A.hc_combine_core!(pre.x, pre.o, pre.buf, prev, T)
             A.hc_pre_core!(pre.x, pre.h, pre.buf, m.eps, mix, T, A.chunk_products(pre, T))
         end
-        routes = (down = get(recs, mix.down.M, (:cols, 2)), up = get(recs, mix.up.M, (:cols, 2)))
+        routes = (down = get(recs, mix.down.M, (:cols, 2, T)), up = get(recs, mix.up.M, (:cols, 2, T)))
         T == 16 && @info "routes of the junction's products at T = 16" routes
         xs, h = reshape(Array(view(pre.x, 1:(C * T))), C, T), reshape(Array(view(pre.h, 1:(n * T))), n, T)
         inj = reshape(Array(view(pre.buf.hc_inj, 1:(ninject * T))), ninject, T)
@@ -692,7 +693,8 @@ end
     # Float16 part, and every product and partial sum a multiple of 2^-10 below 2^12 for K <= 1024, exact in Float32 in
     # any order and under any rounding; so the product is the exact one bit for bit. The column counts take every tile
     # shape `tc_shape` gives (8, 16, 32, 64 and 128 tokens, a partial last tile), K = 1024 at more than SHORT_MAX columns a
-    # split K, and M = 37 a partial row tile; `y` is strided, and the values between its columns stay as they were.
+    # split K, K = 96 and 160 a last pass shorter than the others, and M = 37 a partial row tile; `y` is strided, and the
+    # values between its columns stay as they were.
     function q8(q)
         K, M = size(q)
         raw = UInt8[]
@@ -702,7 +704,7 @@ end
         return DevArray(raw), Float64.(permutedims(q)) ./ 64
     end
     splits = Set{Int}()
-    for (K, M) in ((256, 64), (1024, 37)), T in (1, 5, 9, 16, 17, 40, 70, 150), parts in (1, 2)
+    for (K, M) in ((256, 64), (1024, 37), (96, 64), (160, 37)), T in (1, 5, 9, 16, 17, 40, 70, 150), parts in (1, 2)
         w, Wd = q8(rand(rng, Int8(-3):Int8(3), K, M))
         x = Float32.(rand(rng, -1023:1023, K * T)) ./ 16
         ldy, yoff = M + 5, 3
@@ -717,6 +719,9 @@ end
         push!(splits, last(ext.tc_shape(A.mm_packed_length(Q8_0Format(), K, parts), M, T, parts, A.multiprocessor_count(DEV_BACKEND))))
     end
     @test maximum(splits) > 1
+    # The packed activations must start on a 16-byte boundary.
+    xp = DevArray(zeros(Float16, A.matmul_scratch_length(Q8_0Format(), 256, 17) + 1))
+    @test_throws "16-byte boundary" A.matmul!(devzeros(Float32, 64 * 17), q8(rand(rng, Int8(-3):Int8(3), 256, 64))[1], devzeros(Float32, 256 * 17), Q8_0Format(), 256, 64; packed = view(xp, 2:length(xp)))
 
     # Random Q4_K and Q6_K weights and activations: within `tile_bound` (`product_bound` of `:tile`) of the Float64
     # product, at 16 columns and at 40 (a split K), with one and two parts.
