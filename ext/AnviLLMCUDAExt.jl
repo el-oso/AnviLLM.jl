@@ -72,14 +72,19 @@ function AnviLLM.cols_schedule(fmt::AnviLLM.Q6KFormat, K, M, T, ::CUDABackend)
 end
 q6k_segments(L, T) = isone(T) ? prevpow(2, clamp(L ÷ 16, 1, 4)) : 1
 
-# One slot (`mv_id!`): the same schedules at one column, Q4_K with 4 lanes per row in place of 8.
+# One slot (`mv_id!`): the same schedules at one column, Q4_K with 4 lanes per row in place of 8, and 4 rows per
+# lane in one segment where that still leaves 4 workgroups per multiprocessor (3072→12288: 58.6 µs against 67.9
+# with 2 rows; with fewer workgroups 4 rows lose, 3072→3072: 26.9 against 20.5).
 function AnviLLM.mv_schedule(fmt::AnviLLM.Q4KFormat, K, M, nu, backend::CUDABackend)
     s = invoke(AnviLLM.mv_schedule, Tuple{Any, Any, Any, Any, Any}, fmt, K, M, nu, backend)
     isone(nu) || return s
-    Lphys, WG, R = 4, 64, 2
+    Lphys, WG = 4, 64
+    cld(M, WG ÷ Lphys * 4) >= 4 * multiprocessors() && return (; s..., Lphys, WG, R = 4, SK = 1)
+    R = 2
     sk = AnviLLM.split_segments(M, R, 1, Lphys, s.L, WG, AnviLLM.cols_split_lanes(fmt))
     return (; s..., Lphys, WG, R, SK = min(sk, 2))
 end
+multiprocessors() = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
 function AnviLLM.mv_schedule(fmt::AnviLLM.Q6KFormat, K, M, nu, backend::CUDABackend)
     s = invoke(AnviLLM.mv_schedule, Tuple{Any, Any, Any, Any, Any}, fmt, K, M, nu, backend)
     isone(nu) || return s
