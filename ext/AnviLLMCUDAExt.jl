@@ -28,4 +28,33 @@ AnviLLM.workgroup_memory_bytes(::CUDABackend) = 49152
 # memory, and a product runs several times slower (`mv_cols!` of 8 columns about 10 times).
 AnviLLM.launch_backend(b::CUDABackend) = CUDABackend(; b.prefer_blocks, always_inline = true, b.fastmath, b.rdc)
 
+# Q4_K and Q6_K product schedules from a sweep on an RTX 4070 (sm_89) over workgroup size, lanes per row,
+# rows per lane and segments per row, at dory2's shapes (K = 3072 or 12288, M = 1536 to 131072) with the
+# weights read from memory. Q4_K keeps the generic lanes and rows (4 lanes, 2 rows, 64 threads); more than
+# 2 segments per row lose at one column and more than one at several (3072→3072, 8 columns: 88 µs with
+# one segment, 198 with the generic 4). Q6_K takes 16 lanes and 2 rows in 64 threads, with 4 segments at one
+# column (12288→3072: 70 µs against 80 to 96 with the generic schedules).
+function AnviLLM.cols_schedule(fmt::AnviLLM.Q4KFormat, K, M, T, backend::CUDABackend)
+    s = invoke(AnviLLM.cols_schedule, Tuple{Any, Any, Any, Any, Any}, fmt, K, M, T, backend)
+    return (; s..., SK = min(s.SK, isone(T) ? 2 : 1))
+end
+function AnviLLM.cols_schedule(fmt::AnviLLM.Q6KFormat, K, M, T, ::CUDABackend)
+    L = AnviLLM.chunks_per_block(fmt) * (K ÷ AnviLLM.block_elems(fmt))
+    return (; L, Lphys = 16, WG = 64, R = 2, SK = q6k_segments(L, T))
+end
+q6k_segments(L, T) = isone(T) ? prevpow(2, clamp(L ÷ 16, 1, 4)) : 1
+
+# One slot (`mv_id!`): the same schedules at one column, Q4_K with 4 lanes per row in place of 8.
+function AnviLLM.mv_schedule(fmt::AnviLLM.Q4KFormat, K, M, nu, backend::CUDABackend)
+    s = invoke(AnviLLM.mv_schedule, Tuple{Any, Any, Any, Any, Any}, fmt, K, M, nu, backend)
+    isone(nu) || return s
+    sk = AnviLLM.split_segments(M, 2, 1, 4, s.L, 64, AnviLLM.cols_split_lanes(fmt))
+    return (; s..., Lphys = 4, WG = 64, R = 2, SK = min(sk, 2))
+end
+function AnviLLM.mv_schedule(fmt::AnviLLM.Q6KFormat, K, M, nu, backend::CUDABackend)
+    s = invoke(AnviLLM.mv_schedule, Tuple{Any, Any, Any, Any, Any}, fmt, K, M, nu, backend)
+    isone(nu) || return s
+    return (; s..., Lphys = 16, WG = 64, R = 2, SK = q6k_segments(s.L, 1))
+end
+
 end
