@@ -191,7 +191,7 @@ end
     end
 end
 
-@testitem "tensor_chunk_attention takes dory2's shape with Float16 caches at parts 1 and 2; its method refuses a recording, a misaligned query and a cache too short" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+@testitem "tensor_chunk_attention takes dory2's shape with Float16 caches at parts 1 and 2 and block caches at parts 1; its method refuses a recording, a misaligned query, a cache too short and block caches without an overflow flag" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
     using AnviLLM, CUDA, GGUFForge
     using AnviLLM: tensor_chunk_attention, tensor_chunk_attention!, BlockRows, kv_row_bytes
     hd, nh, nkv, ns, T = 128, 24, 8, 128, 32
@@ -203,6 +203,8 @@ end
     @test tensor_chunk_attention(DEV_BACKEND, kc, vc, 0, hd, nh, nkv, 2)
     @test !tensor_chunk_attention(DEV_BACKEND, kc, vc, 512, hd, nh, nkv, 1)
     @test !tensor_chunk_attention(DEV_BACKEND, devzeros(Float16, 256 * nkv * ns), devzeros(Float16, 256 * nkv * ns), 0, 256, nh, nkv, 1)
+    @test tensor_chunk_attention(DEV_BACKEND, q8, q8, 0, hd, nh, nkv, 1)
+    @test tensor_chunk_attention(DEV_BACKEND, kc, q8, 0, hd, nh, nkv, 1)
     @test !tensor_chunk_attention(DEV_BACKEND, q8, q8, 0, hd, nh, nkv, 2)
     @test !tensor_chunk_attention(DEV_BACKEND, f32, f32, 0, hd, nh, nkv, 1)
     @test !tensor_chunk_attention(DEV_BACKEND, kc, q8, 0, hd, nh, nkv, 2)
@@ -212,4 +214,137 @@ end
     @test_throws "a recording cannot hold its host positions" CUDA.capture(() -> tensor_chunk_attention!(out, y, R, 0, kc, vc, 0, hd, nh, nkv, 1, DEV_BACKEND))
     @test_throws "y must start on a 16-byte boundary" tensor_chunk_attention!(out, view(y, 2:(R * T + 1)), R, 0, kc, vc, 0, hd, nh, nkv, 1, DEV_BACKEND)
     @test_throws "a cache of 128 slots cannot hold the 129 positions 32 tokens from 97 attend" tensor_chunk_attention!(out, y, R, 0, kc, vc, ns - T + 1, hd, nh, nkv, 1, DEV_BACKEND)
+    @test_throws "block-format caches (AnviLLM.Q8_0Format(), AnviLLM.Q8_0Format()) need an overflow flag" tensor_chunk_attention!(out, y, R, 0, q8, q8, 0, hd, nh, nkv, 1, DEV_BACKEND)
+end
+
+@testitem "tensor_chunk_attention! over block-format caches at parts 1 is within attend_tc_v of the Float64 attention over the values they hold" setup = [Dev, TCBound, AttnRef] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, GGUFForge, Random
+    using AnviLLM: tensor_chunk_attention!, BlockRows, quantize_kv_row!, kv_row_bytes
+    rng = Xoshiro(77)
+    blocks(f, hd, n) = BlockRows(f, DevArray(reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, randn(rng, Float32, hd)) for _ in 1:n])))
+    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat(), F8E4M3Format())
+    ratios = Dict{Any, Float64}()
+    for (kf, vf) in (((f, f) for f in fmts)..., (Q8_0Format(), Q4_0Format())),
+            (hd, nh, nkv) in ((128, 24, 8), (64, 12, 2)), T in (31, 100), p0 in (0, 63, 1000)
+        ns = cld(p0 + T, 64) * 64
+        R = hd * nh + 16
+        kc, vc = blocks(kf, hd, nkv * ns), blocks(vf, hd, nkv * ns)
+        y = tc_queries(rng, R, T)
+        out = devfill(NaN32, hd * nh * T)
+        flag = devzeros(UInt32, 1)
+        tensor_chunk_attention!(out, DevArray(y), R, 0, kc, vc, p0, hd, nh, nkv, 1, DEV_BACKEND; overflow = flag)
+        @test iszero(only(Array(flag)))
+        got = reshape(Array(out), hd, nh, T)
+        r, ok = tc_rows_within(got, y, R, held_values(kc), held_values(vc), p0, hd, nh, nkv; tokens = 0:(T - 1), heads = 0:(nh - 1), kvexact = false)
+        @test ok
+        ratios[(kf, vf)] = max(get(ratios, (kf, vf), 0.0), r)
+    end
+    for (pair, r) in ratios
+        @info "tensor_chunk_attention!, block caches: worst error ÷ bound" pair r
+    end
+end
+
+@testitem "tensor_chunk_attention! over block-format caches at position 4096 (64 key tiles per row) is within attend_tc_v" setup = [Dev, TCBound, AttnRef] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, GGUFForge, Random
+    using AnviLLM: tensor_chunk_attention!, BlockRows, quantize_kv_row!, kv_row_bytes
+    rng = Xoshiro(78)
+    hd, nh, nkv, ns, T = 128, 24, 8, 4096, 64
+    p0 = ns - T
+    R = hd * nh + 16
+    blocks(f) = BlockRows(f, DevArray(reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, randn(rng, Float32, hd)) for _ in 1:(nkv * ns)])))
+    fmts = (Q8_0Format(), Q4_0Format(), Q4_1Format(), Q5_0Format(), Q5_1Format(), IQ4_NLFormat(), F8E4M3Format())
+    for (kf, vf) in (((f, f) for f in fmts)..., (Q8_0Format(), Q4_0Format()))
+        kc, vc = blocks(kf), blocks(vf)
+        y = tc_queries(rng, R, T)
+        out = devfill(NaN32, hd * nh * T)
+        tensor_chunk_attention!(out, DevArray(y), R, 0, kc, vc, p0, hd, nh, nkv, 1, DEV_BACKEND; overflow = devzeros(UInt32, 1))
+        r, ok = tc_rows_within(reshape(Array(out), hd, nh, T), y, R, held_values(kc), held_values(vc), p0, hd, nh, nkv; tokens = 0:(T - 1), heads = [0:2; 21:23], kvexact = false)
+        @test ok
+        @info "tensor_chunk_attention! over block caches at position 4096: worst error ÷ bound" kf vf r
+    end
+end
+
+@testitem "F8E4M3 values decode to at most 448 in magnitude, inside the Float16 range" begin
+    using AnviLLM
+    vals = [AnviLLM.f8_e4m3_decode(b) for b in 0x00:0xff]
+    @test count(isnan, vals) == 2
+    @test maximum(abs, filter(!isnan, vals)) == 448
+end
+
+@testitem "tensor_chunk_attention! flags a block-format value past the Float16 range at an attended position, and only there" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, GGUFForge, Random
+    using AnviLLM: tensor_chunk_attention!, BlockRows, quantize_kv_row!, kv_row_bytes
+    rng = Xoshiro(79)
+    hd, nh, nkv, T, p0 = 128, 24, 8, 31, 40
+    ns = 128
+    R = hd * nh + 16
+    G = nh ÷ nkv
+    rows(f) = reduce(vcat, [quantize_kv_row!(zeros(UInt8, kv_row_bytes(f, hd)), f, randn(rng, Float32, hd)) for _ in 1:(nkv * ns)])
+    # Block 0 (dimensions 0:31) of key/value head 0 at position `pos` replaced by a scale and every code: Q8_0 is the
+    # Float16 scale then 32 Int8 codes, Q4_0 the scale then 16 bytes of two 4-bit codes (value (q - 8) × scale).
+    function plant!(bytes, f, pos, scale, code)
+        o = pos * nkv * kv_row_bytes(f, hd)
+        b = [reinterpret(UInt8, [Float16(scale)]); f isa Q8_0Format ? fill(reinterpret(UInt8, Int8(code)), 32) : fill(UInt8((code + 8) * 0x11), 16)]
+        bytes[o .+ eachindex(b)] = b
+        return bytes
+    end
+    y = DevArray(randn(rng, Float32, R * T) ./ 8)
+    function run(f, side, pos, scale, code)
+        planted = plant!(rows(f), f, pos, scale, code)
+        kc, vc = (BlockRows(f, DevArray(side == s ? planted : rows(f))) for s in (:k, :v))
+        out = devfill(NaN32, hd * nh * T)
+        flag = devzeros(UInt32, 1)
+        tensor_chunk_attention!(out, y, R, 0, kc, vc, p0, hd, nh, nkv, 1, DEV_BACKEND; overflow = flag)
+        return !iszero(only(Array(flag))), reshape(Array(out), hd, nh, T)
+    end
+    # 516 × 127 = 65532 and 8192 × -8 = -65536 round to ±Inf in Float16; 515.5 × 127 = 65468.5 rounds to 65472. The
+    # last token's position p0 + T - 1 is masked for every row but the last.
+    for side in (:k, :v), pos in (0, p0 + 7, p0 + T - 1)
+        @test first(run(Q8_0Format(), side, pos, 516, 127))
+        @test first(run(Q4_0Format(), side, pos, 8192, -8))
+        @test !first(run(Q8_0Format(), side, pos, 515.5, 127))
+    end
+    # Positions past the chunk are read for keys (to the end of their tile) and masked, and never for values.
+    for side in (:k, :v), pos in (p0 + T, p0 + T + 20, ns - 1)
+        @test !first(run(Q8_0Format(), side, pos, 516, 127))
+    end
+    # A NaN scale is not an overflow: it poisons the rows that attend its position, in the heads of its key/value head,
+    # as it does exact attention.
+    pos = p0 + 7
+    flagged, got = run(Q8_0Format(), :k, pos, NaN, 1)
+    @test !flagged
+    @test all(isnan(got[d, h + 1, t + 1]) == (h ÷ G == 0 && p0 + t >= pos) for d in 1:hd, h in 0:(nh - 1), t in 0:(T - 1))
+end
+
+@testitem "prefill! over Q8_0 caches throws for a cached key past the Float16 range, resets, and then prefills" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, GGUFForge
+    using AnviLLM: kv_row_bytes, KVCache
+    f = read_gguf(AnviLLM.dory2_synthetic(seed = 7))
+    m = load_model(f, DevArray; warm = false, loop_kv = :per_loop)
+    st = ModelState(m, DevArray; nctx = 64, chunk = 64, prefill_parts = 1, cache_k = Q8_0Format(), cache_v = Q8_0Format())
+    prompt = mod.(11 .* (1:20) .+ 5, 512)
+    prefill!(st, m, prompt)
+    # The first attention layer's key at position 5, key/value head 0, dimensions 0:31: scale 516, codes 127.
+    c = first(s for kind in st.states for layer in kind for s in layer if s isa KVCache)
+    nkv = length(c.k.data) ÷ (c.nslots * kv_row_bytes(Q8_0Format(), 64))
+    o = 5 * nkv * kv_row_bytes(Q8_0Format(), 64)
+    copyto!(c.k.data, o + 1, [reinterpret(UInt8, [Float16(516)]); fill(0x7f, 32)], 1, 34)
+    @test_throws "a key or value in the block-format KV cache is past the Float16 range" prefill!(st, m, prompt, 20)
+    @test iszero(only(Array(st.pre.buf.tc_overflow)))
+    # Position 5 is written again from the prompt, on a state whose recurrent layers start over.
+    logits = Array(prefill!(AnviLLM.reset!(st), m, prompt))
+    @test all(isfinite, logits)
+    release!(st)
+    release!(m)
+end
+
+@testitem "on CUDA, prompt chunks over block caches take the overflow flag and no chunk_attention! staging" setup = [Dev, RandomGlimmer] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, GGUFForge, Random
+    m = load_model(random_glimmer(MersenneTwister(13)), DevArray; warm = false, nctx = 256)
+    st = ModelState(m, DevArray; nctx = 256, chunk = 64, prefill_parts = 1, cache_k = Q8_0Format(), cache_v = Q4_0Format())
+    @test haskey(st.pre.buf, :tc_overflow)
+    @test !any(k -> haskey(st.pre.buf, k), (:stage_k, :stage_v, :stage_acc))
+    @test all(isfinite, Array(prefill!(st, m, collect(0:99) .% m.embed.M)))
+    release!(st)
+    release!(m)
 end

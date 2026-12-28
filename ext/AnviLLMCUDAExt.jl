@@ -376,7 +376,7 @@ end
     end
     return pl, ch
 end
-@inline function tca_loads(c, fmt, kt, li, kvh, cap, ::Val{HD}, ::Val{NKV}, ::Val{NT}, vt::Val{VT}) where {HD, NKV, NT, VT}
+@inline function tca_loads(c, fmt, kt, li, kvh, cap, last, flag, ::Val{HD}, ::Val{NKV}, ::Val{NT}, vt::Val{VT}) where {HD, NKV, NT, VT}
     NK8 = Int32(TCA_BC * (HD ÷ 8))
     return ntuple(Val(cld(TCA_BC * (HD ÷ 8), NT))) do r
         i = Int32(li - 1 + (r - 1) * NT)
@@ -385,10 +385,22 @@ end
         x = if i < NK8
             AnviLLM.cache_load8(c, fmt, Int((pos * Int32(NKV) + kvh) * Int32(HD) + 8ch))
         else
-            ntuple(_ -> zero(Float16), Val(8))
+            # The load's own type (Float32 for a block format): a union of the two tuples spills.
+            ntuple(_ -> isnothing(fmt) ? zero(Float16) : 0.0f0, Val(8))
         end
-        map(Float16, x)
+        h = map(Float16, x)
+        tca_overflow!(flag, fmt, h, x, (i < NK8) & (kt * Int32(TCA_BC) + pl <= last))
+        h
     end
+end
+
+# Sets `flag[1]` when a dequantized value of an attended position (`keep`) is finite but past the Float16 range, where
+# it would enter the multiplies as Inf. A Float16 cache's values are Float16 already, and F8E4M3's decode to at most
+# 448 in magnitude (code 0x7E is the Float16 1.75 scaled by 2^8; 0x7F is NaN), so neither can overflow.
+@inline tca_overflow!(flag, ::Union{Nothing, AnviLLM.F8E4M3Format}, h, x, keep) = nothing
+@inline function tca_overflow!(flag, fmt, h, x, keep)
+    keep & any(map((a, b) -> isinf(a) & isfinite(b), h, x)) && (flag[1] = UInt32(1))
+    return nothing
 end
 
 @inline function tca_stores!(p, loads::NTuple{NL}, li, ::Val{HD}, ::Val{NT}, vt::Val{VT}) where {NL, HD, NT, VT}
@@ -409,7 +421,7 @@ end
     return nothing
 end
 
-function tca_kernel!(att, y, kc, vc, kfmt, vfmt, R, qo, p0, T, ns, ::Val{HD}, ::Val{NKV}, ::Val{G}, ::Val{NTG}, ::Val{P}) where {HD, NKV, G, NTG, P}
+function tca_kernel!(att, y, kc, vc, kfmt, vfmt, flag, R, qo, p0, T, ns, ::Val{HD}, ::Val{NKV}, ::Val{G}, ::Val{NTG}, ::Val{P}) where {HD, NKV, G, NTG, P}
     KST = tca_kstride(HD)
     NT = 32 * G * NTG
     li = Int(CUDA.threadIdx().x)
@@ -447,8 +459,8 @@ function tca_kernel!(att, y, kc, vc, kfmt, vfmt, R, qo, p0, T, ns, ::Val{HD}, ::
     # by a zero weight, so it must be finite, and values are clamped to the block's last key.
     kcap, vcap = Int32(ns - 1), Int32(lastkey)
     kvh32 = Int32(kvh)
-    ldk(kt) = tca_loads(kc, kfmt, Int32(kt), li, kvh32, kcap, Val(HD), Val(NKV), Val(NT), Val(false))
-    ldv(kt) = tca_loads(vc, vfmt, Int32(kt), li, kvh32, vcap, Val(HD), Val(NKV), Val(NT), Val(true))
+    ldk(kt) = tca_loads(kc, kfmt, Int32(kt), li, kvh32, kcap, vcap, flag, Val(HD), Val(NKV), Val(NT), Val(false))
+    ldv(kt) = tca_loads(vc, vfmt, Int32(kt), li, kvh32, vcap, vcap, flag, Val(HD), Val(NKV), Val(NT), Val(true))
     for kt in 0:(ntiles - 1)
         # Each tile is loaded, stored and multiplied in turn: holding the next tile's loads in registers through the
         # multiplies spills them on sm_89.
@@ -535,12 +547,19 @@ function AnviLLM.tensor_chunk_attention(::CUDABackend, kcache, vcache, window, h
     iszero(window) && hd in (64, 128) && nkv > 0 && iszero(nh % nkv) || return false
     G = nh ÷ nkv
     32 * G * tca_groups(G) <= 1024 || return false
-    return parts in (1, 2) && kcache isa AnviLLM.DenseVec{Float16} && vcache isa AnviLLM.DenseVec{Float16}
+    return parts in (1, 2) && tca_cache(kcache, parts) && tca_cache(vcache, parts)
 end
+# Float16 caches at one or two parts; block-format caches at one part (their values enter the multiplies as one
+# Float16 part each).
+tca_cache(c, parts) = c isa AnviLLM.DenseVec{Float16} || parts == 1 && c isa AnviLLM.BlockRows{<:AnviLLM.KVBlockFormat, <:AnviLLM.DenseVec{UInt8}}
+# Whether a cache's dequantized values can leave the Float16 range, so that the kernel needs an overflow flag.
+tca_may_overflow(c) = !isnothing(AnviLLM.cache_block_format(c)) && !(AnviLLM.cache_block_format(c) isa AnviLLM.F8E4M3Format)
 
-function AnviLLM.tensor_chunk_attention!(out::AnviLLM.DenseVec{Float32}, y::AnviLLM.DenseVec{Float32}, R, qo, kcache, vcache, p0, hd, nh, nkv, parts, backend::CUDABackend)
+AnviLLM.tensor_chunk_overflow(::CUDABackend) = true
+
+function AnviLLM.tensor_chunk_attention!(out::AnviLLM.DenseVec{Float32}, y::AnviLLM.DenseVec{Float32}, R, qo, kcache, vcache, p0, hd, nh, nkv, parts, backend::CUDABackend; overflow = nothing)
     AnviLLM.tensor_chunk_attention(backend, kcache, vcache, 0, hd, nh, nkv, parts) ||
-        throw(ArgumentError(lazy"tensor_chunk_attention! takes window 0, hd 64 or 128, nkv > 0 key/value heads that divide the nh query heads into groups of at most 32 (one warp per query head of a block of at most 1024 threads), and Float16 caches at parts 1 or 2; got hd $hd, nh $nh, nkv $nkv, parts $parts, caches $(typeof(kcache)) and $(typeof(vcache))"))
+        throw(ArgumentError(lazy"tensor_chunk_attention! takes window 0, hd 64 or 128, nkv > 0 key/value heads that divide the nh query heads into groups of at most 32 (one warp per query head of a block of at most 1024 threads), and Float16 caches at parts 1 or 2 or block-format caches at parts 1; got hd $hd, nh $nh, nkv $nkv, parts $parts, caches $(typeof(kcache)) and $(typeof(vcache))"))
     T, rem = divrem(length(out), hd * nh)
     iszero(rem) || throw(DimensionMismatch(lazy"out has $(length(out)) values, not a whole number of tokens of hd * nh = $(hd * nh)"))
     length(y) >= (T - 1) * R + qo + hd * nh || throw(DimensionMismatch(lazy"y has $(length(y)) values, too few for $T tokens of R = $R"))
@@ -554,13 +573,17 @@ function AnviLLM.tensor_chunk_attention!(out::AnviLLM.DenseVec{Float32}, y::Anvi
         throw(ArgumentError(lazy"the queries are read 8 at a time: R = $R and qo = $qo must be multiples of 8 and y must start on a 16-byte boundary"))
     all(c -> iszero(UInt(pointer(AnviLLM.cache_data(c))) % 16), (kcache, vcache)) ||
         throw(ArgumentError("the caches must start on 16-byte boundaries"))
+    isnothing(overflow) && (tca_may_overflow(kcache) || tca_may_overflow(vcache)) &&
+        throw(ArgumentError(lazy"block-format caches ($(AnviLLM.cache_block_format(kcache)), $(AnviLLM.cache_block_format(vcache))) need an overflow flag"))
+    isnothing(overflow) || overflow isa AnviLLM.DenseVec{UInt32} && length(overflow) >= 1 ||
+        throw(ArgumentError(lazy"overflow must be a vector of at least one UInt32, got $(typeof(overflow))"))
     CUDA.is_capturing() && throw(ArgumentError(lazy"tensor_chunk_attention! of $T tokens is launched directly; a recording cannot hold its host positions"))
     iszero(T) && return out
     G = nh ÷ nkv
     NTG = tca_groups(G)
     CUDA.@cuda always_inline = true threads = 32G * NTG blocks = (nkv, cld(T, 16NTG)) tca_kernel!(
         out, y, AnviLLM.cache_data(kcache), AnviLLM.cache_data(vcache), AnviLLM.cache_block_format(kcache), AnviLLM.cache_block_format(vcache),
-        Int(R), Int(qo), Int(p0), T, ns, Val(Int(hd)), Val(Int(nkv)), Val(G), Val(NTG), Val(Int(parts)),
+        overflow, Int(R), Int(qo), Int(p0), T, ns, Val(Int(hd)), Val(Int(nkv)), Val(G), Val(NTG), Val(Int(parts)),
     )
     return out
 end

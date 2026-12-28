@@ -112,15 +112,18 @@ attention_specs(b) = ()
 attention_specs(a::Attention) = (spec(a),)
 attention_specs(p::Parallel) = (attention_specs(p.a)..., attention_specs(p.b)...)
 
-# `chunk_attention!`'s staging buffers, for block caches read with one part by chunks that
-# take the chunk kernel (more than `SHORT_MAX` positions): `STAGE_POSITIONS` positions of the
-# widest layer.
-function chunk_staging(blocks, chunk, parts, cache_k, cache_v)
+# The buffers block caches read with one part need for chunks of more than `SHORT_MAX`
+# positions: on a backend with `mma_products`, the staging of `chunk_attention!`
+# (`STAGE_POSITIONS` positions of the widest layer); on one with `tensor_chunk_overflow`, the
+# flag `tensor_chunk_attention!` sets for a value past the Float16 range, which `prefill!` reads.
+function chunk_staging(blocks, chunk, parts, cache_k, cache_v, backend)
+    parts == 1 && chunk > SHORT_MAX && (cache_k isa KVBlockFormat || cache_v isa KVBlockFormat) || return (;)
+    flag = tensor_chunk_overflow(backend) ? (tc_overflow = (UInt32, 1),) : (;)
     specs = [s for b in blocks for s in attention_specs(b)]
-    parts == 1 && chunk > SHORT_MAX && !isempty(specs) && (cache_k isa KVBlockFormat || cache_v isa KVBlockFormat) || return (;)
+    mma_products(backend) && !isempty(specs) || return flag
     W = maximum(s -> s.hd * s.nkv, specs)
     acc = maximum(s -> chunk_acc_length(chunk, s.nh, s.hd), specs)
-    return (stage_k = (Float16, STAGE_POSITIONS * W), stage_v = (Float16, STAGE_POSITIONS * W), stage_acc = acc)
+    return merge(flag, (stage_k = (Float16, STAGE_POSITIONS * W), stage_v = (Float16, STAGE_POSITIONS * W), stage_acc = acc))
 end
 
 function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = F16Format(), cache_v = F16Format(), nctx::Int = 0, capture::Vector{Int} = Int[])
@@ -133,9 +136,9 @@ function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = 
     packed = max(maximum(b -> chunk_packed(b, chunk, parts), blocks), head_packed(m.output.pre, chunk, parts), out)
     spec(s) = s isa Integer ? (Float32, Int(s)) : (s[1], Int(s[2]))
     named = foldl(merge_buffers, (chunk_buffers(b, chunk, nctx) for b in blocks); init = (;))
-    named = merge_buffers(named, chunk_staging(blocks, chunk, parts, cache_k, cache_v))
-    # A product of up to `SHORT_MAX` positions takes `matmul_few!` only as its measured route.
     backend, Tf = get_backend(m.ids0), min(chunk, SHORT_MAX)
+    named = merge_buffers(named, chunk_staging(blocks, chunk, parts, cache_k, cache_v, backend))
+    # A product of up to `SHORT_MAX` positions takes `matmul_few!` only as its measured route.
     few = max(
         maximum(b -> few_route_scratch(few_weights(b), Tf, backend), blocks),
         few_route_scratch((m.output.w, head_few_weights(m.output.pre)...), Tf, backend),
@@ -344,7 +347,7 @@ function chunk_dense_attention!(att, a::Attention, c::KVCache, st, m, p, T, y, R
         staging = haskey(pre.buf, :stage_k) ? (k = pre.buf.stage_k, v = pre.buf.stage_v, acc = pre.buf.stage_acc) : nothing
         chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv; s.window, pre.parts, staging)
     elseif T > SHORT_MAX && tensor_chunk_attention(get_backend(att), c.k, c.v, s.window, s.hd, s.nh, s.nkv, pre.parts)
-        tensor_chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv, pre.parts, get_backend(att))
+        tensor_chunk_attention!(att, y, R, 0, c.k, c.v, p, s.hd, s.nh, s.nkv, pre.parts, get_backend(att); overflow = get(pre.buf, :tc_overflow, nothing))
     else
         # Up to `COLS_MAX` positions per launch of `attention!` (its scratch holds that many),
         # or all of them where the backend attends them directly: the chunk kernel's grid
@@ -628,5 +631,14 @@ function prefill!(st::ModelState, m::Model, tokens::AbstractVector{<:Integer}, p
         prefill_chunk!(st, m, view(tokens, c), pos + (first(c) - firstindex(tokens)); logits)
         isnothing(on_chunk) || on_chunk(st, c)
     end
+    haskey(pre.buf, :tc_overflow) && check_chunk_overflow!(pre.buf.tc_overflow)
     return st.logits
+end
+
+# Throws if `tensor_chunk_attention!` met a block-format cache value past the Float16 range since the last check, after
+# resetting the flag.
+function check_chunk_overflow!(flag)
+    iszero(only(Array(flag))) && return nothing
+    fill!(flag, 0)
+    throw(ArgumentError("a key or value in the block-format KV cache is past the Float16 range (65504) that prompt-chunk attention computes in; the prompt's outputs and the state are not valid. Use an F32 cache for this model"))
 end
