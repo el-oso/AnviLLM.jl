@@ -64,7 +64,15 @@ end
 # column (12288→3072: 70 µs against 80 to 96 with the generic schedules).
 function AnviLLM.cols_schedule(fmt::AnviLLM.Q4KFormat, K, M, T, backend::CUDABackend)
     s = invoke(AnviLLM.cols_schedule, Tuple{Any, Any, Any, Any, Any}, fmt, K, M, T, backend)
-    return (; s..., SK = min(s.SK, isone(T) ? 2 : 1))
+    isone(T) || return (; s..., SK = 1)
+    # At one column the best schedule depends on how many workgroups the 2-segment schedule gives per
+    # multiprocessor. Under 2: 4 segments (3072→96: 6.3 µs against 9.6; 3072→512: 8.2 against 10.1). Under 8:
+    # workgroups of 32 (3072→1536: 11.3 against 13.0; 3072→3072: 17.1 against 18.3). Above: 4 rows per lane
+    # (3072→9216: 41.7 against 45.3), no more than a row's lanes, which the segments' reduction needs.
+    groups = cld(M, s.WG ÷ s.Lphys ÷ 2 * s.R) / multiprocessors()
+    groups < 2 && return (; s..., SK = prevpow(2, clamp(s.L ÷ s.Lphys, 1, 4)))
+    groups < 8 && return (; s..., WG = 32, SK = clamp(s.L ÷ s.Lphys, 1, 2))
+    return (; s..., R = min(4, s.Lphys), SK = clamp(s.L ÷ s.Lphys, 1, 2))
 end
 function AnviLLM.cols_schedule(fmt::AnviLLM.Q6KFormat, K, M, T, ::CUDABackend)
     L = AnviLLM.chunks_per_block(fmt) * (K ÷ AnviLLM.block_elems(fmt))
