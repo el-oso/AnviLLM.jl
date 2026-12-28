@@ -964,7 +964,8 @@ clear_recurrent!(::Any) = nothing
 
 Frees the device memory of `st`'s caches and buffers now, instead of when the garbage
 collector finalizes them, and destroys its recorded steps; `st` must not be used afterwards. A state that layers share
-(`state_key`) is freed once.
+(`state_key`) is freed once. Release the [`loop_state`](@ref) views of `st` first: on CUDA a view's recorded steps keep
+the memory of `st`'s arrays they read allocated until `release!` on the view destroys them.
 """
 function release!(st::ModelState)
     drop_recordings!(st.graphs)
@@ -988,8 +989,8 @@ end
 Frees the device memory of `m`'s weights now, instead of when the garbage collector
 finalizes them; `m`, and anything sharing its weights (a draft head loaded with `m` as its
 target), must not be used afterwards. Release the states that ran `m` first: on CUDA a state's recorded steps keep
-the memory of the weights they read allocated until `release!(st)` destroys them. A model that shares another's weights and does not own them
-(`with_loops`) refuses with an `ArgumentError`.
+the memory of the weights they read allocated until `release!(st)` destroys them. A model that shares another's
+weights and does not own them (`with_loops`) refuses with an `ArgumentError`.
 """
 function release!(m::Model)
     check_release(m.host)
@@ -1059,8 +1060,6 @@ function fits_with_reserve(backend, need)
     return (isnothing(free) || free - need >= DEVICE_RESERVE), free
 end
 
-# After the first recording into `g` (`StepGraphs` or `Recorded`), throws as `check_reserve` does, having dropped and
-# finalized the graph.
 # Destroys every recorded step and chunk of `g`. A CUDA recording keeps the memory of the arrays it launches with
 # allocated until it is destroyed, so freeing those arrays returns nothing while it exists.
 function drop_recordings!(g::StepGraphs)
@@ -1072,6 +1071,8 @@ function drop_recordings!(g::StepGraphs)
 end
 drop_recordings!(::Nothing) = nothing
 
+# After the first recording into `g` (`StepGraphs` or `Recorded`), throws as `check_reserve` does, having dropped and
+# finalized the graph.
 function check_recording(g, backend, what)
     try
         check_reserve(backend, what)

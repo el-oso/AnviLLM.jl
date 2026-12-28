@@ -1846,7 +1846,6 @@ end
     @test held <= used ÷ 4
 end
 
-
 @testitem "without has_chunk_matmul a chunk of SHORT_MAX positions equals two chunks of COLS_MAX bit for bit" setup = [Dev, RandomGlimmer] begin
     using AnviLLM, Random
 
