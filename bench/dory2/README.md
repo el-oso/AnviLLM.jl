@@ -238,7 +238,7 @@ reach) scaled by galen's generation times per k. They held for k = 1 and for Q4_
 
 ### Speed against llama.cpp (Q4_K_M)
 
-Current figures (784e4fe, 2026-12-29): `speed.jl` with `SPEED_CHUNK=512`, per_loop, F16 caches, prompts of 512 and
+At 784e4fe (2026-12-29): `speed.jl` with `SPEED_CHUNK=512`, per_loop, F16 caches, prompts of 512 and
 2048 tokens; prompt products as int8 on CUDA (the default with one prefill part). llama.cpp is PR 32766 at its
 default ubatch of 512 (`speed_llamacpp.sh`). Tokens per second:
 
@@ -251,12 +251,12 @@ default ubatch of 512 (`speed_llamacpp.sh`). Tokens per second:
 | k = 1 decode, 64–127 / 1000–1031 | 130.0 / 128.7 and 130.8 / 129.4 (two runs) | 129.9 / 128.8 | 1.00–1.01 |
 | k = 4 decode, 64–127 / 1000–1031 | 57.2 / 56.5 and 57.6 / 56.9 | 55.9 / 55.4 | 1.02–1.03 |
 
-With Float16 prompt products (8abbc75) the k = 1 prompt ran at 4542 (512 tokens) and k = 4 at 1878 (2048 tokens); decode
-is unchanged by the int8 products. The 8-bit activations move the logits after a 512-token prompt by up to 0.31
+Float16 prompt products (8abbc75) give 4542 for the k = 1 prompt (512 tokens) and 1878 for k = 4 (2048 tokens); decode
+does not use the int8 products. The 8-bit activations move the logits after a 512-token prompt by up to 0.31
 (k = 1) and 0.18 (k = 4) against two Float16 parts, against 0.01 for one Float16 part; on that prompt the k = 1 greedy
 continuation differs from the two-part one from its 11th token, and the k = 4 one does not differ in 64 tokens.
 
-The rest of this section is the first measurement (2026-12-27), before the CUDA kernel work, kept for comparison.
+The tables below measure c946027 (2026-12-27): prompt chunks capped at 16 on CUDA and Float16 products. They are not the current speed; the table above is.
 
 `wm_bench.sh speed-dory2 q4_k_m per_loop|last_loop|llama.cpp OUTDIR`: `speed.jl` (F16 caches, prompt chunk 64, capped
 at 16 on CUDA, which has no `has_chunk_matmul`; no recorded step graphs on CUDA, which has no `has_graphs`) and
@@ -374,25 +374,29 @@ loading (from the free memory then, counting the weights as the file's tensor by
 | Q4_K_M | q8_0 | last_loop | 14616 | 0.286 | 262144 | 262144 (`context_length`) | 6741 / 6720 | 3.854 | 0.248 | 5.41 |
 
 The layout's weights are 2.460 GiB (Q4_K_M) and 3.992 GiB (Q8_0). Every configuration passes: the process took 0.15 to
-0.29 GiB beyond its weights and states, and at least 3.35 GiB of the card stayed free, above `DEVICE_RESERVE` (2 GiB).
+0.29 GiB beyond its weights and states, and at least 3.35 GiB of the card stayed free by nvidia-smi, above
+`DEVICE_RESERVE` (2 GiB). nvidia-smi's free figure is about 0.40 GiB above the one CUDA reports to the server (after
+loading Q4_K_M per_loop the server logged 3.23 GiB free where nvidia-smi showed 3.63). By the server's count 2.98 to
+3.23 GiB were free after loading (5.04 for Q4_K_M with Q8_0 caches under last_loop), and the request added 28 to 60 MiB.
 The peak sampled every 0.2 s during the request equals the figure after it in every run. A Q8_0 KV cache gives 1.86
 times the per_loop context of an F16 one; under last_loop it reaches the trained context.
 
 The first 4096-token request took 23.1 to 23.7 s of prompt time with Q4_K_M and 17.4 to 17.6 s with Q8_0, against about
 1.7 s at the measured 2392 tokens per second of the 512-token prompt at k = 4; the warm-up runs 17-token prompts only.
-What the extra time is was not measured.
+The cause of the extra time is not measured.
 
 | job | estimate / timeout | run time |
 |---|---|---|
 | server environment resolve + precompile, under the GPU lock | 150 s / 190 s (`server-env`'s 2 min 14 s) | 71 s |
-| Q4_K_M f16 per_loop | 180 s / 225 s | 179 s (server up 41 s, load with warm-up 101 s, request 24.5 s) |
+| Q4_K_M f16 per_loop | 180 s / 225 s | 179 s (/health 41 s after the script started; load 101 s, its warm-up 36 s of that; request 24.5 s) |
 | Q4_K_M f16 last_loop | 179 s / 224 s | 179 s |
 | Q8_0 f16 per_loop | 195 s / 244 s | 156 s (load 83 s) |
 | Q8_0 f16 last_loop | 160 s / 200 s | 155 s |
 | Q4_K_M q8_0 per_loop | 179 s / 224 s | 182 s |
 | Q4_K_M q8_0 last_loop | 182 s / 228 s | 177 s |
 
-The first estimate added the measured parts: 41 s to start the server (as `server-smoke`), 37 s to load the model (the
-agreement runs), 37 s to compile the first long prompt (`speed.jl` at k = 1), 30 s to start the client and 35 s, not measured,
-for the token requests, the prompt and stopping; the others take the measured time of the job before them with the same weights. The job's peak host memory
-was 3304 to 3489 MiB.
+The first job's estimate is the sum of 37 s to load the model (the agreement runs), 37 s to compile a first long
+prompt (`speed.jl` at k = 1), and 40 s to start the server, 30 s to start the client and 35 s for the token requests,
+the prompt and the stop, these three taken from no measurement. In the job the load with its warm-up took 101 s and the
+prompt 23.4 s. Each later estimate is the run time of the last job with the same weights; the first Q8_0 job's adds 16 s, not
+measured, to the Q4_K_M time for the larger file. The jobs' peak host memory was 3304 to 3489 MiB.

@@ -28,15 +28,20 @@ l, id = entry.layout, entry.id
 post(path, body) = JSON.parse(String(HTTP.post(url * path, ["Content-Type" => "application/json"], JSON.json(body); readtimeout = 900).body))
 models() = only(filter(m -> m["id"] == id, JSON.parse(String(HTTP.get(url * "/v1/models").body))["data"]))
 
+# The used memory (MiB) of process `pid` in the output of `nvidia-smi --query-compute-apps=pid,used_memory
+# --format=csv,noheader,nounits`. Throws when `pid` is not listed: the memory check needs the server's own figure.
+function process_mib(apps::AbstractString, pid::Integer)
+    for line in split(apps, '\n')
+        f = strip.(split(line, ','))
+        length(f) == 2 && tryparse(Int, f[1]) == pid && return parse(Int, f[2])
+    end
+    error("nvidia-smi does not list the server process $pid among the compute processes:\n$apps")
+end
+
 # nvidia-smi's used memory of the card and of the server process, MiB.
 function used_mib()
     total = parse(Int, strip(first(split(readchomp(`nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits`), '\n'))))
-    proc = 0
-    for line in split(readchomp(`nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits`), '\n')
-        f = strip.(split(line, ','))
-        length(f) == 2 && parse(Int, f[1]) == pid && (proc = parse(Int, f[2]))
-    end
-    return total, proc
+    return total, process_mib(readchomp(`nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits`), pid)
 end
 total_mib = parse(Int, strip(readchomp(`nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits`)))
 

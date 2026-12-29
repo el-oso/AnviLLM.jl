@@ -85,6 +85,9 @@ case "$1" in
         ;;
     fit-dory2)
         [[ $# -eq 4 ]] || { echo "usage: wm_bench.sh fit-dory2 q8_0|q4_k_m per_loop|last_loop CACHE" >&2; exit 2; }
+        case $3 in per_loop | last_loop) ;; *) echo "wm_bench.sh: fit-dory2 takes per_loop or last_loop, not $3" >&2; exit 2 ;; esac
+        # The cache types AnviLLMServer accepts (CACHE_TYPES in AnviLLMServer/src/router.jl, without bf16).
+        case $4 in f32 | f16 | q8_0 | q4_0 | q4_1 | iq4_nl | q5_0 | q5_1 | f8_e4m3) ;; *) echo "wm_bench.sh: fit-dory2 takes a cache type of f32, f16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1 or f8_e4m3, not $4" >&2; exit 2 ;; esac
         [[ -d $env_dir ]] || { echo "wm_bench.sh: $env_dir is missing; run server-env first" >&2; exit 2; }
         file=$(dory2_file "$2")
         dir=$(mktemp -d)
@@ -108,6 +111,7 @@ case "$1" in
         idle=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n1 | tr -d ' ')
         port=$((20000 + RANDOM % 20000))
         while ss -ltn "sport = :$port" | grep -q LISTEN; do port=$((port + 1)); done
+        started=$SECONDS
         ANVILLM_DEVICE=cuda julia +1.13 --threads=4 --project="$env_dir" -m AnviLLMServer serve --models-dir "$dir/models" \
             --host 127.0.0.1 --port "$port" --cache-type-k "$4" --cache-type-v "$4" > "$dir/server.log" 2>&1 &
         pid=$!
@@ -119,7 +123,7 @@ case "$1" in
         done
         [[ $(curl -s -o /dev/null -w '%{http_code}' "$url/health" || true) == 200 ]] ||
             { echo "no /health after 180 s:" >&2; cat "$dir/server.log" >&2; exit 1; }
-        echo "server up after $SECONDS s"
+        echo "server up $((SECONDS - started)) s after its start"
         julia +1.13 --threads=2 --project="$env_dir" "$root/AnviLLM.jl/bench/dory2/fit.jl" "$url" "$dir/models" "$4" "$pid" "$idle" &
         client=$!
         rc=0
