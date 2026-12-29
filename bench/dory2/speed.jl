@@ -17,6 +17,12 @@
 # decode from position 64 and after the one from 1000 (`k<k>-prompt.f32`, `-short.f32`, `-long.f32`, raw Float32), and
 # `k<k>-buffers.txt`: the name, element type and length of every prompt-chunk buffer (`st.pre.buf`) of the state and
 # of one with Q8_0 caches read with one part, whose chunks past SHORT_MAX need `chunk_attention!`'s staging.
+#
+# With SPEED_DRAFTS, a list of drafts per cycle such as "1,2,3", each loop count above 1 under per_loop also decodes
+# SPEED_SPEC_TOKENS tokens (default 256) after the first prompt text as one user turn of the file's ChatML template
+# (thinking open) three times plainly and, per entry of the list, three
+# times with a `LoopDraft` speculator of that many drafts (after one warm run each): tokens per second of each run, the
+# share of drafts kept, and whether the speculator's tokens are the plain run's.
 using AnviLLM, GGUFForge, Printf
 import KernelAbstractions as KA
 
@@ -42,6 +48,14 @@ const PROMPT = let s = get(ENV, "SPEED_PROMPT", "512"), n = tryparse(Int, s)
     n
 end
 const NSHORT, NLONG = 64, 32
+const DRAFTS = let s = get(ENV, "SPEED_DRAFTS", ""), g = tryparse.(Int, split(s, ","; keepempty = false))
+    all(x -> !isnothing(x) && x > 0, g) || error("SPEED_DRAFTS is $(repr(s)), not a list of positive numbers of drafts")
+    Int.(g)
+end
+const NSPEC = let s = get(ENV, "SPEED_SPEC_TOKENS", "256"), n = tryparse(Int, s)
+    !isnothing(n) && n > 0 || error("SPEED_SPEC_TOKENS is $(repr(s)), not a positive number of tokens")
+    n
+end
 
 length(ARGS) == 3 || error("usage: speed.jl MODEL.gguf per_loop|last_loop OUTDIR")
 model, mode, out = ARGS[1], Symbol(ARGS[2]), ARGS[3]
@@ -70,13 +84,13 @@ for (n, (_, t)) in prompts
 end
 
 t0 = time()
-m = load_model(f, DevArray; nctx = max(LONG + 2NLONG, PROMPT), loops = 4, loops_max = 4, loop_kv = mode)
+m = load_model(f, DevArray; nctx = max(LONG + 2NLONG, PROMPT, SHORT + NSPEC + 16), loops = 4, loops_max = 4, loop_kv = mode)
 @printf("load %.1f s\n", time() - t0)
 flush(stdout)
 
 for k in parse.(Int, split(get(ENV, "SPEED_LOOPS", "1,2,3,4"), ","))
     mk = with_loops(m, k)
-    st = ModelState(mk, DevArray; nctx = max(LONG + 2NLONG, PROMPT), chunk = CHUNK)
+    st = ModelState(mk, DevArray; nctx = max(LONG + 2NLONG, PROMPT, SHORT + NSPEC + 16), chunk = CHUNK)
     backend = KA.get_backend(st.x)
     function decode(start, n)
         KA.synchronize(backend)
@@ -124,6 +138,57 @@ for k in parse.(Int, split(get(ENV, "SPEED_LOOPS", "1,2,3,4"), ","))
         k, mode, st.pre.chunk, PROMPT, pp, short, SHORT, SHORT + NSHORT - 1, long, LONG, LONG + NLONG - 1, time() - t1
     )
     flush(stdout)
+    if !isempty(DRAFTS) && k > 1 && mode === :per_loop
+        ids = Int32.(tokenize(tok, "<|im_start|>user\n" * read(joinpath(@__DIR__, "..", "nano", "prompts", first(PROMPTS) * ".txt"), String) * "<|im_end|>\n<|im_start|>assistant\n<think>\n"; parse_special = true, add_special = true))
+        P = length(ids)
+        P + NSPEC + 16 <= st.nctx || error("the chat prompt of $P tokens and $NSPEC tokens do not fit the state's $(st.nctx) positions")
+        rates(v) = @sprintf("%.2f (%.2f–%.2f)", sort(v)[2], minimum(v), maximum(v))
+        # The first token and the NSPEC after it, and the rate of those NSPEC.
+        function plain_run()
+            reset!(st); prefill!(st, mk, ids, 0); greedy!(st)
+            out = Int[]
+            KA.synchronize(backend)
+            t = time_ns()
+            for i in 0:(NSPEC - 1)
+                push!(out, only(Array(st.row)))
+                forward!(st, mk, P + i)
+                greedy!(st)
+            end
+            push!(out, only(Array(st.row)))
+            KA.synchronize(backend)
+            return NSPEC / ((time_ns() - t) / 1.0e9), out
+        end
+        function spec_run(sp)
+            out = [AnviLLM.start!(sp, ids)]
+            KA.synchronize(backend)
+            t = time_ns()
+            while length(out) < NSPEC + 1
+                append!(out, AnviLLM.cycle!(sp))
+            end
+            KA.synchronize(backend)
+            return (length(out) - 1) / ((time_ns() - t) / 1.0e9), out[1:(NSPEC + 1)]
+        end
+        plain_run()
+        plain = [plain_run() for _ in 1:3]
+        want = last(first(plain))
+        @printf("anvillm k=%d plain decode of %d tokens after a chat prompt of %d: %s tok/s, median (min–max) of 3\n", k, NSPEC, P, rates(first.(plain)))
+        for g in DRAFTS
+            head = LoopDraft(mk, st; nmax = g)
+            sp = Speculator(mk, head, st; nmax = g)
+            spec_run(sp)
+            runs = [spec_run(sp) for _ in 1:3]
+            got = last(first(runs))
+            same = something(findfirst(i -> got[i] != want[i], eachindex(want)), 0)
+            @printf(
+                "anvillm k=%d loop draft, %d drafts: %s tok/s, median (min–max) of 3; %.3f of plain's median; kept %d of %d drafts in %d cycles; tokens %s\n",
+                k, g, rates(first.(runs)), sort(first.(runs))[2] / sort(first.(plain))[2], sp.accepted, sp.drafted, sp.cycles,
+                iszero(same) ? "equal to plain's" : "differ from plain's at $same of $(NSPEC + 1)"
+            )
+            flush(stdout)
+            release!(sp)
+            release!(head)
+        end
+    end
     release!(st)
 end
 release!(m)
