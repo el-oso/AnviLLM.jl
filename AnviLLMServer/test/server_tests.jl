@@ -758,7 +758,7 @@ end
 end
 
 @testitem "router: model discovery, draft files and override files" setup = [RouterFiles] begin
-    using AnviLLMServer
+    using AnviLLMServer, AnviLLM
     const S = AnviLLMServer
     using .RouterFiles: qwen_file, write_toml
 
@@ -852,8 +852,10 @@ end
         s = only(e for e in S.discover_models(dir) if e.id == "S")
         @test occursin("expert_host_mib = 10000", s.error) && occursin("host_budget_mib = 16384", s.error)
         s = only(e for e in S.discover_models(dir; host_budget_mib = 20000) if e.id == "S")
-        @test s.expert_host_mib == 10000 && iszero(s.expert_static_mib) && isnothing(s.expert_calibration)
+        @test s.expert_host_mib == 10000 && iszero(s.expert_static_mib) && isnothing(s.expert_calibration) && s.expert_disk_cache_mib == AnviLLM.DEFAULT_DISK_CACHE_MIB
         @test !occursin("host_budget_mib", something(s.error, ""))
+        write_toml(sfile, Dict("expert_host_mib" => 10000, "expert_disk_cache_mib" => 0))
+        @test iszero(only(e for e in S.discover_models(dir) if e.id == "S").expert_disk_cache_mib)
         rm(sfile)
 
         bad = joinpath(dir, "bad.toml")
@@ -883,7 +885,7 @@ end
         @test_throws "expert_cache_mib must be a positive integer" S.read_override(bad)
         write_toml(bad, Dict("expert_cache_mib" => 2048))
         @test S.read_override(bad) == Dict("expert_cache_mib" => 2048)
-        for k in ("expert_static_mib", "expert_host_mib")
+        for k in ("expert_static_mib", "expert_host_mib", "expert_disk_cache_mib")
             write_toml(bad, Dict(k => -1))
             @test_throws "$k must be a non-negative integer" S.read_override(bad)
             write_toml(bad, Dict(k => 1.5))
@@ -1183,8 +1185,8 @@ end
     @test occursin("--expert-cache-mib N", S.USAGE)
 end
 
-@testitem "the host budget bounds the expert host tier and the prompt cache together" begin
-    using AnviLLMServer
+@testitem "the host budget bounds the expert host tier, the prompt cache and the disk tier together" begin
+    using AnviLLMServer, AnviLLM, GGUFForge
     const S = AnviLLMServer
 
     @test isnothing(S.host_budget_error(8192, 8192, 16384))
@@ -1194,8 +1196,23 @@ end
     @test occursin("no limit", msg) && occursin("finite --cache-ram", msg) && occursin("host_budget_mib = 16384", msg)
     msg = S.host_budget_error(10000, 8192, 16384)
     @test occursin("expert_host_mib = 10000", msg) && occursin("cache_ram_mib = 8192", msg) && occursin("host_budget_mib = 16384", msg)
+    # The page cache the disk tier keeps counts too.
+    @test isnothing(S.host_budget_error(4096, 8192, 16384, 4096))
+    @test S.host_budget_error(4096, 8192, 16384, 4097) == "expert_host_mib = 4096 and cache_ram_mib = 8192 and the disk tier's 4097 MiB of page cache take 16385 MiB of host memory, over host_budget_mib = 16384 (--host-budget-mib); lower --expert-disk-cache-mib (expert_disk_cache_mib in the toml file) or raise --host-budget-mib"
+    # At most the cap, at most every expert tensor (the next-token-prediction block's included, beyond the trunk's `expert_bytes`) less both tiers.
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true)
+    total = sum(t -> endswith(t.name, "_exps.weight") ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0, f.tensor_infos)
+    @test total > S.expert_bytes(f) > 0
+    tier = cld(total, 1 << 20)
+    @test S.disk_cache_mib(f, 0, 0, true, tier + 1) == tier
+    # The cap, when the disk tier is larger.
+    @test S.disk_cache_mib(f, 0, 0, true, tier - 1) == tier - 1
+    @test iszero(S.disk_cache_mib(f, 0, 0, false, tier))
+    @test iszero(S.disk_cache_mib(f, 1, 1 << 20, true, tier))
     _, o = S.parse_serve_args(["m.gguf", "--expert-static-mib", "0", "--expert-host-mib=4096", "--expert-calibration", "c.bin"])
     @test o[:expert_static_mib] == 0 && o[:expert_host_mib] == 4096 && o[:expert_calibration] == "c.bin"
+    @test S.parse_serve_args(["m.gguf", "--expert-disk-cache-mib", "0"])[2][:expert_disk_cache_mib] == 0
+    @test_throws "--expert-disk-cache-mib needs a non-negative integer" S.parse_serve_args(["m.gguf", "--expert-disk-cache-mib", "-1"])
     @test_throws "--expert-host-mib needs a non-negative integer" S.parse_serve_args(["m.gguf", "--expert-host-mib", "-1"])
     @test_throws "--expert-calibration applies to one model" S.parse_serve_args(["--models-dir", "d", "--expert-calibration", "c.bin"])
     @test occursin("--expert-host-mib N", S.USAGE) && occursin("--host-budget-mib N", S.USAGE)
@@ -1412,6 +1429,39 @@ end
     end
     # Clamped fields take them too.
     @test S.sampling_params(parse("""{"top_k":1e300,"mirostat":1e300,"temperature":1e300}""")).top_k == typemax(Int32)
+end
+
+@testitem "serve drafts one token per step by default with a nemochonk model's own head" begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+
+    nano = AnviLLM.nemochonk_synthetic(; mtp = true)
+    other = AnviLLM.nemochonk_synthetic(; mtp = true)
+    qwen = AnviLLM.write_synthetic_gguf(joinpath(mktempdir(), "qwen.gguf"), AnviLLM.qwen4exp_synthetic(; mtp = true))
+    @test S.cli_draft_max(nano, nano) == 1
+    @test S.cli_draft_max(nano, other) == 2
+    @test S.cli_draft_max(nano, nothing) == 2
+    @test S.cli_draft_max(qwen, qwen) == 2
+end
+
+@testitem "router: a nemochonk model drafts with its own head only when its override file asks" begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+
+    # Discovery leaves a nemochonk model out: its state has no memory layout.
+    mktempdir() do dir
+        g = AnviLLM.nemochonk_synthetic_gguf(; mtp = true)
+        g.metadata["tokenizer.chat_template"] = "{{ messages }}"
+        AnviLLM.write_synthetic_gguf(joinpath(dir, "Nano.gguf"), g)
+        log = IOBuffer()
+        @test isempty(S.discover_models(dir; log))
+        @test occursin("no memory layout for architecture nemochonk", String(take!(log)))
+    end
+    # Its own head: no drafting by default. A draft file the override file names: the CLI's 2 proposals.
+    @test iszero(S.router_draft_max(Dict{String, Any}(), "nemochonk"))
+    @test S.router_draft_max(Dict{String, Any}("draft" => "head.gguf"), "nemochonk") == 2
+    @test S.router_draft_max(Dict{String, Any}("draft_max" => 1), "nemochonk") == 1
+    @test S.router_draft_max(Dict{String, Any}(), "qwen35moe") == 1
 end
 
 @testitem "an engine reserves the expert layer of a nemochonk head loaded from its own file" begin

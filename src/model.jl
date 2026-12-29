@@ -764,7 +764,7 @@ predicts_experts(::Val) = true
     load_model(f::GGUFForge.GGUFFile, to_device; warm = true, nctx = 4096, cache_k = F16Format(),
                cache_v = F16Format(),
                expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing,
-               trace_experts = false, expert_prefetch = 0, expert_predict = nothing, expert_mtp = false, draft_max = 1,
+               expert_disk_cache_mib = DEFAULT_DISK_CACHE_MIB, trace_experts = false, expert_prefetch = 0, expert_predict = nothing, expert_mtp = false, draft_max = 1,
                mtp_max = draft_max, chunk = 64, draft_vocab = nothing, rope = RopeScaling(), loops = nothing,
                loops_max = nothing, loop_kv = nothing) -> Model
 
@@ -796,7 +796,8 @@ With `expert_host_mib` or an `expert_calibration` (the path of a file [`write_ca
 experts are kept in three tiers (src/expert_store.jl) instead of the mapped file, which is then not read at all: the experts
 that the calibration's counts rank highest per byte fill `expert_static_mib` of device slots for good, the next
 `expert_host_mib` live in pinned host memory (read from the file once, at load), and the rest are read from the file when
-a miss needs them. `expert_cache_mib` still sizes the slots filled by use. Without a calibration, experts are ranked in
+a miss needs them, the pages of the most recently read `expert_disk_cache_mib` MiB of them left in the page cache so that a
+second read is served from memory (charged to the process's memory) and the pages of the rest dropped. `expert_cache_mib` still sizes the slots filled by use. Without a calibration, experts are ranked in
 layer and expert order. `expert_static_mib` needs one of the other two.
 
 With `expert_mtp`, the experts of the file's next-token-prediction block are one more layer of the offload, for the draft head
@@ -825,7 +826,7 @@ function load_model(
         f::GGUFForge.GGUFFile, to_device; warm::Bool = true, nctx::Integer = 4096,
         cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format(),
         expert_cache_mib::Union{Nothing, Integer} = nothing, expert_static_mib::Integer = 0, expert_host_mib::Integer = 0,
-        expert_calibration::Union{Nothing, AbstractString} = nothing, trace_experts::Bool = false, expert_prefetch::Integer = 0, expert_predict::Union{Nothing, Bool} = nothing,
+        expert_calibration::Union{Nothing, AbstractString} = nothing, expert_disk_cache_mib::Integer = DEFAULT_DISK_CACHE_MIB, trace_experts::Bool = false, expert_prefetch::Integer = 0, expert_predict::Union{Nothing, Bool} = nothing,
         expert_mtp::Bool = false, draft_max::Integer = 1, mtp_max::Integer = draft_max, chunk::Integer = 64, draft_vocab = nothing,
         rope::RopeScaling = NO_ROPE_SCALING, loops::Union{Nothing, Integer} = nothing, loops_max::Union{Nothing, Integer} = nothing,
         loop_kv::Union{Nothing, Symbol} = nothing,
@@ -842,6 +843,7 @@ function load_model(
     tiered = expert_host_mib > 0 || !isnothing(expert_calibration)
     expert_static_mib > 0 && !tiered && throw(ArgumentError("expert_static_mib needs expert_host_mib or an expert_calibration"))
     tiered && isnothing(expert_cache_mib) && throw(ArgumentError("expert_host_mib and expert_calibration need expert_cache_mib: the experts are offloaded"))
+    expert_disk_cache_mib >= 0 || throw(ArgumentError(lazy"expert_disk_cache_mib = $expert_disk_cache_mib must not be negative"))
     cache_bytes = isnothing(expert_cache_mib) ? nothing : Int(expert_cache_mib) << 20
     backend = get_backend(to_device(UInt8[]))
     counts = nothing
@@ -867,7 +869,7 @@ function load_model(
     check_fits(f, backend; expert_bytes, speculator = isnothing(head) ? 0 : head.vocab + head.buffers + head.trail + head.state)
     store = nothing
     if tiered
-        store = ExpertStore(f, counts; backend, vram_static_bytes = static_bytes, host_bytes = Int(expert_host_mib) << 20, mtp = expert_mtp)
+        store = ExpertStore(f, counts; backend, vram_static_bytes = static_bytes, host_bytes = Int(expert_host_mib) << 20, mtp = expert_mtp, disk_cache_bytes = Int(expert_disk_cache_mib) << 20)
     end
     offload = isnothing(cache_bytes) ? nothing : ExpertOffload(f, to_device, cache_bytes; trace = trace_experts, prefetch = expert_prefetch, predict = something(expert_predict, predicts_experts(Val(Symbol(arch)))), store, mtp = expert_mtp)
     loader = WeightLoader(to_device; deferred = warm, offload, rope, loops, loops_max, loop_kv)

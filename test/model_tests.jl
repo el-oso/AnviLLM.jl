@@ -2785,6 +2785,139 @@ end
     end
 end
 
+@testmodule PageCache begin
+    using AnviLLM, GGUFForge, KernelAbstractions, Mmap
+
+    struct HostOnly <: KernelAbstractions.Backend end
+    AnviLLM.host_alloc(::HostOnly, ::Type{T}, n, coherent::Bool = false) where {T} = Vector{T}(undef, n)
+    AnviLLM.host_free(::HostOnly, ::Vector) = nothing
+
+    const PAGE = 4096
+
+    # Whether each page of `map`, a mapping of a file, is in the page cache.
+    function resident_pages(map)
+        v = zeros(UInt8, cld(length(map), PAGE))
+        iszero(ccall(:mincore, Cint, (Ptr{Cvoid}, Csize_t, Ptr{UInt8}), map, length(map), v)) || error("mincore failed")
+        return isodd.(v)
+    end
+
+    advise(path, advice) = open(io -> ccall(:posix_fadvise, Cint, (Cint, Int64, Int64, Cint), fd(io), 0, 0, advice), path)
+
+    # A new temporary directory on a file system that drops a file's pages on request, outside the package; `nothing` when
+    # neither `tempdir()` nor /var/tmp is one (a tmpfs keeps every page in memory).
+    function disk_dir()
+        for parent in unique([tempdir(), "/var/tmp"])
+            isdir(parent) || continue
+            dir = mktempdir(parent)
+            path = joinpath(dir, "probe")
+            write(path, zeros(UInt8, PAGE))
+            open(io -> ccall(:fsync, Cint, (Cint,), fd(io)), path, "r+")
+            map = Mmap.mmap(path, Vector{UInt8})
+            iszero(advise(path, 4)) && !any(resident_pages(map)) && (finalize(map); return dir)
+            finalize(map)
+            rm(dir; recursive = true)
+        end
+        return nothing
+    end
+
+    # A qwen35moe file of `E` BF16 experts of one 64 x 32 matrix per tensor (4096 bytes), written and synced to `dir`.
+    function expert_file(dir, E)
+        K, M = 64, 32
+        md = Dict{String, Any}("general.architecture" => "qwen35moe", "qwen35moe.block_count" => UInt32(1))
+        bf16 = AnviLLM.BF16_DTYPE
+        f0 = AnviLLM.synthetic_gguf(
+            md, [
+                ("blk.0.ffn_gate_exps.weight", bf16, [K, M, E]), ("blk.0.ffn_up_exps.weight", bf16, [K, M, E]),
+                ("blk.0.ffn_down_exps.weight", bf16, [M, K, E]),
+            ]
+        )
+        path = AnviLLM.write_synthetic_gguf(joinpath(dir, "experts.gguf"), f0)
+        open(io -> ccall(:fsync, Cint, (Cint,), fd(io)), path, "r+")
+        return path, K * M * 2
+    end
+
+    # Whether each page of expert `e`'s gate, up and down bytes (`len` each) is in the page cache, in that order.
+    function resident(map, store, e, len)
+        src = AnviLLM.source(store, 1, e)
+        r = resident_pages(map)
+        return [r[p + 1] for at in (src.gate, src.up, src.down) for p in (at ÷ PAGE):((at + len - 1) ÷ PAGE)]
+    end
+end
+
+@testitem "a second read of a disk-tier expert does not drop the file's pages" setup = [PageCache] begin
+    using AnviLLM, GGUFForge, Mmap
+    using .PageCache: HostOnly, disk_dir, expert_file, advise, resident
+
+    dir = disk_dir()
+    if isnothing(dir)
+        @test_skip "no temporary directory on a file system that drops pages (tempdir(), /var/tmp)"
+    else
+        path, len = expert_file(dir, 4)
+        store = AnviLLM.ExpertStore(read_gguf(path), ones(Int, 1, 4); backend = HostOnly(), vram_static_bytes = 0, host_bytes = 0)
+        map = Mmap.mmap(path, Vector{UInt8})
+        try
+            src = AnviLLM.source(store, 1, 2)
+            @test iszero(advise(path, 4))
+            @test !any(resident(map, store, 2, len)) # the file system drops pages on request
+            AnviLLM.read_expert!(store, src, len, len, len, store.staging[1])
+            @test all(resident(map, store, 2, len))
+            AnviLLM.read_expert!(store, src, len, len, len, store.staging[1])
+            @test all(resident(map, store, 2, len))
+        finally
+            finalize(map)
+            AnviLLM.close_store!(store)
+            rm(dir; recursive = true)
+        end
+    end
+end
+
+@testitem "the disk tier keeps at most its cap of pages, dropping the least recently read expert's" setup = [PageCache] begin
+    using AnviLLM, GGUFForge, Mmap
+    using .PageCache: HostOnly, disk_dir, expert_file, advise, resident
+
+    dir = disk_dir()
+    if isnothing(dir)
+        @test_skip "no temporary directory on a file system that drops pages (tempdir(), /var/tmp)"
+    else
+        path, len = expert_file(dir, 8)
+        f = read_gguf(path)
+        @test_throws "disk_cache_bytes = -1 must not be negative" AnviLLM.ExpertStore(f, ones(Int, 1, 8); backend = HostOnly(), vram_static_bytes = 0, host_bytes = 0, disk_cache_bytes = -1)
+        store = AnviLLM.ExpertStore(f, ones(Int, 1, 8); backend = HostOnly(), vram_static_bytes = 0, host_bytes = 0, disk_cache_bytes = 2 * 3 * len)
+        map = Mmap.mmap(path, Vector{UInt8})
+        try
+            r(e) = resident(map, store, e, len)
+            read(e) = AnviLLM.read_expert!(store, AnviLLM.source(store, 1, e), len, len, len, store.staging[1])
+            @test iszero(advise(path, 4))
+            @test !any(r(1)) # the file system drops pages on request
+            # Experts 1, 3, 5 and 7 share no page, whatever the tensors' alignment.
+            read(1)
+            read(3)
+            @test all(r(1)) && all(r(3))
+            read(1) # a second read under the cap keeps the pages; expert 3 is now the least recently read
+            @test all(r(1)) && store.cached_bytes == 2 * 3 * len
+            read(5) # over the cap: expert 3 goes
+            @test store.cached_bytes <= store.disk_cache_bytes
+            @test !any(r(3)) && all(r(1)) && all(r(5))
+            read(7)
+            @test store.cached_bytes <= store.disk_cache_bytes
+            @test !any(r(1)) && all(r(5)) && all(r(7))
+            # Expert 6 is the next in the file after 5: evicting 5 keeps the page they share, and drops the one it shares
+            # with expert 4, which is not cached.
+            @test !iszero(AnviLLM.source(store, 1, 6).gate % PageCache.PAGE) # each tensor's experts straddle pages
+            read(6) # over the cap: expert 5 goes
+            @test all(r(6)) && all(r(7))
+            @test r(5) == repeat([false, true], 3)
+            # Release drops the cached experts' pages.
+            AnviLLM.close_store!(store)
+            @test !any(r(6)) && !any(r(7))
+        finally
+            finalize(map)
+            AnviLLM.close_store!(store)
+            rm(dir; recursive = true)
+        end
+    end
+end
+
 @testitem "fits_with_reserve refuses what would leave less than DEVICE_RESERVE free" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") == "cpu" begin
     using AnviLLM
     # `fits_with_reserve` reclaims the pool's cache before it reads the free memory; do the same first

@@ -205,7 +205,7 @@ With `--expert-cache-mib`, three more options split the experts of a model betwe
 
 The tiers need `--expert-cache-mib`, at least 2 Julia threads (`JULIA_NUM_THREADS=2`: the disk tier reads on a second one, as the upload does) and Linux; the store is not available elsewhere. With `--models-dir`, set `expert_static_mib`, `expert_host_mib` and `expert_calibration` in the model's `.anvillm.toml` file (the calibration path is relative to that file).
 
-The host tier and the prompt cache (`--cache-ram`, up to 7.7 GiB of host memory when full) share the process's host memory. `--host-budget-mib N` (default 16384) bounds `--expert-host-mib` plus `--cache-ram`, both in MiB: the server stops at start, naming both sizes and the budget, when a single model's two exceed it, and a router lists a model whose two exceed it with that message as its error and does not load it. The check applies to every model, with or without a host tier. A `--cache-ram` of -1 (no limit) is refused the same way, with a message that asks for a finite `--cache-ram` (`cache_ram_mib` in the toml file).
+The host tier and the prompt cache (`--cache-ram`, up to 7.7 GiB of host memory when full) share the process's host memory. `--host-budget-mib N` (default 16384) bounds `--expert-host-mib` plus `--cache-ram` plus the disk tier's page cache, all in MiB: the experts beyond the static and host tiers are read from the file when a miss needs them, and the pages of the most recently read `--expert-disk-cache-mib` MiB of them (default 2048; `expert_disk_cache_mib` in the toml file) stay in the page cache, so the check counts that or the disk tier's size, whichever is smaller. The server stops at start, naming the sizes and the budget, when a single model's total exceeds it, and a router lists a model whose total exceeds it with that message as its error and does not load it. The check applies to every model, with or without a host tier. A `--cache-ram` of -1 (no limit) is refused the same way, with a message that asks for a finite `--cache-ram` (`cache_ram_mib` in the toml file).
 
 ## Constrained output
 
@@ -434,7 +434,8 @@ architecture, number of main layers, embedding width and vocabulary, and either 
 `general.name` or the model's name with `mtp-` in front, quantization tags aside
 (`mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf` for `Qwen3.8-27B-pi-Q4_K_M.gguf`). When two draft files
 match, neither is used. Proposals per step: 3 for qwen35, 1 for qwen35moe (the fastest
-measured, see [speculative decoding](#speculative-decoding)).
+measured, see [speculative decoding](#speculative-decoding)). The router skips nemochonk models (Mistral 5 Nano): their state has no
+memory layout. Their default in router mode is no drafting; `draft_max = 1` in the override file turns their own head on, as `serve` does by default.
 
 **Context.** Each model gets the largest context, a multiple of 4096 up to its trained
 `context_length`, that fits in the free device memory once its weights and draft head are
@@ -557,7 +558,7 @@ anvillm serve Qwen3.8-27B-pi-Q4_K_M.gguf --draft mtp-Qwen3.8-27B-pi-Q8_0.gguf --
 
 `--draft` names the GGUF file that holds the model's next-token-prediction block (see
 [speculative decoding](speculative.md); for Qwen3.8-27B it is a separate file) and
-`--draft-max` the proposals per step (default 2; also `--spec-draft-n-max`, and `-md`, `--spec-draft-model` and `--model-draft` for `--draft`; 3 measured faster for Qwen3.8-27B, 1 for Ornith-1.5-35B-A3B, 2 for Qwen4-35B-A3B). Every
+`--draft-max` the proposals per step (default 2, or 1 for a nemochonk model's own head, since Mistral 5 Nano decodes slower than without speculation at 2; also `--spec-draft-n-max`, and `-md`, `--spec-draft-model` and `--model-draft` for `--draft`; 3 measured faster for Qwen3.8-27B, 1 for Ornith-1.5-35B-A3B, 2 for Qwen4-35B-A3B). Every
 completion then decodes with it: both APIs, streaming or not, tool calls, stop strings,
 `max_tokens` and end-of-generation tokens behave as without it. The head and its cache take
 device memory, part of it a trail of `--draft-max` + 1 copies of the recurrent state.

@@ -1147,6 +1147,7 @@ end
             store = AnviLLM.ExpertStore(
                 FakeBackend(), path, open(path), at, at .+ len * E, at .+ 2 * len * E, lens, lens, lens, tier, host_at,
                 zeros(UInt8, nhost), [zeros(UInt8, 3 * len) for _ in 1:2], false, fill((nothing, nothing, nothing), L),
+                0, Dict{AnviLLM.DiskSrc, NTuple{4, Int}}(), 0, 0,
             )
         end
         u = AnviLLM.Uploader(FakeBackend(), mail.tab; store, trace)
@@ -1767,6 +1768,19 @@ end
     @test tier[end, 3] == AnviLLM.TIER_STATIC && isone(count(==(AnviLLM.TIER_STATIC), tier))
     @test AnviLLM.assign_tiers(c[1:L, :], bytes[1:L], bytes[end], 0)[1, 1] == AnviLLM.TIER_STATIC
     foreach(release!, (head, m))
+end
+
+@testitem "simulate_tiers serves a trace from the tiers a calibration ranks" begin
+    using AnviLLM
+    # Calls per byte rank (1,2) 4/1, (2,1) 6/2, (1,1) 2/1, (2,2) 1/2; static holds 1 byte, host 2.
+    counts = [2 4; 6 1]
+    bytes = [1, 2]
+    trace = [10 20; 30 40]
+    @test AnviLLM.simulate_tiers(trace, counts, bytes, 1, 2) == (; static = 20, host = 30, disk = 50)
+    # Ranked by the trace itself, the busiest experts per byte move up.
+    @test AnviLLM.simulate_tiers(trace, trace, bytes, 1, 2) == (; static = 20, host = 40, disk = 40)
+    @test AnviLLM.simulate_tiers(trace, counts, bytes, 0, 0) == (; static = 0, host = 0, disk = 100)
+    @test_throws "the trace is (2, 2), the counts (2, 3)" AnviLLM.simulate_tiers(trace, [counts [0; 0]], bytes, 1, 2)
 end
 
 @testitem "with expert_mtp what the draft head takes on the device comes out of the static tier, as its arrays take it" setup = [Dev] begin

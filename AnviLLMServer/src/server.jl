@@ -516,10 +516,10 @@ end
 """
     serve(model_path; host = "127.0.0.1", port = 8080, ctx = 32768, chunk = 512,
           alias = nothing, api_key = nothing, api_key_file = nothing, ssl_cert = nothing,
-          ssl_key = nothing, draft = nothing, draft_max = 2, draft_min = 0, draft_p_min = nothing, draft_p_cum = nothing, draft_sampling = :greedy,
+          ssl_key = nothing, draft = nothing, draft_max = nothing, draft_min = 0, draft_p_min = nothing, draft_p_cum = nothing, draft_sampling = :greedy,
           spec_type = nothing, lookup_options = (;), ui = nothing, watchdog = WATCHDOG,
           cache_type_k = "f16", cache_type_v = "f16", constraint = nothing, context_shift = false, keep = 0, expert_cache_mib = nothing,
-          expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing, host_budget_mib = 16384,
+          expert_static_mib = 0, expert_host_mib = 0, expert_calibration = nothing, expert_disk_cache_mib = 2048, host_budget_mib = 16384,
           rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192,
           reasoning_budget = -1, reasoning_budget_message = "", loops = nothing, loops_max = nothing, loop_kv = nothing) -> ModelServer
 
@@ -533,7 +533,8 @@ token or `x-api-key`; `api_key_file` reads the key from a file instead (its trai
 dropped) and excludes `api_key`. With `ssl_cert` and `ssl_key`, the paths of a PEM certificate
 chain and its private key, the server speaks HTTPS; give both or neither. With `draft`, the path of
 the model's next-token-prediction block, replies are
-decoded speculatively with up to `draft_max` proposals per step (see [`Engine`](@ref)).
+decoded speculatively with up to `draft_max` proposals per step (see [`Engine`](@ref)); without `draft_max`, 1 for the own
+head of a nemochonk model (Mistral 5 Nano) and 2 otherwise.
 With `spec_type`, llama.cpp's comma-separated `--spec-type` names, the n-gram types (`ngram-simple`, `ngram-map-k`,
 `ngram-map-k4v`, `ngram-mod`, `ngram-cache`) also draft from the token history, as long as the types' m-gram sizes and `ngram-mod`'s maximum; `draft-mtp`
 names the draft head and goes with `draft`; the n-gram types also run without it. `lookup_options` holds their parameters (see [`AnviLLM.Lookup`](@ref)).
@@ -547,8 +548,8 @@ With `constraint`, a [`Constraint`](@ref), replies to requests that give no `gra
 `response_format` are constrained by it.
 With `expert_cache_mib`, a mixture-of-experts model's experts stay in host memory and the device holds
 that many MiB of expert slots (see [`Engine`](@ref)).
-With `expert_host_mib` or an `expert_calibration`, the experts are held in tiers: `expert_static_mib` MiB of device slots, `expert_host_mib` MiB of pinned host memory, the rest in the file (see [`Engine`](@ref)).
-The host tier and the prompt cache (`cache_ram_mib`) must fit in `host_budget_mib` MiB together, or `serve` throws `ArgumentError`.
+With `expert_host_mib` or an `expert_calibration`, the experts are held in tiers: `expert_static_mib` MiB of device slots, `expert_host_mib` MiB of pinned host memory, the rest in the file, of which the most recently read `expert_disk_cache_mib` MiB stay in the page cache (see [`Engine`](@ref)).
+The host tier, the prompt cache (`cache_ram_mib`) and the disk tier's page cache (`expert_disk_cache_mib`, or the disk tier's size when smaller) must fit in `host_budget_mib` MiB together, or `serve` throws `ArgumentError`.
 With `chat_template_kwargs`, an object, its entries are the chat template's variables for every request, under the entries of the request's own `chat_template_kwargs`.
 Without `prefill_assistant`, a request whose last message is the assistant's keeps it as a whole message instead of continuing it.
 With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.cpp's `--rope-scaling` and `--yarn-*` options do (see [`Engine`](@ref)).
@@ -560,12 +561,13 @@ With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.c
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
         chunk::Integer = 512, alias = nothing, api_key = nothing, api_key_file = nothing,
-        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Integer = 2,
+        ssl_cert = nothing, ssl_key = nothing, draft = nothing, draft_max::Union{Nothing, Integer} = nothing,
         draft_min::Integer = 0, draft_p_min::Union{Nothing, Real} = nothing, draft_p_cum::Union{Nothing, Real} = nothing, draft_sampling::Symbol = :greedy, spec_type::Union{Nothing, AbstractString} = nothing, lookup_options::NamedTuple = (;), ui = nothing, watchdog::Real = WATCHDOG,
         cache_type_k::AbstractString = "f16", cache_type_v::AbstractString = "f16",
         context_shift::Bool = false, keep::Integer = 0,
         expert_cache_mib::Union{Nothing, Integer} = nothing,
         expert_static_mib::Integer = 0, expert_host_mib::Integer = 0, expert_calibration::Union{Nothing, AbstractString} = nothing,
+        expert_disk_cache_mib::Integer = AnviLLM.DEFAULT_DISK_CACHE_MIB,
         host_budget_mib::Integer = DEFAULT_HOST_BUDGET_MIB,
         constraint::Union{Nothing, Constraint} = nothing, chat_template_kwargs::Union{Nothing, AbstractDict} = nothing,
         prefill_assistant::Bool = true, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
@@ -576,6 +578,17 @@ function serve(
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
+    tiered = expert_host_mib > 0 || !isnothing(expert_calibration)
+    disk_mib = if tiered
+        f = AnviLLM.read_split_gguf(model_path)
+        try
+            disk_cache_mib(f, expert_static_mib, expert_host_mib, tiered, expert_disk_cache_mib)
+        finally
+            unmap!(f)
+        end
+    else
+        0
+    end
     cache_k, cache_v = cache_format(cache_type_k), cache_format(cache_type_v)
     defaults = isnothing(chat_template_kwargs) ? Dict{String, Any}() : Dict{String, Any}("chat_template_kwargs" => chat_template_kwargs)
     prefill_assistant || (defaults["prefill_assistant"] = false)
@@ -584,12 +597,13 @@ function serve(
         throw(ArgumentError("draft_min, draft_p_min, draft_p_cum and draft_sampling need a draft file"))
     # A last_loop dory2 model keeps no checkpoints or prompt cache, so its cache_ram_mib takes no host memory.
     _, _, kv = loop_settings(AnviLLM.read_split_gguf(model_path).metadata, loops, loops_max, loop_kv)
-    msg = host_budget_error(expert_host_mib, kv === :last_loop ? 0 : cache_ram_mib, host_budget_mib)
+    msg = host_budget_error(expert_host_mib, kv === :last_loop ? 0 : cache_ram_mib, host_budget_mib, disk_mib)
     isnothing(msg) || throw(ArgumentError(msg))
+    draft_max = something(draft_max, cli_draft_max(model_path, draft))
     draft, draft_max, spec_type, lookup_options = speculation_options(draft, draft_max, spec_type, lookup_options)
     lookup = spec_lookup(spec_type, draft, lookup_options)
     draft_max = clamp_draft_max(draft, draft_max, "--draft-max (model $(basename(model_path)))")
-    engine = warm!(Engine(model_path; ctx, chunk, alias, draft, draft_max, draft_min, draft_p_min, draft_p_cum, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib, loops, loops_max, loop_kv))
+    engine = warm!(Engine(model_path; ctx, chunk, alias, draft, draft_max, draft_min, draft_p_min, draft_p_cum, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, expert_disk_cache_mib, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib, loops, loops_max, loop_kv))
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -673,7 +687,8 @@ options:
   --ssl-key FILE   the certificate's PEM private key (needs --ssl-cert)
   --draft FILE     GGUF file to draft with: the model's next-token-prediction block, or a DFlash drafter
                    (architecture dflash); also -md, --spec-draft-model, --model-draft
-  --draft-max N    tokens proposed per step with --draft (default 2; 0 turns speculation off); also
+  --draft-max N    tokens proposed per step with --draft (default 2, or 1 for a nemochonk model's own head;
+                   0 turns speculation off); also
                    --spec-draft-n-max. A DFlash
                    drafter proposes at most its block size less one; more is clamped with a warning
   --spec-draft-n-min N      a DFlash block's drafts are dropped below N (default 0)
@@ -714,6 +729,8 @@ options:
                    With the model's own draft head, its tensors, its state, the speculator's buffers and trail
                    come out of --expert-static-mib: a value above 0 must cover them, and with 0 they are on top
                    of the tiers; --expert-calibration must then count the head with --draft-max drafts per cycle
+  --expert-disk-cache-mib N   with the tiers, the MiB of experts read from the file whose pages stay in the page
+                   cache, the most recently read (default 2048; 0 drops every read's pages)
   --expert-calibration PATH   a file AnviLLM.write_calibration wrote for this model: the experts' use counts that rank
                    them for the tiers (with --models-dir, set it in the model's .anvillm.toml file)
   --loops N        times a dory2 model runs its loop for a request without num_loops (default: the file's
@@ -723,8 +740,8 @@ options:
   --loop-kv M      per_loop or last_loop: whether a dory2 model's recurrent attention keeps a cache per loop or one
                    for every loop (default: the file's dory2.recurrent_kv_cache_mode). The three are refused for
                    other architectures
-  --host-budget-mib N   host memory the expert host tier and --cache-ram may take together (default 16384);
-                   a model whose two exceed it is refused
+  --host-budget-mib N   host memory the expert host tier, --cache-ram and the disk tier's page cache (--expert-disk-cache-mib, at most the disk tier) may take together (default 16384);
+                   a model whose three exceed it is refused
   --rope-scaling T  RoPE frequency scaling method: none, linear or yarn (default: the model's, linear when it gives none)
   --rope-scale N   RoPE context scaling factor: frequencies are divided by N (--rope-freq-scale 1/N)
   --rope-freq-base N   RoPE base frequency (default: the model's); not for sliding-window layers
@@ -852,7 +869,7 @@ function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
     rope_args = Dict{Symbol, Any}()
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--spec-draft-model" => :draft, "-md" => :draft, "--model-draft" => :draft, "--draft-max" => :draft_max, "--spec-draft-n-max" => :draft_max, "--spec-draft-n-min" => :draft_min, "--spec-draft-p-min" => :draft_p_min, "--draft-p-min" => :draft_p_min, "--spec-draft-p-cum" => :draft_p_cum, "--spec-draft-sampling" => :draft_sampling, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--expert-static-mib" => :expert_static_mib, "--expert-host-mib" => :expert_host_mib, "--expert-calibration" => :expert_calibration, "--host-budget-mib" => :host_budget_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--reasoning-budget" => :reasoning_budget, "--reasoning-budget-message" => :reasoning_budget_message, "--chat-template-kwargs" => :chat_template_kwargs, "--loops" => :loops, "--loops-max" => :loops_max, "--loop-kv" => :loop_kv, ROPE_FLAGS...)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--spec-draft-model" => :draft, "-md" => :draft, "--model-draft" => :draft, "--draft-max" => :draft_max, "--spec-draft-n-max" => :draft_max, "--spec-draft-n-min" => :draft_min, "--spec-draft-p-min" => :draft_p_min, "--draft-p-min" => :draft_p_min, "--spec-draft-p-cum" => :draft_p_cum, "--spec-draft-sampling" => :draft_sampling, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--expert-static-mib" => :expert_static_mib, "--expert-host-mib" => :expert_host_mib, "--expert-disk-cache-mib" => :expert_disk_cache_mib, "--expert-calibration" => :expert_calibration, "--host-budget-mib" => :host_budget_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--reasoning-budget" => :reasoning_budget, "--reasoning-budget-message" => :reasoning_budget_message, "--chat-template-kwargs" => :chat_template_kwargs, "--loops" => :loops, "--loops-max" => :loops_max, "--loop-kv" => :loop_kv, ROPE_FLAGS...)
     numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib, :host_budget_mib, :loops, :loops_max)
     lookup_args = Dict{Symbol, Any}()
     # llama.cpp's n-gram flags: the keyword of `AnviLLM.Lookup` is the flag's name with underscores; the sizes are checked there.
@@ -908,7 +925,7 @@ function parse_serve_args(args)
                 lookup_args[key] = n
             elseif key in (:lookup_cache_static, :lookup_cache_dynamic)
                 lookup_args[key] = String(value)
-            elseif key in (:expert_static_mib, :expert_host_mib)
+            elseif key in (:expert_static_mib, :expert_host_mib, :expert_disk_cache_mib)
                 n = tryparse(Int, value)
                 (isnothing(n) || n < 0) && throw(ArgumentError("$name needs a non-negative integer, got \"$value\""))
                 options[key] = n
@@ -959,7 +976,7 @@ function parse_serve_args(args)
         isnothing(path) || throw(ArgumentError("give a model file or --models-dir, not both"))
         # The default, as llama.cpp accepts it for any server.
         get(options, :context_shift, true) || delete!(options, :context_shift)
-        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_p_cum, "--spec-draft-p-cum"), (:draft_sampling, "--spec-draft-sampling"), (:spec_type, "--spec-type"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"), (:expert_static_mib, "--expert-static-mib"), (:expert_host_mib, "--expert-host-mib"), (:expert_calibration, "--expert-calibration"), (:loops, "--loops"), (:loops_max, "--loops-max"), (:loop_kv, "--loop-kv"))
+        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_p_cum, "--spec-draft-p-cum"), (:draft_sampling, "--spec-draft-sampling"), (:spec_type, "--spec-type"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"), (:expert_disk_cache_mib, "--expert-disk-cache-mib"), (:expert_static_mib, "--expert-static-mib"), (:expert_host_mib, "--expert-host-mib"), (:expert_calibration, "--expert-calibration"), (:loops, "--loops"), (:loops_max, "--loops-max"), (:loop_kv, "--loop-kv"))
             haskey(options, key) && throw(ArgumentError("$flag applies to one model; with --models-dir, set it in the model's .anvillm.toml file"))
         end
     else
