@@ -869,15 +869,30 @@ end
     using AnviLLM, GGUFForge, Random
     include(joinpath(pkgdir(AnviLLM), "test", "ggml_ref.jl"))
 
-    # Weight `name` of `f` as a Float64 `M × K` matrix, from ggml's dequantizer.
+    # Weight `name` of `f` as a Float64 `M × K` matrix, from ggml's dequantizer; an FQ4_G256 weight, which ggml does not
+    # read, from its bytes: `(q + o) * d` per 132-byte block of 256 values, value `2i` in the low nibble of code byte `i`.
     function weight(f, name)
         raw = GGUFForge.raw_tensor_bytes(f, name)
         meta = GGUFForge.tensor_meta(f, name)
         K, M = meta.dims[end], meta.dims[end - 1]
         fmt = AnviLLM.quant_format(meta.dtype)
+        meta.dtype === :FQ4_G256 && return fq4_weight(raw, K, M)
         # A BF16 row may be shorter than the format's block of 32 values (the selector tables' rank).
         rowbytes = meta.dtype === Symbol("Core.BFloat16") ? 2K : K ÷ AnviLLM.block_elems(fmt) * AnviLLM.block_bytes(fmt)
         return Float64.(reduce(hcat, ggml_row(raw, meta.dtype, r * rowbytes, K, rowbytes) for r in 0:(M - 1))')
+    end
+    function fq4_weight(raw, K, M)
+        f16(i) = Float64(reinterpret(Float16, UInt16(raw[i]) | (UInt16(raw[i + 1]) << 8)))
+        W = zeros(Float64, M, K)
+        for r in 0:(M - 1), b in 0:(K ÷ 256 - 1)
+            base = (r * (K ÷ 256) + b) * 132
+            d, o = f16(base + 1), f16(base + 3)
+            for i in 0:127
+                W[r + 1, 256b + 2i + 1] = ((raw[base + 5 + i] & 0x0f) + o) * d
+                W[r + 1, 256b + 2i + 2] = ((raw[base + 5 + i] >> 4) + o) * d
+            end
+        end
+        return W
     end
     vec64(f, name) = Float64.(vec(AnviLLM.ggml_order(GGUFForge.tensor_data(f, name))))
     # Columns `ids` (0-based) of the `M × K` table `name`, as a `K × length(ids)` matrix.
@@ -888,6 +903,7 @@ end
     const QSCALES = Dict(
         :Q4_0 => (18, 0, Float16[0.01]), :Q8_0 => (34, 0, Float16[5.0e-4]), :Q4_K => (144, 0, Float16[2.0e-4, 2.0e-4]),
         :Q5_K => (176, 0, Float16[2.0e-4, 2.0e-4]), :Q6_K => (210, 208, Float16[5.0e-5]), :Q2_K => (84, 80, Float16[5.0e-3, 5.0e-3]),
+        :FQ4_G256 => (132, 0, Float16[0.02, -7.5]),
     )
 
     # Fills the tensors `names` of `f` (the synthetic files hold zeros in every quantized tensor) with random values of

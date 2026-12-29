@@ -67,11 +67,11 @@ function recipe(::Val{Symbol("muse-glimmer")}, f::GGUFForge.GGUFFile, to_device)
     )
 end
 
-# Sliding-window layers (three of every four) and full-attention ones, each layer's weights
-# in the next quantization format.
-function synthetic_ggufs(::Val{Symbol("muse-glimmer")})
+# Sliding-window layers (three of every four) and full-attention ones, one layer per entry of `formats` with its
+# weights in that format; `embd` and `output` are the formats of the token embedding and the output matrix.
+function muse_glimmer_synthetic(; formats = SYNTHETIC_FORMATS, embd::Symbol = :Q4_K, output::Symbol = :Q6_K)
     n, nh, nkv, hd, ff, nvocab = 256, 2, 1, 128, 512, 512
-    nl = length(SYNTHETIC_FORMATS)
+    nl = length(formats)
     md = Dict{String, Any}(
         "general.architecture" => "muse-glimmer",
         "muse-glimmer.embedding_length" => UInt32(n), "muse-glimmer.block_count" => UInt32(nl),
@@ -84,7 +84,7 @@ function synthetic_ggufs(::Val{Symbol("muse-glimmer")})
     )
     ts = Tuple{String, Symbol, Vector{Int}}[]
     t(name, dtype, dims...) = push!(ts, (name, dtype, collect(dims)))
-    for (L, w) in zip(0:(nl - 1), SYNTHETIC_FORMATS)
+    for (L, w) in zip(0:(nl - 1), formats)
         p = "blk.$L."
         t(p * "attn_q.weight", w, n, nh * hd)
         t(p * "attn_gate.weight", w, n, nh * hd)
@@ -101,7 +101,9 @@ function synthetic_ggufs(::Val{Symbol("muse-glimmer")})
         t(p * "ffn_down.weight", w, ff, n)
     end
     t("output_norm.weight", :Float32, n)
-    t("token_embd.weight", :Q4_K, n, nvocab)
-    t("output.weight", :Q6_K, n, nvocab)
-    return [synthetic_gguf(md, ts)]
+    t("token_embd.weight", embd, n, nvocab)
+    t("output.weight", output, n, nvocab)
+    return synthetic_gguf(md, ts)
 end
+@strict_exempt muse_glimmer_synthetic reason = "writes test model files"
+synthetic_ggufs(::Val{Symbol("muse-glimmer")}) = [muse_glimmer_synthetic()]

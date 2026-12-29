@@ -272,3 +272,96 @@ end
     dequant_rows!(FQ4, outp, p.data, DevArray(Int32.(0:(M - 1))), K)
     @test Array(outp) == reduce(vcat, [fq4_row(raw, r, K)[2] for r in rows])
 end
+
+@testitem "FQ4_G256: a product takes the column or tile path; the few-column kernel, the int8 product and host rows do not take the format" setup = [FQ4, Dev] begin
+    A = AnviLLM
+    rng = MersenneTwister(4406)
+    # A shape `PRODUCT_ROUTES` holds for Q4_K: the table is keyed by format, so FQ4_G256 takes the unmeasured rule.
+    K, M = 6656, 256
+    raw = fq4_blocks(rng, M * (K ÷ 256))
+    w = QWeight(devweights(raw), FQ4, K, M)
+    @test !A.few_format(FQ4) && !A.has_few(DEV_BACKEND, FQ4) && !A.has_int8_matmul(FQ4, DEV_BACKEND) && !A.host_decodable(FQ4)
+    @test all(T -> A.product_route(w, T, DEV_BACKEND) === (T <= A.COLS_MAX ? :cols : :tile), 1:A.SHORT_MAX)
+
+    # `prefer = :few` falls back to the column path, within `matvec_cols!`'s γ(K) Σ |w x| of the Float64 product.
+    for T in (3, A.COLS_MAX)
+        @test A.resolve_route(w, T, DEV_BACKEND, :few) === :cols
+        x = randn(rng, Float32, T * K)
+        y = devzeros(Float32, T * M)
+        A.dflash_product!(y, w, DevArray(x), T, (; packed = nothing, act = nothing, few = nothing); prefer = :few)
+        got = Array(y)
+        bad = count(Iterators.product(1:T, 0:(M - 1))) do (t, r)
+            ref, mag = fq4_dot(raw, r, K, Float64.(x[((t - 1) * K + 1):(t * K)]))
+            abs(got[(t - 1) * M + r + 1] - ref) > γ(K) * mag
+        end
+        @test iszero(bad)
+    end
+    @test_throws "matmul_few! has no kernel for FQ4_G256Format" A.matmul_few!(devzeros(Float32, 4M), w, DevArray(randn(rng, Float32, 4K)), 4, A.FEW_VARIANT; scratch = nothing)
+
+    # `int8 = true` asks for a product no backend has for the format: the same launches as without it, the same bits.
+    x = DevArray(randn(rng, Float32, 37K))
+    y8, y16 = devzeros(Float32, 37M), devzeros(Float32, 37M)
+    A.matmul!(y8, w.data, x, FQ4, K, M; int8 = true)
+    A.matmul!(y16, w.data, x, FQ4, K, M)
+    @test Array(y8) == Array(y16)
+
+    f = A.muse_glimmer_synthetic(; formats = (:FQ4_G256,), embd = :FQ4_G256, output = :FQ4_G256)
+    @test_throws "FQ4_G256Format (tensor token_embd.weight)" A.host_qweight(f, "token_embd.weight")
+end
+
+@testitem "FQ4_G256: a synthetic muse-glimmer with every weight in the format follows its Float64 residual stream; decoding agrees with prompt chunks" setup = [Dev, DFlashDraftFixture] begin
+    using AnviLLM, GGUFForge, Random
+    tensors(f) = [info.name for info in f.tensor_infos]
+    # Four layers, the last with full attention, the others with the sliding window.
+    tf = AnviLLM.muse_glimmer_synthetic(; formats = ntuple(_ -> :FQ4_G256, 4), embd = :FQ4_G256, output = :FQ4_G256)
+    randomize!(tf, Xoshiro(41), tensors(tf))
+    m = load_model(tf, DevArray; warm = false, nctx = 64)
+    @test m.embed.fmt === FQ4_G256Format() && m.output.w.fmt === FQ4_G256Format()
+    layers = [0, 2, 3]
+    ids = rand(Xoshiro(42), 0:(m.embed.M - 1), 29)
+    ref = glimmer_layer_inputs(tf, ids, layers)
+    # An empirical margin, as for the other formats' streams (`dflash_tests.jl`): a wrong value order within a block,
+    # a wrong row or a dropped offset moves the stream by order one. The same file with its offsets zeroed is such
+    # an error and lies more than ten margins away.
+    tol = 1.0e-3 * maximum(abs, ref)
+    shifted = AnviLLM.muse_glimmer_synthetic(; formats = ntuple(_ -> :FQ4_G256, 4), embd = :FQ4_G256, output = :FQ4_G256)
+    randomize!(shifted, Xoshiro(41), tensors(shifted))
+    for name in tensors(shifted)
+        raw = GGUFForge.raw_tensor_bytes(shifted, name)
+        GGUFForge.tensor_meta(shifted, name).dtype === :FQ4_G256 || continue
+        for b in 0:(length(raw) ÷ 132 - 1)
+            raw[b * 132 .+ (3:4)] .= 0x00
+        end
+    end
+    @test maximum(abs, glimmer_layer_inputs(shifted, ids, layers) .- ref) > 10tol
+    V = m.output.w.M
+    step = ModelState(m, DevArray; nctx = 64, cache_k = F32Format(), cache_v = F32Format())
+    decoded = reduce(hcat, [Array(forward!(step, m, id, p - 1)) for (p, id) in pairs(ids)])
+    @test all(isfinite, decoded) && maximum(abs, decoded) > 0.1
+    release!(step)
+    for chunk in (5, 13)
+        if chunk > AnviLLM.COLS_MAX && !AnviLLM.has_chunk_matmul(DEV_BACKEND)
+            @info "chunks of $chunk need has_chunk_matmul, which $DEV_BACKEND does not provide"
+            continue
+        end
+        st = ModelState(m, DevArray; nctx = 64, chunk, prefill_parts = 2, cache_k = F32Format(), cache_v = F32Format(), capture = layers)
+        got = fill(NaN32, size(ref))
+        prefill!(st, m, ids; on_chunk = (s, c) -> (got[:, c] = Array(captured(s, length(c)))))
+        err = maximum(abs, got .- ref)
+        @info "FQ4_G256, chunk $chunk: largest difference from the Float64 stream $err, tolerance $tol"
+        @test err <= tol
+        # Every position's logits against the step-by-step ones, by the same margin relative to the largest logit.
+        reset!(st)
+        worst = 0.0
+        for p in 0:chunk:(length(ids) - 1)
+            c = (p + 1):min(p + chunk, length(ids))
+            L = devzeros(Float32, V * length(c))
+            prefill!(st, m, view(ids, c), p; logits = L)
+            worst = max(worst, maximum(abs, reshape(Array(L), V, :) .- decoded[:, c]))
+        end
+        @info "FQ4_G256, chunk $chunk: largest logit difference from decoding $worst of $(maximum(abs, decoded))"
+        @test worst <= 1.0e-3 * maximum(abs, decoded)
+        release!(st)
+    end
+    release!(m)
+end
