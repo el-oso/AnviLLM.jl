@@ -212,7 +212,8 @@ function indexer_bytes(md::AbstractDict, chunk; head::Bool = false, cache_k = An
 end
 
 # The bytes of one state's indexer scratch that do not grow with the context: nemochonk's chunk scores hold at most
-# `TI_SCORE_BUDGET` (token, cell) pairs, or one token's cells; zero for any other architecture.
+# `TI_SCORE_BUDGET` (token, cell) pairs, or one token's cells; zero for any other architecture. The bound holds while every
+# `indexed_attention!` scratch is sized with the default `budget` (`indexed_buffers`).
 indexer_fixed_bytes(md::AbstractDict) = md["general.architecture"] == "nemochonk" ? 4 * AnviLLM.TI_SCORE_BUDGET : 0
 
 # Prompt-chunk buffers, logits and the speculator's rows: an estimate from the model's widths
@@ -323,7 +324,7 @@ engine's `snapshots` and key and value caches stored in formats `cache_k` and `c
 With `draft_max > 0`, decoding is speculative: the state keeps a trail of `draft_max + 1` copies of the recurrent states.
 With `head` (default: when `draft_max > 0`), the draft head of `draft` (a GGUF file, or `nothing` for `f`'s own) adds its weights
 (if a separate file), its one attention layer's cache and its chunk buffers; a DFlash drafter (`draft` of architecture `dflash`)
-adds its weights and what [`dflash_layout`](@ref) counts. Without a head the drafts come from n-gram lookups alone.
+adds its weights and what [`dflash_layout`](@ref) counts; the head of `f`'s own file whose experts the store serves adds what [`mtp_state_layout`](@ref) counts. Without a head the drafts come from n-gram lookups alone.
 With `expert_cache_mib`, the experts of the model's own layers stay in host memory: the weights count
 the cache's `expert_cache_mib` MiB of device slots in place of them, and in place of the experts of `f`'s next-token-prediction
 block too where the store serves a head's experts (`AnviLLM.mtp_in_store`: nemochonk).
@@ -371,14 +372,37 @@ function memory_layout(
         fixed += df
         snapshot += ds
         weights += tensor_bytes(draft)
+    elseif head && isnothing(draft) && AnviLLM.mtp_in_store(f)
+        hp, hf = mtp_state_layout(f, chunk, max(draft_max, 1); cache_k, cache_v)
+        per_position += hp
+        fixed += hf
     elseif head
-        # The head is one full-attention layer of the target's shape (qwen35's nextn block).
+        # The head is one full-attention layer of the target's shape (the nextn block of qwen35, qwen4exp and nemochonk).
         hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v, reach = dense_reach(md))
         per_position += hp + indexer_bytes(md, chunk; head = true, cache_k)
         fixed += hf + scratch_bytes(md, chunk, 0) + indexer_fixed_bytes(md)
         isnothing(draft) || (weights += tensor_bytes(draft))
     end
     return MemoryLayout(weights, per_position, fixed, snapshot)
+end
+
+"""
+    mtp_state_layout(f, chunk, nmax; cache_k, cache_v) -> (per_position, fixed)
+
+The device bytes of the `DraftState` of the head in `f`'s own file where the store serves its experts, as
+`AnviLLM.mtp_device_bytes` counts them for `load_model`'s `expert_mtp` (every such architecture defines it), with prompt
+chunks of `chunk` and up to `nmax` drafts per cycle, the store's layers predicting `expert_used_count` experts. The state
+is linear in the context once the indexer's chunk scores hold one position per token (`TI_SCORE_BUDGET` positions); below
+that they hold at most `TI_SCORE_BUDGET` pairs, which `fixed` adds. The alignment a device gives each cache array
+(`cache_alloc_len`, at most 512 bytes on ROCm) is left out, as in every layout.
+"""
+function mtp_state_layout(f, chunk::Integer, nmax::Integer; cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format())
+    md = f.metadata
+    npred = Int(md["$(md["general.architecture"]).expert_used_count"])
+    bytes(nctx) = AnviLLM.mtp_device_bytes(f, AnviLLM.KernelAbstractions.CPU(); nmax, nctx, chunk, cache_k, cache_v, npred).state
+    N = AnviLLM.TI_SCORE_BUDGET
+    per_position = cld(bytes(2N) - bytes(N), N)
+    return per_position, bytes(N) - per_position * N + indexer_fixed_bytes(md)
 end
 
 """
@@ -951,6 +975,7 @@ function discover_models!(
         if expert_options && isnothing(err) && iszero(expert_bytes(f))
             err = "the expert options need a model with expert tensors; $p has none"
         end
+        isnothing(err) && (err = foreign_head_error(f, p, draft, expert_cache_mib))
         layout = try
             memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_mapped(draft), draft_max = max(draft_max, lookup_max), head = !isnothing(draft), cache_k, cache_v, expert_cache_mib, expert_static_mib, loops_max, loop_kv)
         catch e

@@ -168,8 +168,8 @@ memory.
 
 ## Expert offload
 
-With `--expert-cache-mib N`, the experts of a mixture-of-experts model (architectures `qwen35moe`, `gemma4` and `nemochonk`: Ornith-1.5-35B-A3B, Mistral 5 Nano,
-gemma-4-26B-A4B) stay in host memory, in the mapped model file, and the device holds `N` MiB of expert slots that fill as
+With `--expert-cache-mib N`, the experts of a mixture-of-experts model (architectures `qwen35moe`, `gemma4` and `nemochonk`: Ornith-1.5-35B-A3B,
+gemma-4-26B-A4B, Mistral 5 Nano) stay in host memory, in the mapped model file, and the device holds `N` MiB of expert slots that fill as
 tokens choose experts (`AnviLLM.load_model`'s `expert_cache_mib`). The weights that are not experts, the states and
 the context stay on the device, and replies are those of the same model with every expert on the device. Julia needs at
 least 2 threads (`JULIA_NUM_THREADS=2`): the experts upload on a second one. Without the option all experts are on the device.
@@ -443,9 +443,9 @@ the default in router mode is no drafting; `draft_max = 1` in the override file 
 `context_length`, that fits in the free device memory once its weights and draft head are
 loaded. The state's size is computed from the file's metadata: per position, the keys and
 values of every full-attention layer (`Float16`, the model's and the draft head's) and the
-attention scores scratch; fixed, the sliding-window rings (`window + chunk - 1` positions),
+attention scores scratch, and for nemochonk the indexer keys and the indexer's scores of every position; fixed, the sliding-window rings (`window + chunk - 1` positions),
 the recurrent states times the copies the engine keeps (the state, 4 snapshots, a trail of
-proposals + 1 with a draft head), the prompt-chunk buffers and the logits. 3 GiB are kept
+proposals + 1 with a draft head), the prompt-chunk buffers and the logits, and for nemochonk 64 MiB per state (the model's and the draft head's) for the indexer's prompt-chunk scores. 3 GiB are kept
 free beyond that: 1 GiB for what a served model takes beyond its computed states (workspace
 and pool overhead, measured at 0.12–0.81 GiB) and 2 GiB left unused, so that a model's peak
 stays 2 GiB below the device's memory. The weights are loaded for a context estimated before

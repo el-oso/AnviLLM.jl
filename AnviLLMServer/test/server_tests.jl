@@ -1478,14 +1478,26 @@ end
         write_toml(joinpath(dir, "Nano.anvillm.toml"), Dict("draft_max" => 1, "expert_cache_mib" => 64))
         e = only(S.discover_models(dir))
         @test e.draft == path && e.draft_max == 1 && e.expert_cache_mib == 64 && isnothing(e.error)
-        exps = sum(t -> endswith(t.name, "_exps.weight") ? length(GGUFForge.raw_tensor_bytes(g, t.name)) : 0, g.tensor_infos)
-        @test exps == S.expert_bytes(g; mtp = true) > S.expert_bytes(g)
-        @test e.layout.weights == S.tensor_bytes(g) - exps + (64 << 20)
+        # The device holds the tensors that are not experts (as `load_model`'s check counts them) and the slots the offload
+        # allocates with every expert in the store, the head's included; its spare slots are within `WEIGHTS_SLACK`.
+        pool = AnviLLM.offload_device_bytes(g, 64 << 20, nothing, 0, 0; mtp = true)
+        rest = sum(t -> contains(t.name, "_exps.weight") ? 0 : length(GGUFForge.raw_tensor_bytes(g, t.name)), g.tensor_infos)
+        @test rest + pool.lru + pool.static <= e.layout.weights == rest + (64 << 20)
+        @test pool.spare <= S.WEIGHTS_SLACK
         # Without the head its experts are not read at all.
         @test S.memory_layout(g; chunk = 512, expert_cache_mib = 64).weights == e.layout.weights
         # The head adds its state and the speculator's trail and buffers.
         @test e.layout.per_position > S.memory_layout(g; chunk = 512).per_position
         @test e.layout.fixed > S.memory_layout(g; chunk = 512).fixed
+
+        # A draft head in another file cannot draft for offloaded experts: the model is listed with the Engine's refusal.
+        head = AnviLLM.nemochonk_synthetic(; mtp = true)
+        write_toml(joinpath(dir, "Nano.anvillm.toml"), Dict("draft" => head, "draft_max" => 1, "expert_cache_mib" => 64))
+        e = only(S.discover_models(dir))
+        @test e.error == "a nemochonk model with offloaded experts (--expert-cache-mib) drafts only with the head in its own file (--draft the model file itself); the draft head $head is another file"
+        # Without the offload it may.
+        write_toml(joinpath(dir, "Nano.anvillm.toml"), Dict("draft" => head, "draft_max" => 1))
+        @test isnothing(only(S.discover_models(dir)).error)
     end
 end
 
@@ -1526,12 +1538,14 @@ end
         # The rest per position is the indexer's scores of every cell, in the step's and the chunk's scratch.
         @test l.per_position == 3 * 2 * 128 + 2 * 4
         @test sum(values(sp)) <= S.state_bytes(l, nctx)
-        # The draft head's state is within what the head adds to the layout.
+        # The chunk's indexer scores are within the fixed bound.
+        @test 0 < sizeof(st.pre.buf.ia_sc) <= S.indexer_fixed_bytes(md)
+        # What the head adds to the layout is its state, but for the chunk scores' bound.
         hp = IdDict{Any, Int}()
         AnviLLM.DraftState(head, recorder(hp); nctx, chunk = 512)
         added = S.state_bytes(S.memory_layout(f; chunk, snapshots = 0, draft_max = 1), nctx) -
             S.state_bytes(S.memory_layout(f; chunk, snapshots = 0, draft_max = 1, head = false), nctx)
-        @test 0 < sum(values(hp)) <= added
+        @test sum(values(hp)) <= added <= sum(values(hp)) + S.indexer_fixed_bytes(md)
         release!(st)
     end
     release!(m)
@@ -1549,6 +1563,9 @@ end
         @test_throws "a nemochonk model with offloaded experts (--expert-cache-mib) drafts only with the head in its own file (--draft the model file itself); the draft head $other is another file" S.Engine(
             nano; ctx = 256, chunk = 8, draft = other, expert_cache_mib = 64,
         )
+        # A draft path that does not exist says so.
+        missing_head = joinpath(dirname(other), "no-such-head.gguf")
+        @test_throws "the draft file $missing_head does not exist" S.Engine(nano; ctx = 256, chunk = 8, draft = missing_head, expert_cache_mib = 64)
     finally
         S.DEVICE[] = saved
     end

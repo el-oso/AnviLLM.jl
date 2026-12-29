@@ -188,8 +188,8 @@ Linux, and 2 or more Julia threads. When the model's own draft head drafts and i
 with the model's by the calibration's counts of the head, which must have been recorded with `draft_max` drafts per cycle,
 and the head's tensors, its state of `ctx` positions, the speculator's buffers and its trail come out of `expert_static_mib`
 (`AnviLLM.mtp_device_bytes`): an `expert_static_mib` above 0 must cover them, and with 0 they are on top of the tiers.
-Where the store serves the head's experts (nemochonk), a draft head in another file than `path` is an `ArgumentError` with
-`expert_cache_mib`, before the model loads.
+Where the store serves the head's experts (nemochonk), a draft head in a file other than `path` is an `ArgumentError` with
+`expert_cache_mib`, before the model loads; so is a `draft` file that does not exist.
 
 With `context_shift`, a reply that fills the context does not end: when the state holds `ctx - 1`
 tokens, the engine discards half of those after the first `keep` (`-1`: the whole prompt; a
@@ -328,6 +328,14 @@ unmap!(f::GGUFForge.GGUFFile) = unmap_data!(f.data)
 unmap_data!(data::AbstractVector{UInt8}) = finalize(parent(data).ref.mem)
 unmap_data!(data::AnviLLM.ShardedBytes) = foreach(unmap_data!, data.shards)
 
+# Why the model of GGUF file `f` at `path` cannot draft with the head in the existing file `draft` when its experts are
+# offloaded (`expert_cache_mib`), or `nothing`: where the store serves a head's experts (nemochonk), it reserves its head
+# layer for the head of the model's own file only.
+function foreign_head_error(f, path, draft, expert_cache_mib)
+    (isnothing(draft) || isnothing(expert_cache_mib) || samefile(draft, path) || !AnviLLM.mtp_in_store(f) || draft_kind(draft) !== :mtp) && return nothing
+    return "a $(f.metadata["general.architecture"]) model with offloaded experts (--expert-cache-mib) drafts only with the head in its own file (--draft the model file itself); the draft head $draft is another file"
+end
+
 # Whether the model's offload reserves a layer for a head whose experts the store serves: the head comes from the model's own file.
 engine_expert_mtp(f, path, draft, expert_cache_mib) = !isnothing(expert_cache_mib) && !isnothing(draft) && samefile(draft, path) && AnviLLM.mtp_in_store(f)
 
@@ -372,12 +380,11 @@ function Engine(
         # Under last_loop no prefix is reused, so snapshots, checkpoints and the prompt cache would only take memory.
         loop_kv === :last_loop && ((snapshots, ctx_checkpoints, cache_ram_mib) = (0, 0, 0))
     end
+    isnothing(draft) || isfile(draft) || throw(ArgumentError("the draft file $draft does not exist"))
+    msg = foreign_head_error(f, path, draft, expert_cache_mib)
+    isnothing(msg) || throw(ArgumentError(msg))
     # A file that holds its own block shares its embedding and output with the model.
     own = !isnothing(draft) && samefile(draft, path)
-    # The store serves such a head's experts from a layer the model reserves for the head of its own file only.
-    !own && !isnothing(expert_cache_mib) && AnviLLM.mtp_in_store(f) && draft_kind(draft) === :mtp && throw(
-        ArgumentError("a $(md["general.architecture"]) model with offloaded experts (--expert-cache-mib) drafts only with the head in its own file (--draft the model file itself); the draft head $draft is another file"),
-    )
     ctx = slot_ctx(md, ctx, rope)
     # The state's chunk, which sizes its sliding-window rings and buffers: the requested one, capped on a backend without chunk matmul.
     held_chunk = AnviLLM.state_chunk(AnviLLM.weight_backend(device()), chunk, !isnothing(expert_cache_mib))
