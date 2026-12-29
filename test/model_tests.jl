@@ -2786,7 +2786,8 @@ end
 end
 
 @testmodule PageCache begin
-    using AnviLLM, GGUFForge, KernelAbstractions, Mmap
+    using AnviLLM, GGUFForge, KernelAbstractions
+    using AnviLLM: Mmap
 
     struct HostOnly <: KernelAbstractions.Backend end
     AnviLLM.host_alloc(::HostOnly, ::Type{T}, n, coherent::Bool = false) where {T} = Vector{T}(undef, n)
@@ -2845,7 +2846,8 @@ end
 end
 
 @testitem "a second read of a disk-tier expert does not drop the file's pages" setup = [PageCache] begin
-    using AnviLLM, GGUFForge, Mmap
+    using AnviLLM, GGUFForge
+    using AnviLLM: Mmap
     using .PageCache: HostOnly, disk_dir, expert_file, advise, resident
 
     dir = disk_dir()
@@ -2872,7 +2874,8 @@ end
 end
 
 @testitem "the disk tier keeps at most its cap of pages, dropping the least recently read expert's" setup = [PageCache] begin
-    using AnviLLM, GGUFForge, Mmap
+    using AnviLLM, GGUFForge
+    using AnviLLM: Mmap
     using .PageCache: HostOnly, disk_dir, expert_file, advise, resident
 
     dir = disk_dir()
