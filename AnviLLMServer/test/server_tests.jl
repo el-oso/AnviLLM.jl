@@ -1448,20 +1448,112 @@ end
     using AnviLLMServer, AnviLLM
     const S = AnviLLMServer
 
-    # Discovery leaves a nemochonk model out: its state has no memory layout.
-    mktempdir() do dir
-        g = AnviLLM.nemochonk_synthetic_gguf(; mtp = true)
-        g.metadata["tokenizer.chat_template"] = "{{ messages }}"
-        AnviLLM.write_synthetic_gguf(joinpath(dir, "Nano.gguf"), g)
-        log = IOBuffer()
-        @test isempty(S.discover_models(dir; log))
-        @test occursin("no memory layout for architecture nemochonk", String(take!(log)))
-    end
     # Its own head: no drafting by default. A draft file the override file names: the CLI's 2 proposals.
     @test iszero(S.router_draft_max(Dict{String, Any}(), "nemochonk"))
     @test S.router_draft_max(Dict{String, Any}("draft" => "head.gguf"), "nemochonk") == 2
     @test S.router_draft_max(Dict{String, Any}("draft_max" => 1), "nemochonk") == 1
     @test S.router_draft_max(Dict{String, Any}(), "qwen35moe") == 1
+end
+
+@testitem "router: a nemochonk model gets a memory layout and a fitted context, its own head's experts in the store" setup = [RouterFiles] begin
+    using AnviLLMServer, AnviLLM, GGUFForge
+    const S = AnviLLMServer
+    using .RouterFiles: write_toml
+
+    mktempdir() do dir
+        g = AnviLLM.nemochonk_synthetic_gguf(; mtp = true)
+        g.metadata["tokenizer.chat_template"] = "{{ messages }}"
+        g.metadata["tokenizer.ggml.tokens"] = fill("t", 512)
+        path = AnviLLM.write_synthetic_gguf(joinpath(dir, "Nano.gguf"), g)
+        log = IOBuffer()
+        e = only(S.discover_models(dir; log))
+        @test e.arch == "nemochonk" && isnothing(e.draft) && isnothing(e.error)
+        @test e.layout == S.memory_layout(g; chunk = 512, snapshots = 4)
+        @test e.layout.per_position > 0 && e.layout.weights == S.tensor_bytes(g)
+        # 1 << 20 trained positions are past 8 GiB of device memory: the context is the multiple of 4096 that fits.
+        ctx = S.fit_context(8 << 30, e.layout; margin = S.MARGIN, trained = e.trained)
+        @test 4096 <= ctx < e.trained && iszero(ctx % 4096)
+        @test 8 << 30 - S.MARGIN - e.layout.weights - S.WEIGHTS_SLACK - S.state_bytes(e.layout, ctx) >= 0
+        @test 8 << 30 - S.MARGIN - e.layout.weights - S.WEIGHTS_SLACK - S.state_bytes(e.layout, ctx + 4096) < 0
+
+        # Its own head with offloaded experts: the weights count the slots in place of every expert, the head's included.
+        write_toml(joinpath(dir, "Nano.anvillm.toml"), Dict("draft_max" => 1, "expert_cache_mib" => 64))
+        e = only(S.discover_models(dir))
+        @test e.draft == path && e.draft_max == 1 && e.expert_cache_mib == 64 && isnothing(e.error)
+        exps = sum(t -> endswith(t.name, "_exps.weight") ? length(GGUFForge.raw_tensor_bytes(g, t.name)) : 0, g.tensor_infos)
+        @test exps == S.expert_bytes(g; mtp = true) > S.expert_bytes(g)
+        @test e.layout.weights == S.tensor_bytes(g) - exps + (64 << 20)
+        # Without the head its experts are not read at all.
+        @test S.memory_layout(g; chunk = 512, expert_cache_mib = 64).weights == e.layout.weights
+        # The head adds its state and the speculator's trail and buffers.
+        @test e.layout.per_position > S.memory_layout(g; chunk = 512).per_position
+        @test e.layout.fixed > S.memory_layout(g; chunk = 512).fixed
+    end
+end
+
+@testitem "a nemochonk model's memory layout counts its caches and recurrent states as its state allocates them" begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+
+    # A stub device that records every array it places, by identity (as in the dory2 layout item).
+    struct Recorder{T} <: AbstractVector{T}
+        placed::IdDict{Any, Int}
+    end
+    Base.size(::Recorder) = (0,)
+    Base.similar(r::Recorder, ::Type{T}, dims::Dims) where {T} = (a = zeros(T, dims); r.placed[a] = sizeof(a); a)
+    AnviLLM.KernelAbstractions.get_backend(::Recorder) = AnviLLM.KernelAbstractions.get_backend(zeros(1))
+    recorder(placed) = x -> isempty(x) ? Recorder{eltype(x)}(placed) : (placed[x] = sizeof(x); x)
+
+    f = AnviLLM.nemochonk_synthetic_gguf(; mtp = true)
+    md = f.metadata
+    md["tokenizer.ggml.tokens"] = fill("t", 512)
+    attention, recurrent = S.layer_shapes(md)
+    # Blocks 0–5: delta nets but for block 3, indexed attention of one key/value head; the head's block 6 is not counted.
+    @test attention == [(; hd = 128, nh = 2, nkv = 1, window = 0)]
+    @test length(recurrent) == 5 && allequal(recurrent)
+    @test S.dense_reach(md) == 16
+    m = load_model(f, recorder(IdDict{Any, Int}()); warm = false)
+    head = AnviLLM.load_draft_head(f, recorder(IdDict{Any, Int}()), m; shared = true)
+    for nctx in (256, 40960)
+        sp = IdDict{Any, Int}()
+        st = ModelState(m, recorder(sp); nctx, chunk = 512)
+        chunk = st.pre.chunk
+        l = S.memory_layout(f; chunk, snapshots = 0)
+        @test sum(recurrent) == AnviLLM.trail_bytes((st.states, st.aux), 1)
+        indexed = [s for layers in st.states, layer in layers, s in layer if s isa AnviLLM.IndexedState]
+        @test length(indexed) == 1
+        caches = sum(s -> sizeof(s.kv.k) + sizeof(s.kv.v) + sizeof(s.ik), indexed)
+        # Keys and values of one head of 128 `Float16`, and the indexer's keys of 128.
+        @test caches == nctx * 3 * 2 * 128
+        # The rest per position is the indexer's scores of every cell, in the step's and the chunk's scratch.
+        @test l.per_position == 3 * 2 * 128 + 2 * 4
+        @test sum(values(sp)) <= S.state_bytes(l, nctx)
+        # The draft head's state is within what the head adds to the layout.
+        hp = IdDict{Any, Int}()
+        AnviLLM.DraftState(head, recorder(hp); nctx, chunk = 512)
+        added = S.state_bytes(S.memory_layout(f; chunk, snapshots = 0, draft_max = 1), nctx) -
+            S.state_bytes(S.memory_layout(f; chunk, snapshots = 0, draft_max = 1, head = false), nctx)
+        @test 0 < sum(values(hp)) <= added
+        release!(st)
+    end
+    release!(m)
+end
+
+@testitem "an engine refuses a nemochonk draft head from another file when the experts are offloaded" begin
+    using AnviLLMServer, AnviLLM
+    const S = AnviLLMServer
+
+    nano = AnviLLM.nemochonk_synthetic(; mtp = true)
+    other = AnviLLM.nemochonk_synthetic(; mtp = true)
+    saved = S.DEVICE[]
+    S.DEVICE[] = Array
+    try
+        @test_throws "a nemochonk model with offloaded experts (--expert-cache-mib) drafts only with the head in its own file (--draft the model file itself); the draft head $other is another file" S.Engine(
+            nano; ctx = 256, chunk = 8, draft = other, expert_cache_mib = 64,
+        )
+    finally
+        S.DEVICE[] = saved
+    end
 end
 
 @testitem "an engine reserves the expert layer of a nemochonk head loaded from its own file" begin

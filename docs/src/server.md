@@ -168,7 +168,7 @@ memory.
 
 ## Expert offload
 
-With `--expert-cache-mib N`, the experts of a mixture-of-experts model (architectures `qwen35moe` and `gemma4`: Ornith-1.5-35B-A3B,
+With `--expert-cache-mib N`, the experts of a mixture-of-experts model (architectures `qwen35moe`, `gemma4` and `nemochonk`: Ornith-1.5-35B-A3B, Mistral 5 Nano,
 gemma-4-26B-A4B) stay in host memory, in the mapped model file, and the device holds `N` MiB of expert slots that fill as
 tokens choose experts (`AnviLLM.load_model`'s `expert_cache_mib`). The weights that are not experts, the states and
 the context stay on the device, and replies are those of the same model with every expert on the device. Julia needs at
@@ -204,6 +204,8 @@ With `--expert-cache-mib`, three more options split the experts of a model betwe
 - `--expert-host-mib N`: the next `N` MiB of experts live in pinned host memory, read from the file once at load (default 0). The experts that fit neither tier are read from the file when a token chooses them.
 
 The tiers need `--expert-cache-mib`, at least 2 Julia threads (`JULIA_NUM_THREADS=2`: the disk tier reads on a second one, as the upload does) and Linux; the store is not available elsewhere. With `--models-dir`, set `expert_static_mib`, `expert_host_mib` and `expert_calibration` in the model's `.anvillm.toml` file (the calibration path is relative to that file).
+
+For a nemochonk model (Mistral 5 Nano) drafting with the head in its own file, the head's experts are one more layer of the store, ranked by the calibration's head counts (recorded with the same `--draft-max`), and the head's tensors, state, speculator buffers and trail come out of `--expert-static-mib` (with 0, they are on top of the tiers). With `--expert-cache-mib`, a draft head in another file is refused before the model loads.
 
 The host tier and the prompt cache (`--cache-ram`, up to 7.7 GiB of host memory when full) share the process's host memory. `--host-budget-mib N` (default 16384) bounds `--expert-host-mib` plus `--cache-ram` plus the disk tier's page cache, all in MiB: the experts beyond the static and host tiers are read from the file when a miss needs them, and the pages of the most recently read `--expert-disk-cache-mib` MiB of them (default 2048; `expert_disk_cache_mib` in the toml file) stay in the page cache, so the check counts that or the disk tier's size, whichever is smaller. The server stops at start, naming the sizes and the budget, when a single model's total exceeds it, and a router lists a model whose total exceeds it with that message as its error and does not load it. The check applies to every model, with or without a host tier. A `--cache-ram` of -1 (no limit) is refused the same way, with a message that asks for a finite `--cache-ram` (`cache_ram_mib` in the toml file).
 
@@ -434,8 +436,8 @@ architecture, number of main layers, embedding width and vocabulary, and either 
 `general.name` or the model's name with `mtp-` in front, quantization tags aside
 (`mtp/mtp-Qwen3.8-27B-pi-Q8_0.gguf` for `Qwen3.8-27B-pi-Q4_K_M.gguf`). When two draft files
 match, neither is used. Proposals per step: 3 for qwen35, 1 for qwen35moe (the fastest
-measured, see [speculative decoding](#speculative-decoding)). The router skips nemochonk models (Mistral 5 Nano): their state has no
-memory layout. Their default in router mode is no drafting; `draft_max = 1` in the override file turns their own head on, as `serve` does by default.
+measured, see [speculative decoding](#speculative-decoding)). For nemochonk models (Mistral 5 Nano)
+the default in router mode is no drafting; `draft_max = 1` in the override file turns their own head on, as `serve` does by default.
 
 **Context.** Each model gets the largest context, a multiple of 4096 up to its trained
 `context_length`, that fits in the free device memory once its weights and draft head are

@@ -113,6 +113,13 @@ function layer_shapes(md::AbstractDict; loops_max::Union{Nothing, Integer} = not
             push!(slots, slot)
             push!(attention, (; p.hd, p.nh, p.nkv, window = 0))
         end
+    elseif arch == "nemochonk"
+        # A block whose `head_count_kv` is 0 is a Householder delta net, the others indexed attention.
+        rbytes = 4 * sum(AnviLLM.hdn_state_lengths(AnviLLM.nemochonk_hdn_spec(md)))
+        hd = Int(key("attention.key_length"))
+        for L in 0:(Int(key("block_count")) - Int(key("nextn_predict_layers", 0)) - 1)
+            iszero(at(nkv, L)) ? push!(recurrent, rbytes) : push!(attention, (; hd, nh = at(nh, L), nkv = at(nkv, L), window = 0))
+        end
     else
         throw(ArgumentError("no memory layout for architecture $arch"))
     end
@@ -172,6 +179,8 @@ end
 function dense_reach(md::AbstractDict)
     arch = String(md["general.architecture"])
     haskey(md, "$arch.attention.indexer.top_k") || return nothing
+    # nemochonk's attention layers attend to the `top_k` cells their indexer chooses.
+    arch == "nemochonk" && return Int(md["$arch.attention.indexer.top_k"])
     ratios = Int.(md["$arch.attention.compress_ratios"])
     rec = AnviLLM.qwen35_recurrent(md)
     layers = [r for (r, recurrent) in zip(ratios, rec) if !recurrent]
@@ -186,6 +195,12 @@ function indexer_bytes(md::AbstractDict, chunk; head::Bool = false, cache_k = An
     arch = String(md["general.architecture"])
     haskey(md, "$arch.attention.indexer.key_length") || return 0
     key(k) = Int(md["$arch.$k"])
+    if arch == "nemochonk"
+        # Each attention layer's indexer keys, and the scores (`Int32`) of every cell in the step's and the chunk's
+        # scratch, which hold one token's beyond `indexer_fixed_bytes`.
+        layers = head ? 1 : length(first(layer_shapes(md)))
+        return layers * AnviLLM.kv_row_bytes(cache_k, key("attention.indexer.key_length")) + 2 * 4
+    end
     ratios = Int.(md["$arch.attention.compress_ratios"])
     rec = AnviLLM.qwen35_recurrent(md)
     layers = [r for (r, recurrent) in zip(ratios, rec) if r > 0 && !recurrent]
@@ -196,11 +211,16 @@ function indexer_bytes(md::AbstractDict, chunk; head::Bool = false, cache_k = An
     return sum(r -> row + cld(row, r), layers) + cld(4chunk, minimum(layers))
 end
 
+# The bytes of one state's indexer scratch that do not grow with the context: nemochonk's chunk scores hold at most
+# `TI_SCORE_BUDGET` (token, cell) pairs, or one token's cells; zero for any other architecture.
+indexer_fixed_bytes(md::AbstractDict) = md["general.architecture"] == "nemochonk" ? 4 * AnviLLM.TI_SCORE_BUDGET : 0
+
 # Prompt-chunk buffers, logits and the speculator's rows: an estimate from the model's widths
 # (the residual stream and its normalized copies, the widest projection) for `chunk` rows.
 function scratch_bytes(md::AbstractDict, chunk, draft_max)
     arch = String(md["general.architecture"])
-    key(k) = Int(get(md, "$arch.$k", 0))
+    # A key that is an array has a value per layer (nemochonk's widths): the widest counts.
+    key(k) = (v = get(md, "$arch.$k", 0); Int(v isa AbstractVector ? maximum(v) : v))
     n = key("embedding_length") * max(key("hyper_connection.count"), 1)
     wide = max(2key("feed_forward_length"), key("expert_used_count") * 2key("expert_feed_forward_length"), 4n)
     vocab = length(md["tokenizer.ggml.tokens"])
@@ -213,14 +233,14 @@ end
 # The bytes a file's tensors take on the device: the per-layer embedding table stays in host memory.
 tensor_bytes(f) = sum(t -> t.name == "per_layer_token_embd.weight" ? 0 : length(GGUFForge.raw_tensor_bytes(f, t.name)), f.tensor_infos; init = 0)
 
-# The bytes of the expert tensors of the model's own layers (not those of a next-token-prediction block),
-# which `load_model` keeps in host memory when given an `expert_cache_mib`.
-function expert_bytes(f)
+# The bytes of the expert tensors of the model's own layers, which `load_model` keeps in host memory when given an
+# `expert_cache_mib`; with `mtp`, those of the next-token-prediction block too, which it keeps there with `expert_mtp`.
+function expert_bytes(f; mtp::Bool = false)
     md = f.metadata
     nmain = Int(arch_key(md, "block_count", typemax(Int32))) - Int(arch_key(md, "nextn_predict_layers"))
     return sum(f.tensor_infos; init = 0) do t
         m = match(r"^blk\.(\d+)\..*_exps\.weight$", t.name)
-        !isnothing(m) && parse(Int, m[1]) < nmain ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0
+        !isnothing(m) && (mtp || parse(Int, m[1]) < nmain) ? length(GGUFForge.raw_tensor_bytes(f, t.name)) : 0
     end
 end
 
@@ -305,8 +325,10 @@ With `head` (default: when `draft_max > 0`), the draft head of `draft` (a GGUF f
 (if a separate file), its one attention layer's cache and its chunk buffers; a DFlash drafter (`draft` of architecture `dflash`)
 adds its weights and what [`dflash_layout`](@ref) counts. Without a head the drafts come from n-gram lookups alone.
 With `expert_cache_mib`, the experts of the model's own layers stay in host memory: the weights count
-the cache's `expert_cache_mib` MiB of device slots in place of them.
-`expert_static_mib` MiB of further device slots hold the experts that stay on the device (`AnviLLM.load_model`).
+the cache's `expert_cache_mib` MiB of device slots in place of them, and in place of the experts of `f`'s next-token-prediction
+block too where the store serves a head's experts (`AnviLLM.mtp_in_store`: nemochonk).
+`expert_static_mib` MiB of further device slots hold the experts that stay on the device (`AnviLLM.load_model`); a head whose
+experts the store serves takes its device bytes out of them, which the state counts as well, so the weights are an upper bound.
 A dory2 model is sized for `loops_max` loops with its recurrent attention's caches kept as `loop_kv` says ([`layer_shapes`](@ref));
 its weights count the loop constants of every count up to `loops_max` ([`loop_constant_bytes`](@ref)) in place of the tensors
 they are computed from ([`dory2_host_bytes`](@ref)), and with `draft_max > 0` its state adds the buffers of a speculator for each
@@ -328,11 +350,13 @@ function memory_layout(
     drafting = draft_max > 0
     per_position, fixed = state_layout(attention, recurrent, chunk, 1 + snapshots + (drafting ? draft_max + 1 : 0); cache_k, cache_v, reach = dense_reach(md))
     per_position += indexer_bytes(md, chunk; cache_k)
-    fixed += scratch_bytes(md, chunk, drafting ? draft_max : 0)
+    fixed += scratch_bytes(md, chunk, drafting ? draft_max : 0) + indexer_fixed_bytes(md)
     weights = tensor_bytes(f)
     # The main model's `token_embd` stays in host memory when its recipe says so.
     AnviLLM.keeps_embedding_on_host(f) && (weights -= length(GGUFForge.raw_tensor_bytes(f, "token_embd.weight")))
-    isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f))
+    # Where the store serves the head's experts (`Engine`'s `expert_mtp`), the device holds none of the file's head experts:
+    # they are in the store with the head, and not read without it.
+    isnothing(expert_cache_mib) || (weights += (Int(expert_cache_mib) << 20) - expert_bytes(f; mtp = AnviLLM.mtp_in_store(f)))
     weights += Int(expert_static_mib) << 20
     if md["general.architecture"] == "dory2"
         counts = something(loops_max, AnviLLM.dory2_params(md).max_loops)
@@ -351,7 +375,7 @@ function memory_layout(
         # The head is one full-attention layer of the target's shape (qwen35's nextn block).
         hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v, reach = dense_reach(md))
         per_position += hp + indexer_bytes(md, chunk; head = true, cache_k)
-        fixed += hf + scratch_bytes(md, chunk, 0)
+        fixed += hf + scratch_bytes(md, chunk, 0) + indexer_fixed_bytes(md)
         isnothing(draft) || (weights += tensor_bytes(draft))
     end
     return MemoryLayout(weights, per_position, fixed, snapshot)

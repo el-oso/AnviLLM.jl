@@ -188,6 +188,8 @@ Linux, and 2 or more Julia threads. When the model's own draft head drafts and i
 with the model's by the calibration's counts of the head, which must have been recorded with `draft_max` drafts per cycle,
 and the head's tensors, its state of `ctx` positions, the speculator's buffers and its trail come out of `expert_static_mib`
 (`AnviLLM.mtp_device_bytes`): an `expert_static_mib` above 0 must cover them, and with 0 they are on top of the tiers.
+Where the store serves the head's experts (nemochonk), a draft head in another file than `path` is an `ArgumentError` with
+`expert_cache_mib`, before the model loads.
 
 With `context_shift`, a reply that fills the context does not end: when the state holds `ctx - 1`
 tokens, the engine discards half of those after the first `keep` (`-1`: the whole prompt; a
@@ -370,6 +372,12 @@ function Engine(
         # Under last_loop no prefix is reused, so snapshots, checkpoints and the prompt cache would only take memory.
         loop_kv === :last_loop && ((snapshots, ctx_checkpoints, cache_ram_mib) = (0, 0, 0))
     end
+    # A file that holds its own block shares its embedding and output with the model.
+    own = !isnothing(draft) && samefile(draft, path)
+    # The store serves such a head's experts from a layer the model reserves for the head of its own file only.
+    !own && !isnothing(expert_cache_mib) && AnviLLM.mtp_in_store(f) && draft_kind(draft) === :mtp && throw(
+        ArgumentError("a $(md["general.architecture"]) model with offloaded experts (--expert-cache-mib) drafts only with the head in its own file (--draft the model file itself); the draft head $draft is another file"),
+    )
     ctx = slot_ctx(md, ctx, rope)
     # The state's chunk, which sizes its sliding-window rings and buffers: the requested one, capped on a backend without chunk matmul.
     held_chunk = AnviLLM.state_chunk(AnviLLM.weight_backend(device()), chunk, !isnothing(expert_cache_mib))
@@ -403,8 +411,6 @@ function Engine(
     head = state = ds = drafting = nothing
     # The views of loop counts below `loops_max` and their speculators, released before the state they view.
     views, view_drafts = ModelState[], Drafting[]
-    # A file that holds its own block shares its embedding and output with the model.
-    own = !isnothing(draft) && samefile(draft, path)
     try
         dfile = isnothing(draft) ? nothing : own ? f : AnviLLM.read_split_gguf(draft)
         dflash = !isnothing(dfile) && get(dfile.metadata, "general.architecture", nothing) == "dflash"
