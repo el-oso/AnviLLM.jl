@@ -317,14 +317,15 @@ end
 """
     memory_layout(f; chunk = 512, snapshots = 4, draft = nothing, draft_max = 0, head = draft_max > 0,
                   cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(), expert_cache_mib = nothing,
-                  expert_static_mib = 0, loops_max = nothing, loop_kv = nothing) -> MemoryLayout
+                  expert_static_mib = 0, loops_max = nothing, loop_kv = nothing, draft_vocab = nothing) -> MemoryLayout
 
 What serving the model in GGUF file `f` takes, with prompt chunks of `chunk` positions, the
 engine's `snapshots` and key and value caches stored in formats `cache_k` and `cache_v`.
 With `draft_max > 0`, decoding is speculative: the state keeps a trail of `draft_max + 1` copies of the recurrent states.
 With `head` (default: when `draft_max > 0`), the draft head of `draft` (a GGUF file, or `nothing` for `f`'s own) adds its weights
 (if a separate file), its one attention layer's cache and its chunk buffers; a DFlash drafter (`draft` of architecture `dflash`)
-adds its weights and what [`dflash_layout`](@ref) counts; the head of `f`'s own file whose experts the store serves adds what [`mtp_state_layout`](@ref) counts. Without a head the drafts come from n-gram lookups alone.
+adds its weights and what [`dflash_layout`](@ref) counts; the head of `f`'s own file, for an architecture whose store serves the head's experts, adds what
+[`mtp_state_layout`](@ref) counts, with its output rows of the token ids `draft_vocab` (`AnviLLM.read_draft_vocab`) when given. Without a head the drafts come from n-gram lookups alone.
 With `expert_cache_mib`, the experts of the model's own layers stay in host memory: the weights count
 the cache's `expert_cache_mib` MiB of device slots in place of them, and in place of the experts of `f`'s next-token-prediction
 block too where the store serves a head's experts (`AnviLLM.mtp_in_store`: nemochonk).
@@ -341,7 +342,7 @@ function memory_layout(
         cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(),
         expert_cache_mib::Union{Nothing, Integer} = nothing,
         expert_static_mib::Integer = 0,
-        loops_max::Union{Nothing, Integer} = nothing, loop_kv::Union{Nothing, Symbol} = nothing,
+        loops_max::Union{Nothing, Integer} = nothing, loop_kv::Union{Nothing, Symbol} = nothing, draft_vocab = nothing,
     )
     md = f.metadata
     attention, recurrent = layer_shapes(md; loops_max, loop_kv)
@@ -373,9 +374,10 @@ function memory_layout(
         snapshot += ds
         weights += tensor_bytes(draft)
     elseif head && isnothing(draft) && AnviLLM.store_serves_head(Val(Symbol(md["general.architecture"])))
-        hp, hf = mtp_state_layout(f, chunk, max(draft_max, 1); cache_k, cache_v)
+        hp, hf, rows = mtp_state_layout(f, chunk, max(draft_max, 1); cache_k, cache_v, vocab = draft_vocab)
         per_position += hp
         fixed += hf
+        weights += rows
     elseif head
         # The head is one full-attention layer of the target's shape (the nextn block of qwen35, qwen4exp and nemochonk).
         hp, hf = state_layout(filter(a -> iszero(a.window), attention)[1:1], Int[], chunk, 1; cache_k, cache_v, reach = dense_reach(md))
@@ -387,29 +389,45 @@ function memory_layout(
 end
 
 """
-    mtp_state_layout(f, chunk, nmax; cache_k, cache_v) -> (per_position, fixed)
+    mtp_state_layout(f, chunk, nmax; cache_k, cache_v, vocab = nothing) -> (per_position, fixed, rows)
 
-The device bytes of the `DraftState` of the head in `f`'s own file where the store serves its experts, as
-`AnviLLM.mtp_device_bytes` counts them for `load_model`'s `expert_mtp` (every such architecture defines it), with prompt
-chunks of `chunk` and up to `nmax` drafts per cycle, the store's layers predicting `expert_used_count` experts.
+The device bytes of the `DraftState` of the head in `f`'s own file, for an architecture whose store serves the head's
+experts, as `AnviLLM.mtp_device_bytes` counts them for `load_model`'s `expert_mtp` (every such architecture defines it),
+with prompt chunks of `chunk` and up to `nmax` drafts per cycle, the store's layers predicting `expert_used_count` experts.
+With `vocab`, the token ids the head may propose (`AnviLLM.read_draft_vocab`), the state scores those tokens only and
+`rows` is the head's copy of their output rows and their ids; without, `rows` is 0.
 
 The indexer's chunk scratch is sized by the tokens whose scores it holds at once (`AnviLLM.ti_group`): every token of a
 chunk up to `TI_SCORE_BUDGET ÷ chunk` positions, fewer above, one past `TI_SCORE_BUDGET`. `per_position` is the slope
 where it holds one token's; `fixed` is the rest at `top_k` positions, where the buffers sized by that group are at their
 largest and the attention scratch at its full `top_k`, plus the scores' bound of `TI_SCORE_BUDGET` pairs. Throws
-`ArgumentError` when a chunk's tokens at `top_k` positions are more than `TI_SCORE_BUDGET` pairs. The alignment a device
-gives each cache array (`cache_alloc_len`, at most 512 bytes on ROCm) is left out, as in every layout.
+`ArgumentError` with [`head_chunk_error`](@ref)'s message when a chunk's tokens at `top_k` positions are more than
+`TI_SCORE_BUDGET` pairs. The alignment a device gives each cache array (`cache_alloc_len`, at most 512 bytes on ROCm) is
+left out, as in every layout.
 """
-function mtp_state_layout(f, chunk::Integer, nmax::Integer; cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format())
+function mtp_state_layout(f, chunk::Integer, nmax::Integer; cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(), vocab = nothing)
     md = f.metadata
     arch = md["general.architecture"]
+    msg = head_chunk_error(md, chunk)
+    isnothing(msg) || throw(ArgumentError(msg))
     npred = Int(md["$arch.expert_used_count"])
-    bytes(nctx) = AnviLLM.mtp_device_bytes(f, AnviLLM.KernelAbstractions.CPU(); nmax, nctx, chunk, cache_k, cache_v, npred).state
+    bytes(nctx) = AnviLLM.mtp_device_bytes(f, AnviLLM.KernelAbstractions.CPU(); nmax, nctx, chunk, cache_k, cache_v, npred, vocab)
     N = AnviLLM.TI_SCORE_BUDGET
     top = Int(md["$arch.attention.indexer.top_k"])
-    top * chunk <= N || throw(ArgumentError("chunk = $chunk tokens at top_k = $top positions exceed the indexer's score budget of $N pairs"))
-    per_position = cld(bytes(2N) - bytes(N), N)
-    return per_position, bytes(top) - per_position * top + indexer_fixed_bytes(md)
+    at_top = bytes(top)
+    per_position = cld(bytes(2N).state - bytes(N).state, N)
+    return per_position, at_top.state - per_position * top + indexer_fixed_bytes(md), at_top.vocab
+end
+
+# Why `mtp_state_layout` cannot bound the head state of the model with metadata `md` for prompt chunks of `chunk`, or
+# `nothing`: the indexer's chunk scores must hold a whole chunk's tokens at `top_k` positions within `TI_SCORE_BUDGET`.
+function head_chunk_error(md::AbstractDict, chunk::Integer)
+    arch = md["general.architecture"]
+    AnviLLM.store_serves_head(Val(Symbol(arch))) || return nothing
+    N = AnviLLM.TI_SCORE_BUDGET
+    top = Int(md["$arch.attention.indexer.top_k"])
+    top * chunk <= N && return nothing
+    return "chunk = $chunk tokens at top_k = $top positions exceed the indexer's score budget of $N pairs; the draft head needs a chunk of at most $(N ÷ top)"
 end
 
 """
@@ -983,8 +1001,12 @@ function discover_models!(
             err = "the expert options need a model with expert tensors; $p has none"
         end
         isnothing(err) && (err = foreign_head_error(f, p, draft, expert_cache_mib))
+        # A head of its own file that the layout cannot bound lists the model with the reason; the layout leaves the head out.
+        head_err = draft == p ? head_chunk_error(md, chunk) : nothing
+        isnothing(err) && (err = head_err)
         layout = try
-            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_mapped(draft), draft_max = max(draft_max, lookup_max), head = !isnothing(draft), cache_k, cache_v, expert_cache_mib, expert_static_mib, loops_max, loop_kv)
+            vocab = isnothing(draft) || !haskey(o, "draft_vocab") ? nothing : AnviLLM.read_draft_vocab(o["draft_vocab"])
+            memory_layout(f; chunk, snapshots, draft = isnothing(draft) || draft == p ? nothing : read_mapped(draft), draft_max = max(draft_max, lookup_max), head = !isnothing(draft) && isnothing(head_err), cache_k, cache_v, expert_cache_mib, expert_static_mib, loops_max, loop_kv, draft_vocab = vocab)
         catch e
             e isa ArgumentError || rethrow()
             println(log, "skipping $p: ", e.msg)

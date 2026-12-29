@@ -1498,6 +1498,20 @@ end
         # Without the offload it may.
         write_toml(joinpath(dir, "Nano.anvillm.toml"), Dict("draft" => head, "draft_max" => 1))
         @test isnothing(only(S.discover_models(dir)).error)
+
+        # A draft vocabulary is in the layout.
+        write(joinpath(dir, "Nano.vocab"), join(0:2:127, "\n"))
+        write_toml(joinpath(dir, "Nano.anvillm.toml"), Dict("draft_max" => 1, "draft_vocab" => "Nano.vocab"))
+        e = only(S.discover_models(dir))
+        @test isnothing(e.error)
+        @test e.layout == S.memory_layout(g; chunk = 512, snapshots = 4, draft_max = 1, draft_vocab = Int32.(0:2:127))
+        @test e.layout.weights > S.memory_layout(g; chunk = 512, snapshots = 4, draft_max = 1).weights
+
+        # A chunk too long for the head's layout lists the model with the reason.
+        write_toml(joinpath(dir, "Nano.anvillm.toml"), Dict("draft_max" => 1))
+        B = AnviLLM.TI_SCORE_BUDGET
+        e = only(S.discover_models(dir; chunk = B ÷ 16 + 1))
+        @test e.error == "chunk = $(B ÷ 16 + 1) tokens at top_k = 16 positions exceed the indexer's score budget of $B pairs; the draft head needs a chunk of at most $(B ÷ 16)"
     end
 end
 
@@ -1523,7 +1537,15 @@ end
     @test length(recurrent) == 5 && allequal(recurrent)
     @test S.dense_reach(md) == 16
     m = load_model(f, recorder(IdDict{Any, Int}()); warm = false)
-    head = AnviLLM.load_draft_head(f, recorder(IdDict{Any, Int}()), m; shared = true)
+    hw = IdDict{Any, Int}()
+    head = AnviLLM.load_draft_head(f, recorder(hw), m; shared = true)
+    # A head that proposes 64 of the 512 tokens, with its own copy of their output rows.
+    vocab = Int32.(0:2:127)
+    vw = IdDict{Any, Int}()
+    vhead = AnviLLM.load_draft_head(f, recorder(vw), m; shared = true, vocab)
+    # The layout's weights count the copy.
+    rows = S.memory_layout(f; draft_max = 1, draft_vocab = vocab).weights - S.memory_layout(f; draft_max = 1).weights
+    @test 0 < sum(values(vw)) - sum(values(hw)) <= rows
     for nctx in (256, 40960)
         sp = IdDict{Any, Int}()
         st = ModelState(m, recorder(sp); nctx, chunk = 512)
@@ -1548,16 +1570,22 @@ end
         hpp, hpf = S.mtp_state_layout(f, chunk, 1)
         @test added == hpp * nctx + hpf
         @test sum(values(hp)) <= added
+        # So does the state of the head with a vocabulary.
+        vp = IdDict{Any, Int}()
+        AnviLLM.DraftState(vhead, recorder(vp); nctx, chunk = 512)
+        vadded = S.state_bytes(S.memory_layout(f; chunk, snapshots = 0, draft_max = 1, draft_vocab = vocab), nctx) -
+            S.state_bytes(S.memory_layout(f; chunk, snapshots = 0, draft_max = 1, head = false), nctx)
+        @test sum(values(vp)) <= vadded
         release!(st)
     end
     release!(m)
     # The head's count bounds `mtp_device_bytes`'s state at every context, on both sides of where the indexer's chunk
     # scores go from a whole chunk's tokens to fewer and to one.
     B = AnviLLM.TI_SCORE_BUDGET
-    for chunk in (16, 512)
-        hpp, hpf = S.mtp_state_layout(f, chunk, 1)
+    for chunk in (16, 512), v in (nothing, vocab)
+        hpp, hpf = S.mtp_state_layout(f, chunk, 1; vocab = v)
         for nctx in (1, 16, 17, 4096, B ÷ chunk, B ÷ chunk + 1, B ÷ 2, B, B + 1, 3B)
-            state = AnviLLM.mtp_device_bytes(f, AnviLLM.KernelAbstractions.CPU(); nmax = 1, nctx, chunk, cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(), npred = 4).state
+            state = AnviLLM.mtp_device_bytes(f, AnviLLM.KernelAbstractions.CPU(); nmax = 1, nctx, chunk, cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(), npred = 4, vocab = v).state
             @test state <= hpp * nctx + hpf
         end
     end
