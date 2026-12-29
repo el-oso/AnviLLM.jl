@@ -326,3 +326,31 @@ end
         @test isnothing(Base.Libc.Libdl.dlopen("libc.so.6"; throw_error = false))
     end
 end
+
+@testitem "a prompt that leaves the prompt cache is collected before the request runs" setup = [Dory2Engine] begin
+    const S = AnviLLMServer
+    const D = Dory2Engine
+
+    # In functions of their own, so that no frame of the test keeps the cached prompt alive.
+    @noinline held_weakly(cache) = WeakRef(only(cache.entries).sequence)
+    @noinline held_bytes(cache) = only(cache.entries).bytes
+    mktempdir() do dir
+        e = D.engine(D.file(dir))
+        D.run!(e, D.request("aaaa bbbb"; probs = false))
+        D.run!(e, D.request("zzzz yyyy"; probs = false))
+        cache = e.prompt_cache
+        first_entry = held_weakly(cache)
+        # Room for one prompt: parking the second evicts the first.
+        cache.limit = held_bytes(cache) + 1
+        D.run!(e, D.request("qqqq rrrr"; probs = false))
+        @test length(cache.entries) == 1
+        @test isnothing(first_entry.value)
+        # A prompt restored from the cache leaves it; its host copy is collected too.
+        cache.limit = 0
+        restored = held_weakly(cache)
+        D.run!(e, D.request("zzzz yyyy over"; probs = false))
+        @test e.resumed != (:none, 0)
+        @test isnothing(restored.value)
+        close(e)
+    end
+end

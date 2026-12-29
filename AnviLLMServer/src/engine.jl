@@ -952,6 +952,17 @@ function swap_prompt!(e::Engine, tokens)
     (isnothing(cache) || isempty(e.held)) && return nothing
     shared, held = shared_prefix(e.held, tokens), length(e.held)
     keeps_held(shared, held, length(tokens)) && return nothing
+    before = map(objectid, cache.entries) # identities only: a reference would keep an evicted prompt alive
+    exchange!(e, cache, tokens, shared, held)
+    # A prompt that left the cache, evicted or restored, is hundreds of MiB of host memory that nothing refers to,
+    # and it stays allocated until a full collection, which an idle server or a long reply may not reach.
+    issubset(before, map(objectid, cache.entries)) || GC.gc()
+    return nothing
+end
+
+# Parks the held prompt and restores the cached prompt that serves `tokens` better, if any. Not inlined: the
+# collection in `swap_prompt!` frees a restored prompt's host copy only once no frame refers to it.
+@noinline function exchange!(e::Engine, cache::PromptCache, tokens, shared, held)
     park!(e, cache)
     best = best_cached(cache, tokens, shared, held; e.loops, last_loop = is_last_loop(e))
     isnothing(best) || unpark!(e, cache, best)
