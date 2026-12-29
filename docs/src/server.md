@@ -209,6 +209,19 @@ For a nemochonk model (Mistral 5 Nano) drafting with the head in its own file, t
 
 The host tier and the prompt cache (`--cache-ram`, up to 7.7 GiB of host memory when full) share the process's host memory. `--host-budget-mib N` (default 16384) bounds `--expert-host-mib` plus `--cache-ram` plus the disk tier's page cache, all in MiB: the experts beyond the static and host tiers are read from the file when a miss needs them, and the pages of the most recently read `--expert-disk-cache-mib` MiB of them (default 2048; `expert_disk_cache_mib` in the toml file) stay in the page cache, so the check counts that or the disk tier's size, whichever is smaller. The server stops at start, naming the sizes and the budget, when a single model's total exceeds it, and a router lists a model whose total exceeds it with that message as its error and does not load it. The check applies to every model, with or without a host tier. A `--cache-ram` of -1 (no limit) is refused the same way, with a message that asks for a finite `--cache-ram` (`cache_ram_mib` in the toml file).
 
+## Host memory
+
+On Linux with glibc the `anvillm` command fixes malloc's mmap threshold at 128 KiB, glibc's
+starting value, for the whole process: a freed host buffer of that size or more, such as the
+arrays of a prompt that left the prompt cache, then goes back to the system instead of
+staying in the heap. `MALLOC_MMAP_THRESHOLD_` in the environment takes precedence: the
+command then sets nothing. A program that calls `serve` or builds an `Engine` itself keeps
+glibc's adaptive threshold, and more resident memory with it (0.8 GiB more with a 1 GiB
+prompt cache in one measurement); it can set that variable, or call
+`AnviLLMServer.fix_mmap_threshold!()` before loading a model. When a prompt leaves the prompt
+cache, evicted or restored, the engine runs a full garbage collection before the request's
+prompt, which frees the prompt's host copy at once and takes 0.1 to 0.2 s.
+
 ## Constrained output
 
 A request can constrain its reply to a grammar, as in llama-server's chat endpoint:

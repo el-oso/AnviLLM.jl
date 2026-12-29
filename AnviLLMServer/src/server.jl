@@ -675,17 +675,25 @@ const MMAP_THRESHOLD = 128 << 10
 """
     fix_mmap_threshold!() -> Bool
 
-Fixes glibc malloc's mmap threshold at `MMAP_THRESHOLD` bytes for the process, and returns whether the C library is
-glibc (nothing is set otherwise). An allocation of at least that size is then a mapping of its own, which freeing
-returns to the system. Left alone, the threshold rises to as much as 32 MiB when large blocks are freed, and the
-prompt cache's arrays then come from the heap, which shrinks only at its end: pages freed inside it stay resident,
-and `malloc_trim` does not release those that took part in a device copy under ROCm.
+Fixes glibc malloc's mmap threshold at `MMAP_THRESHOLD` bytes for the process, and returns whether it did. 128 KiB is
+the threshold glibc starts with; setting it stops glibc from raising it, which it otherwise does, to as much as 32 MiB,
+as large blocks are freed. An allocation of at least that size that the heap has no free chunk for stays a mapping of
+its own, which freeing returns to the system. Under a raised threshold the prompt cache's arrays come from the heap,
+which shrinks only at its end: pages freed inside it stay resident, and `malloc_trim` does not release those that took
+part in a device copy under ROCm.
+
+Nothing is set, and the result is `false`, where the C library is not glibc, where `MALLOC_MMAP_THRESHOLD_` is in the
+environment (the operator's value stands), and where `mallopt` refuses the setting, which is warned about once.
 """
 function fix_mmap_threshold!()
+    haskey(ENV, "MALLOC_MMAP_THRESHOLD_") && return false
     libc = Base.Libc.Libdl.dlopen("libc.so.6"; throw_error = false)
     isnothing(libc) && return false
-    isone(ccall(Base.Libc.Libdl.dlsym(libc, :mallopt), Cint, (Cint, Cint), M_MMAP_THRESHOLD, MMAP_THRESHOLD)) ||
-        error("mallopt(M_MMAP_THRESHOLD, $MMAP_THRESHOLD) failed")
+    mallopt = Base.Libc.Libdl.dlsym(libc, :mallopt; throw_error = false)
+    if isnothing(mallopt) || !isone(ccall(mallopt, Cint, (Cint, Cint), M_MMAP_THRESHOLD, MMAP_THRESHOLD))
+        @warn "mallopt(M_MMAP_THRESHOLD, $MMAP_THRESHOLD) is not available or failed; freed prompt cache memory may stay resident" maxlog = 1
+        return false
+    end
     return true
 end
 

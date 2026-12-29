@@ -956,7 +956,11 @@ function swap_prompt!(e::Engine, tokens)
     exchange!(e, cache, tokens, shared, held)
     # A prompt that left the cache, evicted or restored, is hundreds of MiB of host memory that nothing refers to,
     # and it stays allocated until a full collection, which an idle server or a long reply may not reach.
-    issubset(before, map(objectid, cache.entries)) || GC.gc()
+    if !issubset(before, map(objectid, cache.entries))
+        GC.gc()
+        # The collection also frees whatever device arrays nothing refers to, and the prompt's uploads follow.
+        AnviLLM.settle_frees!(AnviLLM.KernelAbstractions.get_backend(e.state.x))
+    end
     return nothing
 end
 
