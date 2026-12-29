@@ -16,6 +16,11 @@
 #   speed-dory2 MODEL per_loop|last_loop|llama.cpp OUTDIR
 #                 bench/dory2/speed.jl in that KV mode (it writes its prompts to OUTDIR), or bench/dory2/speed_llamacpp.sh
 #                 on the prompts in OUTDIR. Meant to run through gpu_job.sh.
+#   fit-dory2 MODEL per_loop|last_loop CACHE
+#                 serves the dory2 file with `anvillm serve --models-dir` (ANVILLM_DEVICE=cuda, --cache-type-k/v CACHE)
+#                 from a directory that holds it and a NAME.anvillm.toml of loops = loops_max = 4 and that loop_kv,
+#                 so that the router chooses the context; bench/dory2/fit.jl then loads it, sends one 4096-token
+#                 request and checks nvidia-smi's used memory against the layout. Meant to run through gpu_job.sh.
 #   server-smoke  starts `anvillm serve` with ANVILLM_DEVICE=cuda on a free port with a
 #                 synthetic qwen35 model, sends one /v1/chat/completions request, requires a
 #                 200 whose content is "defghijk", and stops the server by its PID. Meant to run
@@ -32,7 +37,7 @@ dory2_file() {
         *) echo "wm_bench.sh: the dory2 model is q8_0 or q4_k_m, not $1" >&2; return 2 ;;
     esac
 }
-[[ $# -ge 1 ]] || { echo "usage: wm_bench.sh server-env|server-smoke|precompile|agree MODEL|agree-dory2 MODEL K MODE|speed-dory2 MODEL WHAT OUTDIR" >&2; exit 2; }
+[[ $# -ge 1 ]] || { echo "usage: wm_bench.sh server-env|server-smoke|precompile|agree MODEL|agree-dory2 MODEL K MODE|speed-dory2 MODEL WHAT OUTDIR|fit-dory2 MODEL MODE CACHE" >&2; exit 2; }
 
 case "$1" in
     server-env)
@@ -78,6 +83,52 @@ case "$1" in
         grep -Eq '"content": ?"defghijk"' "$dir/reply.json" || { echo "the reply is not \"defghijk\"" >&2; exit 1; }
         echo "server-smoke: ok"
         ;;
+    fit-dory2)
+        [[ $# -eq 4 ]] || { echo "usage: wm_bench.sh fit-dory2 q8_0|q4_k_m per_loop|last_loop CACHE" >&2; exit 2; }
+        [[ -d $env_dir ]] || { echo "wm_bench.sh: $env_dir is missing; run server-env first" >&2; exit 2; }
+        file=$(dory2_file "$2")
+        dir=$(mktemp -d)
+        pid= client=
+        # The client runs in the background and the script waits for it, so that a TERM from the job's timeout
+        # reaches this trap at once and stops the server and the client.
+        stop() {
+            for p in $client $pid; do
+                kill "$p" 2> /dev/null || continue
+                for _ in $(seq 20); do kill -0 "$p" 2> /dev/null || break; sleep 1; done
+                kill -9 "$p" 2> /dev/null || true
+            done
+            rm -rf "$dir"
+        }
+        trap stop EXIT
+        trap "exit 143" TERM INT
+        mkdir "$dir/models"
+        ln -s "$file" "$dir/models/"
+        julia +1.13 --startup-file=no -e 'using TOML; open(ARGS[1], "w") do io; TOML.print(io, Dict("loops" => 4, "loops_max" => 4, "loop_kv" => ARGS[2])); end' \
+            "$dir/models/$(basename "$file" .gguf).anvillm.toml" "$3"
+        idle=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n1 | tr -d ' ')
+        port=$((20000 + RANDOM % 20000))
+        while ss -ltn "sport = :$port" | grep -q LISTEN; do port=$((port + 1)); done
+        ANVILLM_DEVICE=cuda julia +1.13 --threads=4 --project="$env_dir" -m AnviLLMServer serve --models-dir "$dir/models" \
+            --host 127.0.0.1 --port "$port" --cache-type-k "$4" --cache-type-v "$4" > "$dir/server.log" 2>&1 &
+        pid=$!
+        url="http://127.0.0.1:$port"
+        for _ in $(seq 180); do
+            kill -0 "$pid" 2> /dev/null || { echo "server exited early:" >&2; cat "$dir/server.log" >&2; exit 1; }
+            [[ $(curl -s -o /dev/null -w '%{http_code}' "$url/health" || true) == 200 ]] && break
+            sleep 1
+        done
+        [[ $(curl -s -o /dev/null -w '%{http_code}' "$url/health" || true) == 200 ]] ||
+            { echo "no /health after 180 s:" >&2; cat "$dir/server.log" >&2; exit 1; }
+        echo "server up after $SECONDS s"
+        julia +1.13 --threads=2 --project="$env_dir" "$root/AnviLLM.jl/bench/dory2/fit.jl" "$url" "$dir/models" "$4" "$pid" "$idle" &
+        client=$!
+        rc=0
+        wait "$client" || rc=$?
+        client=
+        echo "--- server log"
+        cat "$dir/server.log"
+        exit "$rc"
+        ;;
     agree)
         [[ $# -eq 2 ]] || { echo "usage: wm_bench.sh agree MODEL" >&2; exit 2; }
         cd "$root/AnviLLM.jl"
@@ -120,7 +171,7 @@ case "$1" in
         esac
         ;;
     *)
-        echo "usage: wm_bench.sh server-env|server-smoke|precompile|agree MODEL|agree-dory2 MODEL K MODE|speed-dory2 MODEL WHAT OUTDIR" >&2
+        echo "usage: wm_bench.sh server-env|server-smoke|precompile|agree MODEL|agree-dory2 MODEL K MODE|speed-dory2 MODEL WHAT OUTDIR|fit-dory2 MODEL MODE CACHE" >&2
         exit 2
         ;;
 esac

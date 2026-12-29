@@ -12,6 +12,7 @@ Master when the `dory2` branch was made: `1761faf`. Reference: llama.cpp PR #327
 | `fetch.sh [DIR]` | curl download of the BF16 GGUF (resumable), size and sha256 check |
 | `quantize.jl BF16 OUT_DIR [LLAMA_QUANTIZE]` | Q8_0 and Q4_K_M through `GGUFForge.quantize`, `AnviLLM.check_formats`, per-type and per-tensor listing |
 | `galen_test.sh FILE_REGEX NAME_REGEX TIMEOUT_S LOG` | filtered `Pkg.test` through `gpu_safe.sh` |
+| `fit.jl URL DIR CACHE SERVER_PID IDLE_USED_MIB` | the client of `../cuda/wm_bench.sh fit-dory2`: loads the served model, sends one 4096-token request and checks the device memory against the router's layout (see "Fit at 12 GB") |
 | `f64_vs_llamacpp.jl MODEL OUTDIR` | the Float64 pass against llama.cpp's graph (`dump_llamacpp.cpp`, built into OUTDIR) on the CPU, 64 tokens of each prompt, k = 1..4 and both KV modes |
 
 Files in `~/Documents/claude/models/dory2/` (`SHA256SUMS` in the parent holds the BF16 line):
@@ -237,6 +238,26 @@ reach) scaled by galen's generation times per k. They held for k = 1 and for Q4_
 
 ### Speed against llama.cpp (Q4_K_M)
 
+Current figures (784e4fe, 2026-12-29): `speed.jl` with `SPEED_CHUNK=512`, per_loop, F16 caches, prompts of 512 and
+2048 tokens; prompt products as int8 on CUDA (the default with one prefill part). llama.cpp is PR 32766 at its
+default ubatch of 512 (`speed_llamacpp.sh`). Tokens per second:
+
+| case | AnviLLM | llama.cpp | ratio |
+|---|---|---|---|
+| k = 1, 512-token prompt | 5348 | 4731 | 1.13 |
+| k = 1, 2048-token prompt | 5749 | 5245 | 1.10 |
+| k = 4, 512-token prompt | 2392 | 2133 | 1.12 |
+| k = 4, 2048-token prompt | 2395 | 2230 | 1.07 |
+| k = 1 decode, 64–127 / 1000–1031 | 130.0 / 128.7 and 130.8 / 129.4 (two runs) | 129.9 / 128.8 | 1.00–1.01 |
+| k = 4 decode, 64–127 / 1000–1031 | 57.2 / 56.5 and 57.6 / 56.9 | 55.9 / 55.4 | 1.02–1.03 |
+
+With Float16 prompt products (8abbc75) the k = 1 prompt ran at 4542 (512 tokens) and k = 4 at 1878 (2048 tokens); decode
+is unchanged by the int8 products. The 8-bit activations move the logits after a 512-token prompt by up to 0.31
+(k = 1) and 0.18 (k = 4) against two Float16 parts, against 0.01 for one Float16 part; on that prompt the k = 1 greedy
+continuation differs from the two-part one from its 11th token, and the k = 4 one does not differ in 64 tokens.
+
+The rest of this section is the first measurement (2026-12-27), before the CUDA kernel work, kept for comparison.
+
 `wm_bench.sh speed-dory2 q4_k_m per_loop|last_loop|llama.cpp OUTDIR`: `speed.jl` (F16 caches, prompt chunk 64, capped
 at 16 on CUDA, which has no `has_chunk_matmul`; no recorded step graphs on CUDA, which has no `has_graphs`) and
 `speed_llamacpp.sh` (`-ngl 99 -c 2048`, its default ubatch of 512). AnviLLM's decode is timed at positions 64–127 and
@@ -326,8 +347,52 @@ The two builds generate the same ids in all four runs. At the one divergence (k 
 llama.cpp 12997) their logits differ by at most 0.0036 (largest logit 17.03); AnviLLM's top two are 0.0037 apart at
 37d1690 and 0.0055 at 033f34c, with the same token first. Its Float64 verdict was not run.
 
-### Fit at 12 GB
+### Fit at 12 GB (2026-12-29, 784e4fe)
 
-Not measured. `anvillm serve MODEL.gguf` without `--ctx` serves 32768 positions (the option's default) and calls no
-`fit_context`; `fit_context` chooses the context only for the models of `--models-dir DIR`, whose loop options come from
-`NAME.anvillm.toml` (`loops`, `loops_max`, `loop_kv`).
+`wm_bench.sh fit-dory2 MODEL per_loop|last_loop CACHE` serves the file with `anvillm serve --models-dir DIR`
+(`ANVILLM_DEVICE=cuda`, `--cache-type-k/v CACHE`, the default prompt chunk of 512) from a directory holding it and a
+`NAME.anvillm.toml` of `loops = 4`, `loops_max = 4` and that `loop_kv`, so that the router's `fit_context` chooses the
+context; `anvillm serve MODEL.gguf` without `--ctx` serves 32768 positions and calls no `fit_context`. `fit.jl` then
+loads the model with a `/tokenize` request, sends one chat request whose prompt is 4096 tokens by the server's count
+(16 generated tokens), and reads nvidia-smi's used memory of the card and of the server process. The check is
+server_gpu_tests' "contexts computed for the service models stay within the measured peaks": the process's device
+memory beyond its weights (nvidia-smi's process figure less the layout's `weights`) less `state_bytes(layout, ctx)` is at
+most `STATE_SLACK` (1 GiB). The process figure includes the CUDA context, so the check is the stricter for it.
+
+The card has 12282 MiB; 13 MiB were in use before each server started and 175 MiB once it was up, before the model
+loaded. The context is a multiple of 4096 computed from the free memory once the weights are on the device, with
+`MARGIN` = `STATE_SLACK` + `DEVICE_RESERVE` = 3 GiB kept free; "pre-load" is the estimate `/v1/models` reports before
+loading (from the free memory then, counting the weights as the file's tensor bytes plus `WEIGHTS_SLACK`).
+
+| weights | KV cache | loop_kv | bytes per position | fixed GiB | pre-load | chosen ctx | used after the request, card / process (MiB) | states at ctx (GiB) | used − state_bytes (GiB) | free after (GiB) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Q4_K_M | f16 | per_loop | 63000 | 0.456 | 73728 | 90112 | 8597 / 8576 | 5.743 | 0.171 | 3.60 |
+| Q4_K_M | f16 | last_loop | 26136 | 0.264 | 192512 | 229376 | 8821 / 8800 | 5.847 | 0.286 | 3.38 |
+| Q8_0 | f16 | per_loop | 63000 | 0.456 | 49152 | 65536 | 8693 / 8672 | 4.301 | 0.175 | 3.50 |
+| Q8_0 | f16 | last_loop | 26136 | 0.264 | 126976 | 167936 | 8853 / 8832 | 4.352 | 0.281 | 3.35 |
+| Q4_K_M | q8_0 | per_loop | 34200 | 0.478 | 139264 | 167936 | 8661 / 8640 | 5.827 | 0.150 | 3.54 |
+| Q4_K_M | q8_0 | last_loop | 14616 | 0.286 | 262144 | 262144 (`context_length`) | 6741 / 6720 | 3.854 | 0.248 | 5.41 |
+
+The layout's weights are 2.460 GiB (Q4_K_M) and 3.992 GiB (Q8_0). Every configuration passes: the process took 0.15 to
+0.29 GiB beyond its weights and states, and at least 3.35 GiB of the card stayed free, above `DEVICE_RESERVE` (2 GiB).
+The peak sampled every 0.2 s during the request equals the figure after it in every run. A Q8_0 KV cache gives 1.86
+times the per_loop context of an F16 one; under last_loop it reaches the trained context.
+
+The first 4096-token request took 23.1 to 23.7 s of prompt time with Q4_K_M and 17.4 to 17.6 s with Q8_0, against about
+1.7 s at the measured 2392 tokens per second of the 512-token prompt at k = 4; the warm-up runs 17-token prompts only.
+What the extra time is was not measured.
+
+| job | estimate / timeout | run time |
+|---|---|---|
+| server environment resolve + precompile, under the GPU lock | 150 s / 190 s (`server-env`'s 2 min 14 s) | 71 s |
+| Q4_K_M f16 per_loop | 180 s / 225 s | 179 s (server up 41 s, load with warm-up 101 s, request 24.5 s) |
+| Q4_K_M f16 last_loop | 179 s / 224 s | 179 s |
+| Q8_0 f16 per_loop | 195 s / 244 s | 156 s (load 83 s) |
+| Q8_0 f16 last_loop | 160 s / 200 s | 155 s |
+| Q4_K_M q8_0 per_loop | 179 s / 224 s | 182 s |
+| Q4_K_M q8_0 last_loop | 182 s / 228 s | 177 s |
+
+The first estimate added the measured parts: 41 s to start the server (as `server-smoke`), 37 s to load the model (the
+agreement runs), 37 s to compile the first long prompt (`speed.jl` at k = 1), 30 s to start the client and 35 s, not measured,
+for the token requests, the prompt and stopping; the others take the measured time of the job before them with the same weights. The job's peak host memory
+was 3304 to 3489 MiB.

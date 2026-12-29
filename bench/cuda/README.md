@@ -13,6 +13,7 @@ Paths on wintermute mirror this machine's: `~/Documents/claude/AnviLLM.jl` and
 | `wm_bench.sh server-env|server-smoke` | create the server environment (once, without the GPU lock); serve a synthetic qwen35 model with `ANVILLM_DEVICE=cuda` and answer one chat completion with the exact letters the model's bigram gives (`server_smoke_model.jl` writes the model); measured 73 s and 100 s |
 | `wm_bench.sh precompile [FLAG...]` | load AnviLLM and CUDA in the test environment; exit 6 unless AnviLLM and its CUDA extension are precompiled (with `--check-bounds=yes` for `wm_test.sh`); run before a timed command |
 | `wm_bench.sh agree-dory2 MODEL K MODE` | `agree.jl` for dory2 (q8_0 or q4_k_m) against the PR 32766 build, ubatch = chunk = 16, saving divergences to `~/Documents/claude/dory2-agree/MODEL-kK-MODE` for `agree.jl --judge` on galen |
+| `wm_bench.sh fit-dory2 MODEL per_loop\|last_loop CACHE` | serve dory2 through `--models-dir` with loops 4 and that `loop_kv` so that the router chooses the context, then `bench/dory2/fit.jl`: one 4096-token request and the memory check (bench/dory2/README.md, "Fit at 12 GB") |
 | `wm_bench.sh speed-dory2 MODEL per_loop\|last_loop\|llama.cpp OUTDIR` | `bench/dory2/speed.jl` in one KV mode, or `bench/dory2/speed_llamacpp.sh` on the prompts it wrote |
 | `gpu_job.sh TIMEOUT_S CMD...` | run CMD under `timeout` inside the GPU lock; refuses (5) when the card is in use, (3) while `GPU_STOP` exists |
 
