@@ -294,6 +294,179 @@ function tile_bound(tb, X; backend, cols, parts = 2, E = zero(X))
     return last(rule.splits > 1 ? total : acc) .+ inputs
 end
 
+# The int8 tile product: activations rounded per block of 32 to 8 bits (`few_round`), exact integer sums per scale group
+# of the weight, each scaled and added in `Float32`.
+
+# Half the spacing of the `Float32` subnormals: the most a rounded `fma` below `floatmin` is from its exact value.
+const SUBNORMAL32 = 2.0^-150
+const FLOATMIN32 = Float64(floatmin(Float32))
+
+# The factors of `tb`'s weight as the int8 product takes them, `M × K` each, and the size `G` of a scale group:
+# `W = α q + β`, with `α` and `β` constant over each `G` values along `K` and `q` an integer of at most 8 bits. Q4_K: `α = d sc`, `β = -dmin m`, `q` in
+# 0:15; Q6_K: `α = d sc`, `q - 32` in -32:31; Q8_0: `α = d`, `q` in -128:127. The products of the scales are exact in
+# `Float32` (a `Float16` times at most 8 bits).
+function int8_factors(tb)
+    (; rule, fmt) = tb
+    fmt isa Union{A.Q4KFormat, A.Q6KFormat, A.Q8_0Format} || throw(ArgumentError("no int8 product of a $(nameof(typeof(fmt))) weight"))
+    α = tb.D .* tb.SC
+    β = rule isa A.AffineMin ? .-(tb.DM .* tb.MN) : zero(α)
+    q = rule isa A.Offset ? tb.Q .- 32 : tb.Q
+    G = fmt isa A.Q6KFormat ? 16 : 32
+    all(v -> all(==(first(v)), v), (view(f, r, k:(k + G - 1)) for f in (α, β), r in axes(α, 1), k in 1:G:tb.K)) ||
+        error("a scale group of $G values with more than one scale")
+    return α, β, q, G
+end
+
+"""
+    int8_delta(xa) -> δ
+
+A bound on `|x - dx xq|` for each activation, given a bound `xa` (`K × T`) on its magnitude, for `few_round`'s rounding
+of a block of 32 with largest magnitude `amax`: `dx = fl(amax / 127)`, `xq = round(fl(x fl(1 / dx)))`.
+
+With `u = 2^-24`: `fl(x fl(1 / dx))` is within `(2u + u²) |x / dx| <= 127 (2u + u²) / (1 - u) < 255 u` of `x / dx`,
+so it is below 127.5 in magnitude, and rounding it to an integer adds at most 1/2. So `|x - dx xq| <= dx (1/2 + 255 u)`
+with `dx <= (amax / 127) (1 + u)`. A block with `fl(amax / 127) < floatmin` becomes zeros: its activations are below
+`127 floatmin` and lose themselves. `xa` bounds the block's `amax` but does not say which case the block is in, so `δ`
+is the larger of the two.
+"""
+function int8_delta(xa)
+    K, T = size(xa)
+    δ = similar(xa)
+    for b in 0:(K ÷ 32 - 1), t in 1:T
+        ks = (32b + 1):(32b + 32)
+        amax = maximum(view(xa, ks, t))
+        δ[ks, t] .= max(amax / 127 * (1 + U32) * (0.5 + 255 * U32), min(amax, 127 * FLOATMIN32))
+    end
+    return δ
+end
+
+"""
+    int8_arith(tb, X; splits = 1, E = zero(X)) -> e
+
+A bound on the distance of the int8 product's result from the Float64 product `W x̃` of the rounded activations
+`x̃ = dx xq` it multiplies, for activations within `E` of `X` (`K × T`): the `Float32` arithmetic alone, in the kernel's
+order.
+
+Per block of 32 in order along `K`, per scale group, with `S = Σ q xq` the group's integer sum:
+`acc = fma(α, fl(dx F(S)), acc)`, and for a weight with a minimum then `acc = fma(β, sx, acc)` with
+`sx = fl(dx Σ xq)` formed by the pack. `fl(dx F(S))` and `sx` are each within `u32` of their value (both at least
+`floatmin` or zero, as `dx` is), and each `fma` rounds once: at most `u32 |r| + 2^-150` for its exact result `r`, and
+nothing when its product is zero. The sums are not restarted per pass of 128. With `splits` splits of the passes
+(`cld(NP, splits)` passes each), the sums of each split start from zero and the splits' sums are added in order.
+
+Magnitudes are bounded from the factors separately (`|α| Σ |q| |x̃|` and `|β| Σ |x̃|`, which cancel inside `W`), with
+`|x̃| <= |X| + E + δ` (`int8_delta`), and a partial sum for `x̃` is within `|W| (δ + E)` of that for `X`.
+
+Lemma (the integer sums are exact for every `K`). Each tile multiply starts its `Int32` sums from the conversion bias
+`0x4B400000 = 1262485504` and covers one scale group, so `|S| <= 32 · 128 · 127 = 520192` (Q8_0; 60960 for Q4_K, 65024
+for Q6_K) whatever `K` is: the biased sum stays within `Int32` and within the `2^22` on either side of the bias where
+its bits, read as a `Float32`, are `12582912 + S` exactly.
+"""
+function int8_arith(tb, X; splits = 1, E = zero(X))
+    (; K, M) = tb
+    T = size(X, 2)
+    size(E) == size(X) || throw(DimensionMismatch("E is $(size(E)), X $(size(X))"))
+    K % 32 == 0 || throw(ArgumentError("the int8 product takes K in blocks of 32, got $K"))
+    α, β, q, gs = int8_factors(tb)
+    affine = tb.rule isa A.AffineMin
+    xa = abs.(X) .+ E
+    δ = int8_delta(xa)
+    xm, spread = xa .+ δ, δ .+ E
+    absW = abs.(tb.W)
+    NP = cld(K, 128)
+    NPS = cld(NP, splits)
+    # A rounded `fma` of a product of magnitude at most `m`, one factor already within `u32` of its value, into a sum
+    # whose exact value is at most `r`.
+    fmab(e, m, r) = (e1 = e .+ U32 .* m; e1 .+ ifelse.(iszero.(m), 0.0, U32 .* (r .+ e1) .+ SUBNORMAL32))
+    z, e, ez = zeros(M, T), zeros(M, T), zeros(M, T)
+    total = nothing
+    for p in 0:(NP - 1)
+        for b in (4p):min(4p + 3, K ÷ 32 - 1)
+            ks = (32b + 1):(32b + 32)
+            for g in 0:(32 ÷ gs - 1)
+                kg = ks[(g * gs + 1):((g + 1) * gs)]
+                a = abs.(α[:, first(kg)]) .* (abs.(q[:, kg]) * xm[kg, :])
+                if affine
+                    # The sum after the scale's `fma` and before the minimum's.
+                    e = fmab(e, a, abs.(z) .+ ez .+ a)
+                else
+                    z, ez = z .+ tb.W[:, kg] * X[kg, :], ez .+ absW[:, kg] * spread[kg, :]
+                    e = fmab(e, a, abs.(z) .+ ez)
+                end
+            end
+            if affine
+                z, ez = z .+ tb.W[:, ks] * X[ks, :], ez .+ absW[:, ks] * spread[ks, :]
+                e = fmab(e, abs.(β[:, first(ks)]) .* sum(xm[ks, :]; dims = 1), abs.(z) .+ ez)
+            end
+        end
+        if splits > 1 && ((p + 1) % NPS == 0 || p == NP - 1)
+            if isnothing(total)
+                total = (z, e, ez)
+            else
+                zt, ezt, et = total[1] .+ z, total[3] .+ ez, total[2] .+ e
+                total = (zt, et .+ U32 .* (abs.(zt) .+ ezt .+ et), ezt)
+            end
+            z, e, ez = zeros(M, T), zeros(M, T), zeros(M, T)
+        end
+    end
+    return splits > 1 ? total[2] : e
+end
+
+"""
+    int8_bound(tb, X; splits = 1, E = zero(X)) -> e
+
+A bound on the distance of the int8 product from the Float64 product `W X`, for activations within `E` of `X`
+(`K × T`): `int8_arith` plus `|W| (δ + E)`, the rounding of the activations to 8 bits (`int8_delta`) and their distance
+from `X`.
+"""
+function int8_bound(tb, X; splits = 1, E = zero(X))
+    xa = abs.(X) .+ E
+    return int8_arith(tb, X; splits, E) .+ abs.(tb.W) * (int8_delta(xa) .+ E)
+end
+
+"""
+    int8_emulate(tb, x::AbstractMatrix{Float32}; splits = 1) -> (y, x̃)
+
+The int8 product of `tb`'s weight with the columns of `x` (`K × T`) as the kernel computes it, in `Float32` on the
+host and in the kernel's order (`int8_arith`), and the rounded activations `x̃ = dx xq` in Float64.
+"""
+function int8_emulate(tb, x::AbstractMatrix{Float32}; splits = 1)
+    (; K, M) = tb
+    Base.require_one_based_indexing(x)
+    T = size(x, 2)
+    size(x, 1) == K || throw(DimensionMismatch("x has $(size(x, 1)) rows, the weight K = $K"))
+    α, β, q, gs = int8_factors(tb)
+    α, β, q = Float32.(α), Float32.(β), Int.(q)
+    affine = tb.rule isa A.AffineMin
+    NB = K ÷ 32
+    dx, sx, xq = zeros(Float32, NB, T), zeros(Float32, NB, T), zeros(Int, K, T)
+    for t in 1:T, b in 0:(NB - 1)
+        d, v = A.few_round(ntuple(k -> x[32b + k, t], Val(32)))
+        dx[b + 1, t], sx[b + 1, t] = d, d * Float32(sum(v))
+        xq[(32b + 1):(32b + 32), t] .= v
+    end
+    NP = cld(K, 128)
+    NPS = cld(NP, splits)
+    y = zeros(Float32, M, T)
+    for t in 1:T, r in 1:M
+        sums = map(0:(splits - 1)) do s
+            acc = 0.0f0
+            for p in (s * NPS):(min(NP, (s + 1) * NPS) - 1), b in (4p):min(4p + 3, NB - 1)
+                for g in 0:(32 ÷ gs - 1)
+                    kg = (32b + g * gs + 1):(32b + (g + 1) * gs)
+                    S = sum(q[r, k] * xq[k, t] for k in kg)
+                    abs(S) < 2^22 || error("the integer sum $S of a scale group is outside the bias conversion's range")
+                    acc = fma(α[r, first(kg)], dx[b + 1, t] * Float32(S), acc)
+                end
+                affine && (acc = fma(β[r, 32b + 1], sx[b + 1, t], acc))
+            end
+            acc
+        end
+        y[r, t] = foldl(+, sums)
+    end
+    return y, Float64.(repeat(dx; inner = (32, 1))) .* xq
+end
+
 # Checks of products as `dflash_product!` runs them inside a caller, launch layout and activation pair included.
 
 silu64(g) = g / (1 + exp(-g))

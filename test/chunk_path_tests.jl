@@ -741,3 +741,103 @@ end
     @test worst[] >= 0.001
     @info "largest error / tile_bound" worst[]
 end
+
+@testitem "the int8 tile product on the host: its arithmetic in the kernel's order is within int8_arith of the product of the rounded activations and within int8_bound of the Float64 product" setup = [Qwen4Random, ProductBound, ChunkPaths] begin
+    using AnviLLM, Random
+    A = AnviLLM
+    PB = ProductBound
+    ratio(err, bound) = maximum(((e, b),) -> iszero(e) ? 0.0 : e / b, zip(err, bound))
+    # The largest error over bound of the emulated product of activations within `E` of `x`: against the product of
+    # the rounded activations (`int8_arith`) and against that of `x` (`int8_bound`).
+    function ratios(tb, x; splits = 1, E = zeros(size(x)))
+        y, xt = PB.int8_emulate(tb, x .+ Float32.(E .* (2 .* rand(Xoshiro(73), size(x)...) .- 1) ./ 2); splits)
+        X = Float64.(x)
+        return ratio(abs.(y .- tb.W * xt), PB.int8_arith(tb, X; splits, E)), ratio(abs.(y .- tb.W * X), PB.int8_bound(tb, X; splits, E))
+    end
+
+    # Random weights of each format and activations whose blocks' largest magnitudes range over 2^-8 to 2^8, with a block
+    # of zeros and one below `127 floatmin` (rounded to zeros): every split of the passes, a `K` of one pass and of 24,
+    # and for Q8_0 a last pass of 3 blocks and of 1; the activations themselves and others within `E` of them.
+    rng = Xoshiro(53)
+    worst = Dict{Symbol, NTuple{2, Float64}}()
+    for (fmt, Ks) in ((A.Q4KFormat(), (3072, 256)), (A.Q6KFormat(), (3072, 256)), (Q8_0Format(), (3072, 96, 160))), K in Ks, splits in (1, 2, 4, 8)
+        tb = PB.weight_tables(random_weight(Qwen4Random.fill_block!, identity, fmt, K, 12, rng))
+        x = randn(rng, Float32, K, 6) .* repeat(Float32.(exp2.(rand(rng, -8:8, K ÷ 32, 6))); inner = (32, 1))
+        x[1:32, 1] .= 0
+        x[33:64, 1] .*= 1.0f-38 / maximum(abs, view(x, 33:64, 1))
+        ra, rt = ratios(tb, x; splits)
+        @test ra <= 1 && rt <= 1
+        key = nameof(typeof(fmt))
+        worst[key] = max.(get(worst, key, (0.0, 0.0)), (ra, rt))
+        @test all(<=(1), ratios(tb, x; splits, E = 0.01 .* abs.(x) .+ 1.0e-3))
+    end
+    @info "largest error / bound (int8_arith, int8_bound) on random inputs" worst
+    @test all(r -> r[1] >= 0.1 && r[2] >= 0.15, values(worst))
+
+    # Q8_0 rows from their blocks' scales `d` (blocks × M) and quants `q` (K × M).
+    function q8_weight(d, q)
+        K, M = size(q)
+        raw = UInt8[]
+        for r in 1:M, b in 0:(K ÷ 32 - 1)
+            append!(raw, reinterpret(UInt8, [Float16(d[b + 1, r])]), reinterpret(UInt8, Int8.(q[(32b + 1):(32b + 32), r])))
+        end
+        return A.QWeight(raw, Q8_0Format(), K, M)
+    end
+    # One Q4_K row of 256 values: every sub-block with scale `sc` and minimum `m` (6 bits each), every quant `q` (4 bits).
+    function q4k_weight(d, dmin, sc, m, q)
+        raw = zeros(UInt8, 144)
+        raw[1:2] .= reinterpret(UInt8, [Float16(d)])
+        raw[3:4] .= reinterpret(UInt8, [Float16(dmin)])
+        raw[5:8] .= (sc & 0x3f) | ((sc >> 4) << 6)
+        raw[9:12] .= (m & 0x3f) | ((m >> 4) << 6)
+        raw[13:16] .= (sc & 0x0f) | ((m & 0x0f) << 4)
+        raw[17:144] .= q | (q << 4)
+        return A.QWeight(collect(reinterpret(UInt32, raw)), A.Q4KFormat(), 256, 1)
+    end
+    # Activations of one sign in the first block of 256, their significands just above 1, where a rounding is nearly
+    # u32 of its value.
+    function first_block(rng, T)
+        x = zeros(Float32, 256, T)
+        x[1:32, :] .= (1 .+ rand(rng, Float32, 32, T) ./ 64) .* exp2.(rand(rng, -4:4, 1, T))
+        return x
+    end
+
+    # Inputs on which roundings add up to nearly what the bound counts, so that a bound that counts one fewer, or an
+    # order of operations with one more, shows: the arithmetic's error reaches most of `int8_arith`.
+    # Q8_0, two blocks that cancel: one quant 64 at scale 1 + 3/1024 and one -64 at 1 + 5/1024, their activations in the
+    # scales' inverse ratio. The blocks are in one pass (K = 64) and in two (K = 160, blocks 0 and 4).
+    for (K, b2, seed) in ((64, 1, 59), (160, 4, 61))
+        d, q = ones(Float16, K ÷ 32, 1), zeros(Int8, K, 1)
+        d[1], d[b2 + 1] = 1 + 3 / 1024, 1 + 5 / 1024
+        q[1], q[32b2 + 1] = 64, -64
+        x = zeros(Float32, K, 8192)
+        x[1, :] .= (1 .+ rand(Xoshiro(seed), Float32, 8192) ./ 16) .* exp2.(rand(Xoshiro(seed + 1), -4:4, 8192))
+        x[32b2 + 1, :] .= Float32.(Float64.(x[1, :]) .* Float64(d[1]) ./ Float64(d[b2 + 1]))
+        ra, rt = ratios(PB.weight_tables(q8_weight(d, q)), x)
+        @test 0.85 <= ra <= 1 && rt <= 1
+    end
+    # Q4_K with every quant zero: a weight is its minimum's term alone, the pack's rounding of `sx` and one `fma`.
+    ra, rt = ratios(PB.weight_tables(q4k_weight(1 + 3 / 1024, 1 + 7 / 1024, 0x01, 0x25, 0x00)), first_block(Xoshiro(67), 2048))
+    @test 0.85 <= ra <= 1 && rt <= 1
+    # Q4_K whose weights are zero, `d sc q = dmin m` with scale 1, quant 15 and minimum 15: the scale's term and the
+    # minimum's cancel, so the roundings are of terms far larger than `|W|`.
+    tb = PB.weight_tables(q4k_weight(1 + 3 / 1024, 1 + 3 / 1024, 0x01, 0x0f, 0x0f))
+    @test all(iszero, tb.W)
+    ra, rt = ratios(tb, first_block(Xoshiro(71), 2048))
+    @test 0.5 <= ra <= 1 && rt <= 1
+
+    # Each format's largest integer sum of a scale group, 127 times the largest sum of its quants' magnitudes: Q8_0
+    # 32 · 128 · 127, Q4_K 32 · 15 · 127, Q6_K 16 · 32 · 127.
+    q6 = zeros(UInt8, 210)
+    q6[193:208] .= 8
+    q6[209:210] .= reinterpret(UInt8, [Float16(0.0003)])
+    for (w, K, S) in (
+            (q8_weight(fill(Float16(0.0006), 1, 1), fill(Int8(-128), 32, 1)), 32, 520192), (q4k_weight(0.0013, 0.0016, 0x08, 0x3c, 0x0f), 256, 60960),
+            (A.QWeight(q6, A.Q6KFormat(), 256, 1), 256, 65024),
+        )
+        tb = PB.weight_tables(w)
+        _, _, q, G = PB.int8_factors(tb)
+        @test 127 * abs(sum(view(q, 1, 1:G))) == S
+        @test all(<=(1), ratios(tb, fill(3.0f0, K, 2)))
+    end
+end
