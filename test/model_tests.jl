@@ -1635,6 +1635,14 @@ end
         tokens = Int32.(tokenize(GGUFTokenizer(f), text))
         @test length(tokens) > n + 300
         m = load_model(f, DevArray; nctx = 4096)
+        # A state with F16 caches, its snapshot and the first recorded step take 0.75 GiB beside
+        # the model; a device that cannot hold 1 GiB more and the reserve skips the item.
+        fits, free = AnviLLM.fits_with_reserve(DEV_BACKEND, 2^30)
+        if !fits
+            @test_skip "$(basename(path)) leaves $(round(free / 2^30; digits = 2)) GiB of device memory free: the states need 1 GiB beside the $(round(AnviLLM.DEVICE_RESERVE / 2^30; digits = 2)) GiB reserve"
+            release!(m)
+            continue
+        end
         # Keys and values in block formats too: a snapshot copies their bytes.
         for (cache_k, cache_v) in ((F16Format(), F16Format()), (Q8_0Format(), Q4_0Format()), (F8E4M3Format(), F8E4M3Format()))
             st = ModelState(m, DevArray; nctx = 4096, chunk = 512, cache_k, cache_v)
