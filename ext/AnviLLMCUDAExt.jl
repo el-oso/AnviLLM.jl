@@ -1,6 +1,7 @@
 # CUDA extension (NVIDIA GPUs): the device memory the driver has left to allocate, the
 # release of what CUDA.jl's memory pool keeps for reuse, the workgroup memory limit, the
 # compiler options of the package's kernels, recorded steps (CUDA graphs), product schedules,
+# lane exchanges by warp shuffles (`lane_xor`) with the Householder chunk kernel's shape (`hdn_shape`),
 # and on the tensor cores the tile product of a chunk's columns (`packed_matmul!`) and the
 # attention of a prompt chunk (`tensor_chunk_attention!`).
 #
@@ -39,7 +40,8 @@ AnviLLM.has_lane_xor(::CUDABackend) = true
 
 # The Householder chunk kernel in workgroups of one warp, 8 lanes to a column: the fastest of a sweep on an RTX 4070
 # (sm_89) at dory2's shape (96 heads, dk 64, dv 32, 3 updates; 64 and 512 tokens) over 1 to 16 lanes per column and
-# workgroups of 32 to 256 lanes. Shapes that 8 lanes and 4 columns do not divide take the generic shape.
+# workgroups of 32 to 256 lanes. Shapes that 8 lanes and 4 columns do not divide take the generic shape, and one
+# lane per column where that does not fill warps (`hdn_launch_shape`).
 AnviLLM.hdn_shape(b::CUDABackend, dk, dv) =
     iszero(dk % 8) && iszero(dv % 4) ? (8, 4) : invoke(AnviLLM.hdn_shape, Tuple{Any, Any, Any}, b, dk, dv)
 

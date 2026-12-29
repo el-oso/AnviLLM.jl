@@ -3156,13 +3156,13 @@ end
         qo = t * 2NK * DK + qb + 1
         k = rows_strided(qk, qo + NK * DK, Val(IC), Val(DK ÷ IC))
         q = rows_strided(qk, qo, Val(IC), Val(DK ÷ IC))
-        s = scale_state(s, @inbounds(gates[gb]))
+        s = scale_state(s, gates[gb])
         sk = xor_sum(fma_dot(0.0f0, s, k), Val(IC), backend)
-        d = (@inbounds(v[t * NV * DV + h * DV + j]) - sk) * @inbounds(gates[T * NV + gb])
+        d = (v[t * NV * DV + h * DV + j] - sk) * gates[T * NV + gb]
         s = update_state(s, k, d)
         acc = xor_sum(fma_dot(0.0f0, s, q), Val(IC), backend)
         if iszero(lane)
-            @inbounds o[t * NV * DV + h * DV + j] = acc / sqrt(Float32(DK))
+            o[t * NV * DV + h * DV + j] = acc / sqrt(Float32(DK))
         end
     end
     store_strided!(state, sb, s, Val(IC * DV))

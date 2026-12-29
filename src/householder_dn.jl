@@ -32,6 +32,7 @@ Base.@kwdef struct HDNSpec
     function HDNSpec(heads, kheads, dk, dv, r, conv, eps_l2, eps_norm, decay_min, norm_group)
         kheads > 0 && iszero(heads % kheads) || throw(ArgumentError(lazy"kheads = $kheads must divide heads = $heads"))
         norm_group > 0 && iszero((heads * dv) % norm_group) || throw(ArgumentError(lazy"norm_group = $norm_group must divide heads * dv = $(heads * dv)"))
+        r >= 0 || throw(ArgumentError(lazy"r = $r updates per token must not be negative"))
         return new(heads, kheads, dk, dv, r, conv, eps_l2, eps_norm, decay_min, norm_group)
     end
 end
@@ -187,22 +188,25 @@ end
 """
     hdn_shape(backend, dk, dv) -> (ic, jb)
 
-The lanes per value column and the value columns per workgroup of `hdn_chunk_kernel!` for keys of `dk` and
-values of `dv`. Generic: 16 rows of state per lane, as many lanes as a wavefront holds, in workgroups of up to
+The lanes per value column and the value columns per workgroup a backend prefers for `hdn_chunk_kernel!`, for
+keys of `dk` and values of `dv`. Generic: 16 rows of state per lane, as many lanes as a wavefront holds, in workgroups of up to
 256 lanes; without lane exchanges (`has_lane_xor`) a lane holds a whole column. A backend may define its own;
-`householder_mix!` rejects a shape that `check_hdn_shape` does.
+`hdn_launch_shape` replaces a shape that does not fit `dk`, `dv` and the wavefront.
 """
 function hdn_shape(backend, dk, dv)
     ic = has_lane_xor(backend) ? min(default_reduction_width(backend), nextpow(2, cld(dk, 16))) : 1
     return ic, gcd(dv, 256 ÷ ic)
 end
 
-# Throws unless `ic` lanes per column and `jb` columns per workgroup divide `dk` and `dv` and, with several lanes
-# per column, fill whole wavefronts of `W` lanes (a column's lanes exchange within one wavefront).
-function check_hdn_shape(ic, jb, dk, dv, W)
-    ic >= 1 && jb >= 1 && iszero(dk % ic) && iszero(dv % jb) && (ic == 1 || iszero(jb * ic % W)) ||
-        throw(ArgumentError(lazy"dk = $dk, dv = $dv do not fit a wavefront of $W lanes at $ic lanes per column and $jb columns per workgroup"))
-    return nothing
+# Whether `ic` lanes per column and `jb` columns per workgroup divide `dk` and `dv` and, with several lanes per
+# column, fill whole wavefronts of `W` lanes (a column's lanes exchange within one wavefront).
+hdn_shape_fits(ic, jb, dk, dv, W) = ic >= 1 && jb >= 1 && iszero(dk % ic) && iszero(dv % jb) && (ic == 1 || iszero(jb * ic % W))
+
+# The shape `hdn_chunk_kernel!` launches in: the backend's `hdn_shape` where it fits, else one lane per column,
+# which fits every `dk` and `dv`.
+function hdn_launch_shape(backend, dk, dv)
+    ic, jb = hdn_shape(backend, dk, dv)
+    return hdn_shape_fits(ic, jb, dk, dv, default_reduction_width(backend)) ? (ic, jb) : (1, gcd(dv, 256))
 end
 
 """
@@ -235,17 +239,16 @@ function householder_mix!(y::DenseVec{Float32}, d::HouseholderDeltaNet, r::Recur
     nqk = KH * DK * (1 + R)
     qk = view(work.hdn_qk, 1:(nqk * T))
     v = view(work.hdn_v, 1:(R * H * DV * T))
+    # Taken before the convolution advances `r.conv`: a `work` too short for `T` throws with the state as it was.
+    gates = view(work.hdn_gates, 1:((R + 1) * H * T))
+    att = view(work.hdn_att, 1:(H * DV * T))
     conv_chunk!(qk, v, p, r.conv, d.conv, S.conv, silu, T; ldx = ldy, nqk, trail = trail ? trail_or(r.conv_trail, r.conv) : r.conv)
     hdn_l2norm!(qk, qk, S.eps_l2, DK)
     backend = get_backend(y)
-    gates = view(work.hdn_gates, 1:((R + 1) * H * T))
     hdn_gates_kernel!(backend, 256)(gates, p, ldy, off.alpha, off.beta, d.dt_bias, d.a, S.decay_min, Int(T), Val(H), Val(R); ndrange = T * R * H)
     st_trail = trail ? trail_or(r.s_trail, r.s) : r.s
     nsave = st_trail === r.s ? 0 : min(Int(T), length(st_trail) ÷ length(r.s))
-    W = default_reduction_width(backend)
-    ic, jb = hdn_shape(backend, DK, DV)
-    check_hdn_shape(ic, jb, DK, DV, W)
-    att = view(work.hdn_att, 1:(H * DV * T))
+    ic, jb = hdn_launch_shape(backend, DK, DV)
     hdn_chunk_kernel!(backend, jb * ic)(
         att, r.s, st_trail, nsave, qk, v, gates, p, ldy, off.gate, Int(T), Val(H), Val(KH), Val(DK), Val(DV), Val(R), Val(jb), Val(ic), Val(nsave > 0), backend;
         ndrange = H * DV * ic

@@ -344,6 +344,7 @@ end
 
     @test_throws "kheads = 3 must divide heads = 4" AnviLLM.HDNSpec(; heads = 4, kheads = 3, dk = 64, dv = 32, eps_norm = 1.0f-5)
     @test_throws "kheads = 0 must divide heads = 4" AnviLLM.HDNSpec(; heads = 4, kheads = 0, dk = 64, dv = 32, eps_norm = 1.0f-5)
+    @test_throws "r = -1 updates per token must not be negative" AnviLLM.HDNSpec(; heads = 4, dk = 64, dv = 32, r = -1, eps_norm = 1.0f-5)
     @test_throws "norm_group = 48 must divide heads * dv = 128" AnviLLM.HDNSpec(; heads = 4, dk = 64, dv = 32, eps_norm = 1.0f-5, norm_group = 48)
     @test AnviLLM.HDNSpec(; heads = 4, kheads = 2, dk = 64, dv = 32, eps_norm = 1.0f-5, norm_group = 64).norm_group == 64
     # The layer checks the projections' rows against the key heads: wq has kheads * dk rows.

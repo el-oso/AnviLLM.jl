@@ -231,8 +231,9 @@ end
 @testitem "a Householder delta net step equals a Float64 transcription of llama.cpp's graph" setup = [Dev, HDNRef] begin
     using AnviLLM, Random
 
-    # The second shape has the model's head sizes: 8 lanes per column and two column blocks per head.
-    for dims in ((heads = 2, dk = 64, dv = 32, nembd = 64), (heads = 2, dk = 128, dv = 64, nembd = 64)), decay_min in (0.0f0, -0.05f0), T in (1, 5, 64)
+    # The second shape has the model's head sizes: 8 lanes per column and two column blocks per head. The third has
+    # values that fill no wavefront at several lanes per column (16 heads: the output projection reads blocks of 32).
+    for dims in ((heads = 2, dk = 64, dv = 32, nembd = 64), (heads = 2, dk = 128, dv = 64, nembd = 64), (heads = 16, kheads = 2, dk = 64, dv = 30, nembd = 64)), decay_min in (0.0f0, -0.05f0), T in (1, 5, 64)
         rng = Xoshiro(41 + T)
         w = hdn_weights(rng; dims..., decay_min)
         d = hdn_layer(w, DevArray)
@@ -253,6 +254,16 @@ end
         @test maximum(abs, gs .- ws) ≤ 1.0f-4 * maximum(abs, ws)
         gc = reshape(Array(r.conv), ch, kw - 1)
         @test maximum(abs, gc .- st.conv) ≤ 1.0f-4 * maximum(abs, st.conv)
+        # A call that `work` is too short for throws and leaves the state as it was (other inputs: these would leave
+        # the same convolution state again).
+        if T == 5
+            work = AnviLLM.hdn_work(d, y, T)
+            for name in keys(work)
+                short = merge(work, NamedTuple{(name,)}((similar(y, Float32, 1),)))
+                @test_throws BoundsError AnviLLM.householder_mix!(y, d, r, DevArray(vec(X) .+ 1), T; work = short)
+                @test Array(r.conv) == vec(gc) && Array(r.s) == vec(gs)
+            end
+        end
     end
 end
 
@@ -307,16 +318,19 @@ end
     end
 end
 
-@testitem "the Householder chunk kernel equals a Float64 transcription within its running bound, in the backend's shape" setup = [Dev, HDNBound] begin
+@testitem "the Householder chunk kernel equals a Float64 transcription within its running bound, in the backend's shape or one lane per column" setup = [Dev, HDNBound] begin
     using AnviLLM, Random
 
     rng = Xoshiro(11)
     backend = DEV_BACKEND
     W = AnviLLM.default_reduction_width(backend)
-    # dk = 128 with one head; dory2's proportions (key heads shared by value heads) at 1, 2 and 9 tokens; one update.
-    for (H, KH, DK, DV, R, T) in ((1, 1, 128, 4, 3, 2), (4, 2, 64, 32, 3, 1), (4, 2, 64, 32, 3, 2), (4, 2, 64, 32, 3, 9), (2, 1, 64, 32, 1, 9))
-        ic, jb = AnviLLM.hdn_shape(backend, DK, DV)
-        AnviLLM.check_hdn_shape(ic, jb, DK, DV, W)
+    # dk = 128 with one head; dory2's proportions (key heads shared by value heads) at 1, 2 and 9 tokens; one update;
+    # values of 30 and 24, which fill no wavefront at the generic shape's lanes per column.
+    for (H, KH, DK, DV, R, T) in ((1, 1, 128, 4, 3, 2), (4, 2, 64, 32, 3, 1), (4, 2, 64, 32, 3, 2), (4, 2, 64, 32, 3, 9), (2, 1, 64, 32, 1, 9), (4, 2, 64, 30, 3, 9), (2, 1, 32, 24, 3, 2))
+        ic, jb = AnviLLM.hdn_launch_shape(backend, DK, DV)
+        @test AnviLLM.hdn_shape_fits(ic, jb, DK, DV, W)
+        # A backend with lane exchanges cannot fill a wavefront with columns of 30 values: one lane per column.
+        DV == 30 && AnviLLM.has_lane_xor(backend) && @test (ic, jb) == (1, 2) && !AnviLLM.hdn_shape_fits(AnviLLM.hdn_shape(backend, DK, DV)..., DK, DV, W)
         state = 0.1f0 .* randn(rng, Float32, H * DK * DV)
         qk = 0.1f0 .* randn(rng, Float32, KH * DK * (1 + R) * T)
         v = randn(rng, Float32, R * H * DV * T)
@@ -345,26 +359,28 @@ end
         @test maximum(w -> w.e, want_s) < 1.0e-2 * maximum(w -> abs(w.z), want_s)
         # The same launch again gives the same bits.
         o2, st2 = run()
-        @test o2 == o && st2 == st
+        @test reinterpret(UInt32, o2) == reinterpret(UInt32, o) && reinterpret(UInt32, st2) == reinterpret(UInt32, st)
     end
 end
 
-@testitem "hdn_shape gives a shape that divides dk and dv and fills whole wavefronts, for values of 32 or more" setup = [Dev] begin
+@testitem "hdn_launch_shape divides dk and dv and fills whole wavefronts for any sizes, with one lane per column where hdn_shape does not fit" setup = [Dev] begin
     using AnviLLM
 
     W = AnviLLM.default_reduction_width(DEV_BACKEND)
-    # With lane exchanges the generic shape needs `dv` to hold enough columns to fill a wavefront; 32 do for these keys.
-    for dk in (16, 32, 64, 128, 256), dv in (32, 64, 128)
-        ic, jb = AnviLLM.hdn_shape(DEV_BACKEND, dk, dv)
-        @test AnviLLM.check_hdn_shape(ic, jb, dk, dv, W) === nothing
+    for dk in (16, 32, 48, 64, 128, 256), dv in (4, 8, 16, 24, 30, 32, 64, 128)
+        ic, jb = AnviLLM.hdn_launch_shape(DEV_BACKEND, dk, dv)
+        @test AnviLLM.hdn_shape_fits(ic, jb, dk, dv, W)
         @test ic * jb <= 256
+        pref = AnviLLM.hdn_shape(DEV_BACKEND, dk, dv)
+        @test (ic, jb) == (AnviLLM.hdn_shape_fits(pref..., dk, dv, W) ? pref : (1, gcd(dv, 256)))
     end
-    @test AnviLLM.check_hdn_shape(1, 32, 64, 32, W) === nothing
-    @test AnviLLM.check_hdn_shape(W, 4, 4W, 32, W) === nothing
-    @test_throws "dk = 64, dv = 32 do not fit a wavefront of $W lanes at 3 lanes per column" AnviLLM.check_hdn_shape(3, 4, 64, 32, W)
-    @test_throws "do not fit a wavefront" AnviLLM.check_hdn_shape(4, 5, 64, 32, W)
-    @test_throws "do not fit a wavefront" AnviLLM.check_hdn_shape(2, 1, 64, 32, W)
-    @test_throws "do not fit a wavefront" AnviLLM.check_hdn_shape(0, 4, 64, 32, W)
+    @test AnviLLM.hdn_shape_fits(1, 32, 64, 32, W)
+    @test AnviLLM.hdn_shape_fits(W, 4, 4W, 32, W)
+    # Lanes that do not divide dk, columns that do not divide dv, a workgroup short of a wavefront, no lanes.
+    @test !AnviLLM.hdn_shape_fits(3, 4, 64, 32, W)
+    @test !AnviLLM.hdn_shape_fits(4, 5, 64, 32, W)
+    @test !AnviLLM.hdn_shape_fits(2, 1, 64, 32, W)
+    @test !AnviLLM.hdn_shape_fits(0, 4, 64, 32, W)
 end
 
 @testitem "a trail rolls back the Householder delta net's state to any position of a chunk" setup = [Dev, HDNRef] begin
