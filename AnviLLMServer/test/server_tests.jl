@@ -1470,11 +1470,9 @@ end
         @test e.arch == "nemochonk" && isnothing(e.draft) && isnothing(e.error)
         @test e.layout == S.memory_layout(g; chunk = 512, snapshots = 4)
         @test e.layout.per_position > 0 && e.layout.weights == S.tensor_bytes(g)
-        # 1 << 20 trained positions are past 8 GiB of device memory: the context is the multiple of 4096 that fits.
-        ctx = S.fit_context(8 << 30, e.layout; margin = S.MARGIN, trained = e.trained)
-        @test 4096 <= ctx < e.trained && iszero(ctx % 4096)
-        @test 8 << 30 - S.MARGIN - e.layout.weights - S.WEIGHTS_SLACK - S.state_bytes(e.layout, ctx) >= 0
-        @test 8 << 30 - S.MARGIN - e.layout.weights - S.WEIGHTS_SLACK - S.state_bytes(e.layout, ctx + 4096) < 0
+        # Free memory for the weights and 100000 positions, of 1 << 20 trained: the multiple of 4096 below.
+        free = S.MARGIN + e.layout.weights + S.WEIGHTS_SLACK + S.state_bytes(e.layout, 100000)
+        @test S.fit_context(free, e.layout; margin = S.MARGIN, trained = e.trained) == 98304 < e.trained
 
         # Its own head with offloaded experts: the weights count the slots in place of every expert, the head's included.
         write_toml(joinpath(dir, "Nano.anvillm.toml"), Dict("draft_max" => 1, "expert_cache_mib" => 64))
@@ -1520,7 +1518,7 @@ end
         chunk = st.pre.chunk
         l = S.memory_layout(f; chunk, snapshots = 0)
         @test sum(recurrent) == AnviLLM.trail_bytes((st.states, st.aux), 1)
-        indexed = [s for layers in st.states, layer in layers, s in layer if s isa AnviLLM.IndexedState]
+        indexed = [s for layers in st.states for layer in layers for s in layer if s isa AnviLLM.IndexedState]
         @test length(indexed) == 1
         caches = sum(s -> sizeof(s.kv.k) + sizeof(s.kv.v) + sizeof(s.ik), indexed)
         # Keys and values of one head of 128 `Float16`, and the indexer's keys of 128.
