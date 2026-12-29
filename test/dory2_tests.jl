@@ -874,7 +874,7 @@ end
 # --- The looped layers, seams and per-loop-count models -----------------------------------------
 
 @testsnippet DoryRun begin
-    using AnviLLM
+    using AnviLLM, LinearAlgebra
 
     # Runs `middle!` of the dory block `b` on the hidden vector `x` at position `pos`, with scratch of the buffers `b`
     # names (or `buf`), and returns the state-like named tuple it ran on: `x` after the block, `buf`, `pos` and `o`.
@@ -911,6 +911,22 @@ end
                 S = [permutedims(M) for M in eachslice(reshape(Array(s.s)[1:(S.dv * S.dk * S.heads)], S.dv, S.dk, S.heads); dims = 3)],
             ) for (il, s) in enumerate(dory_states(st, m)) if s isa AnviLLM.RecurrentState
         )
+    end
+    # The relative errors of the GDP layers' states `got` (`gdp_states`, or the reference's layout with `perm = Colon()`)
+    # against the reference's `want`: S per value head (a layer × head matrix, layers in virtual order) and conv per
+    # layer. `perm` is the file's `dory2_conv_order`.
+    function state_errors(got, want, perm)
+        ils = sort!(collect(keys(want)))
+        es = [norm(got[il].S[h] .- want[il].S[h]) / norm(want[il].S[h]) for il in ils, h in eachindex(want[first(ils)].S)]
+        ec = [norm(got[il].conv .- want[il].conv[perm, :]) / norm(want[il].conv) for il in ils]
+        return es, ec
+    end
+    # The largest state error of `got` against the Float64 states `s64`, over twice the largest error of the Float32
+    # pass's states `s32` in the layers up to its own.
+    function state_ratio(got, s64, s32, order)
+        es, ec = state_errors(got, s64, order)
+        bs, bc = state_errors(s32, s64, Colon())
+        return max(maximum(es ./ (2 .* accumulate(max, bs; dims = 1))), maximum(ec ./ (2 .* accumulate(max, bc))))
     end
     # `prefill!` of `ids` (positions 0, 1, ...) one state chunk at a time: the final norm's output at every position
     # (`pre.h` after each chunk) and, with `logits`, every position's logits.
@@ -1514,19 +1530,6 @@ end
     ids = mod.(7 .* (1:12) .+ 3, 512)
     verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
     rel(X, h64) = [norm(X[:, t] .- h64[:, t]) / norm(h64[:, t]) for t in axes(h64, 2)]
-    # The relative errors of the GDP layers' states `got` (device layout, or the reference's with `perm`) against `want`:
-    # S per value head (a layer × head matrix, layers in virtual order) and conv per layer.
-    function state_errors(got, want; perm = order)
-        ils = sort!(collect(keys(want)))
-        es = [norm(got[il].S[h] .- want[il].S[h]) / norm(want[il].S[h]) for il in ils, h in eachindex(want[first(ils)].S)]
-        ec = [norm(got[il].conv .- want[il].conv[perm, :]) / norm(want[il].conv) for il in ils]
-        return es, ec
-    end
-    function state_ratio(got, s64, s32)
-        es, ec = state_errors(got, s64)
-        bs, bc = state_errors(s32, s64; perm = Colon())
-        return max(maximum(es ./ (2 .* accumulate(max, bs; dims = 1))), maximum(ec ./ (2 .* accumulate(max, bc))))
-    end
     function run64(k, mode, c; T = Float64)
         states = Dict{Int, Any}()
         h = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = mode, chunk = c, T, verbose = false, states)
@@ -1548,7 +1551,7 @@ end
             h64, s64 = run64(k, mode, 1)
             h32, s32 = run64(k, mode, 1; T = Float32)
             b1 = accumulate(max, rel(h32, h64))
-            fratio = state_ratio(gdp_states(ref, mk, p), s64, s32)
+            fratio = state_ratio(gdp_states(ref, mk, p), s64, s32, order)
             @test fratio <= 1
             for c in (mode === :per_loop ? (1, 3, 8) : (1,))
                 st = ModelState(mk, DevArray; nctx = 16, chunk = c, cache_k = F32Format(), cache_v = F32Format())
@@ -1557,7 +1560,7 @@ end
                 bound = 2 .* (b1 .+ accumulate(max, rel(hc32, h64)))
                 ratio = [norm(Hc[:, t] .- Hf[:, t]) / norm(h64[:, t]) for t in eachindex(ids)] ./ bound
                 @test all(<=(1), ratio)
-                sratio = state_ratio(gdp_states(st, mk, p), s64, sc32)
+                sratio = state_ratio(gdp_states(st, mk, p), s64, sc32, order)
                 @test sratio <= 1
                 verbose && println("dory2 chunks $mode k = $k c = $c: hidden / bound up to $(maximum(ratio)), states $sratio (forward! $fratio)")
                 release!(st)
@@ -2013,12 +2016,15 @@ end
     # them: each verification chunk's logits, and the recurrent states and caches at the end, are those of a state that
     # ran the same chunks and rollbacks and no draft step (data movement, so bit for bit). The seeded model rejects
     # drafts; the unseeded one (zero weights, every logit equal) chooses token 0 at every loop count and keeps them all.
+    # A context that ends with the last decoded position (`tight`) leaves the last cycles fewer positions than `nmax`
+    # drafts and the token after them: they draft what fits.
     prompt = mod.(37 .* (0:31) .+ 5, 512)
     ngen = 24
-    nctx = length(prompt) + ngen + 8
     for (seed, all_kept) in ((6, false), (nothing, true))
         f = read_gguf(A.dory2_synthetic(; seed))
-        for nmax in 1:4
+        for (nmax, tight) in ((1, false), (2, false), (3, false), (4, false), (4, true))
+            nctx = length(prompt) + ngen + (tight ? 0 : 8)
+            clipped = false
             m, st, head = loop_draft_setup(f, nctx, nmax)
             V = m.output.w.M
             plain = plain_greedy(m, prompt, ngen, nctx)
@@ -2034,6 +2040,7 @@ end
                 append!(out, A.cycle!(sp))
                 k, a = sp.drafted - drafted, sp.accepted - accepted
                 @test k == min(nmax, nctx - 1 - n)
+                clipped |= k < nmax
                 chunk = [last_token; Int.(Array(sp.drafts)[1:k])]
                 prefill!(ref, m, chunk, n; logits = lbuf)
                 @test Array(sp.logits)[1:(V * (k + 1))] == Array(lbuf)[1:(V * (k + 1))]
@@ -2042,12 +2049,101 @@ end
             end
             @test out[1:ngen] == plain
             @test sp.drafted > 0
+            @test clipped == tight
             all_kept ? (@test sp.accepted == sp.drafted) : (@test sp.accepted < sp.drafted)
             A.settle!(sp, sp.n)
             @test state_values(st, m, last_end) == state_values(ref, m, last_end)
             foreach(release!, (sp, head, ref, st, m))
         end
     end
+end
+
+@testitem "LoopDraft speculation at 2, 3 and 4 loops leaves the tokens, the settled states and the next step's logits of stepped decoding, within the Float32 rounding of the Float64 pass" setup = [Dev, Dory2F64, DoryRun] begin
+    using AnviLLM, GGUFForge, LinearAlgebra
+    A = AnviLLM
+
+    # `generate!` with a `LoopDraft` on the target of k loops (the views of 2 and 3 loops and the state's own 4), settled
+    # at all but the last token (`settle!`), then one `forward!` of that token; against `forward!` of the same tokens
+    # one position at a time on a state of its own, and against the Float64 pass of those tokens (F32 caches).
+    #
+    # Every value the settled state holds was written by `prefill!` chunks of at most `nmax + 1 ≤ COLS_MAX` positions
+    # (the prompt's chunks of 8 and the cycles' chunks; the drafter's steps are undone or overwritten, which is data
+    # movement and checked bit for bit by the item above). Such a chunk computes per position what `forward!` computes,
+    # in Float32 with its sums in another order, so both runs round the operations of the Float32 pass h32
+    # (`reference_hidden` with `T = Float32`), which under per_loop is the same for every chunk schedule. By the
+    # argument of the "dory2 decode steps" and "per_loop prompt chunks" items each run is then within 2 b(p) of the
+    # Float64 pass, b(p) the running maximum over q ≤ p of ‖h32 − h64‖ / ‖h64‖ (2 is those items' measured headroom):
+    # - tokens: where the Float64 logits' top-two margin exceeds what an error of 2 b(p) ‖h64‖ in the hidden state can
+    #   move them (`greedy_safe`), the speculator and the stepped run both choose the Float64 argmax;
+    # - the hidden state h of the step after the settled state: ‖h − h64‖ / ‖h64‖ ≤ 2 b for each run, so
+    #   ‖h_spec − h_step‖ / ‖h64‖ ≤ 4 b by the triangle inequality;
+    # - its logits: the head's product of the hidden state the run produced,
+    #   |logit_v − W_v ⋅ h64| ≤ Σ_k |W_vk| |h_k − h64_k| + γ Σ_k |W_vk h_k|, γ = γ(n + 8), for each run, so
+    #   |logit_spec − logit_step| ≤ Σ_k |W_vk| |h_spec − h_step|_k + γ Σ_k |W_vk| (|h_spec| + |h_step|)_k;
+    # - the recurrent states after that step (each GDP layer's S per value head and conv): within 2 times the Float32
+    #   pass's own relative state error, taken as the largest over the layers up to the state's (`state_ratio`).
+    # The caches have no Float64 counterpart here; the step's attention reads every position of them.
+    f = read_gguf(A.dory2_synthetic(seed = 6))
+    p = A.dory2_params(f.metadata)
+    order = A.dory2_conv_order(p)
+    prompt = mod.(37 .* (0:15) .+ 5, 512)
+    ngen, nctx = 16, 40
+    u = 2.0^-24
+    verbose = get(ENV, "ANVILLM_TEST_VERBOSE", "") == "1"
+    m = load_model(f, DevArray; warm = false, loop_kv = :per_loop)
+    st = ModelState(m, DevArray; nctx, chunk = 8, cache_k = F32Format(), cache_v = F32Format())
+    head = LoopDraft(m, st; nmax = 3)
+    n, nv = m.nembd, m.output.w.M
+    W = Dory2F64.weight_rows(f, "output.weight", 0:(nv - 1))
+    gamma = (n + 8) * u / (1 - (n + 8) * u)
+    for (k, nmax) in ((2, 1), (3, 2), (4, 3))
+        mk = k == 4 ? m : with_loops(m, k)
+        sk = k == 4 ? st : loop_state(st, m, mk)
+        ws = [w for b in blocks(mk) for w in A.few_weights(b)]
+        @test all(((w, T),) -> A.product_route(w, T, DEV_BACKEND) === :cols, Iterators.product(ws, 1:(A.COLS_MAX)))
+        sp = Speculator(mk, head, sk; nmax)
+        out = generate!(sp, prompt, ngen)
+        @test length(out) == ngen && 0 < sp.accepted < sp.drafted
+        ids = [prompt; out]
+        T = length(ids)
+        A.settle!(sp, T - 1)
+        forward!(sk, mk, ids[T], T - 1)
+        hs, ls, ss = Float64.(Array(A.step_hidden(sk, mk))), Float64.(Array(sk.logits)), gdp_states(sk, mk, p)
+
+        ref = ModelState(mk, DevArray; nctx, cache_k = F32Format(), cache_v = F32Format())
+        picks = map(enumerate(ids)) do (t, id)
+            forward!(ref, mk, id, t - 1)
+            argmax(Array(ref.logits)) - 1
+        end
+        hf, lf, sf = Float64.(Array(A.step_hidden(ref, mk))), Float64.(Array(ref.logits)), gdp_states(ref, mk, p)
+
+        s64, s32 = Dict{Int, Any}(), Dict{Int, Any}()
+        h64 = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = :per_loop, chunk = 1, verbose = false, states = s64)
+        h32 = Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = :per_loop, chunk = 1, T = Float32, verbose = false, states = s32)
+        @test h32 == Dory2F64.reference_hidden(f, ids; loops = k, kv_mode = :per_loop, chunk = nmax + 1, T = Float32, verbose = false)
+        b = accumulate(max, [norm(h32[:, t] .- h64[:, t]) / norm(h64[:, t]) for t in 1:T])
+
+        # The hidden state at position t chooses token t + 1: `out` is the choices at the prompt's end and after.
+        chosen = length(prompt):(T - 1)
+        safe, top = greedy_safe(W, h64[:, chosen], [2 * b[t] * norm(h64[:, t]) for t in chosen]; gamma)
+        @test count(safe) > ngen ÷ 2
+        @test all(i -> !safe[i] || out[i] == top[i] == picks[chosen[i]], eachindex(out))
+
+        x64 = h64[:, T]
+        hidden = [norm(h .- x64) / norm(x64) / (2 * b[T]) for h in (hs, hf)]
+        @test all(<=(1), hidden)
+        between = norm(hs .- hf) / norm(x64) / (4 * b[T])
+        @test between <= 1
+        aW = abs.(W)'
+        @test all(l -> all(abs.(l[1] .- W' * x64) .<= aW * abs.(l[2] .- x64) .+ gamma .* (aW * abs.(l[2]))), ((ls, hs), (lf, hf)))
+        @test all(abs.(ls .- lf) .<= aW * abs.(hs .- hf) .+ gamma .* (aW * (abs.(hs) .+ abs.(hf))))
+        states = [state_ratio(s, s64, s32, order) for s in (ss, sf)]
+        @test all(<=(1), states)
+        verbose && println("loop draft k = $k: $(sp.accepted) of $(sp.drafted) drafts kept, $(count(safe)) of $ngen tokens safe, hidden / bound $hidden, between the runs $between, states $states")
+        foreach(release!, (sp, ref))
+        k == 4 || release!(sk)
+    end
+    foreach(release!, (head, st, m))
 end
 
 @testitem "a sampled LoopDraft speculator repeats from its seed and equals the rejection rule applied by hand to the one-loop model's steps" setup = [Dev, DoryRun, LoopDraftRun] begin
@@ -2104,7 +2200,7 @@ end
     foreach(release!, (head, st, m))
 end
 
-@testitem "LoopDraft and its Speculator refuse last_loop, a one-loop target, another model's drafter, a stale view and a trail too short; save_trail! and rollback! restore a view's states bit for bit" setup = [Dev, DoryRun, LoopDraftRun] begin
+@testitem "LoopDraft and its Speculator refuse last_loop, a one-loop target, another model's drafter, a state without chunk buffers, a stale view and a trail too short; save_trail! and rollback! restore a view's states bit for bit" setup = [Dev, DoryRun, LoopDraftRun] begin
     using AnviLLM, GGUFForge
     A = AnviLLM
 
@@ -2118,6 +2214,10 @@ end
     @test_throws "nmax = 0 must be at least 1" LoopDraft(m, st; nmax = 0)
     @test_throws "st is a view" LoopDraft(m, head.st)
     @test_throws "draft_max = 3 must be between 0 and nmax = 2" Speculator(m, head, st; nmax = 2, draft_max = 3)
+    @test_throws "nmax = -1 must not be negative" Speculator(m, head, st; nmax = -1)
+    bare = ModelState(m, DevArray; nctx = 32)
+    @test_throws "the target's state has no chunk buffers: make it with ModelState(m, to_device; chunk)" Speculator(m, head, bare; nmax = 2)
+    release!(bare)
     @test_throws "do not fit the state's chunk of 8" Speculator(m, head, st; nmax = 8)
     @test_throws "the loop draft's trail is shorter than nmax + 1 = 5 slots" Speculator(m, head, st; nmax = 4)
     @test_throws "the target runs one loop, as the loop draft does" Speculator(head.model, head, head.st; nmax = 2)

@@ -124,9 +124,9 @@ from plain decoding is possible at a near-tie.
 
 ## The loop draft
 
-A dory2 model drafts for itself: `LoopDraft` runs the model with one loop, which shares the embedding, the
-input block's and the first loop's states with the model at any count, and its tokens are the drafts the model then
-checks at its own count.
+A dory2 model drafts for itself: `LoopDraft` runs the model with one loop, and its tokens are the drafts the model
+then checks at its own count. The one-loop model shares the embedding with the model at any count, and reads and
+writes that model's states of the input blocks, the first loop and the output blocks.
 
 ```julia
 head = LoopDraft(m, st; nmax = 2)                    # m and st: the model and state of the most loops
@@ -137,6 +137,20 @@ A cycle saves the shared states, runs up to `draft_max` steps of the one-loop mo
 restores the states and verifies the last token and the drafts in one chunk, as with a draft head. It needs
 `loop_kv = :per_loop` and a target of more than one loop. The drafter has no weights and no state of its own:
 the one-loop view shares the target's buffers, and the saved copy is slot 0 of the trail the speculator keeps.
+
+Whether it pays depends on what a small verification chunk costs on the device. Dory2.0-4B Q4_K_M at 4 loops,
+greedy, 256 tokens after a chat prompt of 140, median of three (`bench/dory2/speed.jl` with `SPEED_DRAFTS`); the
+replies are plain decoding's tokens in every run:
+
+| Drafts per cycle | R9700 tokens/s | RTX 4070 tokens/s | Drafts kept |
+|---|---|---|---|
+| none | 62.8 | 57.0 | |
+| 2 | 81.0 (1.29×) | 55.8 (0.98×) | 82% |
+| 3 | 77.6 (1.24×) | 53.8 (0.94×) | 73% |
+| 4 | 79.7 (1.27×) | | 73% |
+
+A chunk of 2 positions costs 1.07 decode steps on the R9700 and 1.53 on the RTX 4070 (`bench/dory2/agree_k.jl`),
+so the loop draft is slower than plain decoding on the 4070: leave it off there.
 
 ## In the server
 

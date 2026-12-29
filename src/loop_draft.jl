@@ -60,7 +60,6 @@ function Speculator(
     nmax < st.pre.chunk || throw(ArgumentError(lazy"nmax = $nmax drafts and the last token do not fit the state's chunk of $(st.pre.chunk)"))
     h, hd = dory_loops(m), dory_loops(head.model)
     h.layers === hd.layers || throw(ArgumentError("the loop draft was made for another model"))
-    h.kv_mode === :per_loop || throw(ArgumentError(LOOP_DRAFT_KV))
     h.loops > 1 || throw(ArgumentError("the target runs one loop, as the loop draft does: there is nothing to speculate"))
     base = st.aux isa LoopView ? st.aux.base : st
     held = state_set(base)
