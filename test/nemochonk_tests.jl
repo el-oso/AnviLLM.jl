@@ -2002,6 +2002,54 @@ end
     release!(m)
 end
 
+@testitem "offloaded decode serves its uploads with every stream of normal priority on one hardware queue" setup = [Dev, TierSetup] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
+    using AnviLLM, GGUFForge
+
+    # HIP maps its streams of one priority onto at most GPU_MAX_HW_QUEUES hardware queues (4 by default), and
+    # streams that share a queue run in order: an upload queued behind a recorded step that waits for that
+    # upload never runs. A process holding more streams than queues (a server's tasks) shares them; a separate
+    # process with GPU_MAX_HW_QUEUES=1, read when HIP starts, makes every normal-priority stream share one.
+    path = AnviLLM.nemochonk_synthetic(; seed = 31, experts = 16)
+    mib = tiny_cache_mib(read_gguf(path), DevArray)
+    script = joinpath(mktempdir(), "one_queue.jl")
+    write(
+        script, """
+        using AnviLLM, GGUFForge, AMDGPU
+        f = read_gguf($(repr(path)))
+        function run_hashes(m)
+            st = ModelState(m, ROCArray; nctx = 256, chunk = 16)
+            prefill!(st, m, Int32.(mod.(7 .* (1:40) .+ 3, 500)))
+            greedy!(st)
+            h = UInt[]
+            for p in 40:55
+                forward!(st, m, p)
+                push!(h, hash(reinterpret(UInt32, Array(st.logits))))
+                greedy!(st)
+            end
+            release!(st)
+            return h
+        end
+        m = load_model(f, ROCArray; warm = false, nctx = 256)
+        expected = run_hashes(m)
+        release!(m)
+        m = load_model(f, ROCArray; warm = false, nctx = 256, expert_cache_mib = $mib)
+        got = run_hashes(m)
+        s = offload_stats(m)
+        release!(m)
+        print(got == expected ? "equal" : "differ", " ", s.demand_misses)
+        """,
+    )
+    out, err = IOBuffer(), IOBuffer()
+    cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -t 2 --project=$(Base.active_project()) $script`, "GPU_MAX_HW_QUEUES" => "1")
+    ok = success(pipeline(cmd; stdout = out, stderr = err))
+    ok || println(String(take!(err)))
+    @test ok
+    verdict, misses = split(String(take!(out)))
+    @test verdict == "equal"
+    # Decode steps demanded uploads, so the recorded steps waited for the upload task's stream.
+    @test parse(Int, misses) > 0
+end
+
 @testitem "offloaded nemochonk issues predicted uploads and predicts some experts right" setup = [Dev, TierSetup] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin
     using AnviLLM, GGUFForge
 
