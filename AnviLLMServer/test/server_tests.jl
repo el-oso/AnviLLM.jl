@@ -1576,6 +1576,8 @@ end
         vadded = S.state_bytes(S.memory_layout(f; chunk, snapshots = 0, draft_max = 1, draft_vocab = vocab), nctx) -
             S.state_bytes(S.memory_layout(f; chunk, snapshots = 0, draft_max = 1, head = false), nctx)
         @test sum(values(vp)) <= vadded
+        # The vocabulary's logits beside the full ones make that state larger, and the layout counts the difference.
+        @test 0 < sum(values(vp)) - sum(values(hp)) <= vadded - added
         release!(st)
     end
     release!(m)
