@@ -1615,7 +1615,7 @@ end
     end
 end
 
-@testitem "snapshot and restore!: continuing from a snapshot gives a fresh prefill's logits (gemma4, real GGUF)" tags = [:real_model] setup = [Dev] begin
+@testitem "snapshot and restore!: continuing from a snapshot gives the logits of the same split prefill (gemma4, real GGUF)" tags = [:real_model] setup = [Dev] begin
     using AnviLLM, GGUFForge
 
     models = [
@@ -1638,15 +1638,20 @@ end
         # Keys and values in block formats too: a snapshot copies their bytes.
         for (cache_k, cache_v) in ((F16Format(), F16Format()), (Q8_0Format(), Q4_0Format()), (F8E4M3Format(), F8E4M3Format()))
             st = ModelState(m, DevArray; nctx = 4096, chunk = 512, cache_k, cache_v)
-            reset!(st)
-            fresh = Array(prefill!(st, m, tokens[1:n], 0))
-            forward!(st, m, tokens[n + 1], n)
-            fresh_next = Array(st.logits)
 
-            # Restoring at a position and running the rest equals running everything, for
-            # positions at and between the chunk boundaries (past 1024 the rings have wrapped).
+            # Restoring at a position and running the rest equals the same two prefill! calls
+            # without the snapshot, for positions at and between the chunk boundaries (past 1024
+            # the rings have wrapped). The reference splits the prompt where the resumed run does:
+            # on tile products the logits depend on where the chunks start, a rounding difference
+            # that the synthetic items bound against Float64.
             snap = snapshot(st)
             for s in (1024, 1300, 2000)
+                reset!(st)
+                prefill!(st, m, tokens[1:s], 0)
+                want = Array(prefill!(st, m, tokens[(s + 1):n], s))
+                forward!(st, m, tokens[n + 1], n)
+                want_next = Array(st.logits)
+
                 reset!(st)
                 prefill!(st, m, tokens[1:s], 0)
                 snapshot!(snap, st)
@@ -1654,16 +1659,10 @@ end
                 # there and moves the recurrent states and rings on.
                 prefill!(st, m, tokens[(end - 299):end], s)
                 restore!(st, snap)
-                @test Array(prefill!(st, m, tokens[(s + 1):n], s)) == fresh
+                @test Array(prefill!(st, m, tokens[(s + 1):n], s)) == want
                 forward!(st, m, tokens[n + 1], n)
-                @test Array(st.logits) == fresh_next
+                @test Array(st.logits) == want_next
             end
-
-            # A prompt split into other chunks gives the same logits: prefill! does not depend on
-            # where the chunks start.
-            st2 = ModelState(m, DevArray; nctx = 4096, chunk = 500, cache_k, cache_v)
-            @test Array(prefill!(st2, m, tokens[1:n], 0)) == fresh
-            release!(st2)
 
             # A snapshot holds only what cannot roll back by position, so it is smaller than the
             # state: the caches that hold every position are not copied.
