@@ -596,7 +596,12 @@ function serve(
     isnothing(draft) && (draft_min != 0 || something(draft_p_min, 0) != 0 || something(draft_p_cum, 0) != 0 || draft_sampling !== :greedy) &&
         throw(ArgumentError("draft_min, draft_p_min, draft_p_cum and draft_sampling need a draft file"))
     # A last_loop dory2 model keeps no checkpoints or prompt cache, so its cache_ram_mib takes no host memory.
-    _, _, kv = loop_settings(AnviLLM.read_split_gguf(model_path).metadata, loops, loops_max, loop_kv)
+    f = AnviLLM.read_split_gguf(model_path)
+    _, _, kv = try
+        loop_settings(f.metadata, loops, loops_max, loop_kv)
+    finally
+        unmap!(f)
+    end
     msg = host_budget_error(expert_host_mib, kv === :last_loop ? 0 : cache_ram_mib, host_budget_mib, disk_mib)
     isnothing(msg) || throw(ArgumentError(msg))
     draft_max = something(draft_max, cli_draft_max(model_path, draft))
