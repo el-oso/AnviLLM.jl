@@ -2291,9 +2291,13 @@ end
     e = D.engine(path; loop_draft = true, draft_max = 3, loop_kv = :per_loop)
     # One loop is the drafter's own count: it has no speculator.
     @test isnothing(e.drafts[1]) && all(k -> e.drafts[k].speculator.head isa AnviLLM.LoopDraft, 2:4)
+    said(e, body) = (r = S.complete(e, body, S.gen_spec(body)).reply; (r.content, r.reasoning))
     for num_loops in 1:4
+        # A request for probabilities decodes without drafts, the other with them.
         body = D.request("abcabcabc"; num_loops, max_tokens = 12)
         @test D.run!(e, body) == D.run!(plain, body)
+        body = D.request("abcabcabc"; num_loops, max_tokens = 12, probs = false)
+        @test said(e, body) == said(plain, body)
     end
     @test all(k -> e.drafts[k].speculator.drafted > 0, 2:4)
     close(e)
