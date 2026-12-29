@@ -2,7 +2,7 @@
 # release of what CUDA.jl's memory pool keeps for reuse, the workgroup memory limit, the
 # compiler options of the package's kernels, recorded steps (CUDA graphs), product schedules,
 # lane exchanges by warp shuffles (`lane_xor`) with the Householder chunk kernel's shape (`hdn_shape`),
-# and on the tensor cores the tile product of a chunk's columns (`packed_matmul!`) and the
+# and on the tensor cores the tile products of a chunk's columns (`packed_matmul!`, `packed_int8_matmul!`) and the
 # attention of a prompt chunk (`tensor_chunk_attention!`).
 #
 # The other backend hooks keep their generic fallbacks, so the generic KernelAbstractions
@@ -326,6 +326,279 @@ function AnviLLM.packed_matmul!(y, w, x, pair, xp, fmt, K, M, T, KT, parts, ldy,
     end
     return y
 end
+
+# --- The int8 tile product -----------------------------------------------------------------------
+
+AnviLLM.has_int8_matmul(::Union{AnviLLM.Q4KFormat, AnviLLM.Q6KFormat, AnviLLM.Q8_0Format}, ::CUDABackend) = true
+
+# m16n8k32 and m16n8k16 of signed bytes with `Int32` sums: `d = c + A B` for A 16 × k (rows), B k × 8 (columns)
+# and C, D 16 × 8, exact. Lane `(g, t) = divrem(lane, 4)` holds, 4 bytes to a word in order of k: of A, row `g`
+# (`a0`, and `a2` for k from 16) and row `g + 8` (`a1`, `a3`) at k = 4t .. 4t + 3; of B, column `g` at
+# k = 4t .. 4t + 3 (`b0`, and `b1` for k from 16); of C and D, `(g, 2t)`, `(g, 2t + 1)`, `(g + 8, 2t)`,
+# `(g + 8, 2t + 1)`.
+@inline function mma_s8_k32(a0::UInt32, a1::UInt32, a2::UInt32, a3::UInt32, b0::UInt32, b1::UInt32, c::NTuple{4, Int32})
+    return Base.llvmcall(
+        """
+        %r = call { i32, i32, i32, i32 } asm "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {\$0,\$1,\$2,\$3}, {\$4,\$5,\$6,\$7}, {\$8,\$9}, {\$10,\$11,\$12,\$13};", "=r,=r,=r,=r,r,r,r,r,r,r,r,r,r,r"(i32 %0, i32 %1, i32 %2, i32 %3, i32 %4, i32 %5, i32 %6, i32 %7, i32 %8, i32 %9)
+        %d0 = extractvalue { i32, i32, i32, i32 } %r, 0
+        %d1 = extractvalue { i32, i32, i32, i32 } %r, 1
+        %d2 = extractvalue { i32, i32, i32, i32 } %r, 2
+        %d3 = extractvalue { i32, i32, i32, i32 } %r, 3
+        %v0 = insertvalue [4 x i32] undef, i32 %d0, 0
+        %v1 = insertvalue [4 x i32] %v0, i32 %d1, 1
+        %v2 = insertvalue [4 x i32] %v1, i32 %d2, 2
+        %v3 = insertvalue [4 x i32] %v2, i32 %d3, 3
+        ret [4 x i32] %v3
+        """, NTuple{4, Int32}, Tuple{UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, Int32, Int32, Int32, Int32},
+        a0, a1, a2, a3, b0, b1, c[1], c[2], c[3], c[4],
+    )
+end
+@inline function mma_s8_k16(a0::UInt32, a1::UInt32, b0::UInt32, c::NTuple{4, Int32})
+    return Base.llvmcall(
+        """
+        %r = call { i32, i32, i32, i32 } asm "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {\$0,\$1,\$2,\$3}, {\$4,\$5}, {\$6}, {\$7,\$8,\$9,\$10};", "=r,=r,=r,=r,r,r,r,r,r,r,r"(i32 %0, i32 %1, i32 %2, i32 %3, i32 %4, i32 %5, i32 %6)
+        %d0 = extractvalue { i32, i32, i32, i32 } %r, 0
+        %d1 = extractvalue { i32, i32, i32, i32 } %r, 1
+        %d2 = extractvalue { i32, i32, i32, i32 } %r, 2
+        %d3 = extractvalue { i32, i32, i32, i32 } %r, 3
+        %v0 = insertvalue [4 x i32] undef, i32 %d0, 0
+        %v1 = insertvalue [4 x i32] %v0, i32 %d1, 1
+        %v2 = insertvalue [4 x i32] %v1, i32 %d2, 2
+        %v3 = insertvalue [4 x i32] %v2, i32 %d3, 3
+        ret [4 x i32] %v3
+        """, NTuple{4, Int32}, Tuple{UInt32, UInt32, UInt32, Int32, Int32, Int32, Int32},
+        a0, a1, b0, c[1], c[2], c[3], c[4],
+    )
+end
+
+# The tile multiplies start their sums from `TC8_BIAS`, the bits of the `Float32` 2^23 + 2^22: for an integer sum
+# `S` below 2^22 in magnitude the biased sum's bits are the `Float32` `TC8_FBIAS + S` exactly, so `tc8_float`
+# converts without an integer-to-float instruction. A scale group's sum is at most 32 · 128 · 127 = 520192.
+const TC8_BIAS = reinterpret(Int32, 0x4b400000)
+const TC8_FBIAS = 1.2582912f7
+@inline tc8_float(d) = reinterpret(Float32, d) - TC8_FBIAS
+
+# A block takes `TC8_TM` rows and 128 tokens, each of its 4 warps the block's 4 row tiles of 16 by 4 token tiles of
+# 8. Shared rows of quants are `TC8_RPAD` bytes apart and rows of scales `TC8_SPAD`, so that the 16-byte loads of
+# a quarter warp fall in distinct banks.
+const TC8_TM = 64
+const TC8_WG = 128
+const TC8_RPAD = 192
+const TC8_SPAD = 48
+
+@inline function ld16(p::Core.LLVMPtr{T, AS}, o, ::Type{E}) where {T, AS, E}
+    v = unsafe_load(reinterpret(Core.LLVMPtr{NTuple{4, VecElement{E}}, AS}, p + o), 1, Val(16))
+    return (v[1].value, v[2].value, v[3].value, v[4].value)
+end
+# The value of warp lane `lane` (0-based).
+@inline shuffle(x, lane) = CUDA.shfl_sync(0xffffffff, x, lane + 1)
+@inline bytes4(a, b, c, d) = UInt32(a % UInt8) | (UInt32(b % UInt8) << 8) | (UInt32(c % UInt8) << 16) | (UInt32(d % UInt8) << 24)
+@inline retype(::Type{E}, p::Core.LLVMPtr{T, AS}) where {E, T, AS} = reinterpret(Core.LLVMPtr{E, AS}, p)
+
+# The activations for the int8 product, one thread per token and block of 32 along `KT` (whole passes of 128):
+# `few_round`'s quants as bytes at their packed places (`int8_word`) in `xq` (`KT` bytes per token), and in `xs`
+# each block's scale `dx`, with `PAIRS` followed by `dx Σ xq`. A block past `K` is zeros.
+function mm_pack8_kernel!(xq, xs, x, pair, T, ::Val{K}, ::Val{KT}, ::Val{PAIRS}) where {K, KT, PAIRS}
+    i = (Int(CUDA.blockIdx().x) - 1) * Int(CUDA.blockDim().x) + Int(CUDA.threadIdx().x) - 1
+    tok, b = divrem(i, KT ÷ 32)
+    if tok < T
+        valid = 32b < K
+        o = tok * K + (valid ? 32b : 0)
+        d, q = AnviLLM.few_round(ntuple(k -> AnviLLM.mm_value(x, pair, o + k), Val(32)))
+        d = ifelse(valid, d, 0.0f0)
+        pq = retype(UInt32, pointer(xq))
+        ps = retype(Float32, pointer(xs))
+        p, bb = divrem(b, 4)
+        ntuple(Val(8)) do w1
+            wi = w1 - 1
+            word = bytes4(q[4wi + 1], q[4wi + 2], q[4wi + 3], q[4wi + 4])
+            unsafe_store!(pq, ifelse(valid, word, UInt32(0)), tok * (KT ÷ 4) + 32p + AnviLLM.int8_word(bb, wi) + 1, Val(4))
+            nothing
+        end
+        if PAIRS
+            unsafe_store!(ps, d, 2(tok * (KT ÷ 32) + b) + 1, Val(4))
+            unsafe_store!(ps, d * Float32(AnviLLM.few_fold((a, k) -> a + q[k + 1], Int32(0), Val(32))), 2(tok * (KT ÷ 32) + b) + 2, Val(4))
+        else
+            unsafe_store!(ps, d, tok * (KT ÷ 32) + b + 1, Val(4))
+        end
+    end
+    return nothing
+end
+
+# One block of 32 for one output tile: `c` plus the block's scaled integer sums. `R` holds the weight's factors of
+# rows g and g + 8 and `s` the activations' of tokens 2t and 2t + 1, each for the pair's two blocks. Q4_K and
+# Q8_0: `fma(α, dx F(S), c)` then `fma(β, sx, ·)`. Q6_K: the same for each of its two scale groups of 16, without
+# a minimum.
+@inline function tc8_block(c, ::Val{h}, fmt, u, l, v, R, s) where {h}
+    d = mma_s8_k32(u[2h + 1], l[2h + 1], u[2h + 2], l[2h + 2], v[2h + 1], v[2h + 2], (TC8_BIAS, TC8_BIAS, TC8_BIAS, TC8_BIAS))
+    return ntuple(Val(4)) do e
+        rs = R[(e - 1) ÷ 2 + 1]
+        ts = s[(e - 1) % 2 + 1]
+        fma(rs[2h + 2], ts[2h + 2], fma(rs[2h + 1], ts[2h + 1] * tc8_float(d[e]), c[e]))
+    end
+end
+@inline function tc8_block(c, ::Val{h}, ::AnviLLM.Q6KFormat, u, l, v, R, s) where {h}
+    d0 = mma_s8_k16(u[2h + 1], l[2h + 1], v[2h + 1], (TC8_BIAS, TC8_BIAS, TC8_BIAS, TC8_BIAS))
+    d1 = mma_s8_k16(u[2h + 2], l[2h + 2], v[2h + 2], (TC8_BIAS, TC8_BIAS, TC8_BIAS, TC8_BIAS))
+    return ntuple(Val(4)) do e
+        rs = R[(e - 1) ÷ 2 + 1]
+        dx = s[(e - 1) % 2 + 1][2h + 1]
+        fma(rs[2h + 2], dx * tc8_float(d1[e]), fma(rs[2h + 1], dx * tc8_float(d0[e]), c[e]))
+    end
+end
+# The token scales this lane loaded (token g of tile t) to every lane that needs them: tokens 2t and 2t + 1 of
+# tile j come from lanes 4 (2t + e - 1) + j - 1.
+@inline token_scales(ch, t) = ntuple(j -> ntuple(e -> map(x -> shuffle(x, 4(2t + e - 1) + j - 1), ch), Val(2)), Val(4))
+# The first `NH` of blocks 2m and 2m + 1 of the pass into `acc`. `gvp`: the byte offsets of the lane's 4 token
+# columns' pass in the packed quants; `svp`: of the lane's token's scales of the pass; `D`: Q6_K's token scales of
+# the pass, loaded once for its 4 blocks.
+@inline function tc8_pair(acc::NTuple{4}, m, ::Val{NH}, fmt, pq, pw, px, ps, g, t, gvp, svp, D) where {NH}
+    V = ntuple(j -> ld16(px, gvp[j] + 64m + 16t, UInt32), Val(4))
+    S = if fmt isa AnviLLM.Q6KFormat
+        map(x -> map(d -> (d[2m + 1], 0.0f0, d[2m + 2], 0.0f0), x), D)
+    else
+        token_scales(ld16(ps, svp + 16m, Float32), t)
+    end
+    return ntuple(Val(4)) do i
+        row = 16(i - 1) + g
+        u = ld16(pq, row * TC8_RPAD + 64m + 16t, UInt32)
+        l = ld16(pq, (row + 8) * TC8_RPAD + 64m + 16t, UInt32)
+        # Lane (g, t) loads the factors of row g + 8 (t % 2); rows g and g + 8 come from lanes 4g and 4g + 1.
+        wr = ld16(pw, TC8_SPAD * (row + 8(t % 2)) + 16m, Float32)
+        R = (map(x -> shuffle(x, 4g), wr), map(x -> shuffle(x, 4g + 1), wr))
+        a4 = acc[i]
+        ntuple(Val(4)) do j
+            c = tc8_block(a4[j], Val(0), fmt, u, l, V[j], R, S[j])
+            NH == 2 ? tc8_block(c, Val(1), fmt, u, l, V[j], R, S[j]) : c
+        end
+    end
+end
+# The first `NBL` blocks of a pass into `acc`.
+@inline function tc8_pass(acc, ::Val{NBL}, fmt, pq, pw, px, ps, g, t, gvp, svp) where {NBL}
+    D = fmt isa AnviLLM.Q6KFormat ? token_scales(ld16(ps, svp, Float32), t) : nothing
+    acc = tc8_pair(acc, 0, Val(min(NBL, 2)), fmt, pq, pw, px, ps, g, t, gvp, svp, D)
+    return NBL > 2 ? tc8_pair(acc, 1, Val(NBL - 2), fmt, pq, pw, px, ps, g, t, gvp, svp, D) : acc
+end
+
+# The lane's loaded weights (`int8_loads`) into the block's shared rows.
+@inline function tc8_stores!(fmt, pq, pw, loads::NTuple{NJ}, li) where {NJ}
+    ntuple(jj -> AnviLLM.chunk_store_q!(fmt, pq, pw, loads[jj], li - 1 + (jj - 1) * TC8_WG, TC8_RPAD, TC8_SPAD), Val(NJ))
+    return nothing
+end
+
+# The int8 tile product. Per pass of 128 along `K` the block's lanes write its rows' quants and scale factors to
+# shared memory (`chunk_store_q!`), then each warp multiplies them with its tokens' quants from `xq`, one tile
+# multiply per scale group, and adds each group's scaled sum to the output's `Float32` sum, which runs across the
+# passes. A last pass of fewer than 4 blocks multiplies only those. Column `t` goes to `out[t * ld + off .+ (1:M)]`;
+# with `S` > 1 the block takes the passes of split `z` as `tc_kernel!` does and its sums go `z * T` columns further,
+# for `tc_reduce!`.
+# The quants and the scales of the activations come as two arrays: with one, the scales at an offset, the product of
+# 3072 by 3072 at 512 columns takes 163 µs against 151 (RTX 4070).
+# Q6_K's weights are loaded just before they are stored (its loads are byte loads, which the multiplies do not
+# hide as well as they hide Q4_K's); the others' during the pass before.
+function tc8_kernel!(out, w, xq, xs, fmt, T, ld, off, ::Val{K}, ::Val{M}, ::Val{KT}, ::Val{S}) where {K, M, KT, S}
+    NP = KT ÷ 128
+    late = fmt isa AnviLLM.Q6KFormat
+    li = Int(CUDA.threadIdx().x)
+    r0 = (Int(CUDA.blockIdx().x) - 1) * TC8_TM
+    t0 = (Int(CUDA.blockIdx().y) - 1) * 128
+    z = Int(CUDA.blockIdx().z) - 1
+    wn, lane = divrem(li - 1, 32)
+    g, t = divrem(lane, 4)
+    wq = CUDA.CuStaticSharedArray(UInt32, TC8_TM * TC8_RPAD ÷ 4)
+    ws = CUDA.CuStaticSharedArray(Float32, TC8_TM * TC8_SPAD ÷ 4)
+    pq, pw, px, ps = pointer(wq), pointer(ws), pointer(xq), pointer(xs)
+    # Bytes of token scales per pass: `(dx, sx)` per block, or Q6_K's `dx` alone.
+    SB = late ? 16 : 32
+    # The lane's token column in each token tile and the token whose scales it loads, clamped to the last token
+    # (whose sums are then not stored).
+    gv = ntuple(j -> min(t0 + 32wn + 8(j - 1) + g, T - 1) * KT, Val(4))
+    sv = SB * min(t0 + 32wn + 8t + g, T - 1) * NP
+    zero4 = (0.0f0, 0.0f0, 0.0f0, 0.0f0)
+    acc = ntuple(_ -> (zero4, zero4, zero4, zero4), Val(4))
+    tail = (K ÷ 32) % 4
+    NPS = cld(NP, S)
+    p1 = z * NPS
+    p2 = min(NP, p1 + NPS) - 1
+    if p1 <= p2
+        loads = AnviLLM.int8_loads(fmt, w, p1, li, r0, M, Val(K), Val(TC8_TM), Val(TC8_WG))
+        for p in p1:p2
+            late && p > p1 && (loads = AnviLLM.int8_loads(fmt, w, p, li, r0, M, Val(K), Val(TC8_TM), Val(TC8_WG)))
+            tc8_stores!(fmt, pq, pw, loads, li)
+            CUDA.sync_threads()
+            !late && p < p2 && (loads = AnviLLM.int8_loads(fmt, w, p + 1, li, r0, M, Val(K), Val(TC8_TM), Val(TC8_WG)))
+            gvp = map(o -> o + 128p, gv)
+            acc = if !iszero(tail) && p == NP - 1
+                tc8_pass(acc, Val(tail), fmt, pq, pw, px, ps, g, t, gvp, sv + SB * p)
+            else
+                tc8_pass(acc, Val(4), fmt, pq, pw, px, ps, g, t, gvp, sv + SB * p)
+            end
+            CUDA.sync_threads()
+        end
+    end
+    # `let`: a closure over the reassigned `acc` would box it.
+    let acc = acc
+        ntuple(Val(4)) do i
+            ntuple(Val(4)) do j
+                ntuple(Val(4)) do e
+                    row = r0 + 16(i - 1) + g + 8((e - 1) ÷ 2)
+                    tok = t0 + 32wn + 8(j - 1) + 2t + (e - 1) % 2
+                    if row < M && tok < T
+                        out[((S == 1 ? 0 : z * T) + tok) * ld + off + row + 1] = acc[i][j][e]
+                    end
+                    nothing
+                end
+                nothing
+            end
+            nothing
+        end
+    end
+    return nothing
+end
+
+# The int8 product is the faster one, as measured (RTX 4070, the 4B model's products at 5 to 512 columns), from 128
+# columns, more than 4 row tiles and 16 blocks: the kernel's blocks are 64 rows by 128 columns whatever the shape,
+# where the `Float16` one's follow it.
+AnviLLM.int8_shape(::CUDABackend, M, T) = T >= 128 && M > 4TC8_TM && cld(M, TC8_TM) * cld(T, 128) >= 16
+
+# The split of `K` of the int8 product of `T` columns of `M` rows and `KT` packed values per column, on a device
+# of `nsm` multiprocessors: doubled, to at most 4 and to no fewer than 3 passes per block, while the blocks are fewer
+# than the multiprocessors or a block has more than 48 passes. Measured at 512 columns (RTX 4070, 46
+# multiprocessors), this is within 10% of the fastest of 1, 2 and 4 for every product of the 4B model. A recording
+# cannot hold the scratch of a split, so the at most `SHORT_MAX` columns it takes are not split.
+function tc8_split(KT, M, T, nsm)
+    T <= AnviLLM.SHORT_MAX && return 1
+    blocks = cld(M, TC8_TM) * cld(T, 128)
+    NP = KT ÷ 128
+    S = 1
+    while S < 4 && NP ÷ (2S) >= 3 && (blocks * S < nsm || NP ÷ S > 48)
+        S *= 2
+    end
+    return S
+end
+
+# The int8 product with `S` splits of `K`.
+function int8_product!(y, w, x, pair, xp, fmt, K, M, T, KT, ldy, yoff, S)
+    iszero(UInt(pointer(xp)) % 16) || throw(ArgumentError("the packed activations must start on a 16-byte boundary"))
+    S > 1 && CUDA.is_capturing() &&
+        throw(ArgumentError(lazy"a product of $T columns splits K and allocates its scratch per product, which a recording cannot hold"))
+    # `xp` as bytes: `T * KT` of quants, then the scales, 8 bytes per block of 32 or Q6_K's 4.
+    pairs = !(fmt isa AnviLLM.Q6KFormat)
+    nq = T * KT ÷ 2
+    xq, xs = view(xp, 1:nq), view(xp, (nq + 1):(nq + nq ÷ (pairs ? 4 : 8)))
+    CUDA.@cuda always_inline = true threads = 256 blocks = cld(T * (KT ÷ 32), 256) mm_pack8_kernel!(xq, xs, x, pair, T, Val(K), Val(KT), Val(pairs))
+    part = S > 1 ? similar(y, Float32, S * M * T) : y
+    out, ld, off = S > 1 ? (part, M, 0) : (y, ldy, yoff)
+    CUDA.@cuda always_inline = true threads = TC8_WG blocks = (cld(M, TC8_TM), cld(T, 128), S) tc8_kernel!(out, w, xq, xs, fmt, T, ld, off, Val(K), Val(M), Val(KT), Val(S))
+    if S > 1
+        CUDA.@cuda threads = 256 blocks = cld(M * T, 256) tc_reduce!(y, part, M, T, ldy, yoff, Val(S))
+        CUDA.unsafe_free!(part)
+    end
+    return y
+end
+
+AnviLLM.packed_int8_matmul!(y, w, x, pair, xp, fmt, K, M, T, KT, ldy, yoff, backend::CUDABackend) =
+    int8_product!(y, w, x, pair, xp, fmt, K, M, T, KT, ldy, yoff, tc8_split(KT, M, T, AnviLLM.multiprocessor_count(backend)))
 
 # --- Attention of a prompt chunk on the tensor cores -------------------------------------------
 

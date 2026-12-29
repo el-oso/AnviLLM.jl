@@ -294,6 +294,125 @@ has_chunk_matmul(backend) = mma_products(backend)
 # to `y[t * ldy + yoff .+ (1:M)]`.
 function packed_matmul! end
 
+# --- Int8 tile products -------------------------------------------------------------------------
+#
+# A backend whose tile multiply takes 8-bit integers multiplies a weight's raw quants with activations rounded
+# to 8 bits per block of 32 (`few_round`): the integer sum of each scale group of the weight is exact, and is
+# scaled and added in `Float32`. `K` goes in passes of 128, 4 blocks of 32 in order along `K`. Within a pass
+# both operands are stored in the order the tile multiply's lanes load them (`int8_word`).
+
+"""
+    has_int8_matmul(fmt, backend) -> Bool
+
+Whether `matmul!(…; int8 = true)` on `backend` multiplies a `fmt` weight's quants with activations rounded to
+8 bits, rather than `Float16` parts of both.
+"""
+has_int8_matmul(fmt, backend) = false
+
+"""
+    has_int8_route(backend) -> Bool
+
+Whether `backend` has [`has_int8_matmul`](@ref) for any format.
+"""
+has_int8_route(backend) = any(fmt -> has_int8_matmul(fmt, backend), (Q4KFormat(), Q6KFormat(), Q8_0Format()))
+
+"""
+    int8_shape(backend, M, T) -> Bool
+
+Whether the int8 product of `M` rows by `T` columns on `backend` is faster than the `Float16` one, as measured.
+"""
+int8_shape(backend, M, T) = true
+
+# packed_int8_matmul!(y, w, x, pair, xp, fmt, K, M, T, KT, ldy, yoff, backend): `matmul!`'s int8 product on a
+# backend with `has_int8_matmul` for `fmt`: the activations `x` (or `pair`'s `f.(x, u)`) rounded into `xp`
+# (`T * KT` bytes of quants, then each block's scales), then multiplied; column `t` goes to
+# `y[t * ldy + yoff .+ (1:M)]`.
+function packed_int8_matmul! end
+
+# Word `wi` (4 consecutive quants, one per byte) of block `b` of a pass, as a word index of the packed pass: of
+# each pair of blocks, position `32h + 16a + 4t + j` is byte `16t + 8h + 4a + j`, so that 16 bytes hold the 4
+# words a lane of an 8-bit tile multiply takes from the pair.
+@inline int8_word(b, wi) = 16 * (b >> 1) + 4 * (wi & 3) + 2 * (b & 1) + (wi >> 2)
+
+# Four 32-bit values to the 16-byte-aligned byte offset `o` of `p`, as one store.
+@inline function store16!(p::Core.LLVMPtr{T, AS}, o, v::NTuple{4, E}) where {T, AS, E}
+    unsafe_store!(reinterpret(Core.LLVMPtr{NTuple{4, VecElement{E}}, AS}, p + o), map(VecElement, v), 1, Val(16))
+    return nothing
+end
+
+# The weights this lane writes for pass `p` of an int8 tile of `TM` rows from row `r0`, loaded: job
+# `li - 1 + (jj - 1) * WG` covers `2 * 16` bytes of quants (Q6_K) or `4 * 16` (Q4_K, Q8_0) of one row of the
+# tile, each 16 bytes from one job. Q4_K: `mm_loads`' jobs, a chunk of two blocks of 32. Q6_K: job `(rr, t)`
+# loads the two chunks that hold words `t` and `4 + t` of each of the pass's 4 blocks. Q8_0: job `(rr, m)`
+# loads blocks `2m` and `2m + 1` of the pass. A job past the last row or block loads the tile's first block
+# instead and writes zeros.
+@inline int8_loads(fmt::Q4KFormat, w, p, li, r0, M, ::Val{K}, ::Val{TM}, ::Val{WG}) where {K, TM, WG} =
+    mm_loads(fmt, w, p, li, r0, 0, M, Val(K), Val(1), Val(TM), Val(WG))
+@inline function int8_loads(fmt::Q6KFormat, w, p, li, r0, M, ::Val{K}, ::Val{TM}, ::Val{WG}) where {K, TM, WG}
+    NSB = K ÷ block_elems(fmt)
+    sb, half = divrem(p, 2)
+    return ntuple(Val(cld(4TM, WG))) do jj
+        rr, t = divrem(li - 1 + (jj - 1) * WG, 4)
+        valid = r0 + rr < M
+        base = ((valid ? r0 + rr : r0) * NSB + sb) * block_stride(fmt)
+        (valid, chunk_load(fmt, w, base, 8half + t), chunk_load(fmt, w, base, 8half + 4 + t))
+    end
+end
+@inline function int8_loads(fmt::Q8_0Format, w, p, li, r0, M, ::Val{K}, ::Val{TM}, ::Val{WG}) where {K, TM, WG}
+    NSB = K ÷ block_elems(fmt)
+    return ntuple(Val(cld(2TM, WG))) do jj
+        rr, m = divrem(li - 1 + (jj - 1) * WG, 2)
+        b = 4p + 2m
+        v0 = r0 + rr < M && b < NSB
+        v1 = r0 + rr < M && b + 1 < NSB
+        (
+            v0, chunk_load(fmt, w, ((v0 ? r0 + rr : r0) * NSB + (v0 ? b : 0)) * block_stride(fmt), 0),
+            v1, chunk_load(fmt, w, ((v1 ? r0 + rr : r0) * NSB + (v1 ? b + 1 : 0)) * block_stride(fmt), 0),
+        )
+    end
+end
+
+# Q6_K's quants less 32, as signed bytes of a word: its values are `d sc (q - 32)`.
+@inline q6_signed(v) = ((v | 0x80808080) - 0x20202020) ⊻ 0x80808080
+
+# One job's loaded weights (`int8_loads`) into the tile's rows: the quants as 8-bit integers at their packed
+# places in `pq` (rows `rpad` bytes apart) and each scale group's `Float32` factors in `ps` (rows `spad` bytes
+# apart), zeros for a job past the matrix. Per pair of blocks `m` the factors are 16 bytes: Q4_K
+# `(d sc, -dmin m)` of each block; Q8_0 `(d, 0)` of each block; Q6_K `d sc` of each block's two groups of 16.
+@inline function chunk_store_q!(fmt::Q4KFormat, pq, ps, (valid, ((d, dmin), scmn, words)), job, rpad, spad)
+    rr, m = divrem(job, 2)
+    ntuple(Val(4)) do t1
+        t = t1 - 1
+        v = (group_word(fmt, words, 0, t), group_word(fmt, words, 0, 4 + t), group_word(fmt, words, 1, t), group_word(fmt, words, 1, 4 + t))
+        store16!(pq, rr * rpad + 64m + 16t, map(x -> ifelse(valid, x, UInt32(0)), v))
+    end
+    sc = (d * scmn[1][1], -(dmin * scmn[1][2]), d * scmn[2][1], -(dmin * scmn[2][2]))
+    return store16!(ps, rr * spad + 16m, map(x -> ifelse(valid, x, 0.0f0), sc))
+end
+@inline function chunk_store_q!(fmt::Q8_0Format, pq, ps, (v0, ((d0, _), _, w0), v1, ((d1, _), _, w1)), job, rpad, spad)
+    rr, m = divrem(job, 2)
+    ntuple(Val(4)) do t1
+        t = t1 - 1
+        v = (ifelse(v0, w0[t + 1], UInt32(0)), ifelse(v0, w0[t + 5], UInt32(0)), ifelse(v1, w1[t + 1], UInt32(0)), ifelse(v1, w1[t + 5], UInt32(0)))
+        store16!(pq, rr * rpad + 64m + 16t, v)
+    end
+    return store16!(ps, rr * spad + 16m, (ifelse(v0, d0, 0.0f0), 0.0f0, ifelse(v1, d1, 0.0f0), 0.0f0))
+end
+@inline function chunk_store_q!(fmt::Q6KFormat, pq, ps, (valid, ((d, _), sc0, w0), (_, sc1, w1)), job, rpad, spad)
+    rr, t = divrem(job, 4)
+    ntuple(Val(2)) do m1
+        m = m1 - 1
+        v = (q6_signed(group_word(fmt, w0, 2m, 0)), q6_signed(group_word(fmt, w1, 2m, 0)), q6_signed(group_word(fmt, w0, 2m + 1, 0)), q6_signed(group_word(fmt, w1, 2m + 1, 0)))
+        store16!(pq, rr * rpad + 64m + 16t, map(x -> ifelse(valid, x, UInt32(0)), v))
+        if iszero(t)
+            sc = (d * sc0[2m + 1][1], d * sc1[2m + 1][1], d * sc0[2m + 2][1], d * sc1[2m + 2][1])
+            store16!(ps, rr * spad + 16m, map(x -> ifelse(valid, x, 0.0f0), sc))
+        end
+        nothing
+    end
+    return nothing
+end
+
 """
     matmul_scratch_length(fmt, K, T; parts = 2) -> Int
 
@@ -303,7 +422,7 @@ activations multiplied by a `fmt` matrix.
 matmul_scratch_length(fmt::AbstractQuantFormat, K::Integer, T::Integer; parts::Integer = 2) = parts * T * mm_packed_length(fmt, K, parts)
 
 """
-    matmul!(y, w, x, fmt, K, M; parts = 2, packed = nothing, ldy = M, yoff = 0, pair = nothing) -> y
+    matmul!(y, w, x, fmt, K, M; parts = 2, packed = nothing, ldy = M, yoff = 0, pair = nothing, int8 = false) -> y
 
 `y[:, t] = W * x[:, t]` for every token `t`, where `W` is the `M × K` weight matrix stored in
 `fmt` in `w` (row `r`'s blocks at `r * K ÷ block_elems(fmt)`, as for `matvec_gather!`), `x`
@@ -317,6 +436,11 @@ activations; on any other backend it runs the matvec once per column instead. Th
 With `pair = (u, f)` the activations are `f.(x, u)` (`u` of `x`'s length), formed as they are
 converted, as for a gated feed-forward block's last product.
 
+With `int8 = true`, on a backend with [`has_int8_matmul`](@ref) for `fmt`, the activations enter as 8-bit
+integers instead, rounded per block of 32 along `K` to 127 steps of the block's largest magnitude, and the
+weight as its quants: each scale group's integer sum is exact, and is scaled and added in `Float32`. A format
+without it takes the `Float16` product. `int8` needs `parts = 1` and a backend with [`has_int8_route`](@ref).
+
 `packed`, a device vector of at least [`matmul_scratch_length`](@ref) `Float16` values,
 holds the activations converted for the tile multiplies. Without it each call allocates and
 frees one, and calls [`settle_frees!`](@ref) after freeing it.
@@ -324,7 +448,7 @@ frees one, and calls [`settle_frees!`](@ref) after freeing it.
 function matmul!(
         y::DenseVec{Float32}, w::DenseVec, x::DenseVec{Float32}, fmt::AbstractQuantFormat, K::Integer, M::Integer;
         parts::Integer = 2, packed::Union{Nothing, DenseVec{Float16}} = nothing, ldy::Integer = M, yoff::Integer = 0,
-        pair::Union{Nothing, Tuple{DenseVec{Float32}, Any}} = nothing,
+        pair::Union{Nothing, Tuple{DenseVec{Float32}, Any}} = nothing, int8::Bool = false,
     )
     nsb, rem = divrem(K, block_elems(fmt))
     K > 0 && iszero(rem) || throw(ArgumentError(lazy"K = $K is not a positive multiple of $(block_elems(fmt))"))
@@ -337,13 +461,19 @@ function matmul!(
     parts in (1, 2) || throw(ArgumentError(lazy"parts must be 1 or 2, got $parts"))
     need = matmul_scratch_length(fmt, K, T; parts)
     isnothing(packed) || length(packed) >= need || throw(ArgumentError(lazy"packed has $(length(packed)) values but needs $need"))
-    iszero(T) && return y
     backend = get_backend(y)
+    if int8
+        parts == 1 || throw(ArgumentError(lazy"the int8 product takes its activations as one part of 8 bits, not parts = $parts"))
+        has_int8_route(backend) || throw(ArgumentError(lazy"$backend has no int8 product"))
+    end
+    iszero(T) && return y
     mma = has_mma_tile(backend) && default_reduction_width(backend) == 32
     if mma || has_chunk_matmul(backend)
         KT = mm_packed_length(fmt, K, parts)
         xp = isnothing(packed) ? similar(x, Float16, need) : packed
-        if mma
+        if int8 && has_int8_matmul(fmt, backend)
+            packed_int8_matmul!(y, w, x, pair, xp, fmt, Int(K), Int(M), Int(T), KT, Int(ldy), Int(yoff), backend)
+        elseif mma
             mm_pack_kernel!(backend, 256)(xp, x, pair, nothing, Int(T), fmt, Val(Int(K)), Val(KT), Val(Int(parts)); ndrange = T * KT)
             TN, NTW = T <= 16 ? (16, 1) : (MM_TN, MM_NTW)
             WG = mm_workgroup(MM_TM, TN, NTW)

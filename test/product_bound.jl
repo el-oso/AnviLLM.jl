@@ -85,11 +85,12 @@ end
 
 A bound on the distance of the device's `Float32` product `W * xv` on `route` from the Float64 product, with exactly `xv`
 (`K × T`) as the activations. `tb` is `weight_tables` of the weight; `dec` its `q4k_decode` (Q4_K) or `BF16Rows` (BF16) for `:few`; `parts` the
-`Float16` parts the tile product (`matmul!`) takes.
+`Float16` parts the tile product (`matmul!`) takes. `:tile8` is the int8 product (`int8_bound`).
 """
 function product_bound(route, tb, dec, backend, xv; parts = 2)
     (; fmt, K, M, Mw) = tb
     T = size(xv, 2)
+    route === :tile8 && return int8_bound(tb, xv; splits = int8_splits(backend, tb, T))
     if route === :few
         return last(few_bound(A.FEW_VARIANT, dec, Float32.(xv))) .+ U32 .* abs.(tb.W * xv)
     elseif route === :cols
@@ -117,11 +118,12 @@ activations it multiplies are any within `E` of `X` (both `K × T`): the route's
 plus `|W| E`. The tile multiplies take `E` into `tile_bound`. Every other route's bound grows with the magnitudes of
 its operands and partial sums, so the bound of all its terms taken positive (the weights' decoded parts at their
 magnitudes, the minimum's term added rather than subtracted) and the activations at `|X| + E` bounds that of any
-activations within `E` of `X`. `:few` has no such bound.
+activations within `E` of `X`. `:few` has no such bound. `:tile8` is `int8_bound` with `E`.
 """
 function perturbed_bound(route, tb, backend, X, E; parts = 2)
     route === :few && throw(ArgumentError("no bound for a :few product of activations known only within a bound"))
     size(E) == size(X) || throw(DimensionMismatch("E is $(size(E)), X $(size(X))"))
+    route === :tile8 && return int8_bound(tb, X; E, splits = int8_splits(backend, tb, size(X, 2)))
     spread = abs.(tb.W) * E
     if route !== :cols && tile_products(backend)
         return tile_bound(tb, X; backend, parts, E, cols = size(X, 2)) .+ spread
@@ -424,6 +426,12 @@ function int8_bound(tb, X; splits = 1, E = zero(X))
     return int8_arith(tb, X; splits, E) .+ abs.(tb.W) * (int8_delta(xa) .+ E)
 end
 
+# The splits of the passes of the int8 product of `cols` columns of `tb`'s weight on `backend` (CUDA's `tc8_split`).
+function int8_splits(backend, tb, cols)
+    ext = Base.get_extension(A, :AnviLLMCUDAExt)
+    return ext.tc8_split(A.mm_packed_length(tb.fmt, tb.K, 1), tb.Mw, cols, A.multiprocessor_count(backend))
+end
+
 """
     int8_emulate(tb, x::AbstractMatrix{Float32}; splits = 1) -> (y, x̃)
 
@@ -483,7 +491,7 @@ function route_bound(route, tb, w, rows, X, parts)
     if route === :few
         dec = w.fmt isa A.Q4KFormat ? q4k_rows(w, rows) : w.fmt isa A.BF16Format ? BF16Rows(tb.W) : error("a $(nameof(typeof(w.fmt))) product on :few")
         return product_bound(route, tb, dec, A.get_backend(w.data), X)
-    elseif route === :cols || route === :tile
+    elseif route === :cols || route === :tile || route === :tile8
         return product_bound(route, tb, nothing, A.get_backend(w.data), X; parts)
     end
     throw(ArgumentError("no bound for route :$route"))

@@ -841,3 +841,358 @@ end
         @test all(<=(1), ratios(tb, fill(3.0f0, K, 2)))
     end
 end
+
+# Weights and activations whose int8 product is exact in `Float32`.
+@testmodule Int8Cases begin
+    export exact_block!, exact_acts
+    using AnviLLM, Random
+
+    put16!(bytes, o, v) = bytes[(o + 1):(o + 2)] .= reinterpret(UInt8, [Float16(v)])
+    # A block at `bytes[o + 1]` whose scales are powers of two and whose factors are small: Q8_0 with quants in -3:3 at
+    # d = 2^-6; Q4_K with d = dmin = 2^-6, every scale 2 and every minimum 3; Q6_K with d = 2^-6 and every scale 2. With
+    # `quants`, every byte of the block's quants is that byte.
+    function exact_block!(::Q8_0Format, bytes, o, rng; quants = nothing)
+        bytes[(o + 3):(o + 34)] .= isnothing(quants) ? reinterpret(UInt8, rand(rng, Int8(-3):Int8(3), 32)) : quants
+        return put16!(bytes, o, 2.0^-6)
+    end
+    function exact_block!(::AnviLLM.Q4KFormat, bytes, o, rng; quants = nothing)
+        put16!(bytes, o, 2.0^-6)
+        put16!(bytes, o + 2, 2.0^-6)
+        bytes[(o + 5):(o + 8)] .= 2
+        bytes[(o + 9):(o + 12)] .= 3
+        bytes[(o + 13):(o + 16)] .= 0x32
+        return bytes[(o + 17):(o + 144)] .= isnothing(quants) ? rand(rng, UInt8, 128) : quants
+    end
+    function exact_block!(::AnviLLM.Q6KFormat, bytes, o, rng; quants = nothing)
+        bytes[(o + 1):(o + 192)] .= isnothing(quants) ? rand(rng, UInt8, 192) : quants
+        bytes[(o + 193):(o + 208)] .= 2
+        return put16!(bytes, o + 208, 2.0^-6)
+    end
+
+    # `K × T` activations n / 16 with |n| <= 127, each block of 32 holding a ±127 / 16: its scale is 1 / 16 and its
+    # quants are the n.
+    function exact_acts(rng, K, T)
+        n = rand(rng, -127:127, K, T)
+        for t in 1:T, b in 0:(K ÷ 32 - 1)
+            n[32b + rand(rng, 1:32), t] = rand(rng, (-127, 127))
+        end
+        return Float32.(n) ./ 16
+    end
+end
+
+@testitem "the int8 tile product on the host: int8_word orders a pass for the tile multiply's lanes, and the lanes' stores put a tile's quants and scale factors at their packed places, zeros past the matrix" setup = [Qwen4Random, ProductBound, ChunkPaths] begin
+    using AnviLLM, Random
+    A = AnviLLM
+    PB = ProductBound
+    # Position `32h + 16a + 4t + j` of a pair of blocks is byte `16t + 8h + 4a + j`: the 16 bytes at `16t` are the words
+    # lane `t` of a quarter warp takes (`mma_s8_k32`: blocks `h`, halves `a`).
+    @test sort([4 * A.int8_word(b, wi) + j for b in 0:3, wi in 0:7, j in 0:3][:]) == 0:127
+    @test all(4 * A.int8_word(2m + h, 4a + t) + j == 64m + 16t + 8h + 4a + j for m in 0:1, h in 0:1, a in 0:1, t in 0:3, j in 0:3)
+
+    # The rows of a tile of 64 from row 0 as the 128 lanes of the kernel write them for pass `p`, over memory that
+    # holds other values.
+    function tile_rows(w, p; TM = 64, WG = 128, rpad = 192, spad = 48)
+        (; fmt, K, M) = w
+        pq, ps = fill(0xffffffff, TM * rpad ÷ 4), fill(NaN32, TM * spad ÷ 4)
+        GC.@preserve pq ps begin
+            lq, ls = reinterpret(Core.LLVMPtr{UInt32, 0}, pointer(pq)), reinterpret(Core.LLVMPtr{Float32, 0}, pointer(ps))
+            for li in 1:WG, (jj, load) in enumerate(A.int8_loads(fmt, w.data, p, li, 0, M, Val(K), Val(TM), Val(WG)))
+                A.chunk_store_q!(fmt, lq, ls, load, li - 1 + (jj - 1) * WG, rpad, spad)
+            end
+        end
+        return reinterpret(Int8, pq), ps
+    end
+    # `fill_block!`'s blocks with every scale and minimum random, so that a factor stored at another's place shows.
+    function varied!(fmt, bytes, o, rng)
+        Qwen4Random.fill_block!(fmt, bytes, o, rng)
+        fmt isa A.Q4KFormat && rand!(rng, view(bytes, (o + 5):(o + 16)))
+        fmt isa A.Q6KFormat && rand!(rng, view(bytes, (o + 193):(o + 208)))
+        fmt isa Q8_0Format && (bytes[(o + 1):(o + 2)] .= reinterpret(UInt8, [Float16(rand(rng, 1:1000) / 2^16)]))
+        return nothing
+    end
+    rng = Xoshiro(79)
+    # 37 rows (a partial tile); Q8_0's K = 160 has a last pass of one block.
+    for (fmt, K) in ((A.Q4KFormat(), 512), (A.Q6KFormat(), 512), (Q8_0Format(), 160))
+        M = 37
+        w = random_weight(varied!, identity, fmt, K, M, rng)
+        α, β, q, _ = PB.int8_factors(PB.weight_tables(w))
+        for p in 0:(cld(K, 128) - 1)
+            bytes, scales = tile_rows(w, p)
+            live(rr, kk) = rr < M && kk < K
+            @test all(bytes[192rr + 4 * A.int8_word(b, k ÷ 4) + k % 4 + 1] == (live(rr, 128p + 32b + k) ? q[rr + 1, 128p + 32b + k + 1] : 0) for rr in 0:63, b in 0:3, k in 0:31)
+            # Per block two factors: Q4_K's and Q8_0's (α, β), Q6_K's α of each group of 16.
+            second(rr, kk) = fmt isa A.Q6KFormat ? α[rr + 1, kk + 17] : β[rr + 1, kk + 1]
+            @test all(Tuple(scales[12rr + 2b .+ (1:2)]) == (live(rr, 128p + 32b) ? (α[rr + 1, 128p + 32b + 1], second(rr, 128p + 32b)) : (0, 0)) for rr in 0:63, b in 0:3)
+        end
+    end
+
+    # A host array has no int8 product, and the int8 product takes one part.
+    w, y, x = zeros(UInt8, 34 * 64), zeros(Float32, 64), zeros(Float32, 32)
+    @test !A.has_int8_route(A.get_backend(y)) && A.int8_shape(A.get_backend(y), 64, 1)
+    @test_throws "has no int8 product" A.matmul!(y, w, x, Q8_0Format(), 32, 64; int8 = true, parts = 1)
+    @test_throws "the int8 product takes its activations as one part of 8 bits, not parts = 2" A.matmul!(y, w, x, Q8_0Format(), 32, 64; int8 = true)
+end
+
+@testitem "CUDA's int8 tile product: the s8 tile multiplies' fragments are exact, and int8_shape and tc8_split follow the measured rules" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, CUDA, Random
+    A = AnviLLM
+    # A constant: the kernel below calls into it.
+    const ext = Base.get_extension(A, :AnviLLMCUDAExt)
+    rng = Xoshiro(81)
+
+    # One tile multiply of a warp, its operands placed by `mma_s8_k32`'s and `mma_s8_k16`'s fragment maps: `a` 16 × KK,
+    # `b` KK × 8, `c` and `d` 16 × 8. SWAP exchanges `a1` with `a2` and `b0` with `b1`.
+    function tile_kernel!(d, a, b, c, ::Val{KK}, ::Val{SWAP}) where {KK, SWAP}
+        g, t = divrem(Int(threadIdx().x) - 1, 4)
+        ar(r, k) = ext.bytes4(a[r + 1, k + 1], a[r + 1, k + 2], a[r + 1, k + 3], a[r + 1, k + 4])
+        bc(n, k) = ext.bytes4(b[k + 1, n + 1], b[k + 2, n + 1], b[k + 3, n + 1], b[k + 4, n + 1])
+        cv = (c[g + 1, 2t + 1], c[g + 1, 2t + 2], c[g + 9, 2t + 1], c[g + 9, 2t + 2])
+        o = if KK == 16
+            ext.mma_s8_k16(ar(g, 4t), ar(g + 8, 4t), bc(g, 4t), cv)
+        elseif SWAP
+            ext.mma_s8_k32(ar(g, 4t), ar(g, 16 + 4t), ar(g + 8, 4t), ar(g + 8, 16 + 4t), bc(g, 16 + 4t), bc(g, 4t), cv)
+        else
+            ext.mma_s8_k32(ar(g, 4t), ar(g + 8, 4t), ar(g, 16 + 4t), ar(g + 8, 16 + 4t), bc(g, 4t), bc(g, 16 + 4t), cv)
+        end
+        d[g + 1, 2t + 1], d[g + 1, 2t + 2], d[g + 9, 2t + 1], d[g + 9, 2t + 2] = o
+        return nothing
+    end
+    function tile(a, b, c; swap = false)
+        d = CUDA.zeros(Int32, 16, 8)
+        @cuda threads = 32 tile_kernel!(d, CuArray(a), CuArray(b), CuArray(c), Val(size(a, 2)), Val(swap))
+        return Array(d)
+    end
+    # Every byte value once in B, and in 8 rows of A at a time, and every C different: a misplaced entry changes the
+    # result, as the exchanged fragments do.
+    bytes() = Int8.(shuffle(rng, -128:127))
+    c = Int32.(reshape(shuffle(rng, 1:128) .* 1000, 16, 8))
+    b = reshape(bytes(), 32, 8)
+    for rows in (1:8, 9:16)
+        a = zeros(Int8, 16, 32)
+        a[rows, :] = reshape(bytes(), 8, 32)
+        @test tile(a, b, c) == Int.(a) * Int.(b) .+ c
+        @test tile(a, b, c; swap = true) != Int.(a) * Int.(b) .+ c
+    end
+    a, b = reshape(bytes(), 16, 16), reshape(bytes()[1:128], 16, 8)
+    @test tile(a, b, c) == Int.(a) * Int.(b) .+ c
+    # The sums start from the bias and convert by a `Float32` subtraction: exact at the largest sum of a scale group.
+    a, b = fill(Int8(-128), 16, 32), fill(Int8(127), 32, 8)
+    @test all(==(-520192.0f0), ext.tc8_float.(tile(a, b, fill(ext.TC8_BIAS, 16, 8))))
+    @test all(==(520192.0f0), ext.tc8_float.(tile(a, .-b, fill(ext.TC8_BIAS, 16, 8))))
+
+    # The int8 product is taken from 128 columns, more than 256 rows and 16 blocks of 64 rows by 128 columns.
+    shape(M, T) = A.int8_shape(DEV_BACKEND, M, T)
+    @test !shape(4096, 127) && shape(4096, 128)
+    @test !shape(256, 512) && shape(257, 512)
+    @test !shape(960, 128) && shape(961, 128)
+    @test !shape(512, 128) && shape(512, 129)
+    # The passes are split in 2 and again in 4 while the blocks are fewer than the 46 multiprocessors or a block has
+    # more than 48 passes, to no fewer than 3 passes; not at all at SHORT_MAX columns or fewer.
+    split(K, M, T) = ext.tc8_split(K, M, T, 46)
+    @test split(3072, 64, A.SHORT_MAX) == 1 && split(3072, 64, A.SHORT_MAX + 1) == 4
+    @test split(3072, 46 * 64, 128) == 1 && split(3072, 45 * 64, 128) == 2
+    @test split(3072, 23 * 64, 128) == 2 && split(3072, 22 * 64, 128) == 4
+    @test split(48 * 128, 3072, 512) == 1 && split(49 * 128, 3072, 512) == 2 && split(12288, 3072, 512) == 2
+    @test split(6 * 128, 64, 128) == 2 && split(5 * 128, 64, 128) == 1 && split(12 * 128, 64, 128) == 4 && split(11 * 128, 64, 128) == 2
+end
+
+@testitem "CUDA's int8 tile product: matmul!(…; int8 = true) is the Float64 product bit for bit where its arithmetic is exact, whatever its shared memory held" setup = [Dev, ProductBound, ChunkPaths, Int8Cases] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, CUDA, Random
+    A = AnviLLM
+    PB = ProductBound
+    ext = Base.get_extension(A, :AnviLLMCUDAExt)
+    rng = Xoshiro(83)
+    Q4, Q6, Q8 = A.Q4KFormat(), A.Q6KFormat(), Q8_0Format()
+    @test A.has_int8_route(DEV_BACKEND) && all(fmt -> A.has_int8_matmul(fmt, DEV_BACKEND), (Q4, Q6, Q8)) && !A.has_int8_matmul(A.BF16Format(), DEV_BACKEND)
+
+    # The int8 product of the columns of `x` into a strided `y` that holds NaN: its columns, and whether the values
+    # between them are still NaN.
+    function product(w, x)
+        (K, T), M = size(x), w.M
+        ldy, yoff = M + 5, 3
+        y = DevArray(fill(NaN32, T * ldy + yoff))
+        A.matmul!(y, w.data, DevArray(vec(x)), w.fmt, K, M; parts = 1, int8 = true, ldy, yoff)
+        yh = Array(y)
+        cols = [((t - 1) * ldy + yoff + 1):((t - 1) * ldy + yoff + M) for t in 1:T]
+        written = falses(length(yh))
+        foreach(r -> written[r] .= true, cols)
+        return reduce(hcat, (yh[r] for r in cols)), all(isnan, yh[.!written])
+    end
+
+    # `exact_block!`'s weights and `exact_acts`' activations: every integer sum scaled by a power of two, and every
+    # term and partial sum a multiple of 2^-10 below 2^13 for K <= 1024, so exact in `Float32`. The column counts take
+    # one and two blocks of 128 tokens and partial ones, K = 1024 at more than SHORT_MAX columns a split K, Q8_0's
+    # K = 96 and 160 a last pass of 3 blocks and of 1, and M = 37 a partial row tile.
+    splits = Set{Int}()
+    for (fmt, K, M) in ((Q8, 256, 64), (Q8, 1024, 37), (Q8, 96, 64), (Q8, 160, 37), (Q4, 256, 64), (Q4, 1024, 37), (Q6, 256, 37), (Q6, 1024, 64)), T in (1, 5, 9, 16, 17, 40, 70, 150)
+        w = random_weight(exact_block!, DevArray, fmt, K, M, rng)
+        x = exact_acts(rng, K, T)
+        y, rest = product(w, x)
+        @test y == PB.weight_tables(w).W * x
+        @test rest
+        push!(splits, ext.tc8_split(A.mm_packed_length(fmt, K, 1), M, T, A.multiprocessor_count(DEV_BACKEND)))
+    end
+    @test splits == Set((1, 2))
+
+    # A block of zeros, and one whose scale is below `floatmin` and so is rounded to zeros, add nothing.
+    for fmt in (Q4, Q6, Q8)
+        w = random_weight(exact_block!, DevArray, fmt, 256, 64, rng)
+        x = exact_acts(rng, 256, 17)
+        x[33:64, 2] .= 0
+        x[65:96, 3] .*= 1.0f-38
+        X = Float64.(x)
+        X[65:96, 3] .= 0
+        @test first(product(w, x)) == PB.weight_tables(w).W * X
+    end
+
+    # Each format's largest integer sum of a scale group: every quant at its largest magnitude (Q8_0 -128, Q4_K 15,
+    # Q6_K 0 - 32) and every activation's at 127.
+    for (fmt, K, quants, S) in ((Q8, 32, 0x80, 520192), (Q4, 256, 0xff, 60960), (Q6, 256, 0x00, 65024))
+        w = random_weight((f, bytes, o, r) -> exact_block!(f, bytes, o, r; quants), DevArray, fmt, K, 5, rng)
+        tb = PB.weight_tables(w)
+        _, _, q, G = PB.int8_factors(tb)
+        @test 127 * abs(sum(view(q, 1, 1:G))) == S
+        @test first(product(w, fill(127.0f0 / 16, K, 17))) == tb.W * fill(127 / 16, K, 17)
+    end
+
+    # The product after a kernel that leaves all bits set in every word of its shared memory (as `Float32`, NaN): with
+    # one block in a pass of four and a partial row tile, what is stored past K and past the matrix replaces it.
+    function dirty_kernel!(out)
+        s = CuStaticSharedArray(UInt32, 3840)
+        i = threadIdx().x
+        while i <= 3840
+            s[i] = 0xffffffff
+            i += blockDim().x
+        end
+        sync_threads()
+        out[blockIdx().x] = s[3841 - threadIdx().x]
+        return nothing
+    end
+    w = random_weight(exact_block!, DevArray, Q8, 32, 37, rng)
+    x = exact_acts(rng, 32, 17)
+    out = CUDA.zeros(UInt32, 1024)
+    @cuda threads = 128 blocks = 1024 dirty_kernel!(out)
+    y, rest = product(w, x)
+    @test all(==(0xffffffff), Array(out)) && y == PB.weight_tables(w).W * x && rest
+
+    # The int8 product takes one part, and its packed activations on a 16-byte boundary.
+    w = random_weight(exact_block!, DevArray, Q8, 256, 64, rng)
+    y, x = devzeros(Float32, 64 * 17), devzeros(Float32, 256 * 17)
+    @test_throws "the int8 product takes its activations as one part of 8 bits, not parts = 2" A.matmul!(y, w.data, x, Q8, 256, 64; int8 = true)
+    xp = DevArray(zeros(Float16, A.matmul_scratch_length(Q8, 256, 17; parts = 1) + 1))
+    @test_throws "16-byte boundary" A.matmul!(y, w.data, x, Q8, 256, 64; parts = 1, int8 = true, packed = view(xp, 2:length(xp)))
+end
+
+@testitem "CUDA's int8 tile product: matmul!(…; int8 = true) is within int8_bound of the Float64 product, gated activations included; a NaN activation stays in its column; a BF16 weight takes the Float16 product" setup = [Dev, Qwen4Random, ProductBound, ChunkPaths] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, CUDA, Random
+    A = AnviLLM
+    PB = ProductBound
+    rng = Xoshiro(89)
+    formats = (A.Q4KFormat(), A.Q6KFormat(), Q8_0Format())
+    function product(w, x; int8 = true, pair = nothing)
+        y = DevArray(fill(NaN32, w.M * size(x, 2)))
+        A.matmul!(y, w.data, DevArray(vec(x)), w.fmt, w.K, w.M; parts = 1, int8, pair)
+        return reshape(Float64.(Array(y)), w.M, :)
+    end
+
+    # Random weights, and activations whose blocks' largest magnitudes range over 2^-8 to 2^8, with a block of zeros and
+    # one below `127 floatmin`: within `int8_bound` (`product_bound` of `:tile8`) at 40 columns and at 150, and at
+    # least 0.1 of it somewhere, so that a bound far above the error fails.
+    K, M = 3072, 300
+    worst = Dict{Symbol, Float64}()
+    for fmt in formats, T in (40, 150)
+        w = random_weight(Qwen4Random.fill_block!, DevArray, fmt, K, M, rng)
+        tb = PB.weight_tables(w)
+        x = randn(rng, Float32, K, T) .* repeat(Float32.(exp2.(rand(rng, -8:8, K ÷ 32, T))); inner = (32, 1))
+        x[1:32, 1] .= 0
+        x[33:64, 1] .*= 1.0f-38 / maximum(abs, view(x, 33:64, 1))
+        X = Float64.(x)
+        e = abs.(product(w, x) .- tb.W * X) ./ PB.product_bound(:tile8, tb, nothing, DEV_BACKEND, X; parts = 1)
+        @test all(<=(1), e)
+        key = nameof(typeof(fmt))
+        worst[key] = max(get(worst, key, 0.0), maximum(e))
+    end
+    @info "largest error / int8_bound" worst
+    @test all(>=(0.1), values(worst))
+
+    # The gated product `W (silu(x) u)` at 40 columns: the activations the kernel rounds are within `GLU_LOSS` of the
+    # exact ones. Its blocks are alike in magnitude, so more of their roundings cancel: at least 0.04 of the bound.
+    gated = Dict{Symbol, Float64}()
+    for fmt in formats
+        w = random_weight(Qwen4Random.fill_block!, DevArray, fmt, K, M, rng)
+        tb = PB.weight_tables(w)
+        x, u = randn(rng, Float32, K, 40), randn(rng, Float32, K, 40)
+        X = PB.silu64.(Float64.(x)) .* Float64.(u)
+        y = product(w, x; pair = (DevArray(vec(u)), A.silu_glu))
+        e = abs.(y .- tb.W * X) ./ PB.perturbed_bound(:tile8, tb, DEV_BACKEND, X, PB.GLU_LOSS .* abs.(X); parts = 1)
+        @test all(<=(1), e)
+        gated[nameof(typeof(fmt))] = maximum(e)
+    end
+    @info "largest error / int8_bound, gated" gated
+    @test all(>=(0.04), values(gated))
+
+    # A NaN at each position of a block in turn: its column is NaN, and every other column is what it is without it.
+    w = random_weight(Qwen4Random.fill_block!, DevArray, A.Q4KFormat(), 256, 64, rng)
+    x = randn(rng, Float32, 256, 17)
+    clean = product(w, x)
+    others = [1:4; 6:17]
+    for pos in 1:32
+        xn = copy(x)
+        xn[96 + pos, 5] = NaN32
+        y = product(w, xn)
+        @test all(isnan, view(y, :, 5)) && y[:, others] == clean[:, others]
+    end
+
+    # A BF16 weight has no int8 product: `int8 = true` gives the `Float16` product, within `tile_bound`.
+    bf16(v) = UInt32(reinterpret(UInt32, v) >> 16)
+    flat = randn(rng, Float32, 64 * 256)
+    wb = A.QWeight(DevArray([bf16(flat[2i - 1]) | (bf16(flat[2i]) << 16) for i in 1:(length(flat) ÷ 2)]), A.BF16Format(), 256, 64)
+    tb = PB.weight_tables(wb)
+    x = randn(rng, Float32, 256, 40)
+    y = product(wb, x)
+    @test y == product(wb, x; int8 = false)
+    @test all(abs.(y .- tb.W * Float64.(x)) .<= PB.product_bound(:tile, tb, nothing, DEV_BACKEND, Float64.(x); parts = 1))
+end
+
+@testitem "CUDA's int8 tile product: the packed activations are few_round's quants and scales at their packed places, zeros past K, and within δ of the activations" setup = [Dev, ProductBound, Int8Cases] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, CUDA, Random
+    A = AnviLLM
+    PB = ProductBound
+    ext = Base.get_extension(A, :AnviLLMCUDAExt)
+    rng = Xoshiro(97)
+    # `mm_pack8_kernel!`'s quants of the columns of `x` in order along K (`KT × T`) and its scales (per block of 32 and
+    # column, with `pairs` the scale and then the scale times the block's sum of quants), written over other values.
+    function packed(x, pairs)
+        K, T = size(x)
+        KT = 128 * cld(K, 128)
+        xq, xs = CUDA.fill(0xffffffff, T * KT ÷ 4), CUDA.fill(NaN32, (pairs ? 2 : 1) * T * (KT ÷ 32))
+        @cuda always_inline = true threads = 256 blocks = cld(T * (KT ÷ 32), 256) ext.mm_pack8_kernel!(xq, xs, DevArray(vec(x)), nothing, T, Val(K), Val(KT), Val(pairs))
+        bytes = reshape(reinterpret(Int8, Array(xq)), KT, T)
+        q = [bytes[128 * (k ÷ 128) + 4 * A.int8_word(k % 128 ÷ 32, k % 32 ÷ 4) + k % 4 + 1, t] for k in 0:(KT - 1), t in 1:T]
+        return q, reshape(Array(xs), pairs ? 2 : 1, KT ÷ 32, T)
+    end
+    # Data movement: on activations whose quants and scales are exact (`exact_acts`, a block of zeros, one below
+    # `127 floatmin`), K of whole passes and with a last pass of one block.
+    for K in (256, 160), pairs in (true, false)
+        T = 17
+        x = exact_acts(rng, K, T)
+        x[33:64, 2] .= 0
+        x[65:96, 3] .*= 1.0f-38
+        q, s = packed(x, pairs)
+        @test all(iszero, view(q, (K + 1):size(q, 1), :)) && all(iszero, view(s, :, (K ÷ 32 + 1):size(s, 2), :))
+        for t in 1:T, b in 0:(K ÷ 32 - 1)
+            d, qb = A.few_round(ntuple(k -> x[32b + k, t], Val(32)))
+            @test q[(32b + 1):(32b + 32), t] == collect(qb)
+            @test s[:, b + 1, t] == (pairs ? [d, d * Float32(sum(qb))] : [d])
+        end
+        @test all(iszero, view(q, 33:64, 2)) && all(iszero, view(q, 65:96, 3)) && iszero(s[1, 2, 2]) && iszero(s[1, 3, 3])
+    end
+    # Rounding: random activations whose blocks' largest magnitudes range over 2^-8 to 2^8 are within `int8_delta` of
+    # their scales times their quants.
+    K, T = 3072, 40
+    x = randn(rng, Float32, K, T) .* repeat(Float32.(exp2.(rand(rng, -8:8, K ÷ 32, T))); inner = (32, 1))
+    q, s = packed(x, true)
+    xt = Float64.(repeat(view(s, 1, :, :); inner = (32, 1))) .* q
+    r = abs.(Float64.(x) .- xt) ./ PB.int8_delta(abs.(Float64.(x)))
+    @test all(<=(1), r) && maximum(r) >= 0.9
+end
