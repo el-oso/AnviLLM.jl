@@ -1974,3 +1974,173 @@ end
     release!(st)
     release!(m)
 end
+
+@testsnippet LoopDraftRun begin
+    using AnviLLM
+
+    # A per_loop dory2 model of 4 loops, its state with chunk 8, and a `LoopDraft` on it for `nmax` drafts.
+    function loop_draft_setup(f, nctx, nmax)
+        m = load_model(f, DevArray; warm = false, loop_kv = :per_loop)
+        st = ModelState(m, DevArray; nctx, chunk = 8)
+        return m, st, LoopDraft(m, st; nmax)
+    end
+    # `ngen` tokens of plain greedy decoding after `prompt` on a state of its own.
+    function plain_greedy(m, prompt, ngen, nctx)
+        st = ModelState(m, DevArray; nctx, chunk = 8)
+        prefill!(st, m, prompt)
+        out = Int[]
+        for pos in length(prompt):(length(prompt) + ngen - 1)
+            greedy!(st)
+            push!(out, only(Array(st.row)))
+            forward!(st, m, pos)
+        end
+        release!(st)
+        return out
+    end
+    # The first `len` values of each recurrent state and of each cache's first `npos` positions.
+    function state_values(st, m, npos)
+        rs = [(Array(r.conv), Array(r.s)) for r in recurrent_states(st, m)]
+        kv = [(Array(c.k)[1:(npos * (length(c.k) ÷ c.nslots))], Array(c.v)[1:(npos * (length(c.v) ÷ c.nslots))]) for c in kv_caches(st, m)]
+        return rs, kv
+    end
+end
+
+@testitem "a LoopDraft speculator decodes plain greedy's tokens for 1 to 4 drafts, and its chunks and states equal a run without the drafter, bit for bit" setup = [Dev, DoryRun, LoopDraftRun] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    # The drafts are steps of the one-loop model on the target's own states. What a cycle leaves must not depend on
+    # them: each verification chunk's logits, and the recurrent states and caches at the end, are those of a state that
+    # ran the same chunks and rollbacks and no draft step (data movement, so bit for bit). The seeded model rejects
+    # drafts; the unseeded one (zero weights, every logit equal) chooses token 0 at every loop count and keeps them all.
+    prompt = mod.(37 .* (0:31) .+ 5, 512)
+    ngen = 24
+    nctx = length(prompt) + ngen + 8
+    for (seed, all_kept) in ((6, false), (nothing, true))
+        f = read_gguf(A.dory2_synthetic(; seed))
+        for nmax in 1:4
+            m, st, head = loop_draft_setup(f, nctx, nmax)
+            V = m.output.w.M
+            plain = plain_greedy(m, prompt, ngen, nctx)
+            sp = Speculator(m, head, st; nmax)
+            ref = ModelState(m, DevArray; nctx, chunk = 8)
+            A.enable_trail!(ref, nmax + 1)
+            lbuf = DevArray(zeros(Float32, V * (nmax + 1)))
+            out = [A.start!(sp, prompt)]
+            prefill!(ref, m, prompt)
+            last_end = length(prompt)
+            while length(out) < ngen
+                n, drafted, accepted, last_token = sp.n, sp.drafted, sp.accepted, sp.rows[end]
+                append!(out, A.cycle!(sp))
+                k, a = sp.drafted - drafted, sp.accepted - accepted
+                @test k == min(nmax, nctx - 1 - n)
+                chunk = [last_token; Int.(Array(sp.drafts)[1:k])]
+                prefill!(ref, m, chunk, n; logits = lbuf)
+                @test Array(sp.logits)[1:(V * (k + 1))] == Array(lbuf)[1:(V * (k + 1))]
+                a < k && A.rollback!(ref, a + 1)
+                last_end = n + k + 1
+            end
+            @test out[1:ngen] == plain
+            @test sp.drafted > 0
+            all_kept ? (@test sp.accepted == sp.drafted) : (@test sp.accepted < sp.drafted)
+            A.settle!(sp, sp.n)
+            @test state_values(st, m, last_end) == state_values(ref, m, last_end)
+            foreach(release!, (sp, head, ref, st, m))
+        end
+    end
+end
+
+@testitem "a sampled LoopDraft speculator repeats from its seed and equals the rejection rule applied by hand to the one-loop model's steps" setup = [Dev, DoryRun, LoopDraftRun] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    f = read_gguf(A.dory2_synthetic(seed = 6))
+    prompt = mod.(37 .* (0:31) .+ 5, 512)
+    ngen, nmax, seed = 20, 2, 11
+    nctx = length(prompt) + ngen + 8
+    sampling = SamplingParams(temperature = 0.7, top_k = 0, top_p = 1, min_p = 0)
+    function speculated()
+        m, st, head = loop_draft_setup(f, nctx, nmax)
+        sp = Speculator(m, head, st; nmax, sampling, seed)
+        out = generate!(sp, prompt, ngen)
+        stats = (sp.drafted, sp.accepted)
+        foreach(release!, (sp, head, st, m))
+        return out, stats
+    end
+    out, stats = speculated()
+    @test speculated() == (out, stats)
+    @test stats[1] > 0
+
+    # By hand: the first token from the target's sampler, then per cycle the proposals of the one-loop view
+    # (`propose!`), the target's chunk and `verify!`, with the streams of a `Rejection` of the same seed.
+    m, st, head = loop_draft_setup(f, nctx, nmax)
+    V = m.output.w.M
+    r = Rejection(sampling, st.logits, nmax; seed)
+    lbuf, next = DevArray(zeros(Float32, V * (nmax + 1))), DevArray(zeros(Int32, nmax + 1))
+    prefill!(st, m, prompt)
+    sample!(st.row, st.logits, r.target, prompt)
+    want = [Int(only(Array(st.row)))]
+    history = [Int.(prompt); want]
+    let n = length(prompt)
+        while length(want) < ngen
+            A.save_trail!(head.st, 0)
+            drafts = Int[]
+            for i in 1:nmax
+                forward!(head.st, head.model, isone(i) ? want[end] : drafts[end], n + i - 1)
+                propose!(head.st.row, r, i, head.st.logits, history)
+                push!(drafts, Int(only(Array(head.st.row))))
+            end
+            A.rollback!(head.st, 0)
+            prefill!(st, m, [want[end]; drafts], n; logits = lbuf)
+            a, extra = verify!(next, r, lbuf, drafts, history)
+            a < nmax && A.rollback!(st, a + 1)
+            new = [drafts[1:a]; extra]
+            append!(want, new)
+            append!(history, new)
+            n += a + 1
+        end
+    end
+    @test out == want[1:ngen]
+    foreach(release!, (head, st, m))
+end
+
+@testitem "LoopDraft and its Speculator refuse last_loop, a one-loop target, another model's drafter, a stale view and a trail too short; save_trail! and rollback! restore a view's states bit for bit" setup = [Dev, DoryRun, LoopDraftRun] begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+
+    f = read_gguf(A.dory2_synthetic(seed = 6))
+    ml = load_model(f, DevArray; warm = false, loop_kv = :last_loop)
+    sl = ModelState(ml, DevArray; nctx = 32, chunk = 8)
+    @test_throws "a loop draft needs loop_kv = :per_loop" LoopDraft(ml, sl)
+    foreach(release!, (sl, ml))
+
+    m, st, head = loop_draft_setup(f, 32, 2)
+    @test_throws "nmax = 0 must be at least 1" LoopDraft(m, st; nmax = 0)
+    @test_throws "st is a view" LoopDraft(m, head.st)
+    @test_throws "draft_max = 3 must be between 0 and nmax = 2" Speculator(m, head, st; nmax = 2, draft_max = 3)
+    @test_throws "do not fit the state's chunk of 8" Speculator(m, head, st; nmax = 8)
+    @test_throws "the loop draft's trail is shorter than nmax + 1 = 5 slots" Speculator(m, head, st; nmax = 4)
+    @test_throws "the target runs one loop, as the loop draft does" Speculator(head.model, head, head.st; nmax = 2)
+    other = load_model(f, DevArray; warm = false, loop_kv = :per_loop)
+    so = ModelState(other, DevArray; nctx = 32, chunk = 8)
+    @test_throws "the loop draft was made for another model" Speculator(other, head, so; nmax = 2)
+    foreach(release!, (so, other))
+
+    # The states a draft step changes are exactly those `rollback!` on the view puts back.
+    ids = mod.(13 .* (1:9) .+ 1, 512)
+    prefill!(st, m, ids[1:8])
+    before = state_values(st, m, 8)
+    A.save_trail!(head.st, 0)
+    forward!(head.st, head.model, ids[9], 8)
+    changed = state_values(st, m, 8)
+    @test changed[1] != before[1]
+    @test changed[2] == before[2]
+    A.rollback!(head.st, 0)
+    @test state_values(st, m, 8) == before
+    @test_throws "no trail slot 3: the trail holds 3 slots" A.save_trail!(st, 3)
+
+    # A trail grown after the drafter was made replaces the states its view holds.
+    A.enable_trail!(st, 6)
+    @test_throws "the loop draft's state is not a view of the target's state as it is now" Speculator(m, head, st; nmax = 2)
+    foreach(release!, (head, st, m))
+end

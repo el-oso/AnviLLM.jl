@@ -794,8 +794,8 @@ end
 
 Splits the comma-separated `--spec-type` names of llama.cpp: the lookup types (see
 [`Lookup`](@ref)), whether `draft-mtp` is among them, and the DFlash type among them
-(`nothing`, `:dflash` or `:dflash2`; `:dflash2` if both are named). `none` is ignored; the other types
-llama.cpp has throw `ArgumentError`.
+(`nothing`, `:dflash` or `:dflash2`; `:dflash2` if both are named). `none` is ignored, and so is `draft-loop`, which
+[`spec_loop_draft`](@ref) reads; the other types llama.cpp has throw `ArgumentError`.
 """
 function spec_types_from_names(names::AbstractString)
     lookup = String[]
@@ -811,10 +811,18 @@ function spec_types_from_names(names::AbstractString)
             dflash === :dflash2 || (dflash = :dflash)
         elseif name in LOOKUP_TYPES
             name in lookup || push!(lookup, name)
-        elseif name != "none"
+        elseif name != "none" && name != "draft-loop"
             known = ("draft-simple", "draft-eagle3", "draft-dspark")
             throw(ArgumentError(name in known ? lazy"speculative type $name is not supported" : lazy"unknown speculative type $(repr(name))"))
         end
     end
     return lookup, mtp, dflash
 end
+
+"""
+    spec_loop_draft(names) -> Bool
+
+Whether the comma-separated `--spec-type` names include `draft-loop`: a looped model drafting its own tokens at one
+loop ([`LoopDraft`](@ref)).
+"""
+spec_loop_draft(names::AbstractString) = any(name -> strip(name) == "draft-loop", split(names, ','))

@@ -122,10 +122,27 @@ A block holds `block_size` positions, the first being the last accepted token, s
 chunk's logits equal the model's own steps; a chunk of more than 8 positions uses Float16 tile parts, so a divergence
 from plain decoding is possible at a near-tie.
 
+## The loop draft
+
+A dory2 model drafts for itself: `LoopDraft` runs the model with one loop, which shares the embedding, the
+input block's and the first loop's states with the model at any count, and its tokens are the drafts the model then
+checks at its own count.
+
+```julia
+head = LoopDraft(m, st; nmax = 2)                    # m and st: the model and state of the most loops
+sp = Speculator(with_loops(m, 3), head, loop_state(st, m, with_loops(m, 3)); nmax = 2)
+```
+
+A cycle saves the shared states, runs up to `draft_max` steps of the one-loop model from the last accepted token,
+restores the states and verifies the last token and the drafts in one chunk, as with a draft head. It needs
+`loop_kv = :per_loop` and a target of more than one loop. The drafter has no weights and no state of its own beyond
+the one-loop view's buffers and the saved copy of the states.
+
 ## In the server
 
 `anvillm serve --draft FILE` decodes every reply this way; see [Server](server.md). A DFlash drafter file is
-selected by its architecture, or by `--spec-type draft-dflash` / `draft-dflash2`.
+selected by its architecture, or by `--spec-type draft-dflash` / `draft-dflash2`. `--spec-type draft-loop` takes no
+file: a dory2 model's requests of more than one loop draft `--draft-max` tokens per step with the loop draft.
 
 ## Speed
 

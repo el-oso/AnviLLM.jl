@@ -30,7 +30,8 @@ types come before its model drafts, and otherwise the head's chain of at most `m
 tokens. A lookup draft may be longer than the chain: `nmax` is the longer of the two.
 `Speculator(m, st; nmax, lookup, ...)` has no draft head: every draft comes from `lookup`, and no
 hidden states are kept. `Speculator(m, head::DFlashHead, st, ds::DFlashState; ...)` drafts with a
-DFlash drafter (see its method).
+DFlash drafter (see its method). `Speculator(m, head::LoopDraft, st; nmax, draft_max = nmax, lookup, ...)` drafts a dory2
+model's tokens with the model itself at one loop ([`LoopDraft`](@ref)), at most `draft_max` per cycle.
 """
 mutable struct Speculator{M <: Model, H, S <: ModelState, D, V, I}
     m::M
@@ -152,7 +153,7 @@ end
 # The drafter hooks. A cycle's draft, the drafter's view of the target's chunks, and the start
 # and end of decoding are methods of these functions on the type of `sp.head`: `Nothing` for
 # drafts from the lookup alone, `DraftHead` for an MTP head, `DFlashHead` (in dflash.jl) for a DFlash
-# drafter. A drafter type adds a method of each.
+# drafter, `LoopDraft` (in loop_draft.jl) for a looped model at one loop. A drafter type adds a method of each.
 #
 #     drafter_nctx(sp, head)                    positions the drafter's cache holds
 #     drafter_sparse_start(sp, head)            where its sparse attention starts, 0 for none

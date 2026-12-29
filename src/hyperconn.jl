@@ -599,6 +599,11 @@ function rollback_to!(a::HCAux, j)
     copyto!(a.hist, 1, a.hist_trail, j * length(a.hist) + 1, length(a.hist))
     return nothing
 end
+function save_to!(a::HCAux, j)
+    0 <= j < trail_slots(a) || throw(ArgumentError(lazy"no trail slot $j: the trail holds $(trail_slots(a)) slots"))
+    copyto!(a.hist_trail, j * length(a.hist) + 1, a.hist, 1, length(a.hist))
+    return nothing
+end
 transfer_state!(dst::HCAux, src::HCAux) = (copyto!(dst.hist, src.hist); nothing)
 
 # --- Host-side inputs ------------------------------------------------------------------------

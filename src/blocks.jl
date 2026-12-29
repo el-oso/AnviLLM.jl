@@ -698,6 +698,25 @@ end
 rollback_to!(t::Tuple, j) = foreach(x -> rollback_to!(x, j), t)
 rollback_to!(_, j) = nothing
 
+"""
+    save_trail!(st::ModelState, j) -> st
+
+Copies the recurrent states as they are into slot `j` of their trails ([`enable_trail!`](@ref)), so that
+[`rollback!`](@ref)`(st, j)` puts them back after steps have changed them. The next chunk run through `st` overwrites
+the slots of its positions.
+"""
+save_trail!(st::ModelState, j::Integer) = (foreach(v -> foreach(x -> save_to!(x, j), v), st.states); isnothing(st.aux) || save_to!(st.aux, j); st)
+
+function save_to!(r::RecurrentState, j)
+    0 <= j < trail_slots(r) || throw(ArgumentError(lazy"no trail slot $j: the trail holds $(trail_slots(r)) slots"))
+    for (state, trail) in ((r.conv, r.conv_trail), (r.s, r.s_trail))
+        copyto!(trail, j * length(state) + 1, state, 1, length(state))
+    end
+    return nothing
+end
+save_to!(t::Tuple, j) = foreach(x -> save_to!(x, j), t)
+save_to!(_, j) = nothing
+
 saved_state(a::AbstractArray, nctx, dup) = eltype(a) <: Number ? throw(ArgumentError("unexpected device array in a block state")) : map(s -> saved_state(s, nctx, dup), a)
 saved_state(t::Union{Tuple, NamedTuple}, nctx, dup) = map(s -> saved_state(s, nctx, dup), t)
 saved_state(r::RecurrentState, nctx, dup) = RecurrentState(dup(r.conv), dup(r.s))
