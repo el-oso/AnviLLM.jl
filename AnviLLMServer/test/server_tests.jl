@@ -1540,15 +1540,28 @@ end
         @test sum(values(sp)) <= S.state_bytes(l, nctx)
         # The chunk's indexer scores are within the fixed bound.
         @test 0 < sizeof(st.pre.buf.ia_sc) <= S.indexer_fixed_bytes(md)
-        # What the head adds to the layout is its state, but for the chunk scores' bound.
+        # What the head adds to the layout is `mtp_state_layout`'s count, which holds the recorded head state.
         hp = IdDict{Any, Int}()
         AnviLLM.DraftState(head, recorder(hp); nctx, chunk = 512)
         added = S.state_bytes(S.memory_layout(f; chunk, snapshots = 0, draft_max = 1), nctx) -
             S.state_bytes(S.memory_layout(f; chunk, snapshots = 0, draft_max = 1, head = false), nctx)
-        @test sum(values(hp)) <= added <= sum(values(hp)) + S.indexer_fixed_bytes(md)
+        hpp, hpf = S.mtp_state_layout(f, chunk, 1)
+        @test added == hpp * nctx + hpf
+        @test sum(values(hp)) <= added
         release!(st)
     end
     release!(m)
+    # The head's count bounds `mtp_device_bytes`'s state at every context, on both sides of where the indexer's chunk
+    # scores go from a whole chunk's tokens to fewer and to one.
+    B = AnviLLM.TI_SCORE_BUDGET
+    for chunk in (16, 512)
+        hpp, hpf = S.mtp_state_layout(f, chunk, 1)
+        for nctx in (1, 16, 17, 4096, B ÷ chunk, B ÷ chunk + 1, B ÷ 2, B, B + 1, 3B)
+            state = AnviLLM.mtp_device_bytes(f, AnviLLM.KernelAbstractions.CPU(); nmax = 1, nctx, chunk, cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(), npred = 4).state
+            @test state <= hpp * nctx + hpf
+        end
+    end
+    @test_throws "chunk = $(B ÷ 16 + 1) tokens at top_k = 16 positions exceed the indexer's score budget" S.mtp_state_layout(f, B ÷ 16 + 1, 1)
 end
 
 @testitem "an engine refuses a nemochonk draft head from another file when the experts are offloaded" begin

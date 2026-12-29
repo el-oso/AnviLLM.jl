@@ -372,7 +372,7 @@ function memory_layout(
         fixed += df
         snapshot += ds
         weights += tensor_bytes(draft)
-    elseif head && isnothing(draft) && AnviLLM.mtp_in_store(f)
+    elseif head && isnothing(draft) && AnviLLM.store_serves_head(Val(Symbol(md["general.architecture"])))
         hp, hf = mtp_state_layout(f, chunk, max(draft_max, 1); cache_k, cache_v)
         per_position += hp
         fixed += hf
@@ -391,18 +391,25 @@ end
 
 The device bytes of the `DraftState` of the head in `f`'s own file where the store serves its experts, as
 `AnviLLM.mtp_device_bytes` counts them for `load_model`'s `expert_mtp` (every such architecture defines it), with prompt
-chunks of `chunk` and up to `nmax` drafts per cycle, the store's layers predicting `expert_used_count` experts. The state
-is linear in the context once the indexer's chunk scores hold one position per token (`TI_SCORE_BUDGET` positions); below
-that they hold at most `TI_SCORE_BUDGET` pairs, which `fixed` adds. The alignment a device gives each cache array
-(`cache_alloc_len`, at most 512 bytes on ROCm) is left out, as in every layout.
+chunks of `chunk` and up to `nmax` drafts per cycle, the store's layers predicting `expert_used_count` experts.
+
+The indexer's chunk scratch is sized by the tokens whose scores it holds at once (`AnviLLM.ti_group`): every token of a
+chunk up to `TI_SCORE_BUDGET ÷ chunk` positions, fewer above, one past `TI_SCORE_BUDGET`. `per_position` is the slope
+where it holds one token's; `fixed` is the rest at `top_k` positions, where the buffers sized by that group are at their
+largest and the attention scratch at its full `top_k`, plus the scores' bound of `TI_SCORE_BUDGET` pairs. Throws
+`ArgumentError` when a chunk's tokens at `top_k` positions are more than `TI_SCORE_BUDGET` pairs. The alignment a device
+gives each cache array (`cache_alloc_len`, at most 512 bytes on ROCm) is left out, as in every layout.
 """
 function mtp_state_layout(f, chunk::Integer, nmax::Integer; cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format())
     md = f.metadata
-    npred = Int(md["$(md["general.architecture"]).expert_used_count"])
+    arch = md["general.architecture"]
+    npred = Int(md["$arch.expert_used_count"])
     bytes(nctx) = AnviLLM.mtp_device_bytes(f, AnviLLM.KernelAbstractions.CPU(); nmax, nctx, chunk, cache_k, cache_v, npred).state
     N = AnviLLM.TI_SCORE_BUDGET
+    top = Int(md["$arch.attention.indexer.top_k"])
+    top * chunk <= N || throw(ArgumentError("chunk = $chunk tokens at top_k = $top positions exceed the indexer's score budget of $N pairs"))
     per_position = cld(bytes(2N) - bytes(N), N)
-    return per_position, bytes(N) - per_position * N + indexer_fixed_bytes(md)
+    return per_position, bytes(top) - per_position * top + indexer_fixed_bytes(md)
 end
 
 """
