@@ -40,6 +40,8 @@ if DEVICE == "amdgpu"
     using AMDGPU
 elseif DEVICE == "cuda"
     using CUDA
+else
+    error("SPEED_DEVICE is $(repr(DEVICE)), not \"cuda\" or \"amdgpu\"")
 end
 
 if DEVICE == "amdgpu"
@@ -106,7 +108,10 @@ if DEVICE == "amdgpu"
         return Dict(l => (median(first(get(r, l, (0.0, 0))) for r in runs), median(last(get(r, l, (0.0, 0))) for r in runs)) for l in labels)
     end
     const EVENT_COST = true
-elseif DEVICE == "cuda"
+end
+
+# `@static`: without CUDA loaded, its macro below cannot be expanded.
+@static if DEVICE == "cuda"
     const DevArray = CuArray
     function profile(step!)
         res = CUDA.@profile trace = true begin
@@ -127,8 +132,6 @@ elseif DEVICE == "cuda"
         return out
     end
     const EVENT_COST = false
-else
-    error("SPEED_DEVICE is $(repr(DEVICE)), not \"cuda\" or \"amdgpu\"")
 end
 
 length(ARGS) == 1 || error("usage: kernel_budget.jl MODEL.gguf")
