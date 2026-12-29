@@ -17,7 +17,8 @@ A state's buffers for chunks of up to `chunk` positions: the residual stream `x`
 normalized copies `h` and a block's output `o` (`chunk` columns of `n` values each), the
 blocks' first outputs `y` and attention outputs `att`, the packed activations of
 `matmul!` (`packed`), the chunk's token ids and positions on the device, the blocks' scratch
-vectors by name (`buf`) and the slots of expert routing (`slots`, or `nothing`). With layers to
+vectors by name (`buf`) and the slots of expert routing (`slots`, or `nothing`). `int8` is whether the chunk's
+products take the int8 product where [`prompt_route`](@ref) gives it. With layers to
 `capture` (0-based, ascending), `cap` holds `chunk` columns of `length(capture) * n` values:
 the residual stream entering each of those layers, in `capture` order; else `cap` is `nothing`.
 """
@@ -34,6 +35,7 @@ struct PrefillBuffers{V, P, I, B <: NamedTuple, S, C}
     slots::S
     chunk::Int
     parts::Int
+    int8::Bool
     capture::Vector{Int}
     cap::C
 end
@@ -128,7 +130,7 @@ function chunk_staging(blocks, chunk, parts, cache_k, cache_v, backend)
     return merge(flag, (stage_k = (Float16, STAGE_POSITIONS * W), stage_v = (Float16, STAGE_POSITIONS * W), stage_acc = acc))
 end
 
-function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = F16Format(), cache_v = F16Format(), nctx::Int = 0, capture::Vector{Int} = Int[])
+function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; int8::Bool = false, cache_k = F16Format(), cache_v = F16Format(), nctx::Int = 0, capture::Vector{Int} = Int[])
     blocks = [s.block for kind in m.kinds for layer in kind for s in layer]
     ncopies = max(1, maximum(s -> length(s.pre), (s for kind in m.kinds for layer in kind for s in layer)))
     rows = maximum(chunk_rows, blocks)
@@ -153,7 +155,7 @@ function prefill_buffers(m::Model, to_device, chunk::Int, parts::Int; cache_k = 
     z(len) = to_device(zeros(Float32, len))
     return PrefillBuffers(
         z(m.streams * n * chunk), z(ncopies * n * chunk), z(n * chunk), z(max(rows, 1) * chunk), z(max(att, 1) * chunk),
-        to_device(zeros(Float16, packed)), to_device(zeros(Int32, chunk)), to_device(zeros(Int32, chunk)), buf, slots, chunk, parts,
+        to_device(zeros(Float16, packed)), to_device(zeros(Int32, chunk)), to_device(zeros(Int32, chunk)), buf, slots, chunk, parts, int8,
         capture, isempty(capture) ? nothing : z(length(capture) * n * chunk),
     )
 end
@@ -161,16 +163,31 @@ end
 # The scratch the output head's own products need beyond the blocks'.
 head_packed(pre, chunk, parts) = 0
 
+"""
+    prompt_route(pre, w::QWeight, T) -> Symbol
+
+The path `chunk_matmul!` takes for the product of `w` with `T` columns of a prompt chunk whose scratch is `pre`:
+`:cols` on a backend without `has_chunk_matmul`, the path [`product_route`](@ref) gives up to `SHORT_MAX` columns,
+and beyond them `:tile8` (`matmul!` with `int8 = true`) when `pre.int8`, the backend has the int8 product of
+`w.fmt` and [`int8_shape`](@ref) takes the shape, else `:tile`.
+"""
+function prompt_route(pre, w::QWeight, T::Integer)
+    backend = get_backend(w.data)
+    has_chunk_matmul(backend) || return :cols
+    T <= SHORT_MAX && return product_route(w, T, backend)
+    return pre.int8 && has_int8_matmul(w.fmt, backend) && int8_shape(backend, w.M, T) ? :tile8 : :tile
+end
+
 # `y[t * ldy + yoff .+ (1:w.M)] = w * x[t * w.K .+ (1:w.K)]` for the chunk's `T` tokens, with the scratch `pre` (the
-# `packed`, `parts` and `buf` of `PrefillBuffers`).
-# Up to `SHORT_MAX` tokens take the path `product_route` gives (`dflash_product!`, which `stored` goes to).
+# `packed`, `parts`, `int8` and `buf` of `PrefillBuffers`), by the path `prompt_route` gives (`stored` goes to
+# `dflash_product!`).
 chunk_matmul!(pre, y, w::QWeight, x, T; ldy = w.M, yoff = 0, stored = false) =
 if !has_chunk_matmul(get_backend(y))
     cols_project!(y, w, view(x, 1:(w.K * T)), T; ldy, yoff)
 elseif T <= SHORT_MAX
     dflash_product!(y, w, view(x, 1:(w.K * T)), T, (; packed = pre.packed, act = nothing, few = get(pre.buf, :few, nothing)); ldy, yoff, parts = pre.parts, stored)
 else
-    matmul!(y, w.data, view(x, 1:(w.K * T)), w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff)
+    matmul!(y, w.data, view(x, 1:(w.K * T)), w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff, int8 = prompt_route(pre, w, T) === :tile8)
 end
 
 # A product of `T` columns through `chunk_matmul!` with a prompt chunk's scratch `pre`, and through `cols_project!`
@@ -201,7 +218,7 @@ function chunk_matmul!(pre::PrefillBuffers, y, w::QWeight, a::Gated, T; ldy = w.
         end
         return y
     end
-    return matmul!(y, w.data, x, w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff, pair = (u, a.act))
+    return matmul!(y, w.data, x, w.fmt, w.K, w.M; parts = pre.parts, packed = pre.packed, ldy, yoff, pair = (u, a.act), int8 = prompt_route(pre, w, T) === :tile8)
 end
 
 # The first projection, into each token's column of `projection_rows` values.

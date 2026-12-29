@@ -293,7 +293,7 @@ with_kind(f, ::Tuple{}, ::Tuple{}, k, j) = throw(ArgumentError(lazy"layer kind o
 
 """
     ModelState(m::Model, to_device; nctx = 4096, cache_k = F16Format(), cache_v = F16Format(),
-               persistent = false, graphs, chunk = 0, prefill_parts = 1, capture = Int[])
+               persistent = false, graphs, chunk = 0, prefill_parts = 1, prefill_int8, capture = Int[])
 
 One sequence's state for `forward!` with model `m`, for positions `0:nctx-1`: each
 block's per-sequence state (key caches stored in format `cache_k`, value caches in
@@ -320,7 +320,10 @@ have the same `grid_key`s; other chunks launch directly.
 With `chunk > 0`, the state can also run prompts `chunk` positions at a time ([`prefill!`](@ref)):
 it holds buffers for a chunk, and each sliding window's cache holds `window + chunk - 1`
 positions. The chunk's matrix products take `prefill_parts` `Float16` parts of each value
-(1 or 2, see `matmul!`). Models with blocks that have no chunk path throw `ArgumentError`.
+(1 or 2, see `matmul!`). With `prefill_int8`, the products of more than `SHORT_MAX` positions whose format and
+shape have an int8 product ([`prompt_route`](@ref)) take their activations rounded to 8 bits instead (`matmul!`
+with `int8 = true`); it is the default at `prefill_parts = 1` on a backend with [`has_int8_route`](@ref), and
+needs both. Models with blocks that have no chunk path throw `ArgumentError`.
 On a backend without `has_chunk_matmul` (products of a whole chunk) the chunk is capped: the
 state's chunk, `st.pre.chunk`, is `min(chunk, SHORT_MAX)`, or `min(chunk, COLS_MAX)` with
 offloaded experts, and `prefill!` runs a longer prompt as several chunks of that size. On a
@@ -487,7 +490,8 @@ ModelState(m::Model, to_device; kwargs...) = freeing_on_error(td -> build_state(
 function build_state(
         m::Model, to_device; nctx::Integer = 4096, cache_k::KVFormat = F16Format(), cache_v::KVFormat = F16Format(),
         persistent::Bool = false, graphs::Bool = has_graphs(get_backend(m.ids0)) && !persistent,
-        chunk::Integer = 0, prefill_parts::Integer = 1, capture::AbstractVector{<:Integer} = Int[],
+        chunk::Integer = 0, prefill_parts::Integer = 1,
+        prefill_int8::Bool = prefill_parts == 1 && has_int8_route(get_backend(m.ids0)), capture::AbstractVector{<:Integer} = Int[],
     )
     nctx > 0 || throw(ArgumentError(lazy"nctx = $nctx must be positive"))
     chunk >= 0 || throw(ArgumentError(lazy"chunk = $chunk must not be negative"))
@@ -500,6 +504,10 @@ function build_state(
             throw(ArgumentError(lazy"capture = $(repr(capture)) names layers outside 0:$(nlayers(m) - 1)"))
     end
     prefill_parts in (1, 2) || throw(ArgumentError(lazy"prefill_parts must be 1 or 2, got $prefill_parts"))
+    if prefill_int8
+        prefill_parts == 1 || throw(ArgumentError(lazy"prefill_int8 takes the activations as one part of 8 bits, not prefill_parts = $prefill_parts"))
+        has_int8_route(get_backend(m.ids0)) || throw(ArgumentError(lazy"prefill_int8 needs a backend with an int8 product, which $(get_backend(m.ids0)) is not"))
+    end
     chunk = state_chunk(get_backend(m.ids0), chunk, !isnothing(m.offload))
     chunk <= COLS_MAX || isnothing(m.offload) || mma_products(get_backend(m.ids0)) ||
         throw(ArgumentError(lazy"chunk = $chunk with offloaded experts needs the tile multiplies (mma_tile), which $(get_backend(m.ids0)) does not provide; without them a chunk holds at most $COLS_MAX positions"))
@@ -539,7 +547,7 @@ function build_state(
         states, buf, z(m.streams * m.nembd), z(ncopies * m.nembd), z(m.streams * m.nembd), z(m.output.w.M), to_device(Int32[0]), to_device(Int32[0]),
         z(GREEDY_GROUPS), to_device(zeros(Int32, GREEDY_GROUPS)), Int(nctx), persistent ? GridSync(to_device) : nothing,
         graphs ? StepGraphs(m, get_backend(m.ids0)) : nothing,
-        iszero(chunk) ? nothing : prefill_buffers(m, to_device, Int(chunk), Int(prefill_parts); cache_k, cache_v, nctx = Int(nctx), capture = collect(Int, capture)),
+        iszero(chunk) ? nothing : prefill_buffers(m, to_device, Int(chunk), Int(prefill_parts); int8 = prefill_int8, cache_k, cache_v, nctx = Int(nctx), capture = collect(Int, capture)),
         make_aux(m.host, m, to_device, Int(nctx)),
     )
 end

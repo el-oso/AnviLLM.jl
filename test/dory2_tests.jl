@@ -1921,3 +1921,56 @@ end
     end
     release!(m)
 end
+
+@testitem "a dory2 prompt chunk of 260 positions on CUDA's default takes the int8 product for the weights prompt_route names, each within int8_bound of the Float64 product of its activations" setup = [Dev, ProductBound, DoryRun] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, GGUFForge
+    A = AnviLLM
+    PB = ProductBound
+    ext = Base.get_extension(A, :AnviLLMCUDAExt)
+
+    # Runs `f()` with `hook(y, w, x, pair, fmt, K, M, T, ldy, yoff)` called after every int8 product: CUDA's method of
+    # `packed_int8_matmul!` is redefined from its source text with the call added, and again from the text afterwards.
+    function with_int8_hook(f, hook)
+        text = read(joinpath(pkgdir(A), "ext", "AnviLLMCUDAExt.jl"), String)
+        def = Meta.parse(only(collect(eachmatch(r"^AnviLLM\.packed_int8_matmul!\(.*?\) =\n.*?$"ms, text))).match)
+        body = quote
+            r = $(def.args[2])
+            $hook(y, w, x, pair, fmt, K, M, T, ldy, yoff)
+            r
+        end
+        Core.eval(ext, Expr(:(=), def.args[1], body))
+        try
+            return Base.invokelatest(f)
+        finally
+            Core.eval(ext, def)
+        end
+    end
+
+    # Under per_loop, 260 tokens as one chunk of a state made with the defaults. The weights take Q4_K, Q6_K, Q8_0 and
+    # Q5_K in turn: `int8_shape` takes the products of more than 256 rows and 16 blocks at 260 columns (the MLPs' `up`
+    # of 512 rows and the delta layers' key and value projections of 384), and Q5_K has no int8 product.
+    f = read_gguf(A.dory2_synthetic(seed = 5, formats = (:Q4_K, :Q6_K, :Q8_0, :Q5_K)))
+    m = load_model(f, DevArray; warm = false)
+    T = 260
+    ids = mod.(7 .* (1:T) .+ 3, 512)
+    st = ModelState(m, DevArray; nctx = 512, chunk = T)
+    @test st.pre.int8 && st.pre.parts == 1 && st.pre.chunk == T
+    ws = unique(w -> pointer(w.data), [w for b in blocks(m) for w in A.few_weights(b)])
+    named = Set(pointer(w.data) for w in ws if A.prompt_route(st.pre, w, T) === :tile8)
+    @test all(w -> w.M > 256, filter(w -> pointer(w.data) in named, ws))
+    @test Set(nameof(typeof(w.fmt)) for w in ws if pointer(w.data) in named) == Set((:Q4KFormat, :Q6KFormat, :Q8_0Format))
+    @test any(w -> w.M > 256 && w.fmt isa A.Q5KFormat, ws)
+    recs = []
+    record(y, w, x, pair, fmt, K, M, Tw, ldy, yoff) =
+        push!(recs, PB.product_record(length(recs) + 1, y, A.QWeight(w, fmt, K, M), x, Tw, :tile8, pair, ldy, yoff, 1))
+    with_int8_hook(() -> prefill!(st, m, ids), record)
+    # Every loop runs the recurrent layers' products again: more products than weights, all of the whole chunk.
+    @test Set(pointer(r.w.data) for r in recs) == named
+    @test length(recs) > length(named) && all(r -> r.T == T, recs)
+    ratios = map(PB.product_check, recs)
+    @info "dory2 prompt chunk: int8 products, and the largest error / int8_bound" length(recs) maximum(ratios)
+    @test all(<=(1), ratios)
+    @test maximum(ratios) >= 0.1
+    release!(st)
+    release!(m)
+end

@@ -170,7 +170,8 @@ function DraftState(
         head::DraftHead, to_device; nctx::Integer = 4096, cache_k::KVFormat = F16Format(),
         cache_v::KVFormat = F16Format(), chunk::Integer = 64,
     )
-    st = ModelState(head.model, to_device; nctx, cache_k, cache_v, chunk, graphs = false)
+    # `Float16` products: the draft's logits decide what the target accepts.
+    st = ModelState(head.model, to_device; nctx, cache_k, cache_v, chunk, graphs = false, prefill_int8 = false)
     try
         chunk = st.pre.chunk    # the state's chunk, capped on a backend without `has_chunk_matmul`
         return freeing_on_error(to_device) do td

@@ -1210,3 +1210,67 @@ end
     r = abs.(Float64.(x) .- xt) ./ PB.int8_delta(abs.(Float64.(x)))
     @test all(<=(1), r) && maximum(r) >= 0.9
 end
+
+@testitem "prompt_route gives :cols without chunk products, product_route's path up to SHORT_MAX columns and :tile8 beyond them where the state, the format and the shape take the int8 product; prefill_int8 is the default at one part on a backend with an int8 product, and never a draft state's" setup = [Dev, Qwen4Random, ChunkPaths] begin
+    using AnviLLM, GGUFForge, Random
+    A = AnviLLM
+    rng = Xoshiro(5)
+    cuda = nameof(typeof(DEV_BACKEND)) === :CUDABackend
+    chunks = A.has_chunk_matmul(DEV_BACKEND)
+    @test A.has_int8_route(DEV_BACKEND) == cuda
+    # The route of more than SHORT_MAX columns: the int8 product only where `int8` holds and the backend has it.
+    long(int8) = chunks ? (int8 && cuda ? :tile8 : :tile) : :cols
+    on, off = (; int8 = true), (; int8 = false)
+    weight(fmt, M) = random_weight(Qwen4Random.fill_block!, DevArray, fmt, 256, M, rng)
+    for fmt in (A.Q4KFormat(), A.Q6KFormat(), Q8_0Format())
+        w1024, w512, w256 = weight(fmt, 1024), weight(fmt, 512), weight(fmt, 256)
+        for T in (1, A.COLS_MAX, A.SHORT_MAX)
+            @test A.prompt_route(on, w1024, T) === (chunks ? A.product_route(w1024, T, DEV_BACKEND) : :cols)
+        end
+        @test A.prompt_route(on, w1024, 128) === long(true)
+        @test A.prompt_route(off, w1024, 128) === long(false)
+        # `int8_shape`: from 128 columns, more than 256 rows and 16 blocks of 64 rows by 128 columns.
+        @test A.prompt_route(on, w1024, A.SHORT_MAX + 1) === long(false) && A.prompt_route(on, w1024, 127) === long(false)
+        @test A.prompt_route(on, w512, 128) === long(false) && A.prompt_route(on, w512, 129) === long(true)
+        @test A.prompt_route(on, w256, 512) === long(false)
+    end
+    # A format without an int8 product keeps the `Float16` one.
+    @test A.prompt_route(on, weight(Q4_0Format(), 1024), 128) === long(false)
+
+    f = randomize!(A.qwen4exp_synthetic(16; mtp = true), Xoshiro(11))
+    m = load_model(f, DevArray; warm = false, nctx = 256)
+    state(; kwargs...) = ModelState(m, DevArray; nctx = 256, chunk = 16, kwargs...)
+    for (st, int8) in ((state(), cuda), (state(; prefill_parts = 2), false), (state(; prefill_int8 = false), false), (state(; prefill_int8 = cuda), cuda))
+        @test st.pre.int8 == int8
+        release!(st)
+    end
+    @test_throws "prefill_int8 takes the activations as one part of 8 bits, not prefill_parts = 2" state(; prefill_parts = 2, prefill_int8 = true)
+    cuda || @test_throws "prefill_int8 needs a backend with an int8 product" state(; prefill_int8 = true)
+    head = load_draft_head(f, DevArray, m; shared = true)
+    ds = DraftState(head, DevArray; nctx = 256, chunk = 16)
+    @test !ds.st.pre.int8
+    foreach(release!, (ds, head, m))
+end
+
+@testitem "CUDA's int8 tile product: chunk_matmul! takes the product prompt_route names, plain and gated, bit for bit" setup = [Dev, Qwen4Random, ChunkPaths] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin
+    using AnviLLM, GGUFForge, Random
+    A = AnviLLM
+    rng = Xoshiro(7)
+    # A state whose chunk of 1024 positions of 256 values holds the packed activations of 130 columns of 1024.
+    m = load_model(randomize!(A.qwen4exp_synthetic(16), Xoshiro(11)), DevArray; warm = false, nctx = 256)
+    K, M, T = 1024, 512, 130
+    w = random_weight(Qwen4Random.fill_block!, DevArray, A.Q4KFormat(), K, M, rng)
+    x, u = DevArray(randn(rng, Float32, K * T)), DevArray(randn(rng, Float32, K * T))
+    for int8 in (true, false), pair in (nothing, (u, A.silu_glu))
+        st = ModelState(m, DevArray; nctx = 256, chunk = 1024, prefill_int8 = int8)
+        @test A.prompt_route(st.pre, w, T) === (int8 ? :tile8 : :tile)
+        y, direct, other = (DevArray(zeros(Float32, M * T)) for _ in 1:3)
+        A.chunk_matmul!(st.pre, y, w, isnothing(pair) ? x : A.Gated(x, u, A.silu_glu), T)
+        A.matmul!(direct, w.data, x, w.fmt, K, M; parts = 1, int8, pair)
+        A.matmul!(other, w.data, x, w.fmt, K, M; parts = 1, int8 = !int8, pair)
+        @test Array(y) == Array(direct)
+        @test Array(y) != Array(other)
+        release!(st)
+    end
+    release!(m)
+end
