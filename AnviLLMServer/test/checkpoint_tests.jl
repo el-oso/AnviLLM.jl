@@ -302,3 +302,27 @@ end
     @test host.saved[2].hist == aux.hist
     @test_throws "unexpected device array" AnviLLM.host_snapshot(AnviLLM.Snapshot((Any[rand(Float32, 3)], nothing)))
 end
+
+@testitem "the command line fixes malloc's mmap threshold, so that a freed host buffer returns to the system" begin
+    const S = AnviLLMServer
+
+    struct MallInfo2
+        arena::Csize_t; ordblks::Csize_t; smblks::Csize_t; hblks::Csize_t; hblkhd::Csize_t
+        usmblks::Csize_t; fsmblks::Csize_t; uordblks::Csize_t; fordblks::Csize_t; keepcost::Csize_t
+    end
+    if S.fix_mmap_threshold!()
+        mapped() = Int(ccall(:mallinfo2, MallInfo2, ()).hblkhd)
+        # malloc maps a block only when the heap has no free chunk for it, so the blocks here are larger than any
+        # the heap is likely to hold. Freeing a mapped block of 30 MiB raises a threshold that adapts to 30 MiB,
+        # and the next block of 28 MiB then comes from the heap; under a fixed threshold it is mapped.
+        Libc.free(Libc.malloc(30 << 20))
+        before = mapped()
+        p = Libc.malloc(28 << 20)
+        @test mapped() - before >= 28 << 20
+        Libc.free(p)
+        @test mapped() == before
+    else
+        # No glibc: nothing to set.
+        @test isnothing(Base.Libc.Libdl.dlopen("libc.so.6"; throw_error = false))
+    end
+end

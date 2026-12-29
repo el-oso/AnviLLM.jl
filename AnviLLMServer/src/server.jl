@@ -668,6 +668,27 @@ end
 
 # --- command line ---------------------------------------------------------------------------
 
+# glibc's `M_MMAP_THRESHOLD`, and the size from which a host allocation is a mapping of its own.
+const M_MMAP_THRESHOLD = Cint(-3)
+const MMAP_THRESHOLD = 128 << 10
+
+"""
+    fix_mmap_threshold!() -> Bool
+
+Fixes glibc malloc's mmap threshold at `MMAP_THRESHOLD` bytes for the process, and returns whether the C library is
+glibc (nothing is set otherwise). An allocation of at least that size is then a mapping of its own, which freeing
+returns to the system. Left alone, the threshold rises to as much as 32 MiB when large blocks are freed, and the
+prompt cache's arrays then come from the heap, which shrinks only at its end: pages freed inside it stay resident,
+and `malloc_trim` does not release those that took part in a device copy under ROCm.
+"""
+function fix_mmap_threshold!()
+    libc = Base.Libc.Libdl.dlopen("libc.so.6"; throw_error = false)
+    isnothing(libc) && return false
+    isone(ccall(Base.Libc.Libdl.dlsym(libc, :mallopt), Cint, (Cint, Cint), M_MMAP_THRESHOLD, MMAP_THRESHOLD)) ||
+        error("mallopt(M_MMAP_THRESHOLD, $MMAP_THRESHOLD) failed")
+    return true
+end
+
 const USAGE = """
 usage: anvillm serve MODEL.gguf [options]
        anvillm serve --models-dir DIR [options]
@@ -1005,6 +1026,7 @@ The `anvillm` command: `anvillm serve MODEL.gguf [options]` or `anvillm serve --
 [options]`. Returns the exit status.
 """
 function run_cli(args::Vector{String})
+    fix_mmap_threshold!()
     if isempty(args) || args[1] in ("--help", "-h", "help")
         print(isempty(args) ? stderr : stdout, USAGE)
         return isempty(args) ? 2 : 0
