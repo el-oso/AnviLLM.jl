@@ -332,6 +332,7 @@ with `dx <= (amax / 127) (1 + u)`. A block with `fl(amax / 127) < floatmin` beco
 is the larger of the two.
 """
 function int8_delta(xa)
+    Base.require_one_based_indexing(xa)
     K, T = size(xa)
     δ = similar(xa)
     for b in 0:(K ÷ 32 - 1), t in 1:T
@@ -365,6 +366,7 @@ for Q6_K) whatever `K` is: the biased sum stays within `Int32` and within the `2
 its bits, read as a `Float32`, are `12582912 + S` exactly.
 """
 function int8_arith(tb, X; splits = 1, E = zero(X))
+    Base.require_one_based_indexing(X, E)
     (; K, M) = tb
     T = size(X, 2)
     size(E) == size(X) || throw(DimensionMismatch("E is $(size(E)), X $(size(X))"))

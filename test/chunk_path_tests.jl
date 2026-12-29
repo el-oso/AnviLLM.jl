@@ -1034,14 +1034,19 @@ end
     end
     @test splits == Set((1, 2))
 
-    # A block of zeros, and one whose scale is below `floatmin` and so is rounded to zeros, add nothing.
+    # A block of zeros, and one whose scale is below `floatmin` and so is rounded to zeros, add nothing. Column 4 holds
+    # nothing but a block whose scale, 6.25e-39, is below `floatmin` with a finite inverse: its quants would be whole
+    # and its products subnormal, and the column of the product is zeros.
     for fmt in (Q4, Q6, Q8)
         w = random_weight(exact_block!, DevArray, fmt, 256, 64, rng)
         x = exact_acts(rng, 256, 17)
         x[33:64, 2] .= 0
         x[65:96, 3] .*= 1.0f-38
         X = Float64.(x)
+        x[:, 4] .= 0
+        x[97:128, 4] .= view(x, 97:128, 5) .* 1.0f-37
         X[65:96, 3] .= 0
+        X[:, 4] .= 0
         @test first(product(w, x)) == PB.weight_tables(w).W * X
     end
 
@@ -1081,6 +1086,15 @@ end
     @test_throws "the int8 product takes its activations as one part of 8 bits, not parts = 2" A.matmul!(y, w.data, x, Q8, 256, 64; int8 = true)
     xp = DevArray(zeros(Float16, A.matmul_scratch_length(Q8, 256, 17; parts = 1) + 1))
     @test_throws "16-byte boundary" A.matmul!(y, w.data, x, Q8, 256, 64; parts = 1, int8 = true, packed = view(xp, 2:length(xp)))
+
+    # A recording cannot hold the scratch of a split K: more than SHORT_MAX columns of 24 passes in one block, as the
+    # int8 product and as the `Float16` one.
+    w = random_weight(exact_block!, DevArray, Q8, 3072, 64, rng)
+    y, x = devzeros(Float32, 64 * 17), devzeros(Float32, 3072 * 17)
+    xp = devzeros(Float16, A.matmul_scratch_length(Q8, 3072, 17; parts = 1))
+    refusal = "a product of 17 columns splits K and allocates its scratch per product, which a recording cannot hold"
+    @test_throws refusal CUDA.capture(() -> A.matmul!(y, w.data, x, Q8, 3072, 64; parts = 1, int8 = true, packed = xp))
+    @test_throws refusal CUDA.capture(() -> A.matmul!(y, w.data, x, Q8, 3072, 64; parts = 1, packed = xp))
 end
 
 @testitem "CUDA's int8 tile product: matmul!(…; int8 = true) is within int8_bound of the Float64 product, gated activations included; a NaN activation stays in its column; a BF16 weight takes the Float16 product" setup = [Dev, Qwen4Random, ProductBound, ChunkPaths] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "cuda" begin

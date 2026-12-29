@@ -556,9 +556,11 @@ function tc8_kernel!(out, w, xq, xs, fmt, T, ld, off, ::Val{K}, ::Val{M}, ::Val{
     return nothing
 end
 
-# The int8 product is the faster one, as measured (RTX 4070, the 4B model's products at 5 to 512 columns), from 128
-# columns, more than 4 row tiles and 16 blocks: the kernel's blocks are 64 rows by 128 columns whatever the shape,
-# where the `Float16` one's follow it.
+# The products the prompt route takes as int8: from 128 columns, more than 4 row tiles and 16 blocks. The kernel's
+# blocks are 64 rows by 128 columns whatever the shape, where the `Float16` one's follow it. Measured on an RTX 4070
+# with the 4B model's products at 5 to 512 columns, the int8 product is the faster one for these shapes at K = 3072
+# and 12288; at K = 256 (256 by 3072) it is the faster one only at 512 columns and 7 to 18% slower at 128 to 256,
+# which the rule, having no term in K, takes as int8 too.
 AnviLLM.int8_shape(::CUDABackend, M, T) = T >= 128 && M > 4TC8_TM && cld(M, TC8_TM) * cld(T, 128) >= 16
 
 # The split of `K` of the int8 product of `T` columns of `M` rows and `KT` packed values per column, on a device

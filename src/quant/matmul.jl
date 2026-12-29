@@ -319,7 +319,8 @@ has_int8_route(backend) = any(fmt -> has_int8_matmul(fmt, backend), (Q4KFormat()
 """
     int8_shape(backend, M, T) -> Bool
 
-Whether the int8 product of `M` rows by `T` columns on `backend` is faster than the `Float16` one, as measured.
+Whether a prompt chunk's product of `M` rows by `T` columns takes the int8 product on a `backend` that has one
+([`has_int8_matmul`](@ref)): a rule of the backend, from its measured times. `matmul!` does not consult it.
 """
 int8_shape(backend, M, T) = true
 
@@ -440,6 +441,8 @@ With `int8 = true`, on a backend with [`has_int8_matmul`](@ref) for `fmt`, the a
 integers instead, rounded per block of 32 along `K` to 127 steps of the block's largest magnitude, and the
 weight as its quants: each scale group's integer sum is exact, and is scaled and added in `Float32`. A format
 without it takes the `Float16` product. `int8` needs `parts = 1` and a backend with [`has_int8_route`](@ref).
+`int8 = true` takes the int8 product at every `T`, also where the `Float16` one is faster ([`int8_shape`](@ref)
+says where that is; the caller chooses).
 
 `packed`, a device vector of at least [`matmul_scratch_length`](@ref) `Float16` values,
 holds the activations converted for the tile multiplies. Without it each call allocates and
