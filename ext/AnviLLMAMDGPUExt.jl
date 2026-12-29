@@ -342,6 +342,24 @@ function AnviLLM.capture_abort!(::ROCBackend)
     return nothing
 end
 
+# HIP maps the streams of each priority onto at most GPU_MAX_HW_QUEUES hardware queues (4 by default) and shares
+# them beyond that, but never shares the queue of a stream made with a CU mask. The upload task's stream is one
+# (every CU in the mask), so no recorded step that waits for its uploads is queued ahead of them. The stream is
+# destroyed when the task that holds it is collected.
+const UPLOAD_CU_MASK = fill(typemax(UInt32), 8)
+function AnviLLM.upload_stream!(::ROCBackend)
+    ref = Ref{HIP.hipStream_t}()
+    HIP.hipExtStreamCreateWithCUMask(ref, UInt32(length(UPLOAD_CU_MASK)), UPLOAD_CU_MASK)
+    dev = AMDGPU.device()
+    s = HIP.HIPStream(ref[], :normal, dev, HIP.HIPContext(dev), true, 0)
+    finalizer(s) do s
+        @atomic s.valid = false
+        AMDGPU.context!(() -> HIP.hipStreamDestroy(s.stream), s.ctx)
+    end
+    AMDGPU.stream!(s)
+    return nothing
+end
+
 # A new task starts on the default device; this one takes the caller's.
 function AnviLLM.spawn_on_device(f, ::ROCBackend)
     dev = AMDGPU.device()

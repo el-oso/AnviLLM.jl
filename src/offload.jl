@@ -42,6 +42,11 @@ function event_done end
 function event_destroy! end
 # Frees a vector `host_alloc` returned.
 function host_free end
+# Gives the calling task a stream that shares no hardware queue with the streams of other tasks. The upload task
+# needs one: a recorded step waits on the device for its uploads, and work queued behind that step on a shared
+# queue never runs.
+function upload_stream! end
+upload_stream!(::KernelAbstractions.Backend) = nothing
 # Makes `nbytes` bytes of pageable host memory at `ptr` (a mapped file) readable by device copies in
 # place, without a bounce through a staging buffer; `host_unregister!` undoes it.
 function host_register! end
@@ -374,6 +379,7 @@ check_upload_progress(p::UploadProgress) =
 # them in place. The events are destroyed when the task ends having finished every upload; after a
 # failure they are left alone, since copies recorded before them may still be running.
 function upload_loop(u::Uploader, backend)
+    upload_stream!(backend)
     events = [event_create(backend) for _ in 1:MAX_INFLIGHT]
     inflight = Tuple{Any, Int, Int, Int, Bool, Int, Int, Int}[]
     p = UploadProgress(0, 0, time_ns())
