@@ -381,7 +381,7 @@ function Engine(
     if !isnothing(loops)
         loop_kv === :last_loop && (drafter || !isnothing(lookup)) && throw(ArgumentError("speculative decoding needs --loop-kv per_loop for dory2"))
         isnothing(draft) || throw(ArgumentError("dory2 has no draft head; n-gram lookup is supported with --loop-kv per_loop"))
-        loop_draft && loops_max < 2 && throw(ArgumentError(lazy"--spec-type draft-loop drafts with one loop and needs loops_max of at least 2, not $loops_max"))
+        loop_draft && loops_max < 2 && throw(ArgumentError(loop_draft_loops(loops_max)))
         # Under last_loop no prefix is reused, so snapshots, checkpoints and the prompt cache would only take memory.
         loop_kv === :last_loop && ((snapshots, ctx_checkpoints, cache_ram_mib) = (0, 0, 0))
     elseif loop_draft
@@ -462,7 +462,7 @@ function Engine(
             ds = AnviLLM.DraftState(head, device(); nctx = ctx, chunk, cache_k, cache_v)
             drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, mtp_max = draft_max, lookup), nspec)
         elseif loop_draft
-            # The drafter's view of the state is released with the other views.
+            # The drafter's view of the state is the state of one loop, released with the other views.
             loop_head = AnviLLM.LoopDraft(model, state; nmax = nspec)
             push!(views, loop_head.st)
             drafting = Drafting(nothing, AnviLLM.Speculator(model, loop_head, state; nmax = nspec, draft_max, lookup), nspec)
@@ -472,9 +472,10 @@ function Engine(
         models, states, drafts = Model[], ModelState[], Union{Nothing, Drafting}[]
         # Made after the speculator of `loops_max` has grown the state's trails, which the views share.
         for k in 1:(something(loops_max, 1) - 1)
-            mk = AnviLLM.with_loops(model, k)
-            sk = AnviLLM.loop_state(state, model, mk)
-            push!(views, sk)
+            shared = loop_draft && k == 1
+            mk = shared ? loop_head.model : AnviLLM.with_loops(model, k)
+            sk = shared ? loop_head.st : AnviLLM.loop_state(state, model, mk)
+            shared || push!(views, sk)
             # A count of one loop is the loop draft's own: it drafts only from a lookup.
             dk = if isnothing(drafting) || loop_draft && isnothing(lookup) && k == 1
                 nothing

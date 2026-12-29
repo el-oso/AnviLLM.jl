@@ -1880,7 +1880,7 @@ end
         # Override files: the keys of a dory2 model reach its entry and its layout; on another model they are an error.
         g.metadata["tokenizer.ggml.tokens"] = fill("t", 512)
         g.metadata["tokenizer.chat_template"] = "{{ messages }}"
-        for name in ("D", "E", "F", "G", "L", "P", "R", "S")
+        for name in ("D", "E", "F", "G", "L", "P", "R", "S", "U")
             AnviLLM.write_synthetic_gguf(joinpath(dir, "$name.gguf"), g)
         end
         write_toml(joinpath(dir, "D.anvillm.toml"), Dict("loops" => 2, "loops_max" => 4, "loop_kv" => "per_loop"))
@@ -1893,6 +1893,7 @@ end
         # `draft-loop` needs no draft file: `draft_max` is its drafts per step, and last_loop refuses it too.
         write_toml(joinpath(dir, "R.anvillm.toml"), Dict("loop_kv" => "per_loop", "spec_type" => "draft-loop", "draft_max" => 3))
         write_toml(joinpath(dir, "S.anvillm.toml"), Dict("loop_kv" => "last_loop", "spec_type" => "draft-loop"))
+        write_toml(joinpath(dir, "U.anvillm.toml"), Dict("loop_kv" => "per_loop", "loops" => 1, "loops_max" => 1, "spec_type" => "draft-loop"))
         qwen_file(joinpath(dir, "T.gguf"))
         write_toml(joinpath(dir, "T.anvillm.toml"), Dict("spec_type" => "draft-loop"))
         # A file whose metadata asks for input mixing but which lacks its tensors is skipped, naming the tensor.
@@ -1920,6 +1921,7 @@ end
         @test r.layout == S.memory_layout(g; draft_max = 3, head = false, r.loops_max, loop_kv = :per_loop)
         @test entries["S"].error == "speculative decoding needs --loop-kv per_loop for dory2"
         @test occursin("spec_type draft-loop applies to dory2 models; the architecture of", entries["T"].error)
+        @test entries["U"].error == "--spec-type draft-loop drafts with one loop and needs loops_max of at least 2, not 1"
         # The host budget does not count --cache-ram for a last_loop model (E), which keeps no prompt cache.
         small = Dict(e.id => e.error for e in S.discover_models(dir; log = devnull, host_budget_mib = 4096))
         @test isnothing(small["E"]) && occursin("over host_budget_mib = 4096", small["D"])
@@ -2276,7 +2278,7 @@ end
     close(e)
 end
 
-@testitem "draft-loop decodes each count above one loop with the model's own drafts and replies as an engine without it" setup = [Dory2Engine] begin
+@testitem "draft-loop decodes each count above one loop with the model's own drafts, alone and after a lookup, and replies as an engine without it" setup = [Dory2Engine, RouterFiles] begin
     using AnviLLM, AnviLLMServer
     const S = AnviLLMServer
     D = Dory2Engine
@@ -2287,10 +2289,22 @@ end
     @test_throws "speculative decoding needs --loop-kv per_loop for dory2" D.engine(path; loop_draft = true, loop_kv = :last_loop)
     @test_throws "--spec-type draft-loop drafts with one loop and needs loops_max of at least 2, not 1" D.engine(path; loop_draft = true, loops = 1, loops_max = 1, loop_kv = :per_loop)
     @test_throws "draft_max = 8 must be less than chunk = 8" D.engine(path; loop_draft = true, draft_max = 8, loop_kv = :per_loop)
+    qwen = joinpath(dirname(path), "qwen.gguf")
+    RouterFiles.qwen_file(qwen)
+    @test_throws "--spec-type draft-loop applies to dory2 models; the architecture is qwen35" D.engine(qwen; loop_draft = true)
+    # The command line takes --draft-max for the loop draft without --draft: the model's architecture is what it refuses.
+    rc, said_cli = mktemp() do file, io
+        rc = redirect_stderr(() -> S.run_cli(["serve", "--spec-type", "draft-loop", "--draft-max", "2", qwen]), io)
+        flush(io)
+        rc, read(file, String)
+    end
+    @test rc == 2 && occursin("anvillm: --spec-type draft-loop applies to dory2 models; the architecture is qwen35", said_cli)
     plain = D.engine(path; loop_kv = :per_loop)
     e = D.engine(path; loop_draft = true, draft_max = 3, loop_kv = :per_loop)
     # One loop is the drafter's own count: it has no speculator.
     @test isnothing(e.drafts[1]) && all(k -> e.drafts[k].speculator.head isa AnviLLM.LoopDraft, 2:4)
+    # The state of one loop is the drafter's view.
+    @test e.states[1] === e.drafts[4].speculator.head.st && e.models[1] === e.drafts[4].speculator.head.model
     said(e, body) = (r = S.complete(e, body, S.gen_spec(body)).reply; (r.content, r.reasoning))
     for num_loops in 1:4
         # A request for probabilities decodes without drafts, the other with them.
@@ -2300,6 +2314,19 @@ end
         @test said(e, body) == said(plain, body)
     end
     @test all(k -> e.drafts[k].speculator.drafted > 0, 2:4)
+    close(e)
+
+    # With a lookup, a repeated n-gram's continuation is the draft and the one-loop model drafts the other cycles;
+    # one loop drafts from the lookup alone.
+    lookup_options = (; spec_ngram_simple_size_n = 2, spec_ngram_simple_size_m = 4)
+    e = D.engine(path; loop_draft = true, draft_max = 3, lookup = S.spec_lookup("ngram-simple,draft-loop", nothing, lookup_options), loop_kv = :per_loop)
+    @test isnothing(e.drafts[1].speculator.head) && all(k -> e.drafts[k].speculator.head isa AnviLLM.LoopDraft, 2:4)
+    for num_loops in 1:4
+        body = D.request("abcabcabcabc"; num_loops, max_tokens = 12, probs = false)
+        @test said(e, body) == said(plain, body)
+        sp = e.drafts[num_loops].speculator
+        @test sp.lookup_cycles > 0 && (num_loops == 1 ? sp.drafted == sp.lookup_drafted : sp.drafted > sp.lookup_drafted)
+    end
     close(e)
     close(plain)
 end

@@ -314,6 +314,8 @@ function loop_settings(md::AbstractDict, loops, loops_max, loop_kv)
     return loops, loops_max, loop_kv
 end
 
+loop_draft_loops(loops_max) = "--spec-type draft-loop drafts with one loop and needs loops_max of at least 2, not $loops_max"
+
 """
     memory_layout(f; chunk = 512, snapshots = 4, draft = nothing, draft_max = 0, head = draft_max > 0,
                   cache_k = AnviLLM.F16Format(), cache_v = AnviLLM.F16Format(), expert_cache_mib = nothing,
@@ -999,6 +1001,7 @@ function discover_models!(
         # A last_loop dory2 model keeps no checkpoints or prompt cache, so its cache_ram_mib takes no host memory.
         isnothing(err) && (err = host_budget_error(expert_host_mib, loop_kv === :last_loop ? 0 : entry_cache_ram, host_budget_mib, disk_cache_mib(f, expert_static_mib, expert_host_mib, expert_host_mib > 0 || !isnothing(expert_calibration), expert_disk_cache_mib)))
         loop_kv === :last_loop && (lookup_max > 0 || !isnothing(draft) || loop_draft) && (err = something(err, "speculative decoding needs --loop-kv per_loop for dory2"))
+        loop_draft && !isnothing(loops_max) && loops_max < 2 && (err = something(err, loop_draft_loops(loops_max)))
         expert_options = !isnothing(expert_cache_mib) || expert_static_mib > 0 || expert_host_mib > 0 || !isnothing(expert_calibration)
         if expert_options && isnothing(err) && iszero(expert_bytes(f))
             err = "the expert options need a model with expert tensors; $p has none"
