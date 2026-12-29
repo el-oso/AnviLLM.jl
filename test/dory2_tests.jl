@@ -1997,7 +1997,7 @@ end
         release!(st)
         return out
     end
-    # The first `len` values of each recurrent state and of each cache's first `npos` positions.
+    # Every recurrent state, and the first `npos` positions of every cache.
     function state_values(st, m, npos)
         rs = [(Array(r.conv), Array(r.s)) for r in recurrent_states(st, m)]
         kv = [(Array(c.k)[1:(npos * (length(c.k) ÷ c.nslots))], Array(c.v)[1:(npos * (length(c.v) ÷ c.nslots))]) for c in kv_caches(st, m)]

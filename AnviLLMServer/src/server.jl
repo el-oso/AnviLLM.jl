@@ -607,8 +607,9 @@ function serve(
     draft_max = something(draft_max, cli_draft_max(model_path, draft))
     draft, draft_max, spec_type, lookup_options = speculation_options(draft, draft_max, spec_type, lookup_options)
     lookup = spec_lookup(spec_type, draft, lookup_options)
+    loop_draft = !isnothing(spec_type) && AnviLLM.spec_loop_draft(spec_type)
     draft_max = clamp_draft_max(draft, draft_max, "--draft-max (model $(basename(model_path)))")
-    engine = warm!(Engine(model_path; ctx, chunk, alias, draft, draft_max, draft_min, draft_p_min, draft_p_cum, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, expert_disk_cache_mib, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib, loops, loops_max, loop_kv))
+    engine = warm!(Engine(model_path; ctx, chunk, alias, draft, draft_max, loop_draft, draft_min, draft_p_min, draft_p_cum, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, expert_disk_cache_mib, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib, loops, loops_max, loop_kv))
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -733,7 +734,9 @@ options:
   --spec-type T    comma-separated speculative types as llama.cpp: draft-mtp (the --draft head), draft-dflash or
                    draft-dflash2 (the --draft DFlash drafter; only the DFLASH2 variant is supported), ngram-simple,
                    ngram-map-k, ngram-map-k4v, ngram-mod, ngram-cache (drafts copied from the token history;
-                   tried before the drafter, which is optional). Without it --draft runs as its file's type
+                   tried before the drafter, which is optional), draft-loop (a dory2 model's own tokens at one
+                   loop, --draft-max per step, default 2; no --draft file; needs --loop-kv per_loop). Without it
+                   --draft runs as its file's type
   --spec-ngram-simple-size-n N, --spec-ngram-simple-size-m N, --spec-ngram-simple-min-hits N,
   --spec-ngram-map-k-size-n/-size-m/-min-hits N, --spec-ngram-map-k4v-size-n/-size-m/-min-hits N
                    lookup n-gram, draft m-gram and minimum hits (defaults 12, 48, 1)
@@ -1054,7 +1057,9 @@ function run_cli(args::Vector{String})
         draft = get(options, :draft, nothing)
         isnothing(draft) || isfile(draft) || (println(stderr, "anvillm: no such file: $draft"); return 1)
         for (key, flag) in ((:draft_max, "--draft-max"), (:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_p_cum, "--spec-draft-p-cum"), (:draft_sampling, "--spec-draft-sampling"))
-            haskey(options, key) && !(key === :draft_max && iszero(options[key])) && isnothing(draft) && (println(stderr, "anvillm: $flag needs --draft"); return 2)
+            # --draft-max also sets the drafts of --spec-type draft-loop, which has no draft file.
+            loop_max = key === :draft_max && AnviLLM.spec_loop_draft(get(options, :spec_type, ""))
+            haskey(options, key) && !(key === :draft_max && iszero(options[key])) && !loop_max && isnothing(draft) && (println(stderr, "anvillm: $flag needs --draft"); return 2)
         end
         println(stderr, "loading $path")
     else

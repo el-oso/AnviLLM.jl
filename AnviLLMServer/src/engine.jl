@@ -208,7 +208,9 @@ the tokens the state holds runs its prompt from the start, and cached prompts se
 `last_loop` a request's result depends only on its own tokens and the chunk size: the engine runs every prompt from its start
 and reuses no prefix (no held tokens, snapshots, checkpoints or cached prompts), keeps no snapshots, checkpoints or prompt
 cache (`snapshots`, `ctx_checkpoints` and `cache_ram_mib` are taken as 0), and refuses lookup drafting. dory2 has no
-draft head; `draft` is an `ArgumentError`.
+draft head; `draft` is an `ArgumentError`. With `loop_draft` (`--spec-type draft-loop`; `per_loop` and `loops_max` of at
+least 2) a request of more than one loop is decoded speculatively from the model's own tokens at one loop
+(`AnviLLM.LoopDraft`), `draft_max` per step, after any lookup draft; a request of one loop drafts from the lookup only.
 
 With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.cpp's `--rope-scaling` and `--yarn-*`
 options scale it (the model and its draft head). As in llama-server, a `ctx` above the training context
@@ -350,6 +352,7 @@ function Engine(
         expert_calibration::Union{Nothing, AbstractString} = nothing, expert_disk_cache_mib::Integer = AnviLLM.DEFAULT_DISK_CACHE_MIB, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
         ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
         loops::Union{Nothing, Integer} = nothing, loops_max::Union{Nothing, Integer} = nothing, loop_kv::Union{Nothing, Symbol} = nothing,
+        loop_draft::Bool = false,
     )
     draft_max = something(draft_max, cli_draft_max(path, draft))
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
@@ -360,10 +363,11 @@ function Engine(
     isnothing(draft) && (draft_min != 0 || something(draft_p_min, 0) != 0 || something(draft_p_cum, 0) != 0 || draft_sampling !== :greedy) &&
         throw(ArgumentError("draft_min, draft_p_min, draft_p_cum and draft_sampling need a draft file"))
     # The most tokens a step proposes: the head's chain, or the longest lookup draft that fits.
-    nspec = isnothing(lookup) ? draft_max : max(isnothing(draft) ? 0 : draft_max, AnviLLM.lookup_limit(lookup))
-    isnothing(draft) && isnothing(lookup) || nspec < chunk || throw(
+    drafter = !isnothing(draft) || loop_draft
+    nspec = isnothing(lookup) ? draft_max : max(drafter ? draft_max : 0, AnviLLM.lookup_limit(lookup))
+    !drafter && isnothing(lookup) || nspec < chunk || throw(
         ArgumentError(
-            isnothing(lookup) || !isnothing(draft) && nspec == draft_max ? lazy"draft_max = $draft_max must be less than chunk = $chunk" :
+            isnothing(lookup) || drafter && nspec == draft_max ? lazy"draft_max = $draft_max must be less than chunk = $chunk" :
                 lazy"the lookup's longest draft, $nspec tokens, must be less than chunk = $chunk",
         ),
     )
@@ -375,10 +379,13 @@ function Engine(
     md = f.metadata
     loops, loops_max, loop_kv = loop_settings(md, loops, loops_max, loop_kv)
     if !isnothing(loops)
-        loop_kv === :last_loop && !(isnothing(draft) && isnothing(lookup)) && throw(ArgumentError("speculative decoding needs --loop-kv per_loop for dory2"))
+        loop_kv === :last_loop && (drafter || !isnothing(lookup)) && throw(ArgumentError("speculative decoding needs --loop-kv per_loop for dory2"))
         isnothing(draft) || throw(ArgumentError("dory2 has no draft head; n-gram lookup is supported with --loop-kv per_loop"))
+        loop_draft && loops_max < 2 && throw(ArgumentError(lazy"--spec-type draft-loop drafts with one loop and needs loops_max of at least 2, not $loops_max"))
         # Under last_loop no prefix is reused, so snapshots, checkpoints and the prompt cache would only take memory.
         loop_kv === :last_loop && ((snapshots, ctx_checkpoints, cache_ram_mib) = (0, 0, 0))
+    elseif loop_draft
+        throw(ArgumentError("--spec-type draft-loop applies to dory2 models; the architecture is $(md["general.architecture"])"))
     end
     isnothing(draft) || isfile(draft) || throw(ArgumentError("the draft file $draft does not exist"))
     msg = foreign_head_error(f, path, draft, expert_cache_mib)
@@ -392,7 +399,7 @@ function Engine(
     msg = penalty_error(get(sampling_defaults, "repeat_penalty", 1), get(sampling_defaults, "frequency_penalty", 0), get(sampling_defaults, "presence_penalty", 0))
     isnothing(msg) || throw(ArgumentError("the sampling defaults are invalid: $msg"))
     if context_shift
-        isnothing(draft) && isnothing(lookup) || throw(ArgumentError("context shift cannot be used with speculative decoding"))
+        !drafter && isnothing(lookup) || throw(ArgumentError("context shift cannot be used with speculative decoding"))
         reason = shift_unsupported(md, isnothing(fit_ctx) ? ctx : nothing, held_chunk)
         isnothing(reason) || throw(ArgumentError(reason))
     end
@@ -415,7 +422,7 @@ function Engine(
         rethrow()
     end
     progress!(false)
-    head = state = ds = drafting = nothing
+    head = state = ds = drafting = loop_head = nothing
     # The views of loop counts below `loops_max` and their speculators, released before the state they view.
     views, view_drafts = ModelState[], Drafting[]
     try
@@ -434,7 +441,7 @@ function Engine(
             progress!(false)
         end
         if isnothing(fit_ctx)
-            layout = memory_layout(f; chunk = held_chunk, snapshots, draft = own ? nothing : dfile, draft_max = isnothing(draft) && isnothing(lookup) ? 0 : nspec, head = !isnothing(draft), cache_k, cache_v, loops_max, loop_kv)
+            layout = memory_layout(f; chunk = held_chunk, snapshots, draft = own ? nothing : dfile, draft_max = !drafter && isnothing(lookup) ? 0 : nspec, head = !isnothing(draft), cache_k, cache_v, loops_max, loop_kv)
             check_state_fits(layout, ctx, device_free(); margin = MARGIN)
         else
             ctx = slot_ctx(md, Int(fit_ctx()), rope)
@@ -454,6 +461,11 @@ function Engine(
         elseif !isnothing(head)
             ds = AnviLLM.DraftState(head, device(); nctx = ctx, chunk, cache_k, cache_v)
             drafting = Drafting(ds, AnviLLM.Speculator(model, head, state, ds; nmax = nspec, mtp_max = draft_max, lookup), nspec)
+        elseif loop_draft
+            # The drafter's view of the state is released with the other views.
+            loop_head = AnviLLM.LoopDraft(model, state; nmax = nspec)
+            push!(views, loop_head.st)
+            drafting = Drafting(nothing, AnviLLM.Speculator(model, loop_head, state; nmax = nspec, draft_max, lookup), nspec)
         elseif !isnothing(lookup)
             drafting = Drafting(nothing, AnviLLM.Speculator(model, state; nmax = nspec, lookup), nspec)
         end
@@ -463,7 +475,14 @@ function Engine(
             mk = AnviLLM.with_loops(model, k)
             sk = AnviLLM.loop_state(state, model, mk)
             push!(views, sk)
-            dk = isnothing(drafting) ? nothing : Drafting(nothing, AnviLLM.Speculator(mk, sk; nmax = nspec, lookup), nspec)
+            # A count of one loop is the loop draft's own: it drafts only from a lookup.
+            dk = if isnothing(drafting) || loop_draft && isnothing(lookup) && k == 1
+                nothing
+            elseif loop_draft && k > 1
+                Drafting(nothing, AnviLLM.Speculator(mk, loop_head, sk; nmax = nspec, draft_max, lookup), nspec)
+            else
+                Drafting(nothing, AnviLLM.Speculator(mk, sk; nmax = nspec, lookup), nspec)
+            end
             isnothing(dk) || push!(view_drafts, dk)
             push!(models, mk)
             push!(states, sk)
@@ -573,7 +592,8 @@ function Base.close(e::Engine)
         base = last(e.drafts)
         if !isnothing(base)
             isnothing(base.speculator.lookup) || AnviLLM.lookup_close!(base.speculator.lookup)
-            foreach(d -> release!(d.speculator), e.drafts)
+            # A count without a lookup under a loop draft has no speculator.
+            foreach(d -> isnothing(d) || release!(d.speculator), e.drafts)
             isnothing(base.state) || release!(base.state)
             isnothing(base.speculator.head) || release!(base.speculator.head)
         end

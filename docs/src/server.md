@@ -146,7 +146,10 @@ refuses speculative decoding: `--spec-type` or `--draft` with `--loop-kv last_lo
 "speculative decoding needs --loop-kv per_loop for dory2". Under `--models-dir`, a model whose override file combines
 them is logged at startup as not usable, with that message, and every request for it fails with it. `per_loop` does not
 depend on the chunks beyond rounding and keeps snapshots, checkpoints and cached prompts. A dory2 file has no draft head, so `--draft` is refused in either mode; n-gram lookup
-(`--spec-type ngram-*`) works with `per_loop`, with one speculator for each count up to `--loops-max`. A dory2 model
+(`--spec-type ngram-*`) works with `per_loop`, with one speculator for each count up to `--loops-max`.
+`--spec-type draft-loop` (with `per_loop` and `--loops-max` of at least 2) drafts `--draft-max` tokens per step
+(default 2) with the model itself at one loop, for every request of more than one loop; a request of one loop
+drafts from the lookup only. In an override file, `spec_type = "draft-loop"` with `draft_max`. A dory2 model
 cannot use `--context-shift`: its delta product layers' state summarizes the discarded tokens.
 
 The state for `--loops-max` = `K` holds, with `I`, `R` and `O` the attention layers of the input block, the loop and the

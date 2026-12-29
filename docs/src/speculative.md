@@ -135,8 +135,8 @@ sp = Speculator(with_loops(m, 3), head, loop_state(st, m, with_loops(m, 3)); nma
 
 A cycle saves the shared states, runs up to `draft_max` steps of the one-loop model from the last accepted token,
 restores the states and verifies the last token and the drafts in one chunk, as with a draft head. It needs
-`loop_kv = :per_loop` and a target of more than one loop. The drafter has no weights and no state of its own beyond
-the one-loop view's buffers and the saved copy of the states.
+`loop_kv = :per_loop` and a target of more than one loop. The drafter has no weights and no state of its own:
+the one-loop view shares the target's buffers, and the saved copy is slot 0 of the trail the speculator keeps.
 
 ## In the server
 

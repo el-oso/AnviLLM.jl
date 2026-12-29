@@ -949,6 +949,9 @@ function discover_models!(
             spec_type, lookup_options = nothing, (;)
         end
         lookup_max = 0
+        # `draft-loop` drafts without a draft file: `draft_max` (default 2) is its drafts per step.
+        loop_draft = !isnothing(spec_type) && AnviLLM.spec_loop_draft(spec_type)
+        loop_draft && arch != "dory2" && (err = something(err, "spec_type draft-loop applies to dory2 models; the architecture of $p is $arch"))
         if !isnothing(spec_type)
             types, mtp, dflash = AnviLLM.spec_types_from_names(spec_type)
             kind = draft_kind(draft)
@@ -956,7 +959,7 @@ function discover_models!(
                 err = something(err, "spec_type names $(mtp ? "draft-mtp" : "a DFlash drafter"), but $p has no draft $(mtp ? "head" : "file") (set draft in the override file)")
             elseif !(kind === :dflash ? !isnothing(dflash) : mtp)
                 draft = nothing
-                draft_max = 0
+                draft_max = loop_draft ? Int(get(o, "draft_max", 2)) : 0
             else
                 try
                     spec_lookup(spec_type, draft, (;))
@@ -995,7 +998,7 @@ function discover_models!(
         end
         # A last_loop dory2 model keeps no checkpoints or prompt cache, so its cache_ram_mib takes no host memory.
         isnothing(err) && (err = host_budget_error(expert_host_mib, loop_kv === :last_loop ? 0 : entry_cache_ram, host_budget_mib, disk_cache_mib(f, expert_static_mib, expert_host_mib, expert_host_mib > 0 || !isnothing(expert_calibration), expert_disk_cache_mib)))
-        loop_kv === :last_loop && (lookup_max > 0 || !isnothing(draft)) && (err = something(err, "speculative decoding needs --loop-kv per_loop for dory2"))
+        loop_kv === :last_loop && (lookup_max > 0 || !isnothing(draft) || loop_draft) && (err = something(err, "speculative decoding needs --loop-kv per_loop for dory2"))
         expert_options = !isnothing(expert_cache_mib) || expert_static_mib > 0 || expert_host_mib > 0 || !isnothing(expert_calibration)
         if expert_options && isnothing(err) && iszero(expert_bytes(f))
             err = "the expert options need a model with expert tensors; $p has none"
@@ -1289,7 +1292,7 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
     end
     return warm!(
         Engine(
-            e.path; ctx, chunk, alias = e.id, lookup, draft = e.draft, draft_max = max(e.draft_max, 1), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
+            e.path; ctx, chunk, alias = e.id, lookup, draft = e.draft, draft_max = max(e.draft_max, 1), loop_draft = !isnothing(e.spec_type) && AnviLLM.spec_loop_draft(e.spec_type), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
             e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.expert_static_mib, e.expert_host_mib, e.expert_calibration, e.expert_disk_cache_mib, e.rope,
             e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib, e.loops, e.loops_max, e.loop_kv, e.draft_options...,
         )
