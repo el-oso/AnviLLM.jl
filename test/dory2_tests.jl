@@ -2083,7 +2083,8 @@ end
     # - the recurrent states after that step (each GDP layer's S per value head and conv): within 2 times the Float32
     #   pass's own relative state error, taken as the largest over the layers up to the state's (`state_ratio`).
     # The caches have no Float64 counterpart here; the step's attention reads every position of them.
-    f = read_gguf(A.dory2_synthetic(seed = 6))
+    # With this seed and prompt each count keeps some drafts and rejects others.
+    f = read_gguf(A.dory2_synthetic(seed = 3))
     p = A.dory2_params(f.metadata)
     order = A.dory2_conv_order(p)
     prompt = mod.(37 .* (0:15) .+ 5, 512)

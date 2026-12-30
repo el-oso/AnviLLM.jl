@@ -2322,7 +2322,7 @@ end
     e = D.engine(path; loop_draft = true, draft_max = 3, lookup = S.spec_lookup("ngram-simple,draft-loop", nothing, lookup_options), loop_kv = :per_loop)
     @test isnothing(e.drafts[1].speculator.head) && all(k -> e.drafts[k].speculator.head isa AnviLLM.LoopDraft, 2:4)
     for num_loops in 1:4
-        body = D.request("abcabcabcabc"; num_loops, max_tokens = 12, probs = false)
+        body = D.request("abababababababab"; num_loops, max_tokens = 40, probs = false)
         @test said(e, body) == said(plain, body)
         sp = e.drafts[num_loops].speculator
         @test sp.lookup_cycles > 0 && (num_loops == 1 ? sp.drafted == sp.lookup_drafted : sp.drafted > sp.lookup_drafted)
