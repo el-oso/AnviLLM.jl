@@ -2044,11 +2044,14 @@ end
     cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -t 2 --project=$(Base.active_project()) $script`, "GPU_MAX_HW_QUEUES" => "1")
     ok = success(pipeline(cmd; stdout = out, stderr = err))
     @test ok
-    ok || return println(String(take!(err)))
-    verdict, misses = split(String(take!(out)))
-    @test verdict == "equal"
-    # Decode steps demanded uploads, so the recorded steps waited for the upload task's stream.
-    @test parse(Int, misses) > 0
+    if ok
+        verdict, misses = split(String(take!(out)))
+        @test verdict == "equal"
+        # Decode steps demanded uploads, so the recorded steps waited for the upload task's stream.
+        @test parse(Int, misses) > 0
+    else
+        println(String(take!(err)))
+    end
 end
 
 @testitem "offloaded nemochonk issues predicted uploads and predicts some experts right" setup = [Dev, TierSetup] skip = (Threads.nthreads() < 2 || get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu") begin

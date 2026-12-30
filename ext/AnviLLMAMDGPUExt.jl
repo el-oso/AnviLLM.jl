@@ -344,8 +344,9 @@ end
 
 # ROCclr, the runtime under HIP on Linux, maps the streams of each priority onto at most GPU_MAX_HW_QUEUES hardware
 # queues (4 by default) and shares the least-loaded one beyond that, but gives each stream made with a CU mask a queue
-# outside that pool (`Device::acquireQueue` in rocclr/device/rocm/rocdevice.cpp); HIP itself promises neither. The upload task's
-# stream is one (every CU in the mask), so no recorded step that waits for its uploads is queued ahead of them.
+# outside that pool (`Device::acquireQueue` in rocclr/device/rocm/rocdevice.cpp); HIP itself promises neither. The
+# upload task's stream is one (every CU in the mask), so no recorded step that waits for its uploads is queued ahead
+# of them.
 const UPLOAD_CU_MASK = fill(typemax(UInt32), 8)
 function destroy_stream!(s::HIP.HIPStream)
     _, mine = @atomicreplace s.valid true => false
