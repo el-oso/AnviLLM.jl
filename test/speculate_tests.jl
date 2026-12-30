@@ -93,6 +93,20 @@ end
     @test_throws "y has" matvec_cols!(devzeros(Float32, 1), w, devzeros(Float32, 512), 2)
 end
 
+@testitem "Q8_0: matvec_cols! at a 6656-wide weight of 8192 rows spills no registers on AMDGPU" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AnviLLM, AMDGPU
+    # With 8192 rows each lane walks 26 chunks of a row; a fully unrolled walk takes every VGPR and spills.
+    fmt = Q8_0Format()
+    K, M = 6656, 8192
+    w = QWeight(devzeros(AnviLLM.weight_eltype(fmt), M * (K ÷ 32) * block_bytes(fmt) ÷ sizeof(AnviLLM.weight_eltype(fmt))), fmt, K, M)
+    for T in (2, 8)
+        x, y = devzeros(Float32, T * K), devzeros(Float32, T * M)
+        io = IOBuffer()
+        AMDGPU.@device_code_gcn io = io matvec_cols!(y, w, x, T)
+        @test occursin(r"; ScratchSize: 0\n", String(take!(io)))
+    end
+end
+
 @testitem "cols_project! over 1 to SHORT_MAX columns: each column within rounding of its Float64 product, the rest of a strided y untouched" setup = [Dev] begin
     using AnviLLM, Random
 

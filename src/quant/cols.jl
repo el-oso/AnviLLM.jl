@@ -88,12 +88,12 @@ end
     return sums_apart(fmt) ? map((a, p) -> map(+, a, p), acc, part) : part
 end
 
-# Whether `col_dots` keeps its loop over chunks rolled. LLVM unrolls FQ4_G256's fully, which on the R9700
-# takes 256 VGPRs and spills (31 KB of scratch at K = 6656, T = 8: 14 ms instead of 0.4, and 43 s to compile).
-# Rolled, Q8_0 spills no longer either, but BF16 and IQ3_S at T = 8 are 1.7-2.2 times slower, so the
+# Whether `col_dots` keeps its loop over chunks rolled. LLVM unrolls FQ4_G256's and Q8_0's fully, which on the
+# R9700 takes 256 VGPRs and spills (at K = 6656, T = 8: FQ4 31 KB of scratch, 14 ms instead of 0.4 and 43 s to
+# compile; Q8_0 20 KB, 13.3 ms instead of 0.69). Rolled, BF16 and IQ3_S at T = 8 are 1.7-2.2 times slower, so the
 # formats that keep it rolled are listed one by one. The order of every sum is the same either way.
 rolled_chunks(fmt) = false
-rolled_chunks(::FQ4_G256Format) = true
+rolled_chunks(::Union{FQ4_G256Format, Q8_0Format}) = true
 
 @inline function col_rep(fmt, w, xp, rows, r0, M, NSB, K, lane, L, acc)
     lane < L || return acc
