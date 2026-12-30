@@ -2020,6 +2020,7 @@ end
             st = ModelState(m, ROCArray; nctx = 256, chunk = 16)
             prefill!(st, m, Int32.(mod.(7 .* (1:40) .+ 3, 500)))
             greedy!(st)
+            isnothing(m.offload) || reset_offload_stats!(m)
             h = UInt[]
             for p in 40:55
                 forward!(st, m, p)
@@ -2042,8 +2043,8 @@ end
     out, err = IOBuffer(), IOBuffer()
     cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -t 2 --project=$(Base.active_project()) $script`, "GPU_MAX_HW_QUEUES" => "1")
     ok = success(pipeline(cmd; stdout = out, stderr = err))
-    ok || println(String(take!(err)))
     @test ok
+    ok || return println(String(take!(err)))
     verdict, misses = split(String(take!(out)))
     @test verdict == "equal"
     # Decode steps demanded uploads, so the recorded steps waited for the upload task's stream.
