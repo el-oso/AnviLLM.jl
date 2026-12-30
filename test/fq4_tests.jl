@@ -84,7 +84,8 @@ end
     # sums are added: at most K + 1 roundings on any term's path, |y - ref| <= γ(K + 1) Σ |w x|.
     # A routed output adds the product with the routing weight and nu - 1 sums: γ(K + 1 + nu).
     # These depths assume `muladd` fuses into one rounding; unfused, the product of each term
-    # with x rounds too, one more on every path: γ(K + 2), and γ(K + 2 + nu) routed.
+    # with x rounds too, one more on every path: γ(K + 2), and γ(K + 2 + nu) routed. A backend
+    # may or may not fuse, so the checks use the unfused bounds, which hold either way.
     rng = MersenneTwister(4402)
     # One slot (8 lanes, two rows a lane) at Glimmer's widths and a few rows, and expert
     # gathers of 3 slots (32 lanes, one row) with a shared and with per-slot activations.
@@ -98,7 +99,7 @@ end
         got = Array(y)
         bad = count(Iterators.product(1:nu, 0:(M - 1))) do (s, r)
             ref, mag = fq4_dot(raw, Int(ids[s]) * M + r, K, xs(s))
-            abs(got[(s - 1) * M + r + 1] - ref) > γ(K + 1) * mag
+            abs(got[(s - 1) * M + r + 1] - ref) > γ(K + 2) * mag
         end
         @test iszero(bad)
 
@@ -111,7 +112,7 @@ end
             i = (s - 1) * M + r + 1
             r1, m1 = fq4_dot(raw, Int(ids[s]) * M + r, K, xs(s))
             r2, m2 = fq4_dot(raw2, Int(ids[s]) * M + r, K, xs(s))
-            abs(g1[i] - r1) > γ(K + 1) * m1 || abs(g2[i] - r2) > γ(K + 1) * m2
+            abs(g1[i] - r1) > γ(K + 2) * m1 || abs(g2[i] - r2) > γ(K + 2) * m2
         end
         @test iszero(bad2)
 
@@ -124,7 +125,7 @@ end
             terms = [fq4_dot(raw, Int(ids[s]) * M + r, K, xs(s)) for s in 1:nu]
             ref = sum(rw[s] * terms[s][1] for s in 1:nu)
             mag = sum(rw[s] * terms[s][2] for s in 1:nu)
-            abs(gr[r + 1] - ref) > γ(K + 1 + nu) * mag
+            abs(gr[r + 1] - ref) > γ(K + 2 + nu) * mag
         end
         @test iszero(bad3)
     end
@@ -136,7 +137,7 @@ end
     # the columns are added by fused multiply-adds and the sums of chunks and lanes added: at
     # most K roundings on any term's path, |y - ref| <= γ(K) Σ |w x| per column.
     # This assumes `muladd` fuses; unfused, the value and its product with x round apart, one
-    # more on every path: γ(K + 1).
+    # more on every path: γ(K + 1), the bound checked, which holds either way.
     rng = MersenneTwister(4403)
     for (K, M) in ((6656, 70), (256, 9), (2048, 300))
         raw = fq4_blocks(rng, M * (K ÷ 256))
@@ -149,7 +150,7 @@ end
             got = Array(y)
             bad = count(Iterators.product(1:T, 0:(M - 1))) do (t, r)
                 ref, mag = fq4_dot(raw, r, K, Float64.(x[((t - 1) * K + 1):(t * K)]))
-                abs(got[(t - 1) * ldy + yoff + r + 1] - ref) > γ(K) * mag
+                abs(got[(t - 1) * ldy + yoff + r + 1] - ref) > γ(K + 1) * mag
             end
             @test iszero(bad)
         end
@@ -184,7 +185,7 @@ end
     # products, both evaluated in Float64 (whose own rounding adds 2γ₆₄(n) Σ |terms|). A
     # backend without the tiles runs the matvec once per column, within γ(K + 1) Σ |w x|.
     # The tile products of Float16 parts are exact in Float32 whether or not they fuse; the
-    # matvec's γ(K + 1) assumes `muladd` fuses, and is γ(K + 2) unfused.
+    # matvec's γ(K + 1) assumes `muladd` fuses, and is γ(K + 2) unfused, the bound checked.
     parts_of(v, P) = (h = Float16(v); P == 1 ? (Float64(h),) : (Float64(h), Float64(Float16(v - Float32(h)))))
     γ64(n) = n * (eps(Float64) / 2) / (1 - n * (eps(Float64) / 2))
     function tile_bound(w32, x, P, ref)
@@ -209,7 +210,7 @@ end
             v64, v32 = rows[r + 1]
             xt = x[(t * K + 1):((t + 1) * K)]
             ref = sum(v64 .* xt)
-            bound = tiles ? tile_bound(v32, xt, P, ref) : γ(K + 1) * sum(abs.(v64 .* xt))
+            bound = tiles ? tile_bound(v32, xt, P, ref) : γ(K + 2) * sum(abs.(v64 .* xt))
             abs(got[t * M + r + 1] - ref) > bound
         end
         @test iszero(bad)
@@ -297,7 +298,8 @@ end
     @test !A.few_format(FQ4) && !A.has_few(DEV_BACKEND, FQ4) && !A.has_int8_matmul(FQ4, DEV_BACKEND) && !A.host_decodable(FQ4)
     @test all(T -> A.product_route(w, T, DEV_BACKEND) === (T <= A.COLS_MAX ? :cols : :tile), 1:A.SHORT_MAX)
 
-    # `prefer = :few` falls back to the column path, within `matvec_cols!`'s γ(K) Σ |w x| of the Float64 product.
+    # `prefer = :few` falls back to the column path, within `matvec_cols!`'s γ(K + 1) Σ |w x| of the Float64 product
+    # (unfused; γ(K) where `muladd` fuses).
     for T in (3, A.COLS_MAX)
         @test A.resolve_route(w, T, DEV_BACKEND, :few) === :cols
         x = randn(rng, Float32, T * K)
@@ -306,7 +308,7 @@ end
         got = Array(y)
         bad = count(Iterators.product(1:T, 0:(M - 1))) do (t, r)
             ref, mag = fq4_dot(raw, r, K, Float64.(x[((t - 1) * K + 1):(t * K)]))
-            abs(got[(t - 1) * M + r + 1] - ref) > γ(K) * mag
+            abs(got[(t - 1) * M + r + 1] - ref) > γ(K + 1) * mag
         end
         @test iszero(bad)
     end
