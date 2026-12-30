@@ -156,6 +156,20 @@ end
     end
 end
 
+@testitem "FQ4_G256: matvec_cols! at a 6656-wide weight of 8192 rows spills no registers on AMDGPU" setup = [FQ4, Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
+    using AMDGPU
+    # With 8192 rows each lane walks 26 chunks of a row; a fully unrolled walk takes every VGPR and spills.
+    rng = MersenneTwister(4408)
+    K, M = 6656, 8192
+    w = QWeight(devweights(fq4_blocks(rng, M * (K ÷ 256))), FQ4, K, M)
+    for T in (2, 8)
+        x, y = DevArray(randn(rng, Float32, T * K)), devzeros(Float32, T * M)
+        io = IOBuffer()
+        AMDGPU.@device_code_gcn io = io matvec_cols!(y, w, x, T)
+        @test occursin(r"; ScratchSize: 0\n", String(take!(io)))
+    end
+end
+
 @testitem "FQ4_G256: matmul! within rounding of a Float64 product; the tile path's packing order" setup = [FQ4, Dev] begin
     using KernelAbstractions
 

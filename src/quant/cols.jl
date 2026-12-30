@@ -88,18 +88,33 @@ end
     return sums_apart(fmt) ? map((a, p) -> map(+, a, p), acc, part) : part
 end
 
+# Whether `col_dots` keeps its loop over chunks rolled. LLVM unrolls FQ4_G256's fully, which on the R9700
+# takes 256 VGPRs and spills (31 KB of scratch at K = 6656, T = 8: 14 ms instead of 0.4, and 43 s to compile).
+# Rolled, Q8_0 spills no longer either, but BF16 and IQ3_S at T = 8 are 1.7-2.2 times slower, so the
+# formats that keep it rolled are listed one by one. The order of every sum is the same either way.
+rolled_chunks(fmt) = false
+rolled_chunks(::FQ4_G256Format) = true
+
+@inline function col_rep(fmt, w, xp, rows, r0, M, NSB, K, lane, L, acc)
+    lane < L || return acc
+    j, xbase = chunk_at(fmt, 0, r0, M, NSB, 0, 0, lane)[2:3]
+    cur = map(r -> chunk_fetch(fmt, w, chunk_at(fmt, 0, r, M, NSB, 0, 0, lane)[1], j), rows)
+    return chunk_dots(fmt, cur, xp, xbase, K, acc)
+end
+
 # Rows `r0 .+ (0:R-1)`'s dot products with `T` activation vectors. A lane fetches a chunk of
 # each row only when it multiplies it: holding the next chunks too leaves too few registers.
 @inline function col_dots(fmt::AbstractQuantFormat, w, x, r0, M, NSB, K, ::Val{R}, ::Val{T}, plane, Lphys, L, nreps) where {R, T}
     xp = reinterpret(Core.LLVMPtr{Float32, 1}, pointer(x))
     rows = ntuple(i -> min(r0 + i - 1, M - 1), Val(R))
     acc = ntuple(_ -> ntuple(_ -> 0.0f0, Val(T)), Val(R))
-    for rep in 0:(nreps - 1)
-        lane = plane + rep * Lphys
-        if lane < L
-            j, xbase = chunk_at(fmt, 0, r0, M, NSB, 0, 0, lane)[2:3]
-            cur = map(r -> chunk_fetch(fmt, w, chunk_at(fmt, 0, r, M, NSB, 0, 0, lane)[1], j), rows)
-            acc = chunk_dots(fmt, cur, xp, xbase, K, acc)
+    if rolled_chunks(fmt)
+        KernelAbstractions.Extras.@unroll 1 for rep in 0:(nreps - 1)
+            acc = col_rep(fmt, w, xp, rows, r0, M, NSB, K, plane + rep * Lphys, L, acc)
+        end
+    else
+        for rep in 0:(nreps - 1)
+            acc = col_rep(fmt, w, xp, rows, r0, M, NSB, K, plane + rep * Lphys, L, acc)
         end
     end
     return acc
