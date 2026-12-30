@@ -42,11 +42,14 @@ function event_done end
 function event_destroy! end
 # Frees a vector `host_alloc` returned.
 function host_free end
-# Gives the calling task a stream that shares no hardware queue with the streams of other tasks. The upload task
-# needs one: a recorded step waits on the device for its uploads, and work queued behind that step on a shared
-# queue never runs.
+# Gives the calling task a stream that shares no hardware queue with the streams of other tasks, and returns it for
+# `release_upload_stream!`. The upload task needs one: a recorded step waits on the device for its uploads, and work
+# queued behind that step on a shared queue never runs. The default keeps the task's stream and returns `nothing`,
+# which is right only for a backend whose streams never share a hardware queue.
 function upload_stream! end
-upload_stream!(::KernelAbstractions.Backend) = nothing
+upload_stream!(backend) = nothing
+function release_upload_stream! end
+release_upload_stream!(backend, ::Nothing) = nothing
 # Makes `nbytes` bytes of pageable host memory at `ptr` (a mapped file) readable by device copies in
 # place, without a bounce through a staging buffer; `host_unregister!` undoes it.
 function host_register! end
@@ -379,7 +382,7 @@ check_upload_progress(p::UploadProgress) =
 # them in place. The events are destroyed when the task ends having finished every upload; after a
 # failure they are left alone, since copies recorded before them may still be running.
 function upload_loop(u::Uploader, backend)
-    upload_stream!(backend)
+    stream = upload_stream!(backend)
     events = [event_create(backend) for _ in 1:MAX_INFLIGHT]
     inflight = Tuple{Any, Int, Int, Int, Bool, Int, Int, Int}[]
     p = UploadProgress(0, 0, time_ns())
@@ -409,6 +412,7 @@ function upload_loop(u::Uploader, backend)
         push!(inflight, (pool, r.slot, r.key, r.staging, r.demand, r.t_submit, r.t_handoff, r.pread_ns))
     end
     foreach(ev -> event_destroy!(backend, ev), events)
+    release_upload_stream!(backend, stream)
     return nothing
 end
 

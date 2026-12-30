@@ -342,23 +342,27 @@ function AnviLLM.capture_abort!(::ROCBackend)
     return nothing
 end
 
-# HIP maps the streams of each priority onto at most GPU_MAX_HW_QUEUES hardware queues (4 by default) and shares
-# them beyond that, but never shares the queue of a stream made with a CU mask. The upload task's stream is one
-# (every CU in the mask), so no recorded step that waits for its uploads is queued ahead of them. The stream is
-# destroyed when the task that holds it is collected.
+# ROCclr, the runtime under HIP on Linux, maps the streams of each priority onto at most GPU_MAX_HW_QUEUES hardware
+# queues (4 by default) and shares the least-loaded one beyond that, but gives each stream made with a CU mask a queue
+# outside that pool (`Device::acquireQueue` in rocclr/device/rocm/rocdevice.cpp); HIP itself promises neither. The upload task's
+# stream is one (every CU in the mask), so no recorded step that waits for its uploads is queued ahead of them.
 const UPLOAD_CU_MASK = fill(typemax(UInt32), 8)
+function destroy_stream!(s::HIP.HIPStream)
+    _, mine = @atomicreplace s.valid true => false
+    mine && AMDGPU.context!(() -> HIP.hipStreamDestroy(s.stream), s.ctx)
+    return nothing
+end
 function AnviLLM.upload_stream!(::ROCBackend)
     ref = Ref{HIP.hipStream_t}()
     HIP.hipExtStreamCreateWithCUMask(ref, UInt32(length(UPLOAD_CU_MASK)), UPLOAD_CU_MASK)
     dev = AMDGPU.device()
     s = HIP.HIPStream(ref[], :normal, dev, HIP.HIPContext(dev), true, 0)
-    finalizer(s) do s
-        @atomic s.valid = false
-        AMDGPU.context!(() -> HIP.hipStreamDestroy(s.stream), s.ctx)
-    end
+    # A task that fails keeps its stream until the task is collected.
+    finalizer(destroy_stream!, s)
     AMDGPU.stream!(s)
-    return nothing
+    return s
 end
+AnviLLM.release_upload_stream!(::ROCBackend, s::HIP.HIPStream) = destroy_stream!(s)
 
 # A new task starts on the default device; this one takes the caller's.
 function AnviLLM.spawn_on_device(f, ::ROCBackend)

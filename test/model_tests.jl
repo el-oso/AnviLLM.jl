@@ -2534,6 +2534,9 @@ end
     AnviLLM.event_create(::FakeBackend) = (ev = FakeEvent(false, 0); push!(EVENTS, ev); ev)
     AnviLLM.event_record!(::FakeBackend, ev::FakeEvent) = (ev.records += 1; ev.done = false; nothing)
     AnviLLM.event_done(::FakeBackend, ev::FakeEvent) = ev.done
+    const RELEASED = Any[]
+    AnviLLM.upload_stream!(::FakeBackend) = :upload_stream
+    AnviLLM.release_upload_stream!(::FakeBackend, s) = (push!(RELEASED, s); nothing)
     AnviLLM.event_destroy!(::FakeBackend, ev::FakeEvent) = nothing
     AnviLLM.copy_to_device_async!(d::FakeDevice, offset::Integer, src::Ptr, nbytes::Integer) = (Threads.atomic_add!(d.copies, 1); nothing)
 
@@ -2580,6 +2583,7 @@ end
     @test all(==(0), pool.pending[1:nreq])
     AnviLLM.close_uploader!(u)
     @test istaskdone(u.task) && !istaskfailed(u.task)
+    @test RELEASED == [:upload_stream]
 end
 
 @testitem "upload task: uploads fetched ahead stay AHEAD_INFLIGHT deep, and a demanded one is started at once" skip = Threads.nthreads() < 2 begin
