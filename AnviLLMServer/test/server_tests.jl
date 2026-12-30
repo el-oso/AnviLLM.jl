@@ -2330,3 +2330,60 @@ end
     close(e)
     close(plain)
 end
+
+@testitem "Mistral's [THINK] reasoning is split from content as llama.cpp does" begin
+    using AnviLLMServer
+    const S = AnviLLMServer
+    none = Dict{String, Any}()
+    mistral = S.MistralReply()
+
+    # The format is found from the chat template, as llama.cpp's ministral3 handler is.
+    source = read(joinpath(@__DIR__, "chat_templates", "nemochonk.jinja"), String)
+    @test S.reply_format(source) isa S.MistralReply
+    @test S.reply_format(source, S.ChatTemplate(source)) isa S.MistralReply
+    @test S.reasoning_effort_levels(S.ChatTemplate(source))[1] == ["low", "high", "max"]
+    @test S.reply_format(replace(source, "[ARGS]" => "[ARGUMENTS]")) isa S.PlainReply
+    @test S.reply_format(source * "[CALL_ID]") isa S.PlainReply
+    @test S.reply_format(replace(source, "[SYSTEM_PROMPT]" => "[SYS]")) isa S.PlainReply
+
+    # The template writes no generation prompt: the model opens its own block.
+    r = S.parse_reply(mistral, "", "[THINK]I should write code.[/THINK]```julia\nf() = 1\n```", none, false)
+    @test (r.reasoning, r.content) == ("I should write code.", "```julia\nf() = 1\n```")
+    # Whitespace after the closing tag is dropped; whitespace inside the reasoning is kept.
+    r = S.parse_reply(mistral, "", "[THINK] a\nb\n[/THINK]\n\n  Answer.\n", none, false)
+    @test (r.reasoning, r.content) == (" a\nb\n", "Answer.\n")
+    # No block: the whole text is content, without its leading whitespace.
+    r = S.parse_reply(mistral, "", "\n Hello [THINK]x", none, false)
+    @test (r.reasoning, r.content) == ("", "Hello [THINK]x")
+    # A whitespace-only block is no reasoning.
+    r = S.parse_reply(mistral, "", "[THINK]\n[/THINK]Hi", none, false)
+    @test (r.reasoning, r.content) == ("", "Hi")
+    # A call that opens before the block closes ends the reasoning and is left in the content.
+    r = S.parse_reply(mistral, "", "[THINK]call it[TOOL_CALLS]f[ARGS]{}", none, false)
+    @test (r.reasoning, r.content) == ("call it", "[TOOL_CALLS]f[ARGS]{}")
+    # A reply cut off inside the reasoning has reasoning and no content.
+    r = S.parse_reply(mistral, "", "[THINK]still thinking", none, false)
+    @test (r.reasoning, r.content) == ("still thinking", "")
+    # A generation prompt that opened the block continues it.
+    r = S.parse_reply(mistral, "[THINK]", "so far[/THINK]done", none, false)
+    @test (r.reasoning, r.content) == ("so far", "done")
+
+    # Streaming: a longer text only extends the results, and nothing of a tag leaks.
+    full = "[THINK]plan\nit[/THINK]\n```julia\nx = 1\n```"
+    function grows(text)
+        prev = S.parse_reply(mistral, "", "", none, true)
+        for k in 1:ncodeunits(text)
+            cur = S.parse_reply(mistral, "", text[1:thisind(text, k)], none, true)
+            @test startswith(cur.reasoning, prev.reasoning) && startswith(cur.content, prev.content)
+            @test !occursin("[", cur.reasoning) && !occursin("THINK]", cur.content)
+            prev = cur
+        end
+        return prev
+    end
+    prev = grows(full)
+    @test (prev.reasoning, prev.content) == ("plan\nit", "```julia\nx = 1\n```")
+    @test S.parse_reply(mistral, "", "[THI", none, true).content == ""
+    @test S.parse_reply(mistral, "", "ab[/THI", none, true).content == "ab[/THI"
+    @test S.parse_reply(mistral, "", "[THINK]ab[/THI", none, true).reasoning == "ab"
+    @test S.parse_reply(mistral, "", "[THINK]ab[/THI", none, false).reasoning == "ab[/THI"
+end

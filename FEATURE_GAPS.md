@@ -105,7 +105,7 @@ The default sampler order (penalties, top-k, top-p, min-p, temperature) runs on 
 
 | Feature | llama.cpp flag/field | AnviLLM status | Evidence | Notes |
 |:--|:--|:--|:--|:--|
-| Reasoning split into `reasoning_content` | `--reasoning-format deepseek` | Has (fixed behavior) | `api.jl:245`, `api.jl:261`, `reply.jl:78-90` | Always separated for Qwen, Gemma, Muse formats; `none` and `deepseek-legacy` modes are not available. |
+| Reasoning split into `reasoning_content` | `--reasoning-format deepseek` | Has (fixed behavior) | `api.jl:245`, `api.jl:261`, `reply.jl:78-90` | Always separated for Qwen, Gemma, Muse and Mistral (`[THINK]`) formats; `none` and `deepseek-legacy` modes are not available. |
 | Anthropic thinking blocks | `/v1/messages` | Has | `api.jl:125`, `api.jl:314`, `api.jl:382` | `signature` is empty. |
 | Reasoning on/off | `-rea`, `enable_thinking` via kwargs | Partial | `chat_template.jl:1865-1900` | `chat_template_kwargs.enable_thinking` and `reasoning_effort: none` set the template variable; no server flag. |
 | Reasoning effort | `--reasoning-effort`, `reasoning_effort` | Partial | `chat_template.jl:1894-1913` | Passed to the template as `reasoning_effort`/`reasoning_strength`. |

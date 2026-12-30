@@ -352,6 +352,9 @@ end
     @test S.thinking_tags(S.GemmaReply()) == ("<|channel>thought", ["<channel|>", "<|tool_call>"])
     # llama-server's reasoning_budget_start_tag and reasoning_budget_end_tags for Muse Glimmer 1.5.
     @test S.thinking_tags(S.MuseReply()) == ("<|start|>assistant to=self<|message|>", ["<|eom|>"])
+    # llama.cpp's ministral3 handler: the block ends at its closing tag or at a tool call.
+    @test S.thinking_tags(S.MistralReply()) == ("[THINK]", ["[/THINK]", "[TOOL_CALLS]"])
+    @test S.reasoning_tags(S.MistralReply()) == ("[THINK]", "[/THINK]")
 end
 
 @testitem "a Muse reasoning budget counts each to=self message, whose start tag spans the generation prompt" setup = [BudgetSetup] begin

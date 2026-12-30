@@ -475,6 +475,10 @@ end
     # Gemma.
     g = S.constraint_grammar(c, S.GemmaReply(), "<|turn>model\n")
     @test accepts(g, json) && accepts(g, "<|channel>thought\nhm<channel|>" * json) && !accepts(g, "<|channel>thought\nhm" * json)
+    # Mistral: the model opens its own block, or none.
+    m = S.constraint_grammar(c, S.MistralReply(), "")
+    @test accepts(m, json) && accepts(m, "[THINK]hm <this>[/THINK]" * json) && accepts(m, "[THINK]hm[/THINK]\n```json\n" * json * "\n```")
+    @test !accepts(m, "hm[/THINK]" * json) && !accepts(m, "[THINK]hm" * json) && !accepts(m, "[THINK]a[/THINK]b[/THINK]" * json)
     # A user grammar is used as written.
     @test S.constraint_grammar(S.Constraint("root ::= \"a\""), S.QwenReply(), "<think>\n") == "root ::= \"a\""
     @test_throws "not supported with this model's reply format" S.constraint_grammar(c, S.MuseReply(), "")

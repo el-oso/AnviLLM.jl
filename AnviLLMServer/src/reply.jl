@@ -6,7 +6,8 @@
 #    `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>`;
 #  - `GemmaReply` (Gemma 4): `<|channel>thought` ... `<channel|>`, then content, then calls
 #    written as `<|tool_call>call:NAME{key:<|"|>text<|"|>,n:1}<tool_call|>`;
-#  - `MuseReply` (Muse Glimmer): see muse_reply.jl.
+#  - `MuseReply` (Muse Glimmer): see muse_reply.jl;
+#  - `MistralReply` (Mistral and Ministral templates): `[THINK]` ... `[/THINK]`, then content.
 #
 # The rules follow llama.cpp's parsers for the same formats. The parsed text is the template's
 # generation prompt followed by the generated text, so a `<think>` the template already wrote
@@ -51,6 +52,13 @@ end
 QwenReply(thinking::Bool) = QwenReply(thinking, false)
 QwenReply() = QwenReply(true)
 struct GemmaReply <: ReplyFormat end
+"""
+    MistralReply()
+
+The reply format of Mistral templates that read `[TOOL_CALLS]` and `[ARGS]`: an optional `[THINK]` ... `[/THINK]` block, then
+content. Tool calls stay in the content.
+"""
+struct MistralReply <: ReplyFormat end
 
 """
     reply_format(template_source) -> ReplyFormat
@@ -62,6 +70,8 @@ function reply_format(src::AbstractString)
     occursin("<atem:function_calls>", src) && occursin("<|eom|>", src) && return MuseReply()
     occursin("'<|tool_call>call:'", src) && return GemmaReply()
     all(m -> occursin(m, src), ("<tool_call>", "<function=", "<parameter=")) && return QwenReply(occursin("<think>", src))
+    # llama.cpp's ministral3 handler: `[CALL_ID]` marks the older Mistral Small templates, which have no reasoning block.
+    all(m -> occursin(m, src), ("[SYSTEM_PROMPT]", "[TOOL_CALLS]", "[ARGS]")) && !occursin("[CALL_ID]", src) && return MistralReply()
     return PlainReply()
 end
 
@@ -120,6 +130,26 @@ function parse_reply(::QwenReply, genprompt, text, tools, partial)
     content, hit = take_until(s, i, starts, partial)
     calls = isnothing(hit) ? ToolCall[] : qwen_calls(s, hit.pos, tools, partial)
     return ParsedReply(reasoning, content, calls)
+end
+
+# --- Mistral --------------------------------------------------------------------------------
+
+# llama.cpp's `common/parsers/ministral3.cpp`: an optional `[THINK]` at the very start, reasoning up to `[/THINK]`
+# (consumed) or `[TOOL_CALLS]` (left for the content), whitespace dropped before the content, and a reasoning
+# of whitespace only dropped.
+function parse_reply(::MistralReply, genprompt, text, tools, partial)
+    s = genprompt * text
+    i = 1
+    reasoning = ""
+    if startswith_at(s, "[THINK]", 1)
+        reasoning, hit = take_until(s, 8, ("[/THINK]", "[TOOL_CALLS]"), partial)
+        all(isspace, reasoning) && (reasoning = "")
+        isnothing(hit) && return ParsedReply(reasoning, "", ToolCall[])
+        i = hit.delimiter == "[/THINK]" ? hit.pos + ncodeunits("[/THINK]") : hit.pos
+    elseif partial && startswith("[THINK]", s)
+        return ParsedReply("", "", ToolCall[]) # the text may still become the opening tag
+    end
+    return ParsedReply(reasoning, slice(s, skip_space(s, i), ncodeunits(s)), ToolCall[])
 end
 
 # Whether a parameter's schema makes its value a string, which is then taken literally
