@@ -55,7 +55,8 @@ struct GemmaReply <: ReplyFormat end
 """
     MistralReply()
 
-The reply format of Mistral templates that read `[TOOL_CALLS]` and `[ARGS]`: an optional `[THINK]` ... `[/THINK]` block, then
+The reply format of Mistral templates that contain `[SYSTEM_PROMPT]`, `[TOOL_CALLS]` and `[ARGS]` but not `[CALL_ID]` (the
+older Mistral Small templates, which are excluded and give plain content): an optional `[THINK]` ... `[/THINK]` block, then
 content. Tool calls stay in the content.
 """
 struct MistralReply <: ReplyFormat end
@@ -143,7 +144,7 @@ function parse_reply(::MistralReply, genprompt, text, tools, partial)
     reasoning = ""
     if startswith_at(s, "[THINK]", 1)
         reasoning, hit = take_until(s, 8, ("[/THINK]", "[TOOL_CALLS]"), partial)
-        all(isspace, reasoning) && (reasoning = "")
+        all(in((' ', '\n', '\r', '\t')), reasoning) && (reasoning = "")
         isnothing(hit) && return ParsedReply(reasoning, "", ToolCall[])
         i = hit.delimiter == "[/THINK]" ? hit.pos + ncodeunits("[/THINK]") : hit.pos
     elseif partial && startswith("[THINK]", s)

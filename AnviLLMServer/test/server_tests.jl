@@ -2332,7 +2332,7 @@ end
 end
 
 @testitem "Mistral's [THINK] reasoning is split from content as llama.cpp does" begin
-    using AnviLLMServer
+    using AnviLLMServer, JSON
     const S = AnviLLMServer
     none = Dict{String, Any}()
     mistral = S.MistralReply()
@@ -2344,6 +2344,7 @@ end
     @test S.reasoning_effort_levels(S.ChatTemplate(source))[1] == ["low", "high", "max"]
     @test S.reply_format(replace(source, "[ARGS]" => "[ARGUMENTS]")) isa S.PlainReply
     @test S.reply_format(source * "[CALL_ID]") isa S.PlainReply
+    @test S.reply_format(replace(source, "[TOOL_CALLS]" => "[CALLS]")) isa S.PlainReply
     @test S.reply_format(replace(source, "[SYSTEM_PROMPT]" => "[SYS]")) isa S.PlainReply
 
     # The template writes no generation prompt: the model opens its own block.
@@ -2361,6 +2362,14 @@ end
     # A call that opens before the block closes ends the reasoning and is left in the content.
     r = S.parse_reply(mistral, "", "[THINK]call it[TOOL_CALLS]f[ARGS]{}", none, false)
     @test (r.reasoning, r.content) == ("call it", "[TOOL_CALLS]f[ARGS]{}")
+    # Whitespace-only means space, newline, carriage return and tab; other Unicode spaces are reasoning.
+    r = S.parse_reply(mistral, "", "[THINK] \n\r\t[/THINK]Hi", none, false)
+    @test (r.reasoning, r.content) == ("", "Hi")
+    r = S.parse_reply(mistral, "", "[THINK]\u00a0[/THINK]Hi", none, false)
+    @test (r.reasoning, r.content) == ("\u00a0", "Hi")
+    # [THINK] opens a block only at the very start of the text.
+    r = S.parse_reply(mistral, "", " [THINK]x[/THINK]y", none, false)
+    @test (r.reasoning, r.content) == ("", "[THINK]x[/THINK]y")
     # A reply cut off inside the reasoning has reasoning and no content.
     r = S.parse_reply(mistral, "", "[THINK]still thinking", none, false)
     @test (r.reasoning, r.content) == ("still thinking", "")
@@ -2386,4 +2395,26 @@ end
     @test S.parse_reply(mistral, "", "ab[/THI", none, true).content == "ab[/THI"
     @test S.parse_reply(mistral, "", "[THINK]ab[/THI", none, true).reasoning == "ab"
     @test S.parse_reply(mistral, "", "[THINK]ab[/THI", none, false).reasoning == "ab[/THI"
+    # Part of the call tag that ends the reasoning is held back too.
+    @test S.parse_reply(mistral, "", "[THINK]ab[TOOL_CALLS", none, true).reasoning == "ab"
+    @test S.parse_reply(mistral, "", "[THINK]ab[TOOL_CALLS", none, false).reasoning == "ab[TOOL_CALLS"
+    # Multibyte text split across chunks is released only whole.
+    bytes = collect(codeunits("[THINK]é€ ok[/THINK]\n😀 x"))
+    for cut in 1:(length(bytes) - 1)
+        d = S.TextDecoder()
+        text = S.decode!(d, bytes[1:cut])
+        early = S.parse_reply(mistral, "", text, none, true)
+        text *= S.decode!(d, bytes[(cut + 1):end])
+        late = S.parse_reply(mistral, "", text, none, true)
+        @test isvalid(early.reasoning) && isvalid(early.content)
+        @test startswith(late.reasoning, early.reasoning) && startswith(late.content, early.content)
+        @test (late.reasoning, late.content) == ("é€ ok", "😀 x")
+    end
+
+    # The template writes no generation prompt, so the reply starts at the text the model generates.
+    template = S.ChatTemplate(source)
+    engine = (; template, format = S.reply_format(source, template), defaults = Dict{String, Any}(), bos = "<s>", eos = "</s>")
+    body = JSON.parse("{\"messages\": [{\"role\": \"user\", \"content\": \"Hi\"}]}")
+    prompt, genprompt = S.render_prompt(engine, body)
+    @test genprompt == "" && endswith(prompt, "[/INST]")
 end
