@@ -2457,5 +2457,28 @@ end
         @test e.override_kv == ["gemma4.context_length" => 8192]
         write_toml(Dict("override_kv" => "gemma4.context_length=integer:8192"))
         @test occursin("unknown type \"integer\"", only(S.discover_models(dir; chunk = 16)).error)
+        # An override of another kind than the file's value is the entry's error.
+        write_toml(Dict("override_kv" => "gemma4.block_count=float:2"))
+        @test occursin("metadata override of gemma4.block_count: the file's value is a UInt32 (int), the override a Float64 (float)", only(S.discover_models(dir; chunk = 16)).error)
+    end
+end
+
+@testitem "--override-kv: a draft in the model file reads the model's overrides" begin
+    using AnviLLMServer, AnviLLM, GGUFForge
+    const S = AnviLLMServer
+
+    mktempdir() do dir
+        p = GGUFForge.write_gguf(joinpath(dir, "m.gguf"), Pair{String, Any}["general.architecture" => "test", "dflash.block_size" => UInt32(16)], Pair{String, AbstractArray}["a" => Float32[1]])
+        other = cp(p, joinpath(dir, "d.gguf"))
+        kv = parse_override_kv("general.architecture=str:dflash,dflash.block_size=int:8")
+        @test S.same_file_overrides(p, p, kv) == kv
+        @test S.same_file_overrides(other, p, kv) == ()
+        @test S.same_file_overrides(nothing, p, kv) == ()
+        @test S.draft_kind(p) === :mtp
+        @test S.draft_kind(p; override_kv = kv) === :dflash
+        @test S.clamp_draft_max(p, 12) == 12
+        @test (@test_logs (:warn, r"does not fit the DFlash drafter's block of 8; using 7") S.clamp_draft_max(p, 12; override_kv = kv)) == 7
+        @test_throws "--spec-type draft-mtp needs an MTP head" S.spec_lookup("draft-mtp", p, (;); override_kv = kv)
+        @test isnothing(S.spec_lookup("draft-mtp", p, (;)))
     end
 end

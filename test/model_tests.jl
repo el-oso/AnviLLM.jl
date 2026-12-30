@@ -2740,6 +2740,31 @@ end
     @test_throws "metadata override \"k=int:1.5\": \"1.5\" is not a valid int" parse_override_kv("k=int:1.5")
     @test_throws "\"yes\" is not a valid bool" parse_override_kv("k=bool:yes")
     @test_throws "\"x\" is not a valid float" parse_override_kv("a.n=int:1,k=float:x")
+    # Fields split as llama.cpp's parse_csv_row: a quoted field holds commas, "" in it is a quote, a quote later in a
+    # field is text.
+    @test parse_override_kv("\"a.s=str:x,y\",b.n=int:2") == ["a.s" => "x,y", "b.n" => 2]
+    @test parse_override_kv("\"a.s=str:say \"\"hi\"\"\"") == ["a.s" => "say \"hi\""]
+    @test parse_override_kv("a.s=str:\"x") == ["a.s" => "\"x"]
+    @test parse_override_kv("a.n=int:1,a.n=int:2") == ["a.n" => 1, "a.n" => 2]
+end
+
+@testitem "apply_override_kv! keeps each key's kind, refuses arrays, and applies the first of a repeated key" begin
+    using AnviLLM
+
+    file() = Dict{String, Any}("a.n" => UInt32(5), "a.f" => 1.0f0, "a.b" => true, "a.s" => "x", "a.arr" => ["t"])
+    md = AnviLLM.apply_override_kv!(file(), parse_override_kv("a.n=int:8192,a.f=float:2,a.b=bool:false,a.s=str:y,new.k=str:z"))
+    @test md == Dict{String, Any}("a.n" => 8192, "a.f" => 2.0, "a.b" => false, "a.s" => "y", "a.arr" => ["t"], "new.k" => "z")
+    @test AnviLLM.apply_override_kv!(file(), parse_override_kv("a.n=int:1,a.n=int:2,new.k=bool:true,new.k=str:w"))["a.n"] == 1
+    @test AnviLLM.apply_override_kv!(file(), parse_override_kv("new.k=bool:true,new.k=str:w"))["new.k"] === true
+    @test_throws "metadata override of a.n: the file's value is a UInt32 (int), the override a Float64 (float)" AnviLLM.apply_override_kv!(file(), parse_override_kv("a.n=float:8192"))
+    @test_throws "metadata override of a.b: the file's value is a Bool (bool), the override a Int64 (int)" AnviLLM.apply_override_kv!(file(), parse_override_kv("a.b=int:1"))
+    @test_throws "metadata override of a.n: the file's value is a UInt32 (int), the override a Bool (bool)" AnviLLM.apply_override_kv!(file(), parse_override_kv("a.n=bool:true"))
+    @test_throws "metadata override of a.f: the file's value is a Float32 (float), the override a String (str)" AnviLLM.apply_override_kv!(file(), parse_override_kv("a.f=str:2"))
+    @test_throws "metadata override of a.arr: the file's value is an array (Vector{String}), which cannot be overridden" AnviLLM.apply_override_kv!(file(), parse_override_kv("a.arr=str:t"))
+    # Nothing is set unless every override can be.
+    md = file()
+    @test_throws "metadata override of a.n" AnviLLM.apply_override_kv!(md, parse_override_kv("a.s=str:y,a.n=float:1"))
+    @test md == file()
 end
 
 @testitem "read_split_gguf's override_kv changes the metadata, and so the tokenizer chosen" begin

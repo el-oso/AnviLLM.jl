@@ -217,8 +217,10 @@ options scale it (the model and its draft head). As in llama-server, a `ctx` abo
 (`AnviLLM.rope_trained_ctx`, which YaRN with a custom scale raises) is capped to it, with a warning.
 
 `override_kv`, `key => value` pairs (`AnviLLM.parse_override_kv`, llama.cpp's `--override-kv`), replaces or adds entries
-of the model file's metadata before the engine reads any of it; the tokenizer, the recipe and the layout all see them.
-A draft in another file keeps its own metadata.
+of the model file's metadata before the engine reads any of it; the tokenizer, the recipe and the layout all see them,
+and so does a draft head in the model file. A draft in another file keeps its own metadata. Each override applied is
+logged. An override of another kind than the file's value (`AnviLLM.apply_override_kv!`) is an `ArgumentError`, where
+llama.cpp warns and keeps the file's value.
 
 The engine remembers the tokens its state holds, and a request whose tokens start with
 some of them continues from there instead of running them again. The caches that hold every
@@ -380,6 +382,9 @@ function Engine(
     keep >= -1 || throw(ArgumentError(lazy"keep = $keep must be at least -1 (-1 keeps the whole prompt)"))
     device() # fails before the file is read when no device package is loaded
     f = AnviLLM.read_split_gguf(path; override_kv)
+    for (k, v) in unique(first, override_kv)
+        @info "metadata override: $k = $(repr(v))"
+    end
     md = f.metadata
     loops, loops_max, loop_kv = loop_settings(md, loops, loops_max, loop_kv)
     if !isnothing(loops)

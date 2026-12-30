@@ -470,18 +470,22 @@ const LOOKUP_INT_FLAGS = (
 )
 
 # The type of the draft file `draft`: `nothing` without one, `:dflash` for a file of architecture `dflash`, else `:mtp`
-# (a path that is not a file is taken for a draft head; loading it reports the problem).
-function draft_kind(draft)
+# (a path that is not a file is taken for a draft head; loading it reports the problem). `override_kv` applies to the
+# draft file's metadata, as `AnviLLM.read_split_gguf` takes it: the model's when the draft is the model file itself.
+function draft_kind(draft; override_kv = ())
     isnothing(draft) && return nothing
     isfile(draft) || return :mtp
-    return get(AnviLLM.read_split_gguf(draft).metadata, "general.architecture", nothing) == "dflash" ? :dflash : :mtp
+    return get(AnviLLM.read_split_gguf(draft; override_kv).metadata, "general.architecture", nothing) == "dflash" ? :dflash : :mtp
 end
+
+# The model's metadata overrides when `draft` is the model file itself, else none.
+same_file_overrides(draft, model_path, override_kv) = !isnothing(draft) && isfile(draft) && samefile(draft, model_path) ? override_kv : ()
 
 # `draft_max` limited to the proposals a DFlash drafter's block holds: its `block_size` less the token the block starts from.
 # A larger value is clamped with a warning that names `origin`, where the value came from.
-function clamp_draft_max(draft, draft_max, origin = "--draft-max")
-    draft_kind(draft) === :dflash || return draft_max
-    block = Int(get(AnviLLM.read_split_gguf(draft).metadata, "dflash.block_size", 16))
+function clamp_draft_max(draft, draft_max, origin = "--draft-max"; override_kv = ())
+    draft_kind(draft; override_kv) === :dflash || return draft_max
+    block = Int(get(AnviLLM.read_split_gguf(draft; override_kv).metadata, "dflash.block_size", 16))
     draft_max < block && return draft_max
     @warn "$origin is $draft_max, which does not fit the DFlash drafter's block of $block; using $(block - 1)"
     return block - 1
@@ -493,18 +497,18 @@ speculation_options(draft, draft_max, spec_type, lookup_options) = iszero(draft_
 # The lookup drafters `spec_type` names (llama.cpp's `--spec-type`), `nothing` when it names none. The draft file's type
 # (`draft-mtp` for a draft head, `draft-dflash` or `draft-dflash2` for a DFlash drafter) goes with `draft`; without `spec_type`
 # the lookup options are not given and `draft` runs as its file's type.
-function spec_lookup(spec_type, draft, options)
+function spec_lookup(spec_type, draft, options; override_kv = ())
     if isnothing(spec_type)
         isempty(options) || throw(ArgumentError("the n-gram options and lookup caches need spec_type"))
         return nothing
     end
     types, mtp, dflash = AnviLLM.spec_types_from_names(spec_type)
-    kind = draft_kind(draft)
+    kind = draft_kind(draft; override_kv)
     mtp && isnothing(draft) && throw(ArgumentError("--spec-type draft-mtp needs --draft"))
     mtp && kind === :dflash && throw(ArgumentError("--spec-type draft-mtp needs an MTP head; $draft is a DFlash drafter"))
     if !isnothing(dflash)
         kind === :dflash || throw(ArgumentError("--spec-type draft-$dflash needs a --draft file of architecture dflash"))
-        variant = AnviLLM.dflash_variant(AnviLLM.read_split_gguf(draft))
+        variant = AnviLLM.dflash_variant(AnviLLM.read_split_gguf(draft; override_kv))
         variant === :DFLASH2 || throw(ArgumentError("--spec-type draft-$dflash needs a DFLASH2 drafter; $draft is the $variant variant"))
     end
     !mtp && isnothing(dflash) && !isnothing(draft) && throw(ArgumentError("--draft is the draft file's type ($(kind === :dflash ? "draft-dflash" : "draft-mtp")): add it to --spec-type"))
@@ -608,9 +612,10 @@ function serve(
     isnothing(msg) || throw(ArgumentError(msg))
     draft_max = something(draft_max, cli_draft_max(model_path, draft; override_kv))
     draft, draft_max, spec_type, lookup_options = speculation_options(draft, draft_max, spec_type, lookup_options)
-    lookup = spec_lookup(spec_type, draft, lookup_options)
+    dkv = same_file_overrides(draft, model_path, override_kv)
+    lookup = spec_lookup(spec_type, draft, lookup_options; override_kv = dkv)
     loop_draft = !isnothing(spec_type) && AnviLLM.spec_loop_draft(spec_type)
-    draft_max = clamp_draft_max(draft, draft_max, "--draft-max (model $(basename(model_path)))")
+    draft_max = clamp_draft_max(draft, draft_max, "--draft-max (model $(basename(model_path)))"; override_kv = dkv)
     engine = warm!(Engine(model_path; ctx, chunk, alias, draft, draft_max, loop_draft, draft_min, draft_p_min, draft_p_cum, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, expert_disk_cache_mib, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib, loops, loops_max, loop_kv, override_kv))
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
@@ -781,7 +786,8 @@ options:
                    other architectures
   --override-kv KEY=TYPE:VALUE,...
                    replace or add metadata entries of the model file before anything reads them; TYPE is int,
-                   float, bool or str, and the option may be given more than once
+                   float, bool or str, and the option may be given more than once (the first override of a key
+                   applies). An override of another type than the file's value is refused
                    (e.g. --override-kv tokenizer.ggml.pre=str:inkling2)
   --host-budget-mib N   host memory the expert host tier, --cache-ram and the disk tier's page cache (--expert-disk-cache-mib, at most the disk tier) may take together (default 16384);
                    a model whose three exceed it is refused

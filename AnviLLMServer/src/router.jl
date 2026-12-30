@@ -933,8 +933,11 @@ function discover_models!(
         else
             Dict{String, Any}(), nothing
         end
-        for (k, v) in get(first(overrides[p]), "override_kv", ())
-            f.metadata[k] = v
+        try
+            AnviLLM.apply_override_kv!(f.metadata, get(first(overrides[p]), "override_kv", ()))
+        catch e
+            e isa ArgumentError || rethrow()
+            overrides[p] = (Dict{String, Any}(), something(last(overrides[p]), e.msg))
         end
         role, reason = gguf_role(basename(p), f)
         role === :main && push!(mains, p => f)
@@ -977,7 +980,7 @@ function discover_models!(
         loop_draft && arch != "dory2" && (err = something(err, "spec_type draft-loop applies to dory2 models; the architecture of $p is $arch"))
         if !isnothing(spec_type)
             types, mtp, dflash = AnviLLM.spec_types_from_names(spec_type)
-            kind = draft_kind(draft)
+            kind = draft_kind(draft; override_kv = same_file_overrides(draft, p, get(o, "override_kv", ())))
             if (mtp || !isnothing(dflash)) && isnothing(draft)
                 err = something(err, "spec_type names $(mtp ? "draft-mtp" : "a DFlash drafter"), but $p has no draft $(mtp ? "head" : "file") (set draft in the override file)")
             elseif !(kind === :dflash ? !isnothing(dflash) : mtp)
@@ -985,7 +988,7 @@ function discover_models!(
                 draft_max = loop_draft ? Int(get(o, "draft_max", 2)) : 0
             else
                 try
-                    spec_lookup(spec_type, draft, (;))
+                    spec_lookup(spec_type, draft, (;); override_kv = same_file_overrides(draft, p, get(o, "override_kv", ())))
                 catch e
                     e isa ArgumentError || rethrow()
                     err = something(err, e.msg)
@@ -1001,9 +1004,9 @@ function discover_models!(
                 end
             end
         end
-        draft_max = clamp_draft_max(draft, draft_max, haskey(o, "draft_max") ? "draft_max in the override file of model $id" : "the default draft_max of model $id")
+        draft_max = clamp_draft_max(draft, draft_max, haskey(o, "draft_max") ? "draft_max in the override file of model $id" : "the default draft_max of model $id"; override_kv = same_file_overrides(draft, p, get(o, "override_kv", ())))
         draft_options = (; (Symbol(k) => (k == "draft_sampling" ? Symbol(o[k]) : o[k]) for k in ("draft_min", "draft_p_min", "draft_p_cum", "draft_sampling") if haskey(o, k) && !speculation_off)...)
-        draft_kind(draft) === :dflash || isempty(draft_options) ||
+        draft_kind(draft; override_kv = same_file_overrides(draft, p, get(o, "override_kv", ()))) === :dflash || isempty(draft_options) ||
             (err = something(err, "draft_min, draft_p_min, draft_p_cum and draft_sampling apply to a DFlash drafter; $id has $(isnothing(draft) ? "none" : "a draft head")"))
         cache_k = cache_format(get(o, "cache_type_k", cache_type_k))
         cache_v = cache_format(get(o, "cache_type_v", cache_type_v))

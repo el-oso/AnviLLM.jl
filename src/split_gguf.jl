@@ -57,14 +57,42 @@ disagrees with its position, a tensor in two shards, or a tensor total different
 shard 1's `split.tensors.count`.
 
 `override_kv`, `key => value` pairs as [`parse_override_kv`](@ref) returns them, replaces or adds metadata entries of
-the result after the shards are checked; whatever reads the metadata afterwards sees the overrides.
+the result after the shards are checked ([`apply_override_kv!`](@ref)); whatever reads the metadata afterwards sees the
+overrides.
 """
 function read_split_gguf(path::AbstractString; override_kv = ())
     f = read_split_shards(path)
-    for (k, v) in override_kv
-        f.metadata[k] = v
-    end
+    apply_override_kv!(f.metadata, override_kv)
     return f
+end
+
+# The kind of a metadata value as `--override-kv` names it: integers of any width are `int`, and `bool` is not one.
+override_kind(v) = v isa Bool ? "bool" : v isa Integer ? "int" : v isa AbstractFloat ? "float" : v isa AbstractString ? "str" : v isa AbstractVector ? "array" : string(typeof(v))
+
+"""
+    apply_override_kv!(md, override_kv) -> md
+
+Sets the `key => value` pairs `override_kv` ([`parse_override_kv`](@ref)) in the metadata `md`. Of pairs with the same
+key the first applies, as in llama.cpp. A key `md` holds keeps its kind: an `int` override of a key of any integer type,
+a `float` one of a floating-point key, a `bool` of a `Bool`, a `str` of a string. Throws `ArgumentError` naming the
+key and both types for an override of another kind, or of an array; llama.cpp instead warns and keeps the file's
+value. A key `md` does not hold is added. Nothing is set unless every pair can be.
+"""
+function apply_override_kv!(md::AbstractDict{String}, override_kv)
+    todo = unique(first, override_kv)
+    for (k, v) in todo
+        if haskey(md, k)
+            old = md[k]
+            kind = override_kind(old)
+            kind == "array" && throw(ArgumentError(lazy"metadata override of $k: the file's value is an array ($(typeof(old))), which cannot be overridden"))
+            kind == override_kind(v) ||
+                throw(ArgumentError(lazy"metadata override of $k: the file's value is a $(typeof(old)) ($kind), the override a $(typeof(v)) ($(override_kind(v)))"))
+        end
+    end
+    for (k, v) in todo
+        md[k] = v
+    end
+    return md
 end
 
 function read_split_shards(path::AbstractString)
@@ -112,12 +140,13 @@ end
 
 The metadata overrides of llama.cpp's `--override-kv KEY=TYPE:VALUE,...`: one or more `KEY=TYPE:VALUE` items separated
 by commas, `TYPE` being `int` (an `Int64`), `float` (a `Float64`), `bool` (`true` or `false`) or `str` (the rest of the
-item, which cannot hold a comma). Throws `ArgumentError` for an item without `=` or a key, an unknown type, or a value
-that does not parse as its type.
+item). The items are split as llama.cpp splits them: an item that starts with `"` runs to the closing `"`, commas
+included, and `""` inside it is one `"`. A key may come more than once; [`apply_override_kv!`](@ref) applies the first.
+Throws `ArgumentError` for an item without `=` or a key, an unknown type, or a value that does not parse as its type.
 """
 function parse_override_kv(spec::AbstractString)
     out = Pair{String, Any}[]
-    for item in split(spec, ',')
+    for item in csv_fields(spec)
         key, typed = let p = split(item, '='; limit = 2)
             length(p) == 2 && !isempty(p[1]) || throw(ArgumentError(lazy"malformed metadata override \"$item\": expected KEY=TYPE:VALUE"))
             p
@@ -141,4 +170,33 @@ function parse_override_kv(spec::AbstractString)
         push!(out, String(key) => v)
     end
     return out
+end
+
+# The comma-separated fields of `s` as llama.cpp's `parse_csv_row` reads them: a `"` that starts a field opens a
+# quoted run, in which a comma is text and `""` is one `"`; a `"` elsewhere is text.
+function csv_fields(s::AbstractString)
+    fields, field = String[], IOBuffer()
+    quoted = false
+    i = firstindex(s)
+    while i <= lastindex(s)
+        c = s[i]
+        if c == '"' && !quoted
+            position(field) == 0 ? (quoted = true) : print(field, c)
+        elseif c == '"'
+            j = nextind(s, i)
+            if j <= lastindex(s) && s[j] == '"'
+                print(field, c)
+                i = j
+            else
+                quoted = false
+            end
+        elseif c == ',' && !quoted
+            push!(fields, String(take!(field)))
+        else
+            print(field, c)
+        end
+        i = nextind(s, i)
+    end
+    push!(fields, String(take!(field)))
+    return fields
 end

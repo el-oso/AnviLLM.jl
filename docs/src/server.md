@@ -44,10 +44,26 @@ file, without its trailing newline; not together with `--api-key`), and `--ssl-c
 `-j`/`--json-schema` and `-jf`/`--json-schema-file` (see [Constrained output](#constrained-output)), and `--cache-type-k`
 and `--cache-type-v` (the key and value cache types, by llama.cpp's names; `f16`, the default,
 or `f32`, the same for both), and `--context-shift` and `--keep` (see [Context shift](#context-shift)), and `--expert-cache-mib` (see
-[Expert offload](#expert-offload)), `--expert-static-mib`, `--expert-host-mib`, `--expert-calibration` and `--host-budget-mib` (see [Expert tiers](#expert-tiers)), and the RoPE options (see [RoPE scaling](#rope-scaling)), and `--loops`, `--loops-max` and `--loop-kv` (see [Looped models](#looped-models-dory2)).
+[Expert offload](#expert-offload)), `--expert-static-mib`, `--expert-host-mib`, `--expert-calibration` and `--host-budget-mib` (see [Expert tiers](#expert-tiers)), and the RoPE options (see [RoPE scaling](#rope-scaling)), and `--loops`, `--loops-max` and `--loop-kv` (see [Looped models](#looped-models-dory2)),
+and `--override-kv KEY=TYPE:VALUE,...` (see [Metadata overrides](#metadata-overrides)).
 `~/.julia/bin` must be on `PATH`. A `--ctx` whose states, with the margin of the
 [router's contexts](#router-mode), do not fit in the device memory left after the weights
 stops the load with an error.
+
+## Metadata overrides
+
+`--override-kv KEY=TYPE:VALUE,...` replaces or adds entries of the model file's metadata before anything reads them,
+as llama.cpp's option of that name does: `TYPE` is `int`, `float`, `bool` (`true` or `false`) or `str`, items are
+separated by commas (an item in `"..."` may hold commas, and `""` in it is one `"`), and the option may be given more
+than once; of several overrides of one key the first applies. Each override applied is logged when the model loads.
+A draft head in the model file sees the overrides; a draft in another file does not. For example, a file whose
+`tokenizer.ggml.pre` names a pre-tokenizer AnviLLM does not have can name an equivalent one it has:
+`--override-kv tokenizer.ggml.pre=str:inkling2`.
+
+An override must keep the kind of the value the file holds (an `int` for an integer of any width, a `float` for a
+floating-point value, a `bool`, a `str`), and an array cannot be overridden. llama.cpp warns about such an override
+and keeps the file's value; AnviLLM refuses it with an error that names the key and both types. With
+`--models-dir`, the override file's `override_kv` key holds the list instead.
 
 ## Context shift
 
@@ -498,7 +514,7 @@ file, relative to the override file, or `false` for no drafting), `draft_max`, `
 (a file of 0-based token ids, one per line, relative to the override file: the draft head then
 scores and proposes only those tokens; see [Speculative decoding](speculative.md)),
 `cache_type_k` and `cache_type_v` (as `--cache-type-k` and `--cache-type-v`), `context_shift` and `keep`
-(as `--context-shift` and `--keep`), `expert_cache_mib` (a positive integer, as `--expert-cache-mib`), `expert_static_mib` and `expert_host_mib` (integers of at least 0) and `expert_calibration` (a file, relative to the override file; it must exist), as `--expert-static-mib`, `--expert-host-mib` and `--expert-calibration`, the RoPE keys (see [RoPE scaling](#rope-scaling)), and a
+(as `--context-shift` and `--keep`), `expert_cache_mib` (a positive integer, as `--expert-cache-mib`), `expert_static_mib` and `expert_host_mib` (integers of at least 0) and `expert_calibration` (a file, relative to the override file; it must exist), as `--expert-static-mib`, `--expert-host-mib` and `--expert-calibration`, the RoPE keys (see [RoPE scaling](#rope-scaling)), `override_kv` (a string or an array of strings, as `--override-kv`; see [Metadata overrides](#metadata-overrides)), and a
 `[sampling]` table of request defaults (`temperature`, `top_k`, `top_p`, `min_p`,
 `repeat_penalty`, `frequency_penalty`, `presence_penalty`, `repeat_last_n`, and the sampler fields above) that apply when a request leaves
 them out. For example, `Qwen3.8-27B-pi-Q4_K_M.anvillm.toml` holding `alias = "qwenpi-27b"`
