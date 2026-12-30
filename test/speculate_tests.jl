@@ -93,6 +93,33 @@ end
     @test_throws "y has" matvec_cols!(devzeros(Float32, 1), w, devzeros(Float32, 512), 2)
 end
 
+@testitem "Q8_0: matvec_cols! gives the same bits with its chunk loop rolled and unrolled" setup = [Dev] begin
+    using AnviLLM, Random
+    # `rolled_chunks` changes only how the compiler lays out the loop over chunks, never the order of a sum.
+    rng = MersenneTwister(8801)
+    fmt = Q8_0Format()
+    K, M, bb = 32 * 208, 300, block_bytes(fmt)
+    nb = M * (K ÷ 32)
+    raw = rand(rng, UInt8, nb * bb)
+    for b in 0:(nb - 1)
+        h = reinterpret(UInt16, Float16(0.5 + 0.5 * rand(rng)))
+        raw[b * bb + 1], raw[b * bb + 2] = h % UInt8, (h >> 8) % UInt8
+    end
+    w = QWeight(DevArray(collect(reinterpret(AnviLLM.weight_eltype(fmt), raw))), fmt, K, M)
+    product(x, T) = (y = devzeros(Float32, T * M); Base.invokelatest(matvec_cols!, y, w, x, T); Array(y))
+    xs = [DevArray(randn(rng, Float32, T * K)) for T in 1:AnviLLM.COLS_MAX]
+    @test AnviLLM.rolled_chunks(fmt)
+    rolled = [product(xs[T], T) for T in 1:AnviLLM.COLS_MAX]
+    try
+        @eval AnviLLM rolled_chunks(::Q8_0Format) = false
+        @test !Base.invokelatest(AnviLLM.rolled_chunks, fmt)
+        @test all(T -> product(xs[T], T) == rolled[T], 1:AnviLLM.COLS_MAX)
+    finally
+        @eval AnviLLM rolled_chunks(::Q8_0Format) = true
+    end
+    @test Base.invokelatest(AnviLLM.rolled_chunks, fmt)
+end
+
 @testitem "Q8_0: matvec_cols! at a 6656-wide weight of 8192 rows spills no registers on AMDGPU" setup = [Dev] skip = get(ENV, "ANVILLM_TEST_BACKEND", "amdgpu") != "amdgpu" begin
     using AnviLLM, AMDGPU
     # With 8192 rows each lane walks 26 chunks of a row; a fully unrolled walk takes every VGPR and spills.
