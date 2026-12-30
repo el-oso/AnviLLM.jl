@@ -298,12 +298,17 @@ end
     end
     @test_throws "matmul_few! has no kernel for FQ4_G256Format" A.matmul_few!(devzeros(Float32, 4M), w, DevArray(randn(rng, Float32, 4K)), 4, A.FEW_VARIANT; scratch = nothing)
 
-    # `int8 = true` asks for a product no backend has for the format: the same launches as without it, the same bits.
+    # `int8 = true` on a backend with the int8 route takes the Float16 product for this format: the same launches as
+    # without it, the same bits. A backend without the route refuses the request.
     x = DevArray(randn(rng, Float32, 37K))
-    y8, y16 = devzeros(Float32, 37M), devzeros(Float32, 37M)
-    A.matmul!(y8, w.data, x, FQ4, K, M; int8 = true)
-    A.matmul!(y16, w.data, x, FQ4, K, M)
-    @test Array(y8) == Array(y16)
+    if A.has_int8_route(DEV_BACKEND)
+        y8, y16 = devzeros(Float32, 37M), devzeros(Float32, 37M)
+        A.matmul!(y8, w.data, x, FQ4, K, M; parts = 1, int8 = true)
+        A.matmul!(y16, w.data, x, FQ4, K, M; parts = 1)
+        @test Array(y8) == Array(y16)
+    else
+        @test_throws "has no int8 product" A.matmul!(devzeros(Float32, 37M), w.data, x, FQ4, K, M; parts = 1, int8 = true)
+    end
 
     f = A.muse_glimmer_synthetic(; formats = (:FQ4_G256,), embd = :FQ4_G256, output = :FQ4_G256)
     @test_throws "FQ4_G256Format (tensor token_embd.weight)" A.host_qweight(f, "token_embd.weight")
