@@ -140,7 +140,7 @@ const DFLASH_P_CUM = 0.2
            draft_vocab = nothing, defaults = Dict(), constraint = nothing, fit_ctx = nothing, cache_k = F16Format(), cache_v = F16Format(),
            context_shift = false, keep = 0, expert_cache_mib = nothing, expert_static_mib = 0, expert_host_mib = 0,
            expert_calibration = nothing, expert_disk_cache_mib = AnviLLM.DEFAULT_DISK_CACHE_MIB, rope = RopeScaling(), ctx_checkpoints = 32, checkpoint_min_step = 8192, cache_ram_mib = 8192,
-           loops = nothing, loops_max = nothing, loop_kv = nothing)
+           loops = nothing, loops_max = nothing, loop_kv = nothing, override_kv = ())
 
 Load the GGUF file at `path` onto the GPU with a context of `ctx` tokens and prompts run
 `chunk` tokens at a time. With `draft`, the path of a GGUF file holding the model's
@@ -215,6 +215,10 @@ least 2) a request of more than one loop is decoded speculatively from the model
 With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.cpp's `--rope-scaling` and `--yarn-*`
 options scale it (the model and its draft head). As in llama-server, a `ctx` above the training context
 (`AnviLLM.rope_trained_ctx`, which YaRN with a custom scale raises) is capped to it, with a warning.
+
+`override_kv`, `key => value` pairs (`AnviLLM.parse_override_kv`, llama.cpp's `--override-kv`), replaces or adds entries
+of the model file's metadata before the engine reads any of it; the tokenizer, the recipe and the layout all see them.
+A draft in another file keeps its own metadata.
 
 The engine remembers the tokens its state holds, and a request whose tokens start with
 some of them continues from there instead of running them again. The caches that hold every
@@ -352,9 +356,9 @@ function Engine(
         expert_calibration::Union{Nothing, AbstractString} = nothing, expert_disk_cache_mib::Integer = AnviLLM.DEFAULT_DISK_CACHE_MIB, rope::AnviLLM.RopeScaling = AnviLLM.NO_ROPE_SCALING,
         ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
         loops::Union{Nothing, Integer} = nothing, loops_max::Union{Nothing, Integer} = nothing, loop_kv::Union{Nothing, Symbol} = nothing,
-        loop_draft::Bool = false,
+        loop_draft::Bool = false, override_kv = (),
     )
-    draft_max = something(draft_max, cli_draft_max(path, draft))
+    draft_max = something(draft_max, cli_draft_max(path, draft; override_kv))
     snapshots >= 0 || throw(ArgumentError(lazy"snapshots = $snapshots must not be negative"))
     ctx_checkpoints >= 0 || throw(ArgumentError(lazy"ctx_checkpoints = $ctx_checkpoints must not be negative"))
     checkpoint_min_step >= 0 || throw(ArgumentError(lazy"checkpoint_min_step = $checkpoint_min_step must not be negative"))
@@ -375,7 +379,7 @@ function Engine(
     check_cache_format(cache_v)
     keep >= -1 || throw(ArgumentError(lazy"keep = $keep must be at least -1 (-1 keeps the whole prompt)"))
     device() # fails before the file is read when no device package is loaded
-    f = AnviLLM.read_split_gguf(path)
+    f = AnviLLM.read_split_gguf(path; override_kv)
     md = f.metadata
     loops, loops_max, loop_kv = loop_settings(md, loops, loops_max, loop_kv)
     if !isnothing(loops)

@@ -2725,6 +2725,44 @@ end
     @test_throws "tensor a is in more than one shard" read_split_gguf(shard(1, 3))
 end
 
+@testitem "parse_override_kv reads llama.cpp's KEY=TYPE:VALUE list and fails fast on a malformed one" begin
+    using AnviLLM
+
+    @test parse_override_kv("tokenizer.ggml.pre=str:inkling2") == ["tokenizer.ggml.pre" => "inkling2"]
+    o = parse_override_kv("a.n=int:-3,a.x=float:0.5,a.b=bool:false,a.s=str:x=y:z")
+    @test o == ["a.n" => -3, "a.x" => 0.5, "a.b" => false, "a.s" => "x=y:z"]
+    @test typeof.(last.(o)) == [Int64, Float64, Bool, String]
+    @test parse_override_kv("a.s=str:") == ["a.s" => ""]
+    @test_throws "malformed metadata override \"tokenizer.ggml.pre\": expected KEY=TYPE:VALUE" parse_override_kv("tokenizer.ggml.pre")
+    @test_throws "malformed metadata override \"=str:x\"" parse_override_kv("=str:x")
+    @test_throws "malformed metadata override \"k=inkling2\"" parse_override_kv("k=inkling2")
+    @test_throws "unknown type \"string\" in metadata override \"k=string:x\" (known: int, float, bool, str)" parse_override_kv("k=string:x")
+    @test_throws "metadata override \"k=int:1.5\": \"1.5\" is not a valid int" parse_override_kv("k=int:1.5")
+    @test_throws "\"yes\" is not a valid bool" parse_override_kv("k=bool:yes")
+    @test_throws "\"x\" is not a valid float" parse_override_kv("a.n=int:1,k=float:x")
+end
+
+@testitem "read_split_gguf's override_kv changes the metadata, and so the tokenizer chosen" begin
+    using AnviLLM, GGUFForge
+
+    tokens = [string(c) for c in AnviLLM.BYTE_CHARS]
+    dir = mktempdir()
+    path = GGUFForge.write_gguf(
+        joinpath(dir, "t.gguf"), Pair{String, Any}[
+            "general.architecture" => "test", "tokenizer.ggml.model" => "gpt2", "tokenizer.ggml.pre" => "llama-bpe",
+            "tokenizer.ggml.tokens" => tokens, "tokenizer.ggml.token_type" => fill(Int32(1), length(tokens)),
+            "tokenizer.ggml.merges" => String[], "tokenizer.ggml.bos_token_id" => UInt32(0), "tokenizer.ggml.eos_token_id" => UInt32(1),
+        ], Pair{String, AbstractArray}["a" => Float32[1]]
+    )
+    @test_throws "AnviLLM has no pre-tokenizer for tokenizer.ggml.pre = \"llama-bpe\"" GGUFTokenizer(read_split_gguf(path))
+    f = read_split_gguf(path; override_kv = parse_override_kv("tokenizer.ggml.pre=str:inkling2,general.x=int:7"))
+    @test f.metadata["tokenizer.ggml.pre"] == "inkling2" && f.metadata["general.x"] === 7
+    @test GGUFTokenizer(f).pre == AnviLLM.PRE_LLAMA4
+    @test GGUFTokenizer(read_split_gguf(path; override_kv = parse_override_kv("tokenizer.ggml.pre=str:qwen35"))).pre == AnviLLM.PRE_QWEN35
+    # The file itself is unchanged.
+    @test read_split_gguf(path).metadata["tokenizer.ggml.pre"] == "llama-bpe"
+end
+
 @testitem "weight upload infers the array type it returns" begin
     using AnviLLM, StrictMode
 

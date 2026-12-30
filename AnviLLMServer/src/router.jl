@@ -588,6 +588,7 @@ struct ModelEntry
     loops_max::Union{Nothing, Int}
     loop_kv::Union{Nothing, Symbol}
     expert_disk_cache_mib::Int
+    override_kv::Vector{Pair{String, Any}}  # llama.cpp's `--override-kv`, from the override file
 end
 ModelEntry(args::Vararg{Any, 17}) = ModelEntry(args..., AnviLLM.NO_ROPE_SCALING, nothing, (;))
 ModelEntry(args::Vararg{Any, 18}) = ModelEntry(args..., nothing, (;))
@@ -596,6 +597,7 @@ ModelEntry(args::Vararg{Any, 23}) = ModelEntry(args..., 0, 0, nothing)
 ModelEntry(args::Vararg{Any, 26}) = ModelEntry(args..., (;))
 ModelEntry(args::Vararg{Any, 27}) = ModelEntry(args..., nothing, nothing, nothing)
 ModelEntry(args::Vararg{Any, 30}) = ModelEntry(args..., AnviLLM.DEFAULT_DISK_CACHE_MIB)
+ModelEntry(args::Vararg{Any, 31}) = ModelEntry(args..., Pair{String, Any}[])
 
 # Proposals per step without an override, by architecture: the fastest measured
 # (docs/src/server.md, "Speculative decoding").
@@ -607,9 +609,9 @@ router_draft_max(o::AbstractDict, arch::AbstractString) = get(o, "draft_max", ge
 
 # The proposals per step of `serve` and `Engine` when `draft_max` is not given: 1 for a nemochonk model's own head,
 # which decodes slower than plain decoding at 2 (bench/nano/speed_mtp.jl), else 2.
-function cli_draft_max(model_path, draft)
+function cli_draft_max(model_path, draft; override_kv = ())
     (isnothing(draft) || !isfile(draft) || !samefile(draft, model_path)) && return 2
-    f = AnviLLM.read_split_gguf(model_path)
+    f = AnviLLM.read_split_gguf(model_path; override_kv)
     try
         return get(f.metadata, "general.architecture", "") == "nemochonk" ? 1 : 2
     finally
@@ -701,7 +703,7 @@ end
 # The n-gram options of `AnviLLM.Lookup` by their llama.cpp flag names with underscores (`spec_ngram_mod_n_match`), and its cache files.
 const LOOKUP_INT_KEYS = Tuple(replace(n[3:end], '-' => '_') for n in LOOKUP_INT_FLAGS)
 const LOOKUP_FILE_KEYS = ("lookup_cache_static", "lookup_cache_dynamic")
-const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_min", "draft_p_min", "draft_p_cum", "draft_sampling", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_disk_cache_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", "loops", "loops_max", "loop_kv", ROPE_OVERRIDE_KEYS...)
+const OVERRIDE_KEYS = ("alias", "ctx", "draft", "draft_max", "draft_min", "draft_p_min", "draft_p_cum", "draft_sampling", "draft_vocab", "spec_type", LOOKUP_INT_KEYS..., LOOKUP_FILE_KEYS..., "sampling", "cache_type_k", "cache_type_v", "context_shift", "keep", "expert_cache_mib", "expert_static_mib", "expert_host_mib", "expert_disk_cache_mib", "expert_calibration", "ctx_checkpoints", "checkpoint_min_step", "cache_ram_mib", "reasoning_budget", "reasoning_budget_message", "loops", "loops_max", "loop_kv", "override_kv", ROPE_OVERRIDE_KEYS...)
 # The request fields an override file's `sampling` table sets, and those of them that are counts.
 const SAMPLING_COUNT_KEYS = ("repeat_last_n", "dry_allowed_length", "dry_penalty_last_n", "min_keep")
 const SAMPLING_KEYS = (
@@ -732,7 +734,8 @@ draft head), the n-gram options named as the flags with underscores (`spec_ngram
 `ctx_checkpoints`, `checkpoint_min_step` (integers of at least 0) and `cache_ram_mib` (an integer of at least -1), as `--ctx-checkpoints`,
 `--checkpoint-min-step` and `--cache-ram`, and `reasoning_budget` (an integer of at least -1) and `reasoning_budget_message` (a string), as
 `--reasoning-budget` and `--reasoning-budget-message`, and a dory2 model's `loops`, `loops_max` (positive integers) and `loop_kv`
-(`"per_loop"` or `"last_loop"`), as `--loops`, `--loops-max` and `--loop-kv`. Throws `ArgumentError` for other keys, values of the
+(`"per_loop"` or `"last_loop"`), as `--loops`, `--loops-max` and `--loop-kv`, and `override_kv` (a string or an array of strings, as
+`--override-kv` takes them; the result holds the `key => value` pairs of `AnviLLM.parse_override_kv`). Throws `ArgumentError` for other keys, values of the
 wrong type, unknown cache types, and a `draft` or `draft_vocab` file that does not exist.
 """
 function read_override(path::AbstractString)
@@ -799,6 +802,16 @@ function read_override(path::AbstractString)
     haskey(t, "reasoning_budget") && !(t["reasoning_budget"] isa Integer && -1 <= t["reasoning_budget"] <= typemax(Int32)) && bad("reasoning_budget must be an integer of at least -1")
     haskey(t, "reasoning_budget_message") && !(t["reasoning_budget_message"] isa String) && bad("reasoning_budget_message must be a string")
     haskey(t, "loop_kv") && !(t["loop_kv"] in ("per_loop", "last_loop")) && bad("loop_kv must be \"per_loop\" or \"last_loop\"")
+    if haskey(t, "override_kv")
+        v = t["override_kv"]
+        v isa String || v isa AbstractVector && all(x -> x isa String, v) || bad("override_kv must be a string or an array of strings such as \"tokenizer.ggml.pre=str:inkling2\"")
+        t["override_kv"] = try
+            reduce(vcat, map(AnviLLM.parse_override_kv, v isa String ? [v] : v); init = Pair{String, Any}[])
+        catch e
+            e isa ArgumentError || rethrow()
+            bad("override_kv: " * e.msg)
+        end
+    end
     for k in ("cache_type_k", "cache_type_v")
         haskey(t, k) || continue
         t[k] isa String || bad("$k must be a string")
@@ -895,6 +908,7 @@ function discover_models!(
     end
     sort!(paths)
     mains, drafts = Pair{String, Any}[], Pair{String, Any}[]
+    overrides = Dict{String, Tuple{Dict{String, Any}, Union{Nothing, String}}}()
     for p in paths
         shard = split_shard(basename(p))
         if !isnothing(shard) && first(shard) != 1
@@ -907,6 +921,21 @@ function discover_models!(
             println(log, "skipping $p: ", sprint(showerror, e))
             continue
         end
+        # The override file is read here so that its `override_kv` reaches the metadata before anything reads it; a
+        # broken one becomes the entry's error.
+        overrides[p] = if isfile(override_path(p))
+            try
+                read_override(override_path(p)), nothing
+            catch e
+                e isa ArgumentError || rethrow()
+                Dict{String, Any}(), e.msg
+            end
+        else
+            Dict{String, Any}(), nothing
+        end
+        for (k, v) in get(first(overrides[p]), "override_kv", ())
+            f.metadata[k] = v
+        end
         role, reason = gguf_role(basename(p), f)
         role === :main && push!(mains, p => f)
         role === :draft && push!(drafts, p => f)
@@ -918,15 +947,7 @@ function discover_models!(
         md = f.metadata
         arch = String(md["general.architecture"])
         id = model_stem(p)
-        o, err = Dict{String, Any}(), nothing
-        if isfile(override_path(p))
-            try
-                o = read_override(override_path(p))
-            catch e
-                e isa ArgumentError || rethrow()
-                err = e.msg
-            end
-        end
+        o, err = overrides[p]
         entry_rp = entry_rope(o, rope)
         trained = try
             something(AnviLLM.rope_trained_ctx(md, entry_rp), 4096)
@@ -1036,7 +1057,7 @@ function discover_models!(
                 trained, layout, sampling, err,
                 cache_k, cache_v, isnothing(draft) ? nothing : get(o, "draft_vocab", nothing), context_shift, Int(get(o, "keep", 0)), expert_cache_mib, entry_rp, spec_type, lookup_options,
                 Int(get(o, "ctx_checkpoints", ctx_checkpoints)), Int(get(o, "checkpoint_min_step", checkpoint_min_step)), entry_cache_ram,
-                expert_static_mib, expert_host_mib, expert_calibration, draft_options, loops, loops_max, loop_kv, expert_disk_cache_mib,
+                expert_static_mib, expert_host_mib, expert_calibration, draft_options, loops, loops_max, loop_kv, expert_disk_cache_mib, get(o, "override_kv", Pair{String, Any}[]),
             )
         )
         println(log, "model ", alias, ": ", p, isnothing(draft) ? ", no draft head" : ", draft head $(draft == p ? "in the same file" : draft), $draft_max proposals")
@@ -1297,7 +1318,7 @@ function load_engine(e::ModelEntry; chunk::Integer = 512, margin::Integer = MARG
         Engine(
             e.path; ctx, chunk, alias = e.id, lookup, draft = e.draft, draft_max = max(e.draft_max, 1), loop_draft = !isnothing(e.spec_type) && AnviLLM.spec_loop_draft(e.spec_type), e.draft_vocab, defaults = e.sampling, fit_ctx = fit,
             e.cache_k, e.cache_v, e.context_shift, e.keep, e.expert_cache_mib, e.expert_static_mib, e.expert_host_mib, e.expert_calibration, e.expert_disk_cache_mib, e.rope,
-            e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib, e.loops, e.loops_max, e.loop_kv, e.draft_options...,
+            e.ctx_checkpoints, e.checkpoint_min_step, e.cache_ram_mib, e.loops, e.loops_max, e.loop_kv, e.override_kv, e.draft_options...,
         )
     )
 end

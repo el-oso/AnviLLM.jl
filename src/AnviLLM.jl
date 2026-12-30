@@ -64,7 +64,7 @@ include("tokenizer.jl")
 include("dry_breakers.jl")
 include("precompile.jl")
 
-export read_split_gguf
+export read_split_gguf, parse_override_kv
 export load_expert_weights, load_fused_weights
 export clear_tuning!
 export RopeScaling, rope_layer, rope_trained_ctx

@@ -46,7 +46,7 @@ end
 const SPLIT_NAME = r"^(.*)-(\d{5})-of-(\d{5})\.gguf$"
 
 """
-    read_split_gguf(path) -> GGUFForge.GGUFFile
+    read_split_gguf(path; override_kv = ()) -> GGUFForge.GGUFFile
 
 `GGUFForge.read_gguf(path)`, and when the file is shard 1 of a split model (`split.count > 1`)
 the whole model: the other shards are the files `<prefix>-0000K-of-0000N.gguf` beside it, and
@@ -55,8 +55,19 @@ the result holds every shard's tensors as one namespace (metadata from shard 1).
 `<prefix>-0000K-of-0000N.gguf`, a missing shard, a shard whose `split.no` or `split.count`
 disagrees with its position, a tensor in two shards, or a tensor total different from
 shard 1's `split.tensors.count`.
+
+`override_kv`, `key => value` pairs as [`parse_override_kv`](@ref) returns them, replaces or adds metadata entries of
+the result after the shards are checked; whatever reads the metadata afterwards sees the overrides.
 """
-function read_split_gguf(path::AbstractString)
+function read_split_gguf(path::AbstractString; override_kv = ())
+    f = read_split_shards(path)
+    for (k, v) in override_kv
+        f.metadata[k] = v
+    end
+    return f
+end
+
+function read_split_shards(path::AbstractString)
     first_shard = GGUFForge.read_gguf(path)
     md = first_shard.metadata
     count = Int(get(md, "split.count", 1))
@@ -94,4 +105,40 @@ function read_split_gguf(path::AbstractString)
     isnothing(n) || n == length(infos) ||
         throw(ArgumentError(lazy"the shards of $path hold $(length(infos)) tensors; split.tensors.count says $n"))
     return GGUFForge.GGUFFile(md, infos, index, data, first_shard.alignment)
+end
+
+"""
+    parse_override_kv(spec) -> Vector{Pair{String, Any}}
+
+The metadata overrides of llama.cpp's `--override-kv KEY=TYPE:VALUE,...`: one or more `KEY=TYPE:VALUE` items separated
+by commas, `TYPE` being `int` (an `Int64`), `float` (a `Float64`), `bool` (`true` or `false`) or `str` (the rest of the
+item, which cannot hold a comma). Throws `ArgumentError` for an item without `=` or a key, an unknown type, or a value
+that does not parse as its type.
+"""
+function parse_override_kv(spec::AbstractString)
+    out = Pair{String, Any}[]
+    for item in split(spec, ',')
+        key, typed = let p = split(item, '='; limit = 2)
+            length(p) == 2 && !isempty(p[1]) || throw(ArgumentError(lazy"malformed metadata override \"$item\": expected KEY=TYPE:VALUE"))
+            p
+        end
+        type, value = let p = split(typed, ':'; limit = 2)
+            length(p) == 2 || throw(ArgumentError(lazy"malformed metadata override \"$item\": expected KEY=TYPE:VALUE"))
+            p
+        end
+        v = if type == "int"
+            tryparse(Int64, value)
+        elseif type == "float"
+            tryparse(Float64, value)
+        elseif type == "bool"
+            value == "true" ? true : value == "false" ? false : nothing
+        elseif type == "str"
+            String(value)
+        else
+            throw(ArgumentError(lazy"unknown type \"$type\" in metadata override \"$item\" (known: int, float, bool, str)"))
+        end
+        isnothing(v) && throw(ArgumentError(lazy"metadata override \"$item\": \"$value\" is not a valid $type"))
+        push!(out, String(key) => v)
+    end
+    return out
 end

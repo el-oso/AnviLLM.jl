@@ -557,6 +557,7 @@ With `rope`, an `AnviLLM.RopeScaling`, the rotary embedding is scaled as llama.c
 `reasoning_budget` and `reasoning_budget_message` are llama.cpp's `--reasoning-budget` and `--reasoning-budget-message`: the tokens a reasoning block may hold
 (-1: no limit, 0: end it at once) and the text forced before its end tag when the budget is spent; a request's `reasoning_budget_tokens` and `reasoning_budget_message` override them.
 `loops`, `loops_max` and `loop_kv` are a dory2 model's `--loops`, `--loops-max` and `--loop-kv` (see [`Engine`](@ref)); defaults come from the file.
+`override_kv` is llama.cpp's `--override-kv`, as `AnviLLM.parse_override_kv` returns it (see [`Engine`](@ref)).
 """
 function serve(
         model_path::AbstractString; host::AbstractString = "127.0.0.1", port::Integer = 8080, ctx::Integer = 32768,
@@ -574,13 +575,14 @@ function serve(
         ctx_checkpoints::Integer = DEFAULT_CTX_CHECKPOINTS, checkpoint_min_step::Integer = DEFAULT_CHECKPOINT_MIN_STEP, cache_ram_mib::Integer = DEFAULT_CACHE_RAM_MIB,
         reasoning_budget::Integer = -1, reasoning_budget_message::AbstractString = "",
         loops::Union{Nothing, Integer} = nothing, loops_max::Union{Nothing, Integer} = nothing, loop_kv::Union{Nothing, Symbol} = nothing,
+        override_kv = (),
     )
     # Resolved before the model loads so that bad options fail at once.
     api_key, _ = serve_credentials(api_key, api_key_file, ssl_cert, ssl_key)
     ui_root(ui) # fail before the model loads
     tiered = expert_host_mib > 0 || !isnothing(expert_calibration)
     disk_mib = if tiered
-        f = AnviLLM.read_split_gguf(model_path)
+        f = AnviLLM.read_split_gguf(model_path; override_kv)
         try
             disk_cache_mib(f, expert_static_mib, expert_host_mib, tiered, expert_disk_cache_mib)
         finally
@@ -596,7 +598,7 @@ function serve(
     isnothing(draft) && (draft_min != 0 || something(draft_p_min, 0) != 0 || something(draft_p_cum, 0) != 0 || draft_sampling !== :greedy) &&
         throw(ArgumentError("draft_min, draft_p_min, draft_p_cum and draft_sampling need a draft file"))
     # A last_loop dory2 model keeps no checkpoints or prompt cache, so its cache_ram_mib takes no host memory.
-    f = AnviLLM.read_split_gguf(model_path)
+    f = AnviLLM.read_split_gguf(model_path; override_kv)
     _, _, kv = try
         loop_settings(f.metadata, loops, loops_max, loop_kv)
     finally
@@ -604,12 +606,12 @@ function serve(
     end
     msg = host_budget_error(expert_host_mib, kv === :last_loop ? 0 : cache_ram_mib, host_budget_mib, disk_mib)
     isnothing(msg) || throw(ArgumentError(msg))
-    draft_max = something(draft_max, cli_draft_max(model_path, draft))
+    draft_max = something(draft_max, cli_draft_max(model_path, draft; override_kv))
     draft, draft_max, spec_type, lookup_options = speculation_options(draft, draft_max, spec_type, lookup_options)
     lookup = spec_lookup(spec_type, draft, lookup_options)
     loop_draft = !isnothing(spec_type) && AnviLLM.spec_loop_draft(spec_type)
     draft_max = clamp_draft_max(draft, draft_max, "--draft-max (model $(basename(model_path)))")
-    engine = warm!(Engine(model_path; ctx, chunk, alias, draft, draft_max, loop_draft, draft_min, draft_p_min, draft_p_cum, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, expert_disk_cache_mib, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib, loops, loops_max, loop_kv))
+    engine = warm!(Engine(model_path; ctx, chunk, alias, draft, draft_max, loop_draft, draft_min, draft_p_min, draft_p_cum, draft_sampling, lookup, cache_k, cache_v, constraint, context_shift, keep, expert_cache_mib, expert_static_mib, expert_host_mib, expert_calibration, expert_disk_cache_mib, defaults, rope, ctx_checkpoints, checkpoint_min_step, cache_ram_mib, loops, loops_max, loop_kv, override_kv))
     return serve(engine; host, port, api_key, ssl_cert, ssl_key, ui, watchdog)
 end
 
@@ -709,7 +711,7 @@ model under DIR, one at a time: a request loads the model its "model" field name
 options:
   --models-dir DIR serve the models under DIR (not with MODEL.gguf, --ctx, --alias, --draft,
                    --draft-max, --spec-draft-n-min, --spec-draft-p-min, --spec-draft-p-cum, --spec-draft-sampling, --context-shift, --keep, --expert-cache-mib, --expert-static-mib,
-                   --expert-host-mib, --expert-calibration, --loops, --loops-max, --loop-kv; NAME.anvillm.toml beside NAME.gguf
+                   --expert-host-mib, --expert-calibration, --loops, --loops-max, --loop-kv, --override-kv; NAME.anvillm.toml beside NAME.gguf
                    sets those per model)
   --host HOST      address to listen on (default 127.0.0.1)
   --port PORT      port to listen on (default 8080)
@@ -777,6 +779,10 @@ options:
   --loop-kv M      per_loop or last_loop: whether a dory2 model's recurrent attention keeps a cache per loop or one
                    for every loop (default: the file's dory2.recurrent_kv_cache_mode). The three are refused for
                    other architectures
+  --override-kv KEY=TYPE:VALUE,...
+                   replace or add metadata entries of the model file before anything reads them; TYPE is int,
+                   float, bool or str, and the option may be given more than once
+                   (e.g. --override-kv tokenizer.ggml.pre=str:inkling2)
   --host-budget-mib N   host memory the expert host tier, --cache-ram and the disk tier's page cache (--expert-disk-cache-mib, at most the disk tier) may take together (default 16384);
                    a model whose three exceed it is refused
   --rope-scaling T  RoPE frequency scaling method: none, linear or yarn (default: the model's, linear when it gives none)
@@ -906,7 +912,7 @@ function parse_serve_args(args)
     options = Dict{Symbol, Any}()
     path = nothing
     rope_args = Dict{Symbol, Any}()
-    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--spec-draft-model" => :draft, "-md" => :draft, "--model-draft" => :draft, "--draft-max" => :draft_max, "--spec-draft-n-max" => :draft_max, "--spec-draft-n-min" => :draft_min, "--spec-draft-p-min" => :draft_p_min, "--draft-p-min" => :draft_p_min, "--spec-draft-p-cum" => :draft_p_cum, "--spec-draft-sampling" => :draft_sampling, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--expert-static-mib" => :expert_static_mib, "--expert-host-mib" => :expert_host_mib, "--expert-disk-cache-mib" => :expert_disk_cache_mib, "--expert-calibration" => :expert_calibration, "--host-budget-mib" => :host_budget_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--reasoning-budget" => :reasoning_budget, "--reasoning-budget-message" => :reasoning_budget_message, "--chat-template-kwargs" => :chat_template_kwargs, "--loops" => :loops, "--loops-max" => :loops_max, "--loop-kv" => :loop_kv, ROPE_FLAGS...)
+    flags = Dict("--host" => :host, "--port" => :port, "--ctx" => :ctx, "--chunk" => :chunk, "--alias" => :alias, "--api-key" => :api_key, "--api-key-file" => :api_key_file, "--ssl-cert" => :ssl_cert, "--ssl-key" => :ssl_key, "--draft" => :draft, "--spec-draft-model" => :draft, "-md" => :draft, "--model-draft" => :draft, "--draft-max" => :draft_max, "--spec-draft-n-max" => :draft_max, "--spec-draft-n-min" => :draft_min, "--spec-draft-p-min" => :draft_p_min, "--draft-p-min" => :draft_p_min, "--spec-draft-p-cum" => :draft_p_cum, "--spec-draft-sampling" => :draft_sampling, "--ui" => :ui, "--models-dir" => :models_dir, "--watchdog" => :watchdog, "--cache-type-k" => :cache_type_k, "--cache-type-v" => :cache_type_v, "--grammar" => :grammar, "--grammar-file" => :grammar_file, "--json-schema" => :json_schema, "-j" => :json_schema, "--json-schema-file" => :json_schema_file, "-jf" => :json_schema_file, "--keep" => :keep, "--expert-cache-mib" => :expert_cache_mib, "--expert-static-mib" => :expert_static_mib, "--expert-host-mib" => :expert_host_mib, "--expert-disk-cache-mib" => :expert_disk_cache_mib, "--expert-calibration" => :expert_calibration, "--host-budget-mib" => :host_budget_mib, "--ctx-checkpoints" => :ctx_checkpoints, "--swa-checkpoints" => :ctx_checkpoints, "-ctxcp" => :ctx_checkpoints, "--checkpoint-min-step" => :checkpoint_min_step, "-cms" => :checkpoint_min_step, "--cache-ram" => :cache_ram_mib, "-cram" => :cache_ram_mib, "--reasoning-budget" => :reasoning_budget, "--reasoning-budget-message" => :reasoning_budget_message, "--chat-template-kwargs" => :chat_template_kwargs, "--loops" => :loops, "--loops-max" => :loops_max, "--loop-kv" => :loop_kv, "--override-kv" => :override_kv, ROPE_FLAGS...)
     numeric = (:port, :ctx, :chunk, :draft_max, :watchdog, :expert_cache_mib, :host_budget_mib, :loops, :loops_max)
     lookup_args = Dict{Symbol, Any}()
     # llama.cpp's n-gram flags: the keyword of `AnviLLM.Lookup` is the flag's name with underscores; the sizes are checked there.
@@ -996,6 +1002,8 @@ function parse_serve_args(args)
                 options[key] = Symbol(value)
             elseif key === :chat_template_kwargs
                 options[key] = cli_template_kwargs(value)
+            elseif key === :override_kv
+                append!(get!(() -> Pair{String, Any}[], options, key), AnviLLM.parse_override_kv(value))
             elseif key in (:cache_type_k, :cache_type_v)
                 cache_format(value)
                 options[key] = String(value)
@@ -1013,7 +1021,7 @@ function parse_serve_args(args)
         isnothing(path) || throw(ArgumentError("give a model file or --models-dir, not both"))
         # The default, as llama.cpp accepts it for any server.
         get(options, :context_shift, true) || delete!(options, :context_shift)
-        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_p_cum, "--spec-draft-p-cum"), (:draft_sampling, "--spec-draft-sampling"), (:spec_type, "--spec-type"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"), (:expert_disk_cache_mib, "--expert-disk-cache-mib"), (:expert_static_mib, "--expert-static-mib"), (:expert_host_mib, "--expert-host-mib"), (:expert_calibration, "--expert-calibration"), (:loops, "--loops"), (:loops_max, "--loops-max"), (:loop_kv, "--loop-kv"))
+        for (key, flag) in ((:ctx, "--ctx"), (:alias, "--alias"), (:draft, "--draft"), (:draft_max, "--draft-max"), (:draft_min, "--spec-draft-n-min"), (:draft_p_min, "--spec-draft-p-min"), (:draft_p_cum, "--spec-draft-p-cum"), (:draft_sampling, "--spec-draft-sampling"), (:spec_type, "--spec-type"), (:context_shift, "--context-shift"), (:keep, "--keep"), (:expert_cache_mib, "--expert-cache-mib"), (:expert_disk_cache_mib, "--expert-disk-cache-mib"), (:expert_static_mib, "--expert-static-mib"), (:expert_host_mib, "--expert-host-mib"), (:expert_calibration, "--expert-calibration"), (:loops, "--loops"), (:loops_max, "--loops-max"), (:loop_kv, "--loop-kv"), (:override_kv, "--override-kv"))
             haskey(options, key) && throw(ArgumentError("$flag applies to one model; with --models-dir, set it in the model's .anvillm.toml file"))
         end
     else

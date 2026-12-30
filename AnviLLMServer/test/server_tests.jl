@@ -2418,3 +2418,44 @@ end
     prompt, genprompt = S.render_prompt(engine, body)
     @test genprompt == "" && endswith(prompt, "[/INST]")
 end
+
+@testitem "--override-kv: command line, override file, and the router entry's metadata" begin
+    using AnviLLMServer, AnviLLM, GGUFForge, TOML
+    const S = AnviLLMServer
+
+    _, o = S.parse_serve_args(["m.gguf", "--override-kv", "tokenizer.ggml.pre=str:inkling2,a.n=int:3", "--override-kv=a.b=bool:true"])
+    @test o[:override_kv] == ["tokenizer.ggml.pre" => "inkling2", "a.n" => 3, "a.b" => true]
+    @test_throws "unknown type \"text\"" S.parse_serve_args(["m.gguf", "--override-kv", "k=text:x"])
+    @test_throws "malformed metadata override \"k\"" S.parse_serve_args(["m.gguf", "--override-kv", "k"])
+    @test_throws "--override-kv needs a value" S.parse_serve_args(["m.gguf", "--override-kv"])
+    @test_throws "--override-kv applies to one model" S.parse_serve_args(["--models-dir", "/models", "--override-kv", "k=int:1"])
+    @test occursin("--override-kv KEY=TYPE:VALUE", S.USAGE)
+
+    f = first(AnviLLM.synthetic_ggufs(Val(:gemma4)))
+    mktempdir() do dir
+        file = joinpath(dir, "g.anvillm.toml")
+        write_toml(t) = open(io -> TOML.print(io, t), file, "w")
+        write_toml(Dict("override_kv" => "tokenizer.ggml.pre=str:inkling2"))
+        @test S.read_override(file)["override_kv"] == ["tokenizer.ggml.pre" => "inkling2"]
+        write_toml(Dict("override_kv" => ["a.n=int:1", "a.x=float:2.5,a.s=str:y"]))
+        @test S.read_override(file)["override_kv"] == ["a.n" => 1, "a.x" => 2.5, "a.s" => "y"]
+        write_toml(Dict("override_kv" => 3))
+        @test_throws "override_kv must be a string or an array of strings" S.read_override(file)
+        write_toml(Dict("override_kv" => "k=int:x"))
+        @test_throws "override_kv: metadata override \"k=int:x\": \"x\" is not a valid int" S.read_override(file)
+
+        # The router applies the file's overrides before it reads the metadata: here the training context.
+        kvs = Pair{String, Any}[k => v for (k, v) in f.metadata]
+        push!(kvs, "tokenizer.chat_template" => "{{ messages }}", "tokenizer.ggml.tokens" => ["t$i" for i in 1:8])
+        GGUFForge.write_gguf(joinpath(dir, "g.gguf"), kvs, Pair{String, Any}["blk.0.attn_norm.weight" => ones(Float32, 8)])
+        rm(file)
+        @test only(S.discover_models(dir; chunk = 16)).trained == 4096
+        write_toml(Dict("override_kv" => "gemma4.context_length=int:8192"))
+        e = only(S.discover_models(dir; chunk = 16))
+        @test isnothing(e.error)
+        @test e.trained == 8192
+        @test e.override_kv == ["gemma4.context_length" => 8192]
+        write_toml(Dict("override_kv" => "gemma4.context_length=integer:8192"))
+        @test occursin("unknown type \"integer\"", only(S.discover_models(dir; chunk = 16)).error)
+    end
+end
